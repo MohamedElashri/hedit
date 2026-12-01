@@ -5,18 +5,22 @@ Build, test, and release hedit. Features and shortcuts live in the
 
 ## Build and install
 
-Requirements: Rust 1.99+, C compiler, Git, GNU Make, Python 3.11+. CI pins
-Rust 1.99.1 and Python 3.12. Linux needs X11/Wayland and OpenGL at runtime,
-without their development headers. The UI is native Rust; no webview or Node.js.
+Install Meson 1.3+, Ninja, Rust 1.99+, a C compiler, Git, and Python 3.11+.
+CI pins Rust 1.99.1 and Python 3.12. Linux needs X11/Wayland and OpenGL at runtime.
+GNU Make provides additional packaging and platform checks.
 
 ```sh
-make dev
-make run ARGS='--session-dir /tmp/hedit-dev'
-make build
-make install                         # Linux: ~/.local; override PREFIX or DESTDIR
-cargo build --locked --workspace --no-default-features  # omit terminal and Zig
-cargo build --release --locked -p hedit-remote
+meson setup build-meson
+meson compile -C build-meson
+meson test -C build-meson --print-errorlogs
+build-meson/cargo-target/release/hedit --session-dir /tmp/hedit-dev
 ```
+
+Use `-Dterminal=false` to build and test without Ghostty and Zig. Use
+`-Dbuildtype=debug` for full debug symbols or `-Dbuildtype=debug -Ddebug=false`
+for a compact development build. Cargo intermediates and executables are in
+`build-meson/cargo-target/`. Use `make install` for the Linux install layout
+under `PREFIX` or `DESTDIR`.
 
 Default builds include the opt-in terminal. Ghostty needs Zig 0.15.2; Cargo finds
 it or installs an isolated copy under `target/ghostty-toolchain` (`RUNNER_TEMP` in
@@ -29,6 +33,11 @@ Launches detach after window readiness; later errors go to the session's
 config/data/cache/state roots.
 
 ## Build storage and cleanup
+
+Meson keeps Cargo output under its configured build directory. To put it on
+another volume, use `meson setup /mnt/builds/hedit .` from the checkout. Remove
+that build directory when you want to reclaim its compiler output. Reuse the
+same `GHOSTTY_SOURCE_DIR` across builds if you keep a local Ghostty checkout.
 
 Development and test builds keep file/line backtraces and disable incremental
 compilation to limit disk growth. Full variable/type debugging is opt-in:

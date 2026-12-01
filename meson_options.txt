@@ -1,0 +1,1 @@
+option('terminal', type: 'boolean', value: true, description: 'Include the terminal and its Ghostty dependencies')
