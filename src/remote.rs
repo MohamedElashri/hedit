@@ -20,7 +20,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -67,9 +67,9 @@ enum Work {
         reply: Reply,
     },
     Task(session::TaskRequest),
-    StopProcess {
+    Release {
         epoch: u64,
-        id: u64,
+        request: Request,
     },
     Save(SaveAttempt, mpsc::SyncSender<Result<PathBuf, String>>),
     Edit(Request, String),
@@ -124,7 +124,6 @@ impl Config {
 }
 struct State {
     epoch: u64,
-    token: String,
     session: String,
     connected: bool,
     forwarded_ports: Vec<u16>,
@@ -242,9 +241,9 @@ impl Drop for SessionProcess {
         if !self.done {
             // The background stream owns the handle. A full normal-request
             // queue must not discard its stop request.
-            let _ = self.connection.tx.send(Work::StopProcess {
+            let _ = self.connection.tx.send(Work::Release {
                 epoch: self.epoch,
-                id: self.id,
+                request: Request::ProcessStop { id: self.id },
             });
         }
     }
@@ -315,7 +314,7 @@ fn establish(
     config: &Config,
     expected: Option<&str>,
     interactive: bool,
-) -> Result<(Client, String, u64, String), String> {
+) -> Result<(Client, String, u64), String> {
     let connection = Client::connect_with_session_using(&config.target, interactive, |command| {
         if interactive {
             askpass::configure(command, &config.target.host)?;
@@ -348,10 +347,10 @@ fn establish(
             Err(e) => return Err(format!("Cannot acquire SSH workspace writer: {e}")),
         }
     };
-    let Response::Owner { epoch, token } = owner else {
+    let Response::Owner { epoch, .. } = owner else {
         return Err("Cannot acquire workspace writer.".into());
     };
-    Ok((client, session, epoch, token))
+    Ok((client, session, epoch))
 }
 /// Only transport failures are retried. Mutations are never blindly reissued.
 struct Retry {
@@ -425,17 +424,13 @@ fn reconnect(
     notify(shared);
     client.disconnect();
     let result: Result<Response, String> = (|| {
-        let (new, _, epoch, token) = establish(
+        let (new, _, epoch) = establish(
             config,
             Some(&expected),
             !automatic && config.interactive_auth,
         )?;
         *client = new;
-        {
-            let mut state = shared.lock().unwrap();
-            state.epoch = epoch;
-            state.token = token;
-        }
+        shared.lock().unwrap().epoch = epoch;
         replay_pending(shared, epoch, |request| rpc(client, request))?;
         before_ready(client, epoch)?;
         Ok(Response::Pong {})
@@ -521,12 +516,11 @@ impl Connection {
         } else {
             config
         };
-        let (client, session, epoch, token) = establish(&config, None, config.interactive_auth)?;
+        let (client, session, epoch) = establish(&config, None, config.interactive_auth)?;
         let mut diagnostics = diagnostics::Log::default();
         diagnostics.record(Diagnostic::Connected);
         let state = Arc::new(Mutex::new(State {
             epoch,
-            token,
             session: session.clone(),
             connected: true,
             forwarded_ports: client.forwarded_ports(),
@@ -805,33 +799,6 @@ impl Connection {
     }
     pub fn take_save_notice(&self) -> Option<String> {
         self.state.lock().unwrap().save_notice.take()
-    }
-    fn service(&self) -> Result<Client, String> {
-        self.flush()?;
-        let (session, epoch, token) = {
-            let s = self.state.lock().unwrap();
-            (s.session.clone(), s.epoch, s.token.clone())
-        };
-        let mut client = if self.config.interactive_auth {
-            let mut command = self
-                .config
-                .target
-                .command_with_auth(true)
-                .map_err(|error| error.to_string())?;
-            askpass::configure(&mut command, &self.config.target.host)?;
-            Client::spawn_with_session(command, askpass::AUTH_TIMEOUT)?.0
-        } else {
-            Client::connect(&self.config.target).map_err(|error| error.to_string())?
-        };
-        rpc(
-            &mut client,
-            Request::Bind {
-                session,
-                epoch,
-                token,
-            },
-        )?;
-        Ok(client)
     }
     pub fn metadata(&self, value: Option<Value>) -> Result<Value, String> {
         self.flush()?;
@@ -1463,42 +1430,75 @@ pub fn join(root: &Path, path: &Path) -> PathBuf {
     root.join(escape_remote_path(&wire_path::bytes(path)))
 }
 
+struct LanguageStream {
+    connection: Arc<Connection>,
+    epoch: u64,
+    id: u64,
+}
+
+impl LanguageStream {
+    fn call(&self, request: Request) -> Result<Response, String> {
+        self.connection.call_in_epoch(self.epoch, request)
+    }
+}
+
+impl Drop for LanguageStream {
+    fn drop(&mut self) {
+        let _ = self.connection.tx.send(Work::Release {
+            epoch: self.epoch,
+            request: Request::LanguageClose {
+                epoch: self.epoch,
+                stream: self.id,
+            },
+        });
+    }
+}
+
 impl Connection {
-    /// A dedicated bound SSH connection owns the host LSP worker. Disconnecting
-    /// or revoking execution trust drops its sessions and cancels installers.
     pub fn language_servers(
         self: &Arc<Self>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> hedit_core::language_server::Service {
         use hedit_core::language_server::{Event, Operation};
-        let connection = self.clone();
-        let mut client = None;
+        static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
+        let (epoch, session) = {
+            let state = self.state.lock().unwrap();
+            (state.epoch, state.session.clone())
+        };
+        let id = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
+        let stream = LanguageStream {
+            connection: self.clone(),
+            epoch,
+            id,
+        };
+        let mut started = false;
         hedit_core::language_server::Service::bridge(
             move |operation: Option<(u64, Operation)>| {
+                let connection = &stream.connection;
                 if !connection.state.lock().unwrap().trusted {
                     return Err(
                         "Trust this SSH workspace before managing or running language servers."
                             .into(),
                     );
                 }
-                if client.is_none() {
-                    client = Some(connection.service()?);
+                if !started {
+                    connection.flush()?;
+                    started = true;
                 }
-                let client = client.as_mut().unwrap();
                 if let Some((ticket, mut operation)) = operation {
                     operation
                         .map_paths(|path| connection.relative(path).map(wire_path::from_bytes))?;
-                    let state = connection.state.lock().unwrap();
-                    let request = Request::Language {
-                        session: state.session.clone(),
-                        epoch: state.epoch,
+                    stream.call(Request::Language {
+                        session: session.clone(),
+                        epoch,
+                        stream: id,
                         ticket,
                         operation,
-                    };
-                    drop(state);
-                    rpc(client, request)?;
+                    })?;
                 }
-                let Response::Value { value } = rpc(client, Request::LanguagePoll {})? else {
+                let Response::Value { value } =
+                    stream.call(Request::LanguagePoll { epoch, stream: id })?
+                else {
                     return Err("Invalid remote language-server reply.".into());
                 };
                 let mut events: Vec<Event> =
@@ -1769,7 +1769,6 @@ pub(crate) mod tests {
             tx,
             state: Arc::new(Mutex::new(State {
                 epoch: 0,
-                token: String::new(),
                 session: String::new(),
                 connected: false,
                 forwarded_ports: Vec::new(),

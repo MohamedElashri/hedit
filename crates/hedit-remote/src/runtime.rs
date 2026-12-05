@@ -83,7 +83,7 @@ pub struct Runtime {
     next: u64,
     jobs: HashMap<u64, Job>,
     processes: HashMap<u64, Process>,
-    languages: HashMap<u64, hedit_core::language_server::Service>,
+    languages: HashMap<(u64, u64), hedit_core::language_server::Service>,
     uploads: HashMap<(u64, u64), (usize, Vec<u8>)>,
     downloads: HashMap<(u64, u64), Vec<u8>>,
     git_lock: Arc<Mutex<()>>,
@@ -126,7 +126,7 @@ impl Runtime {
         Ok(())
     }
     pub fn disconnected(&mut self, connection: u64) {
-        self.languages.remove(&connection);
+        self.languages.retain(|(owner, _), _| *owner != connection);
         self.processes
             .retain(|_, process| process.connection != connection);
         for job in self
@@ -547,6 +547,7 @@ impl Runtime {
             Request::Language {
                 session,
                 epoch,
+                stream,
                 ticket,
                 operation,
             } => Some((|| {
@@ -585,36 +586,42 @@ impl Runtime {
                     })
                     .map_err(|_| Error::Permission)?;
                 operation.validate().map_err(|_| Error::Limit)?;
-                if !self.languages.contains_key(&connection) {
+                let key = (connection, *stream);
+                if !self.languages.contains_key(&key) {
                     if self.languages.len() >= 4 {
                         return Err(Error::Limit);
                     }
                     self.languages.insert(
-                        connection,
+                        key,
                         hedit_core::language_server::Service::start(
                             journal.state_path().join("language-servers"),
                             Arc::new(|| {}),
                         ),
                     );
                 }
-                self.languages[&connection]
+                self.languages[&key]
                     .submit(*ticket, operation)
                     .map_err(|_| Error::Busy)?;
                 Ok(Response::Pong {})
             })()),
-            Request::LanguagePoll {} => Some((|| {
-                self.authorized(connection, self.epoch)?;
+            Request::LanguagePoll { epoch, stream } => Some((|| {
+                self.authorized(connection, *epoch)?;
                 if !self.trusted {
                     return Err(Error::Permission);
                 }
                 let events = self
                     .languages
-                    .get(&connection)
+                    .get(&(connection, *stream))
                     .map(|s| s.poll())
                     .unwrap_or_default();
                 Ok(Response::Value {
                     value: serde_json::to_value(events).map_err(|_| Error::Protocol)?,
                 })
+            })()),
+            Request::LanguageClose { epoch, stream } => Some((|| {
+                self.authorized(connection, *epoch)?;
+                self.languages.remove(&(connection, *stream));
+                Ok(Response::Pong {})
             })()),
             Request::ProcessStart {
                 session,
@@ -1021,6 +1028,7 @@ mod tests {
         let request = |epoch, session: String| Request::Language {
             epoch,
             session,
+            stream: 1,
             ticket: 1,
             operation: Operation::List,
         };
@@ -1081,6 +1089,38 @@ mod tests {
         runtime.disconnected(1);
         assert!(runtime.languages.is_empty());
     }
+
+    #[test]
+    fn closing_a_language_stream_leaves_its_replacement_running() {
+        use hedit_core::language_server::Operation;
+        let (_temp, mut journal, mut runtime, epoch) = language_fixture();
+        runtime
+            .handle(&mut journal, 1, &Request::Trust { epoch, allow: true })
+            .unwrap()
+            .unwrap();
+        for stream in [1, 2] {
+            let request = Request::Language {
+                session: journal.session().into(),
+                epoch,
+                stream,
+                ticket: 1,
+                operation: Operation::List,
+            };
+            runtime.handle(&mut journal, 1, &request).unwrap().unwrap();
+        }
+        let stale_close = Request::LanguageClose {
+            epoch: epoch + 1,
+            stream: 2,
+        };
+        assert!(matches!(
+            runtime.handle(&mut journal, 1, &stale_close),
+            Some(Err(Error::Fenced))
+        ));
+        let close = Request::LanguageClose { epoch, stream: 1 };
+        runtime.handle(&mut journal, 1, &close).unwrap().unwrap();
+        assert!(!runtime.languages.contains_key(&(1, 1)));
+        assert!(runtime.languages.contains_key(&(1, 2)));
+    }
     #[test]
     fn language_document_paths_reject_absolute_parent_and_symlink_escapes() {
         use hedit_core::language_server::{Document, Operation};
@@ -1101,6 +1141,7 @@ mod tests {
             let request = Request::Language {
                 session: journal.session().into(),
                 epoch,
+                stream: 1,
                 ticket: 1,
                 operation: Operation::Sync {
                     documents: vec![Document {
@@ -1123,6 +1164,7 @@ mod tests {
             let rename = Request::Language {
                 session: journal.session().into(),
                 epoch,
+                stream: 1,
                 ticket: 2,
                 operation: Operation::Rename {
                     path: path.into(),
@@ -1152,6 +1194,7 @@ mod tests {
         let request = Request::Language {
             session: journal.session().into(),
             epoch,
+            stream: 1,
             ticket: 42,
             operation: Operation::Sync {
                 documents: vec![Document {
@@ -1173,7 +1216,7 @@ mod tests {
         let started = std::time::Instant::now();
         loop {
             let response = runtime
-                .handle(&mut journal, 1, &Request::LanguagePoll {})
+                .handle(&mut journal, 1, &Request::LanguagePoll { epoch, stream: 1 })
                 .unwrap()
                 .unwrap();
             if let Response::Value { value } = response {
