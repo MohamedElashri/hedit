@@ -1073,46 +1073,15 @@ impl Backend for Connection {
             }
         );
         call.map_paths(|path| self.relative(path).map(wire_path::from_bytes))?;
-        if !matches!(call, Call::Git { .. }) {
-            let mut value = self.workspace_task(call, cancel)?;
-            if path_result {
-                self.map_host_path(&mut value)?;
-            } else {
-                self.map_result(&mut value)?;
-            }
-            return Ok(value);
+        let mut value = self.workspace_task(call, cancel)?;
+        if path_result {
+            self.map_host_path(&mut value)?;
+        } else {
+            self.map_result(&mut value)?;
         }
-        let mut client = self.service()?;
-        let s = self.state.lock().unwrap();
-        let request = Request::TaskStart {
-            session: s.session.clone(),
-            epoch: s.epoch,
-            call,
-        };
-        drop(s);
-        let Response::Started { id } = rpc(&mut client, request)? else {
-            return Err("Cannot start remote operation.".into());
-        };
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = rpc(&mut client, Request::TaskCancel { id });
-                return Err("Remote operation cancelled; refresh to inspect its outcome.".into());
-            }
-            match rpc(&mut client, Request::TaskPoll { id })? {
-                Response::TaskResult { result } => {
-                    let mut value = result?;
-                    if path_result {
-                        self.map_host_path(&mut value)?;
-                    } else {
-                        self.map_result(&mut value)?;
-                    }
-                    return Ok(value);
-                }
-                Response::Pending {} => std::thread::sleep(Duration::from_millis(20)),
-                _ => return Err("Invalid remote task reply.".into()),
-            }
-        }
+        Ok(value)
     }
+
     fn document(&self, path: &Path, change: DocumentChange) -> Result<(), String> {
         let (action, expected) = match change {
             DocumentChange::Edit {
