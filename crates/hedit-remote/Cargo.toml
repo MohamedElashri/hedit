@@ -24,7 +24,7 @@ regex = "1"
 cap-std = "4"
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "process", "net"] }
-rusqlite = { version = "=0.41.1", features = ["bundled", "limits"] }
+rusqlite = { version = "=0.43.0", features = ["bundled", "limits"] }
 portable-pty = "0.9"
 tempfile = "3"
 
