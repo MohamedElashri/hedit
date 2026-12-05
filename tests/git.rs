@@ -37,6 +37,7 @@ fn commit(git: &Git, root: &Path, message: &str) {
 }
 fn select(path: &str, kind: DiffKind) -> Selection {
     Selection {
+        original: None,
         path: path.into(),
         kind,
     }
@@ -1138,6 +1139,7 @@ fn comparisons_distinguish_branch_contributions_from_tip_contents() {
         .diff(
             root,
             &Selection {
+                original: None,
                 path: "feature.txt".into(),
                 kind: DiffKind::Compare {
                     base: contribution.base,
@@ -2255,4 +2257,266 @@ fn embedded_nul_in_a_path_cannot_inject_additional_stage_or_unstage_paths() {
         .files
         .iter()
         .any(|f| f.path == Path::new("first") && f.staged()));
+}
+
+#[test]
+fn staged_commit_checks_the_reviewed_contents_and_commits_only_selected_paths() {
+    let (directory, git) = repo();
+    let root = directory.path();
+    write(root, "first", "original\n");
+    write(root, "outside", "keep untracked\n");
+    let paths = vec!["first".into()];
+    let review = git.stage_review(root, &paths).unwrap();
+    assert!(git.command(root, &["diff", "--cached"]).unwrap().is_empty());
+
+    write(root, "first", "changed\n");
+    let operation = Operation::StageCommit {
+        paths: paths.clone(),
+        message: "Initial commit".into(),
+        review,
+    };
+    assert!(git
+        .execute(root, &operation)
+        .unwrap_err()
+        .contains("changed after review"));
+    assert!(git
+        .status_files(root)
+        .unwrap()
+        .iter()
+        .all(|file| file.untracked()));
+
+    git.execute(
+        root,
+        &Operation::StageCommit {
+            review: git.stage_review(root, &paths).unwrap(),
+            paths,
+            message: "Initial commit".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        git.command(root, &["show", "HEAD:first"]).unwrap(),
+        "changed\n"
+    );
+    assert_eq!(
+        git.status_files(root).unwrap()[0].path,
+        Path::new("outside")
+    );
+}
+
+#[test]
+fn rename_review_preserves_both_paths_and_file_history_follows_them() {
+    let (directory, git) = repo();
+    let root = directory.path();
+    write(root, "old.txt", "a\nb\nc\n");
+    stage(&git, root, "old.txt");
+    commit(&git, root, "Before rename");
+    git.command(root, &["mv", "old.txt", "new.txt"]).unwrap();
+
+    let status = git.snapshot(root, 10).unwrap();
+    let selection = status.files[0].selection(DiffKind::Staged);
+    let diff = git.diff(root, &selection).unwrap();
+    assert_eq!((diff.additions, diff.deletions), (0, 0));
+    assert!(diff
+        .patch
+        .contains("rename from old.txt\nrename to new.txt"));
+    assert!(!diff.supports_partial());
+
+    commit(&git, root, "Rename");
+    let tip = git.resolve_commit(root, "HEAD").unwrap();
+    let files = git.commit_files(root, &tip).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, Path::new("new.txt"));
+    assert_eq!(files[0].original.as_deref(), Some(Path::new("old.txt")));
+    let comparison = git.compare(root, "HEAD^", "HEAD", false).unwrap();
+    assert_eq!(comparison.files, files);
+    let history = git
+        .scoped_history(
+            root,
+            10,
+            &HistoryScope {
+                reference: Some("HEAD".into()),
+                path: Some("new.txt".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|commit| commit.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["Rename", "Before rename"]
+    );
+}
+
+#[test]
+fn a_diverged_pull_upstream_does_not_block_pushing_to_a_fork() {
+    let (directory, git) = repo();
+    let root = directory.path();
+    let origin = tempfile::tempdir().unwrap();
+    let fork = tempfile::tempdir().unwrap();
+    for (name, bare) in [("origin", origin.path()), ("fork", fork.path())] {
+        git.command(bare, &["init", "--bare", "-b", "main"])
+            .unwrap();
+        git.command(root, &["remote", "add", name, bare.to_str().unwrap()])
+            .unwrap();
+    }
+    write(root, "common", "base\n");
+    stage(&git, root, "common");
+    commit(&git, root, "Common base");
+    git.command(root, &["push", "-u", "origin", "main"])
+        .unwrap();
+    git.command(root, &["push", "fork", "main"]).unwrap();
+    git.command(root, &["switch", "-c", "upstream-work"])
+        .unwrap();
+    write(root, "common", "upstream\n");
+    stage(&git, root, "common");
+    commit(&git, root, "Upstream change");
+    git.command(root, &["push", "origin", "HEAD:main"]).unwrap();
+    git.command(root, &["switch", "main"]).unwrap();
+    git.command(root, &["config", "remote.pushDefault", "fork"])
+        .unwrap();
+    write(root, "fork-only", "local\n");
+    stage(&git, root, "fork-only");
+    commit(&git, root, "Local change");
+
+    let snapshot = git.snapshot(root, 10).unwrap();
+    assert_eq!((snapshot.ahead, snapshot.behind), (1, 1));
+    assert_eq!(snapshot.push_remote, "fork");
+    assert_eq!(snapshot.push_behind, Some(0));
+    assert!(snapshot.can_push());
+    git.execute(root, &Operation::Push).unwrap();
+    assert_eq!(
+        git.resolve_commit(fork.path(), "HEAD").unwrap(),
+        snapshot.oid
+    );
+}
+
+#[test]
+fn reconciliation_marks_equivalent_patches_and_rejects_moved_upstream() {
+    let (directory, git) = repo();
+    let root = directory.path();
+    write(root, "base", "base\n");
+    stage(&git, root, "base");
+    commit(&git, root, "Base");
+    git.command(root, &["branch", "upstream"]).unwrap();
+    write(root, "equivalent", "same changes\n");
+    stage(&git, root, "equivalent");
+    commit(&git, root, "Local equivalent commit");
+    let patch = git.resolve_commit(root, "HEAD").unwrap();
+
+    git.command(root, &["switch", "upstream"]).unwrap();
+    write(root, "incoming", "incoming\n");
+    stage(&git, root, "incoming");
+    commit(&git, root, "Incoming only");
+    git.command(root, &["cherry-pick", &patch]).unwrap();
+    git.command(root, &["switch", "main"]).unwrap();
+    git.command(root, &["branch", "--set-upstream-to=upstream"])
+        .unwrap();
+    let upstream = "refs/heads/upstream";
+    let result = git.reconcile(root, upstream, 10).unwrap();
+    assert_eq!(result.incoming.len(), 2);
+    assert!(result.incoming[0].equivalent);
+    assert!(!result.incoming[1].equivalent);
+    assert_eq!(result.outgoing.len(), 1);
+    assert!(result.outgoing[0].equivalent);
+
+    let operation = Operation::Reconcile {
+        branch: "main".into(),
+        upstream: upstream.into(),
+        head: result.head,
+        target: result.target,
+        rebase: true,
+    };
+    git.command(root, &["branch", "-f", "upstream", "upstream^"])
+        .unwrap();
+    assert!(git
+        .execute(root, &operation)
+        .unwrap_err()
+        .contains("changed"));
+    assert_eq!(git.resolve_commit(root, "HEAD").unwrap(), patch);
+
+    git.command(root, &["tag", "main"]).unwrap();
+    let updated = git.reconcile(root, upstream, 10).unwrap();
+    git.execute(
+        root,
+        &Operation::Reconcile {
+            branch: "main".into(),
+            upstream: upstream.into(),
+            head: updated.head,
+            target: updated.target.clone(),
+            rebase: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(git.resolve_commit(root, "HEAD^").unwrap(), updated.target);
+    assert_eq!(
+        git.command(root, &["show", "HEAD:equivalent"]).unwrap(),
+        "same changes
+"
+    );
+    assert_eq!(
+        git.command(root, &["show", "HEAD:incoming"]).unwrap(),
+        "incoming
+"
+    );
+}
+
+#[test]
+fn stash_preview_separates_index_worktree_and_untracked_files() {
+    let (directory, git) = repo();
+    let root = directory.path();
+    write(root, "tracked", "base\n");
+    stage(&git, root, "tracked");
+    commit(&git, root, "Base");
+    write(root, "tracked", "staged\n");
+    stage(&git, root, "tracked");
+    write(root, "tracked", "working\n");
+    write(root, "untracked", "new file\n");
+    git.execute(root, &Operation::Stash("Mixed edits".into()))
+        .unwrap();
+    let snapshot = git.snapshot(root, 10).unwrap();
+    let preview = git.stash_preview(root, &snapshot.stashes[0].oid).unwrap();
+    assert_eq!(preview.sections.len(), 3);
+    for (section, expected) in preview
+        .sections
+        .iter()
+        .zip(["+staged", "+working", "+new file"])
+    {
+        assert_eq!(section.files.len(), 1);
+        let diff = git
+            .diff(root, &section.files[0].selection(section.kind.clone()))
+            .unwrap();
+        assert!(diff.patch.contains(expected), "{}", diff.patch);
+        assert!(!diff.supports_partial());
+    }
+    assert!(git.status_files(root).unwrap().is_empty());
+}
+
+#[test]
+fn undo_availability_uses_head_instead_of_the_first_graph_entry() {
+    let (directory, git) = repo();
+    let root = directory.path();
+    write(root, "first", "one\n");
+    stage(&git, root, "first");
+    commit(&git, root, "First");
+    assert!(!git.snapshot(root, 1).unwrap().can_undo);
+    write(root, "first", "two\n");
+    stage(&git, root, "first");
+    commit(&git, root, "Second");
+    git.command(root, &["switch", "--orphan", "new-root"])
+        .unwrap();
+    let new_root = std::process::Command::new("git")
+        .current_dir(root)
+        .env("GIT_AUTHOR_DATE", "2099-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2099-01-01T00:00:00Z")
+        .args(["commit", "--allow-empty", "-m", "Unrelated root"])
+        .output()
+        .unwrap();
+    assert!(new_root.status.success());
+    git.command(root, &["switch", "main"]).unwrap();
+    let snapshot = git.snapshot(root, 1).unwrap();
+    assert_eq!(snapshot.commits[0].subject, "Unrelated root");
+    assert!(snapshot.commits[0].parents.is_empty());
+    assert!(snapshot.can_undo);
 }

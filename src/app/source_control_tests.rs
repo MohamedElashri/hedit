@@ -207,6 +207,7 @@ fn compact_diff_layout_controls_report_the_actual_layout_and_restore_the_prefere
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -243,6 +244,7 @@ fn pending_diff_actions_stay_visible_disabled_and_keep_the_selection_highlight()
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -293,6 +295,7 @@ fn horizontal_diff_scrolling_keeps_line_numbers_fixed_in_both_layouts() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -353,6 +356,7 @@ fn diff_context_menus_copy_the_same_source_and_patch_in_both_layouts() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -425,6 +429,7 @@ fn shared_display_commands_preserve_git_review_and_editor_state() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -475,6 +480,7 @@ fn review_controls_remain_visible_across_themes_fonts_gutters_and_window_sizes()
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -552,6 +558,7 @@ fn changed_lines_can_be_selected_and_staged_in_both_layouts() {
         app.source_control.select(
             &ctx,
             Selection {
+                original: None,
                 path: "main.rs".into(),
                 kind: DiffKind::Staged,
             },
@@ -576,6 +583,7 @@ fn diff_layouts_shape_and_reorder_rtl_without_changing_reviewed_text() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -663,6 +671,7 @@ fn diff_code_matches_editor_typography_syntax_and_selection_for_custom_themes() 
             app.source_control.select(
                 &ctx,
                 Selection {
+                    original: None,
                     path: "main.rs".into(),
                     kind: DiffKind::Working,
                 },
@@ -754,6 +763,7 @@ fn diff_font_changes_and_zoom_stay_in_sync_with_the_editor() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -883,11 +893,13 @@ fn conflict_previews_share_editor_font_spacing_and_syntax_colors() {
     let current = "let current = 12;";
     let incoming = "let incoming = 34;";
     app.source_control.selection = Some(Selection {
+        original: None,
         path: "main.rs".into(),
         kind: DiffKind::Conflict,
     });
     app.source_control.diff = Some(Arc::new(Diff {
         conflict: Some(git::Conflict {
+            marker_width: 7,
             base: None,
             ours: Some(current.into()),
             theirs: Some(incoming.into()),
@@ -944,6 +956,7 @@ fn line_selection_clears_after_a_changed_diff_and_unsaved_text_blocks_staging() 
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -995,6 +1008,7 @@ fn line_selection_clears_after_a_changed_diff_and_unsaved_text_blocks_staging() 
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Staged,
         },
@@ -1168,6 +1182,7 @@ fn review_switches_between_staged_and_unstaged_diffs_for_the_same_file() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Staged,
         },
@@ -1335,6 +1350,7 @@ fn committing_without_staged_files_asks_before_staging_the_displayed_changes() {
     app.source_control.draft = "Commit the reviewed files".into();
 
     click_label(&ctx, &mut app, "Commit");
+    finish_git(&ctx, &mut app);
     assert!(matches!(
         app.source_control.prompt,
         Some(Prompt::Confirm { .. })
@@ -1349,6 +1365,7 @@ fn committing_without_staged_files_asks_before_staging_the_displayed_changes() {
     assert_eq!(app.source_control.draft, "Commit the reviewed files");
 
     click_label(&ctx, &mut app, "Commit");
+    finish_git(&ctx, &mut app);
     std::fs::write(root.join("new.txt"), "Outside the reviewed changes").unwrap();
     click_label(&ctx, &mut app, "Stage and Commit");
     finish_git(&ctx, &mut app);
@@ -1397,6 +1414,7 @@ fn recreated_file_can_be_reviewed_separately_from_its_staged_deletion() {
     finish_git(&ctx, &mut app);
     assert_eq!(app.source_control.snapshot.as_ref().unwrap().files.len(), 2);
     let selection = Selection {
+        original: None,
         path: "main.rs".into(),
         kind: DiffKind::Untracked,
     };
@@ -1418,6 +1436,7 @@ fn opening_a_deleted_file_from_git_keeps_the_diff_and_does_not_create_a_tab() {
     let root = app.source_control.root.clone().unwrap();
     git.command(&root, &["rm", "-f", "--", "main.rs"]).unwrap();
     let selection = Selection {
+        original: None,
         path: "main.rs".into(),
         kind: DiffKind::Staged,
     };
@@ -1751,6 +1770,7 @@ fn staging_unstaging_and_committing_keep_the_selected_comparison_accurate() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "note.txt".into(),
             kind: DiffKind::Untracked,
         },
@@ -1803,6 +1823,7 @@ fn index_only_hunk_unstage_keeps_unsaved_editor_text() {
     app.workspace.edit(index, &old).unwrap();
     let kept = app.active().page.text.clone();
     let selection = Selection {
+        original: None,
         path: "main.rs".into(),
         kind: DiffKind::Staged,
     };
@@ -1861,6 +1882,7 @@ fn a_disappearing_nested_repository_cannot_stage_a_parent_file() {
 fn cancelled_repository_picker_preserves_selection_and_draft_without_an_error() {
     let (_directory, ctx, mut app, _git) = fixture();
     let selection = Selection {
+        original: None,
         path: "main.rs".into(),
         kind: DiffKind::Working,
     };
@@ -1885,6 +1907,7 @@ fn a_pending_diff_cannot_restore_a_selection_after_changing_views() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -1923,6 +1946,7 @@ fn source_control_visual_preview() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -2278,6 +2302,7 @@ fn contextual_back_and_view_switches_restore_the_review_and_filters() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -2303,6 +2328,7 @@ fn contextual_back_and_view_switches_restore_the_review_and_filters() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Commit(oid.clone()),
         },
@@ -2640,8 +2666,8 @@ fn diverged_branches_and_operation_banners_offer_actions_that_can_succeed() {
     snapshot.operation = None;
     snapshot.files.clear();
     let output = frame(&ctx, &mut app, vec![]);
-    assert!(visible(&output, "Compare Changes 3↓ 2↑"));
-    assert!(!accessible_node(&output, "Compare Changes 3↓ 2↑").is_disabled());
+    assert!(visible(&output, "Reconcile Branch 3↓ 2↑"));
+    assert!(!accessible_node(&output, "Reconcile Branch 3↓ 2↑").is_disabled());
 }
 
 #[test]
@@ -2784,6 +2810,7 @@ fn cloning_exposes_progress_and_a_failed_clone_preserves_the_current_review() {
     app.source_control.select(
         &ctx,
         Selection {
+            original: None,
             path: "main.rs".into(),
             kind: DiffKind::Working,
         },
@@ -2988,6 +3015,7 @@ fn cancelling_a_running_commit_keeps_the_review_visible_and_allows_retry() {
     app.git_action(&ctx, Operation::Stage(vec!["main.rs".into()]));
     finish_git(&ctx, &mut app);
     let selection = Selection {
+        original: None,
         path: "main.rs".into(),
         kind: DiffKind::Staged,
     };
@@ -3139,6 +3167,36 @@ fn sidebar_confirmation_is_visible_without_an_active_git_review() {
 }
 
 #[test]
+fn stage_and_commit_respects_the_filter_and_rechecks_the_confirmation() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    std::fs::write(root.join("other.txt"), "keep untracked\n").unwrap();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+    app.source_control.filter = "main.rs".into();
+    app.source_control.draft = "Commit matching files".into();
+    app.git_submit_commit(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(matches!(&app.source_control.prompt, Some(Prompt::Confirm {
+        operation: Operation::StageCommit { paths, .. }, ..
+    }) if paths == &[PathBuf::from("main.rs")]));
+    std::fs::write(root.join("main.rs"), "changed after confirmation\n").unwrap();
+    click_label(&ctx, &mut app, "Stage and Commit");
+    finish_git(&ctx, &mut app);
+    assert!(app
+        .source_control
+        .error
+        .as_ref()
+        .is_some_and(|error| error.contains("changed after review")));
+    assert!(git
+        .status_files(&root)
+        .unwrap()
+        .iter()
+        .all(|file| !file.staged()));
+    assert_eq!(app.source_control.draft, "Commit matching files");
+}
+
+#[test]
 fn closing_the_workspace_folder_removes_scm_even_with_an_open_file_and_a_pending_refresh() {
     let (_directory, ctx, mut app, _git) = fixture();
     let root = app.source_control.root.clone().unwrap();
@@ -3164,6 +3222,47 @@ fn closing_the_workspace_folder_removes_scm_even_with_an_open_file_and_a_pending
     finish_git(&ctx, &mut app);
     assert_eq!(app.source_control.root.as_deref(), Some(root.as_path()));
     assert_eq!(app.source_control.draft, "Keep this draft when reopening");
+}
+
+#[test]
+fn stash_preview_opens_a_read_only_staged_diff_in_git_review() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    git.execute(&root, &Operation::Stage(vec!["main.rs".into()]))
+        .unwrap();
+    git.execute(&root, &Operation::Stash("Review this stash".into()))
+        .unwrap();
+    let stash = git.snapshot(&root, 10).unwrap().stashes.remove(0);
+    app.git_preview_stash(&ctx, stash.clone());
+    finish_git(&ctx, &mut app);
+    click_label(&ctx, &mut app, "main.rs");
+    finish_git(&ctx, &mut app);
+    let diff = app.source_control.diff.as_ref().unwrap();
+    assert!(diff.patch.contains("unwrap_or_default()"));
+    assert!(!diff.supports_partial());
+    assert!(app
+        .source_control
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .files
+        .is_empty());
+
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(visible(&output, "Drop stash…"));
+    std::fs::write(root.join("main.rs"), "a different change\n").unwrap();
+    git.execute(&root, &Operation::Stash("A different stash".into()))
+        .unwrap();
+    git.command(
+        &root,
+        &["stash", "store", "-m", "New stash entry", &stash.oid],
+    )
+    .unwrap();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(!visible(&output, "Drop stash…"));
+    assert!(app.source_control.diff.is_some());
 }
 
 #[test]

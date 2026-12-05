@@ -20,6 +20,8 @@ pub(super) enum View {
     History,
     Branches,
     Stashes,
+    StashPreview,
+    Reconcile,
     Compare,
     Tags,
     Recovery,
@@ -48,9 +50,15 @@ pub(super) enum Prompt {
         url: String,
     },
 }
+struct StageRequest {
+    paths: Vec<PathBuf>,
+    message: String,
+    after: Option<Operation>,
+}
 struct Reply {
     repositories: Vec<(PathBuf, PathBuf)>,
     explicit_repository: bool,
+    stage_review: Option<(StageRequest, Result<git::StageReview, String>)>,
     root: Option<PathBuf>,
     snapshot: Result<Snapshot, String>,
     selection: Option<Selection>,
@@ -94,6 +102,7 @@ pub(super) struct SourceControl {
     body: String,
     drafts: BTreeMap<PathBuf, String>,
     draft: String,
+    stage_request: Option<StageRequest>,
     amend: bool,
     filter: String,
     limit: usize,
@@ -154,6 +163,7 @@ impl Default for SourceControl {
             body: String::new(),
             drafts: BTreeMap::new(),
             draft: String::new(),
+            stage_request: None,
             amend: false,
             filter: String::new(),
             limit: 200,
@@ -274,7 +284,15 @@ impl SourceControl {
         let commit = self.commit.clone();
         let limit = self.limit;
         let query = self.inspection_query();
+        let stage_request = self.stage_request.take();
+        if stage_request.is_some() {
+            self.ux.activity = Some("Preparing files for commit…");
+        }
         thread::spawn(move || {
+            let stage_review = stage_request.map(|request| {
+                let review = git.stage_review(&directory, &request.paths);
+                (request, review)
+            });
             let mut committed = match &operation {
                 Some(
                     Operation::Commit { message, .. }
@@ -320,7 +338,14 @@ impl SourceControl {
                 ..
             }) = &selection
             {
-                let valid = matches!(&inspection, Some((_, Ok(inspect::Data::Compare(c)))) if &c.base == base && &c.head == head);
+                let valid = match &inspection {
+                    Some((_, Ok(inspect::Data::Compare(comparison)))) => &comparison.base == base && &comparison.head == head,
+                    Some((_, Ok(inspect::Data::Stash(preview)))) => preview.sections.iter().any(|section| {
+                        matches!(&section.kind, DiffKind::Compare { base: stash_base, head: stash_head }
+                            if stash_base == base && stash_head == head)
+                    }),
+                    _ => false,
+                };
                 if !valid {
                     selection = None;
                 }
@@ -344,6 +369,7 @@ impl SourceControl {
             let _ = tx.send(Some(Reply {
                 repositories,
                 explicit_repository: false,
+                stage_review,
                 root,
                 snapshot,
                 selection,
@@ -530,6 +556,7 @@ impl HeditApp {
             let _ = tx.send(Some(Reply {
                 repositories: roots,
                 explicit_repository: false,
+                stage_review: None,
                 root,
                 snapshot,
                 selection: None,
@@ -580,6 +607,7 @@ impl HeditApp {
             let _ = tx.send(Some(Reply {
                 repositories: vec![],
                 explicit_repository: true,
+                stage_review: None,
                 root: Some(root),
                 snapshot,
                 selection: None,
@@ -624,6 +652,7 @@ impl HeditApp {
             (state.tx, state.rx) = mpsc::channel();
             state.pending = false;
             state.refresh = false;
+            state.stage_request = None;
             state.set_root(state.repos.first().cloned());
             state.view = View::Changes;
             state.sidebar_initialized = false;
@@ -789,6 +818,29 @@ impl HeditApp {
                     if state.error.is_none() {
                         state.error = Some(error);
                     }
+                }
+            }
+            if let Some((request, review)) = reply.stage_review {
+                match review {
+                    Ok(review) if state.snapshot.is_some() => {
+                        let detail = if request.after.is_some() {
+                            "Stage and commit these files, then run the selected remote action?"
+                        } else {
+                            "Stage and commit these files?"
+                        };
+                        self.git_confirm_then(
+                            "No Staged Changes",
+                            detail.into(),
+                            Operation::StageCommit {
+                                paths: request.paths,
+                                message: request.message,
+                                review,
+                            },
+                            request.after,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => state.error = Some(error),
                 }
             }
         }
@@ -1215,10 +1267,7 @@ impl HeditApp {
     ) {
         use hedit::icons::{FileIcon, FILE_ICON_SIZE};
 
-        let selection = Selection {
-            path: file.path.clone(),
-            kind: kind.clone(),
-        };
+        let selection = file.selection(kind.clone());
         let selected = self.source_control.selection.as_ref() == Some(&selection);
         let conflict = kind == DiffKind::Conflict;
         let code = if conflict {
@@ -1553,7 +1602,7 @@ impl HeditApp {
                                 self.source_control.prompt = Some(Prompt::Named { action: inspect::NamedAction::Rename(branch.name.clone()), name: branch.name.clone(), message: String::new() }); ui.close();
                             }
                             if remote && snapshot.branch != "(detached)" && ui.button("Set as upstream…").clicked() {
-                                self.git_confirm("Set upstream", format!("Track {} from {}? Future Pull and Push use this upstream.", branch.name, snapshot.branch), Operation::SetUpstream { branch: snapshot.branch.clone(), upstream: branch.reference.clone() }); ui.close();
+                                self.git_confirm("Set upstream", format!("Track {} from {}? Pull uses this upstream.", branch.name, snapshot.branch), Operation::SetUpstream { branch: snapshot.branch.clone(), upstream: branch.reference.clone() }); ui.close();
                             }
                             if !branch.current && ui.button("Merge into current branch…").clicked() {
                                 self.git_confirm("Merge branch", format!("Merge {} into {}? Git will stop if there are conflicts.", branch.name, snapshot.branch), Operation::Merge(branch.reference.clone())); ui.close();
@@ -1615,10 +1664,13 @@ impl HeditApp {
             });
         }
         for stash in stashes {
-            ui.push_id(&stash.oid, |ui| {
+            ui.push_id(&stash.name, |ui| {
                 ui.strong(&stash.name);
                 ui.add(egui::Label::new(&stash.subject).wrap());
                 ui.horizontal(|ui| {
+                    if ui.button("Preview").clicked() {
+                        self.git_preview_stash(ctx, stash.clone());
+                    }
                     if ui
                         .button("Apply")
                         .on_hover_text(
@@ -1871,7 +1923,11 @@ impl HeditApp {
             });
         let mut next = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(selection.path.display().to_string()).strong());
+            let path = selection.original.as_ref().map_or_else(
+                || selection.path.display().to_string(),
+                |original| format!("{} → {}", original.display(), selection.path.display()),
+            );
+            ui.label(RichText::new(path).strong());
             if let Some(alternate) = alternate {
                 ui.add_enabled_ui(!pending, |ui| {
                     let staged = selection.kind == DiffKind::Staged;
@@ -1901,13 +1957,18 @@ impl HeditApp {
             }
         });
         if let Some(kind) = next {
-            self.source_control.select(
-                ctx,
-                Selection {
-                    path: selection.path,
-                    kind,
-                },
-            );
+            if let Some(file) = self.source_control.snapshot.as_ref().and_then(|snapshot| {
+                snapshot.files.iter().find(|file| {
+                    file.path == selection.path
+                        && match kind {
+                            DiffKind::Staged => file.staged(),
+                            DiffKind::Untracked => file.untracked(),
+                            _ => file.working() && !file.untracked(),
+                        }
+                })
+            }) {
+                self.source_control.select(ctx, file.selection(kind));
+            }
             return;
         }
         let Some(diff) = self.source_control.diff.clone() else {
@@ -2123,6 +2184,15 @@ impl HeditApp {
                     ..
                 } => {
                     ui.add(egui::Label::new(detail.as_str()).wrap());
+                    if let Operation::StageCommit { paths, .. } = op {
+                        egui::ScrollArea::vertical()
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                for path in paths {
+                                    ui.add(egui::Label::new(path.display().to_string()).wrap());
+                                }
+                            });
+                    }
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         let cancel = ui.button("Cancel");
@@ -2433,7 +2503,7 @@ impl HeditApp {
             if ui.button("Open to resolve").clicked() { self.git_open_file(ctx, &selection.path); }
             if let Some(root) = self.source_control.root.as_ref().filter(|_| self.workspace.remote.is_none()) {
                 if ui.button("Resolve conflict blocks…").clicked() {
-                    self.resolve_conflict_blocks(ctx, root.join(&selection.path));
+                    self.resolve_conflict_blocks(ctx, root.join(&selection.path), conflict.marker_width);
                 }
             }
             for (ours, label, content) in [(true,"Use Current…",&conflict.ours),(false,"Use Incoming…",&conflict.theirs)] {
@@ -2527,6 +2597,7 @@ impl HeditApp {
             let _ = tx.send(Some(Reply {
                 repositories: vec![],
                 explicit_repository: true,
+                stage_review: None,
                 root,
                 snapshot,
                 selection: None,
@@ -2664,10 +2735,7 @@ fn current_selection(snapshot: &Snapshot, selected: &Selection) -> Option<Select
     } else {
         return None;
     };
-    Some(Selection {
-        path: selected.path.clone(),
-        kind,
-    })
+    Some(file.selection(kind))
 }
 fn conflict_text(
     ui: &mut egui::Ui,

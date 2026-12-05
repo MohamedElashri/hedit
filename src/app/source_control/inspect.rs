@@ -8,6 +8,8 @@ pub(super) fn view_name(view: View) -> &'static str {
         View::History => "History",
         View::Branches => "Branches",
         View::Stashes => "Stashes",
+        View::StashPreview => "Stash Preview",
+        View::Reconcile => "Reconcile Branch",
         View::Compare => "Compare",
         View::Tags => "Tags",
         View::Recovery => "Recovery",
@@ -22,6 +24,11 @@ pub(super) enum Query {
         head: String,
         merge_base: bool,
     },
+    Reconcile {
+        upstream: String,
+        limit: usize,
+    },
+    Stash(String),
     Tags,
     Recovery(usize),
     Blame {
@@ -32,6 +39,8 @@ pub(super) enum Query {
 pub(super) enum Data {
     History(Vec<git::Commit>),
     Compare(Comparison),
+    Reconcile(git::Reconciliation),
+    Stash(git::StashPreview),
     Tags(Vec<Tag>),
     Recovery(Vec<ReflogEntry>),
     Blame(Vec<BlameLine>),
@@ -49,6 +58,10 @@ impl Query {
             } => git
                 .compare(root, base, head, *merge_base)
                 .map(Data::Compare),
+            Self::Reconcile { upstream, limit } => {
+                git.reconcile(root, upstream, *limit).map(Data::Reconcile)
+            }
+            Self::Stash(oid) => git.stash_preview(root, oid).map(Data::Stash),
             Self::Tags => git.tags(root).map(Data::Tags),
             Self::Recovery(limit) => git.reflog(root, *limit).map(Data::Recovery),
             Self::Blame { path, reference } => git.blame(root, reference, path).map(Data::Blame),
@@ -63,6 +76,7 @@ pub(super) struct State {
     compare_head: String,
     merge_base: bool,
     comparison: Option<Query>,
+    stash: Option<git::Stash>,
     blame_path: String,
     blame_reference: String,
     blame: Option<Query>,
@@ -87,6 +101,7 @@ impl Default for State {
             compare_head: "HEAD".into(),
             merge_base: true,
             comparison: None,
+            stash: None,
             blame_path: String::new(),
             blame_reference: "HEAD".into(),
             blame: None,
@@ -197,6 +212,19 @@ impl SourceControl {
                 Some(Query::History(self.inspection.scope.clone(), self.limit))
             }
             View::Compare => self.inspection.comparison.clone(),
+            View::StashPreview => self
+                .inspection
+                .stash
+                .as_ref()
+                .map(|stash| Query::Stash(stash.oid.clone())),
+            View::Reconcile => self
+                .snapshot
+                .as_ref()
+                .filter(|snapshot| !snapshot.upstream.is_empty() && !snapshot.upstream_missing)
+                .map(|snapshot| Query::Reconcile {
+                    upstream: snapshot.upstream_reference().into(),
+                    limit: self.limit,
+                }),
             View::Tags => Some(Query::Tags),
             View::Recovery => Some(Query::Recovery(self.limit)),
             View::Blame => self.inspection.blame.clone(),
@@ -218,6 +246,19 @@ impl SourceControl {
     }
 }
 impl HeditApp {
+    pub(super) fn git_open_reconciliation(&mut self, ctx: &egui::Context) {
+        self.source_control.visit(ctx, View::Reconcile, true);
+    }
+
+    pub(super) fn git_preview_stash(&mut self, ctx: &egui::Context, stash: git::Stash) {
+        let state = &mut self.source_control;
+        state.navigate(View::StashPreview, true);
+        state.clear_review();
+        state.inspection.stash = Some(stash);
+        state.error = None;
+        state.request(ctx, None);
+    }
+
     pub(super) fn git_name_at(&mut self, action: NamedAction) {
         self.source_control.prompt = Some(Prompt::Named {
             action,
@@ -267,6 +308,10 @@ impl HeditApp {
         state.view = View::History;
         state.filter.clear();
         state.inspection.history_path = path.to_string_lossy().into_owned();
+        if state.inspection.scope.reference.is_none() {
+            state.inspection.history_reference = "HEAD".into();
+            state.inspection.scope.reference = Some("HEAD".into());
+        }
         state.inspection.scope.path = Some(path);
         state.request(ctx, None);
     }
@@ -405,7 +450,7 @@ impl HeditApp {
             ui.add(egui::Label::new("The reflog records local branch movements. Recover a commit by giving it a new branch.").wrap());
             if ui
                 .add_enabled(
-                    !snapshot.unborn && snapshot.operation.is_none(),
+                    snapshot.can_undo && snapshot.operation.is_none(),
                     egui::Button::new("Undo last commit…"),
                 )
                 .clicked()
@@ -413,6 +458,77 @@ impl HeditApp {
                 self.git_confirm("Undo last commit", "Move this branch back one commit and keep its changes staged. Working files and unsaved editor text stay in place. This rewrites history; use Revert for shared commits.".into(), Operation::UndoCommit { expected: snapshot.oid.clone() });
             }
             ui.separator();
+        }
+        if self.source_control.view == View::Reconcile {
+            if ui
+                .add_enabled(
+                    !snapshot.remotes.is_empty(),
+                    egui::Button::new("Fetch remotes"),
+                )
+                .clicked()
+            {
+                self.git_action(ctx, Operation::Fetch);
+            }
+            if snapshot.upstream_missing || snapshot.upstream.is_empty() {
+                ui.label("The upstream is unavailable. Fetch or choose a tracking branch.");
+                return;
+            }
+            ui.add(egui::Label::new(format!("{} ↔ {}", snapshot.branch, snapshot.upstream)).wrap());
+            ui.label("Counts use the last fetched references.");
+            if !snapshot.push_remote.is_empty() {
+                ui.add(
+                    egui::Label::new(format!(
+                        "Push destination · {}",
+                        snapshot.push_destination()
+                    ))
+                    .wrap(),
+                );
+            }
+        }
+        if self.source_control.view == View::StashPreview {
+            if ui.small_button("‹ Stashes").clicked() {
+                self.source_control.visit(ctx, View::Stashes, false);
+                return;
+            }
+            if let Some(stash) = self
+                .source_control
+                .inspection
+                .stash
+                .as_ref()
+                .filter(|selected| {
+                    snapshot.stashes.iter().any(|entry| {
+                        entry.name == selected.name
+                            && entry.oid == selected.oid
+                            && entry.subject == selected.subject
+                    })
+                })
+                .cloned()
+            {
+                ui.add(egui::Label::new(RichText::new(&stash.subject).strong()).wrap());
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            snapshot.operation.is_none(),
+                            egui::Button::new("Apply stash"),
+                        )
+                        .clicked()
+                    {
+                        self.git_action(ctx, Operation::ApplyStash(stash.oid.clone()));
+                    }
+                    if ui.button("Drop stash…").clicked() {
+                        self.git_confirm(
+                            "Drop stash",
+                            format!("Permanently drop {}: {}?", stash.name, stash.subject),
+                            Operation::DropStash {
+                                name: stash.name.clone(),
+                                oid: stash.oid.clone(),
+                            },
+                        );
+                    }
+                });
+            } else {
+                ui.label("The stash list changed. Open the preview again from Stashes.");
+            }
         }
         let Some(data) = self.source_control.inspection_data() else {
             return;
@@ -451,6 +567,109 @@ impl HeditApp {
                 );
                 if comparison.files.is_empty() {
                     ui.label("No differences in this comparison.");
+                }
+            }
+            Data::Reconcile(result) => {
+                let upstream = snapshot.upstream_reference().to_owned();
+                let ready = snapshot.operation.is_none()
+                    && snapshot.oid == result.head
+                    && snapshot.behind > 0;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Compare files").clicked() {
+                        self.git_start_comparison(ctx, upstream.clone(), "HEAD".into());
+                    }
+                    for (label, rebase) in
+                        [("Rebase onto upstream…", true), ("Merge upstream…", false)]
+                    {
+                        if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
+                            let detail = if rebase {
+                                format!(
+                                    "Replay {} onto {}? This rewrites local commit IDs.",
+                                    snapshot.branch, snapshot.upstream
+                                )
+                            } else {
+                                format!("Merge {} into {}?", snapshot.upstream, snapshot.branch)
+                            };
+                            self.git_confirm(
+                                label.trim_end_matches('…'),
+                                detail,
+                                Operation::Reconcile {
+                                    branch: snapshot.branch.clone(),
+                                    upstream: upstream.clone(),
+                                    head: result.head.clone(),
+                                    target: result.target.clone(),
+                                    rebase,
+                                },
+                            );
+                        }
+                    }
+                });
+                for (title, count, commits) in [
+                    ("Incoming commits", snapshot.behind, &result.incoming),
+                    ("Outgoing commits", snapshot.ahead, &result.outgoing),
+                ] {
+                    ui.separator();
+                    ui.strong(format!("{title} ({count})"));
+                    let visible: Vec<_> = commits
+                        .iter()
+                        .filter(|commit| {
+                            matches_filter(&commit.subject, &filter)
+                                || matches_filter(&commit.oid, &filter)
+                        })
+                        .collect();
+                    let row_height = ui.spacing().interact_size.y;
+                    egui::ScrollArea::vertical()
+                        .id_salt(title)
+                        .max_height(240.0)
+                        .show_rows(ui, row_height, visible.len(), |ui, rows| {
+                            for index in rows {
+                                let commit = visible[index];
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button(&commit.oid[..8])
+                                        .on_hover_text("Inspect commit")
+                                        .clicked()
+                                    {
+                                        self.git_inspect_commit(ctx, commit.oid.clone());
+                                    }
+                                    if commit.equivalent {
+                                        ui.weak("≈")
+                                            .on_hover_text("Equivalent patch on the other branch");
+                                    }
+                                    ui.add(egui::Label::new(&commit.subject).truncate())
+                                        .on_hover_text(&commit.subject);
+                                });
+                            }
+                        });
+                }
+                if result.truncated {
+                    ui.label(format!(
+                        "Showing up to {} commits on each side.",
+                        self.source_control.limit
+                    ));
+                    if self.source_control.limit < 2000 && ui.button("Load more commits").clicked()
+                    {
+                        self.source_control.limit += 200;
+                        self.source_control.request(ctx, None);
+                    }
+                }
+            }
+            Data::Stash(preview) => {
+                self.git_tree_controls(ui);
+                for section in &preview.sections {
+                    ui.separator();
+                    ui.strong(&section.title);
+                    if section.files.is_empty() {
+                        ui.weak("No files");
+                    } else {
+                        self.git_file_tree(
+                            ui,
+                            ctx,
+                            &section.title,
+                            &section.files,
+                            section.kind.clone(),
+                        );
+                    }
                 }
             }
             Data::Tags(tags) => {

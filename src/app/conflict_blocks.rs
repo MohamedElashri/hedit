@@ -10,26 +10,25 @@ struct Block {
     incoming: Range<usize>,
 }
 
-fn marker(line: &str, symbol: char) -> Option<usize> {
+fn marker(line: &str, symbol: char, width: usize) -> bool {
     let length = line.chars().take_while(|&c| c == symbol).count();
-    (length >= 7
+    length == width
         && line[length..]
             .chars()
             .next()
-            .is_none_or(char::is_whitespace))
-    .then_some(length)
+            .is_none_or(char::is_whitespace)
 }
 
-fn blocks(text: &str) -> Result<Vec<Block>, &'static str> {
+fn blocks(text: &str, width: usize) -> Result<Vec<Block>, &'static str> {
     let mut offset = 0;
     let mut lines = text.split_inclusive('\n');
     let mut blocks = Vec::new();
     while let Some(line) = lines.next() {
         let start = offset;
         offset += line.len();
-        let Some(width) = marker(line, '<') else {
+        if !marker(line, '<', width) {
             continue;
-        };
+        }
         let current_start = offset;
         let mut base = None;
         let mut separator = None;
@@ -37,17 +36,17 @@ fn blocks(text: &str) -> Result<Vec<Block>, &'static str> {
         for line in lines.by_ref() {
             let at = offset;
             offset += line.len();
-            if marker(line, '<') == Some(width) {
+            if marker(line, '<', width) {
                 break;
             }
-            if marker(line, '|') == Some(width) && separator.is_none() {
+            if marker(line, '|', width) && separator.is_none() {
                 base = Some(at);
-            } else if marker(line, '=') == Some(width) && line.trim_end().len() == width {
+            } else if marker(line, '=', width) && line.trim_end().len() == width {
                 if separator.is_some() {
                     break;
                 }
                 separator = Some((at, offset));
-            } else if marker(line, '>') == Some(width) {
+            } else if marker(line, '>', width) {
                 if let Some((divide, incoming_start)) = separator {
                     blocks.push(Block {
                         whole: start..offset,
@@ -71,6 +70,7 @@ pub(super) struct Draft {
     revision: u64,
     path: String,
     text: String,
+    width: usize,
     blocks: Result<Vec<Block>, &'static str>,
     selected: usize,
 }
@@ -94,7 +94,7 @@ impl Draft {
 
     fn rescan(&mut self) {
         self.blocks = if self.text.len() <= LIMIT {
-            blocks(&self.text)
+            blocks(&self.text, self.width)
         } else {
             Err("The result exceeds the 512 KiB limit.")
         };
@@ -107,15 +107,20 @@ impl Draft {
 }
 
 impl HeditApp {
-    pub(super) fn resolve_conflict_blocks(&mut self, ctx: &egui::Context, path: PathBuf) {
-        self.quality.conflict_path = Some(path.clone());
+    pub(super) fn resolve_conflict_blocks(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        width: usize,
+    ) {
+        self.quality.conflict_path = Some((path.clone(), width));
         self.quality.conflict_draft = None;
         self.open_existing(ctx, path);
     }
 
     pub(super) fn conflict_blocks_window(&mut self, ctx: &egui::Context) {
         if !self.opens.pending() && !self.busy {
-            if let Some(path) = self.quality.conflict_path.take() {
+            if let Some((path, width)) = self.quality.conflict_path.take() {
                 let buffer = self.active();
                 if buffer.page.info.path.as_deref().is_some_and(|name| {
                     hedit::language_server::text::same_path(std::path::Path::new(name), &path)
@@ -125,7 +130,7 @@ impl HeditApp {
                             "Resolve blocks requires a fully loaded file up to 512 KiB.".into(),
                         );
                     } else {
-                        let parsed = blocks(&buffer.page.text);
+                        let parsed = blocks(&buffer.page.text, width);
                         if parsed.as_ref().is_ok_and(Vec::is_empty) {
                             self.notice = "No conflict markers found in the editor.".into();
                         } else {
@@ -133,6 +138,7 @@ impl HeditApp {
                                 id: buffer.view.id,
                                 revision: buffer.page.info.revision,
                                 path: buffer.page.info.path.clone().unwrap(),
+                                width,
                                 blocks: parsed,
                                 text: buffer.page.text.clone(),
                                 selected: 0,
@@ -277,7 +283,8 @@ fn resolves_multiple_diff3_blocks_without_changing_surrounding_lines() {
         revision: 1,
         path: String::new(),
         text: text.into(),
-        blocks: blocks(text),
+        width: 7,
+        blocks: blocks(text, 7),
         selected: 0,
     };
     assert_eq!(draft.blocks.as_ref().unwrap().len(), 2);
@@ -285,4 +292,14 @@ fn resolves_multiple_diff3_blocks_without_changing_surrounding_lines() {
     draft.choose(true, false);
     assert_eq!(draft.text, "keep\r\na\r\nb\r\nmiddle\nend");
     assert!(draft.blocks.unwrap().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn accepts_marker_width_set_by_gitattributes() {
+    let text = "<<<<< HEAD\nours\n=====\ntheirs\n>>>>> topic\n";
+    let result = blocks(text, 5).unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(&text[result[0].current.clone()], "ours\n");
+    assert_eq!(&text[result[0].incoming.clone()], "theirs\n");
 }

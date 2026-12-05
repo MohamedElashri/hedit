@@ -15,6 +15,7 @@ pub enum GitQuery {
     History(usize),
     Diff(git::Selection),
     CommitFiles(String),
+    StageReview(#[serde(with = "crate::wire_path::vec")] Vec<PathBuf>),
     CommitMessage(String),
     Execute(git::Operation),
     Clone(String),
@@ -28,6 +29,11 @@ pub enum GitQuery {
         head: String,
         merge_base: bool,
     },
+    Reconcile {
+        upstream: String,
+        limit: usize,
+    },
+    StashPreview(String),
     Tags,
     Reflog(usize),
     Blame {
@@ -150,6 +156,7 @@ impl Call {
                     GitQuery::History(n) => value(git.history(&path, n)?),
                     GitQuery::Diff(selection) => value(git.diff(&path, &selection)?),
                     GitQuery::CommitFiles(oid) => value(git.commit_files(&path, &oid)?),
+                    GitQuery::StageReview(paths) => value(git.stage_review(&path, &paths)?),
                     GitQuery::CommitMessage(oid) => value(git.commit_message(&path, &oid)?),
                     GitQuery::Execute(operation) => value(git.execute(&path, &operation)?),
                     GitQuery::Clone(url) => value(git.clone_repository(&url, &path)?),
@@ -162,6 +169,10 @@ impl Call {
                         head,
                         merge_base,
                     } => value(git.compare(&path, &base, &head, merge_base)?),
+                    GitQuery::Reconcile { upstream, limit } => {
+                        value(git.reconcile(&path, &upstream, limit)?)
+                    }
+                    GitQuery::StashPreview(oid) => value(git.stash_preview(&path, &oid)?),
                     GitQuery::Tags => value(git.tags(&path)?),
                     GitQuery::Reflog(n) => value(git.reflog(&path, n)?),
                     GitQuery::Blame {

@@ -101,8 +101,12 @@ pub(super) fn action_text(op: &Operation) -> ActionText {
         Operation::RenameBranch { .. } => ("Renaming branch…", "Branch renamed", "Rename branch"),
         Operation::DeleteBranch(_) => ("Deleting branch…", "Branch deleted", "Delete branch"),
         Operation::SetUpstream { .. } => ("Setting upstream…", "Upstream updated", "Set upstream"),
-        Operation::Merge(_) => ("Merging branch…", "Branch merged", "Merge branch"),
-        Operation::Rebase(_) => ("Rebasing branch…", "Rebase completed", "Rebase branch"),
+        Operation::Merge(_) | Operation::Reconcile { rebase: false, .. } => {
+            ("Merging branch…", "Branch merged", "Merge branch")
+        }
+        Operation::Rebase(_) | Operation::Reconcile { rebase: true, .. } => {
+            ("Rebasing branch…", "Rebase completed", "Rebase branch")
+        }
         Operation::CherryPick(_) => ("Applying commit…", "Commit applied", "Cherry-pick commit"),
         Operation::Revert(_) => (
             "Reverting commit…",
@@ -235,13 +239,12 @@ impl SourceControl {
             let mut paths: Vec<_> = files
                 .iter()
                 .filter(|f| matches_filter(&f.path.to_string_lossy(), &self.filter))
-                .map(|f| Selection {
-                    path: f.path.clone(),
-                    kind: if kind == DiffKind::Working && f.untracked() {
+                .map(|file| {
+                    file.selection(if kind == DiffKind::Working && file.untracked() {
                         DiffKind::Untracked
                     } else {
                         kind.clone()
-                    },
+                    })
                 })
                 .collect();
             paths.sort_by(|a, b| a.path.cmp(&b.path));
@@ -284,12 +287,18 @@ impl SourceControl {
                         .collect();
                     // The sidebar's commit filter matches commits, not these files.
                     for file in files {
-                        result.push(Selection {
-                            path: file.path,
-                            kind: DiffKind::Commit(oid.clone()),
-                        });
+                        result.push(file.selection(DiffKind::Commit(oid.clone())));
                     }
                     result.sort_by(|a, b| a.path.cmp(&b.path));
+                }
+            }
+            View::StashPreview => {
+                if let Some(data) = self.inspection_data() {
+                    if let inspect::Data::Stash(preview) = &*data {
+                        for section in &preview.sections {
+                            append(&section.files, section.kind.clone());
+                        }
+                    }
                 }
             }
             View::Compare => {
@@ -512,7 +521,7 @@ impl HeditApp {
                 }
                 if ui
                     .add_enabled(
-                        tracking && available && snapshot.ahead == 0,
+                        tracking && available && (snapshot.ahead == 0 || snapshot.behind == 0),
                         egui::Button::new("Pull"),
                     )
                     .clicked()
@@ -521,10 +530,8 @@ impl HeditApp {
                     ui.close();
                 }
                 if ui
-                    .add_enabled(
-                        tracking && available && snapshot.behind == 0,
-                        egui::Button::new("Push"),
-                    )
+                    .add_enabled(snapshot.can_push(), egui::Button::new("Push"))
+                    .on_hover_text(snapshot.push_destination())
                     .clicked()
                 {
                     self.git_action(ctx, Operation::Push);
@@ -549,11 +556,7 @@ impl HeditApp {
                     }
                     if ui
                         .add_enabled(
-                            available
-                                && snapshot
-                                    .commits
-                                    .first()
-                                    .is_some_and(|commit| !commit.parents.is_empty()),
+                            available && snapshot.can_undo,
                             egui::Button::new("Undo Last Commit…"),
                         )
                         .clicked()
@@ -569,6 +572,16 @@ impl HeditApp {
                     }
                 });
                 ui.menu_button("Branch", |ui| {
+                    if ui
+                        .add_enabled(
+                            !snapshot.upstream.is_empty() && !snapshot.unborn,
+                            egui::Button::new("Reconcile with Upstream"),
+                        )
+                        .clicked()
+                    {
+                        self.git_open_reconciliation(ctx);
+                        ui.close();
+                    }
                     if ui.button("Create Branch…").clicked() {
                         self.source_control.prompt = Some(Prompt::Branch(String::new()));
                         ui.close();
@@ -836,7 +849,7 @@ impl HeditApp {
         let action = if publish {
             "Publish Branch"
         } else if diverged {
-            "Compare Changes"
+            "Reconcile Branch"
         } else {
             "Sync Changes"
         };
@@ -870,7 +883,7 @@ impl HeditApp {
             format!("Publish {}", snapshot.branch)
         } else if diverged {
             format!(
-                "Branches have diverged. Compare {} with HEAD",
+                "Branches have diverged. Review incoming and outgoing commits for {}",
                 snapshot.upstream
             )
         } else {
@@ -915,13 +928,14 @@ impl HeditApp {
                 if !self.git_sidebar_visible() {
                     self.show_git_sidebar(ctx);
                 }
-                self.git_start_comparison(ctx, snapshot.upstream.clone(), "HEAD".into());
+                self.git_open_reconciliation(ctx);
             } else {
                 self.git_confirm(
                     "Sync Changes",
                     format!(
-                        "Pull from {} and push to the configured destination?",
-                        snapshot.upstream
+                        "Pull from {} and push to {}?",
+                        snapshot.upstream,
+                        snapshot.push_destination()
                     ),
                     Operation::Sync,
                 );
@@ -932,6 +946,7 @@ impl HeditApp {
     pub(super) fn git_filter(&mut self, ui: &mut egui::Ui) {
         let hint = match self.source_control.view {
             View::History => "Find commits, authors, IDs…",
+            View::Reconcile => "Find commits or IDs…",
             View::Branches => "Find branches…",
             View::Tags => "Find tags…",
             View::Recovery => "Find reflog entries…",
@@ -1019,29 +1034,26 @@ impl HeditApp {
                 let paths: BTreeSet<_> = snapshot
                     .files
                     .iter()
-                    .filter(|file| file.working())
+                    .filter(|file| {
+                        file.working()
+                            && matches_filter(
+                                &file.path.to_string_lossy(),
+                                &self.source_control.filter,
+                            )
+                    })
                     .flat_map(|file| staging_paths(file, &DiffKind::Working))
                     .collect();
-                let detail = if after.is_some() {
-                    format!(
-                        "Stage and commit {} changed files, then run the selected remote action?",
-                        paths.len()
-                    )
-                } else {
-                    format!(
-                        "There are no staged changes. Stage and commit {} changed files?",
-                        paths.len()
-                    )
-                };
-                self.git_confirm_then(
-                    "No Staged Changes",
-                    detail,
-                    Operation::StageCommit {
-                        paths: paths.into_iter().collect(),
-                        message: self.source_control.draft.clone(),
-                    },
+                if paths.is_empty() {
+                    self.source_control.error =
+                        Some("No changed files match the current filter.".into());
+                    return;
+                }
+                self.source_control.stage_request = Some(StageRequest {
+                    paths: paths.into_iter().collect(),
+                    message: self.source_control.draft.clone(),
                     after,
-                );
+                });
+                self.source_control.request(ctx, None);
                 return;
             }
         }
@@ -1192,10 +1204,7 @@ impl HeditApp {
                     self.git_submit_current_message(ctx);
                     ui.close();
                 }
-                let can_push = remote
-                    && !snapshot.upstream.is_empty()
-                    && !snapshot.upstream_missing
-                    && snapshot.behind == 0;
+                let can_push = snapshot.can_push();
                 let has_message = !self.source_control.draft.trim().is_empty();
                 for (label, after) in [
                     ("Commit & Push", Operation::Push),
@@ -1203,7 +1212,13 @@ impl HeditApp {
                 ] {
                     if ui
                         .add_enabled(
-                            can_push && has_message && has_changes,
+                            can_push
+                                && has_message
+                                && has_changes
+                                && (!matches!(after, Operation::Sync)
+                                    || (!snapshot.upstream.is_empty()
+                                        && !snapshot.upstream_missing
+                                        && snapshot.behind == 0)),
                             egui::Button::new(label),
                         )
                         .clicked()
@@ -1430,6 +1445,8 @@ impl HeditApp {
                 View::Tags => "Mark a release with a tag".into(),
                 View::Recovery => "Recover earlier work on a new branch".into(),
                 View::Stashes => "Keep unfinished work for later".into(),
+                View::StashPreview => "Select a stashed file to review its changes".into(),
+                View::Reconcile => "Select an incoming or outgoing commit to inspect it".into(),
                 View::Blame => "See who changed each line".into(),
             };
             ui.add(egui::Label::new(RichText::new(title).size(17.0)).wrap());
