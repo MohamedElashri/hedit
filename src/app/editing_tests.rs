@@ -985,14 +985,18 @@ fn workspace_undo_restores_open_and_disk_folder_replacements_together() {
     app.set_selections(vec![hedit::advanced::Selection::caret(0)]);
     type_text(&ctx, &mut app, "old ");
     assert!(app.active().page.info.dirty);
+    app.execute(&ctx, Command::FindFiles);
     app.quality.folder_query = "old".into();
     app.quality.folder_replacement = "new".into();
+    app.quality.folder_replace = true;
     app.folder_search(&ctx, true);
     finish_app_job(&mut app, &ctx);
     assert_eq!(app.quality.results.hits.len(), 3);
     assert_eq!(app.quality.results.plans.len(), 2);
+    frame(&ctx, &mut app, vec![]);
     app.apply_folder_replacements(&ctx);
     finish_app_job(&mut app, &ctx);
+    frame(&ctx, &mut app, vec![]);
     let open = app
         .workspace
         .open

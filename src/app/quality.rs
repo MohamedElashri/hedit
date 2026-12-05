@@ -383,8 +383,7 @@ impl HeditApp {
                 errors.extend(open_errors);
                 let edited = records.len();
                 self.record_workspace_edit(records, restore);
-                self.quality.results = Default::default();
-                self.quality.preview_query = None;
+                self.reset_folder_search_results();
                 self.notice = match edited {
                     0 => format!("Updated {count} files."),
                     _ => {
