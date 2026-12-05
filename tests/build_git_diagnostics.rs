@@ -66,6 +66,7 @@ fn untracked_text_diff_marks_a_missing_final_newline() {
             &git::Selection {
                 path: PathBuf::from("new.txt"),
                 kind: git::DiffKind::Untracked,
+                original: None,
             },
         )
         .unwrap();

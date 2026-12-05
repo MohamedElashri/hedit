@@ -36,7 +36,8 @@ pub struct SetupInfo {
     pub helper: String,
     pub state: String,
 }
-pub const SETUP_VERSION: u32 = 1;
+// Advance when an installed helper can no longer serve this editor's wire protocol.
+pub const SETUP_VERSION: u32 = 2;
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 

@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 const CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 pub(super) fn executable() -> Result<PathBuf, Error> {
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    if let Some(path) = crate::tool::fixture_launcher_path() {
+        return Ok(path.to_owned());
+    }
     crate::sandbox::worker_executable().map_err(|_| Error::Sandbox)
 }
 

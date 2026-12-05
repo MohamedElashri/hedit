@@ -209,10 +209,15 @@ pub fn fixture_launcher(path: &std::path::Path) -> io::Result<()> {
 #[cfg(unix)]
 fn launcher() -> io::Result<PathBuf> {
     #[cfg(feature = "test-support")]
-    if let Some(path) = FIXTURE_LAUNCHER.get() {
-        return Ok(path.clone());
+    if let Some(path) = fixture_launcher_path() {
+        return Ok(path.to_owned());
     }
     std::env::current_exe()
+}
+
+#[cfg(all(feature = "test-support", unix))]
+pub(crate) fn fixture_launcher_path() -> Option<&'static std::path::Path> {
+    FIXTURE_LAUNCHER.get().map(PathBuf::as_path)
 }
 
 fn invalid() -> io::Error {

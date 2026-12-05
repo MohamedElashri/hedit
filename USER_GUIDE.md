@@ -606,12 +606,12 @@ helpers, SSH agent, signing, and hooks.
 | --- | --- |
 | Review | **Staged Changes** shows what will be committed. **Changes** shows edits outside the index. Conflicts appear under **Merge Changes**. |
 | Stage | Hover a file or group and click **+** to stage or **−** to unstage. In a diff, stage individual hunks or lines. Bulk actions apply to matching files when the list is filtered. |
-| Commit | Enter a message and click **Commit** or press **Ctrl+Enter** (**Cmd+Enter** on macOS). If nothing is staged, Hedit asks before staging the files. After resolving conflicts, click **Continue**. |
+| Commit | Enter a message and click **Commit** or press **Ctrl+Enter** (**Cmd+Enter** on macOS). If nothing is staged, Hedit lists the matching files before staging them. If a listed file changes before confirmation, review the updated changes and try again. After resolving conflicts, click **Continue**. |
 | Commit options | Use the arrow beside **Commit** to amend, commit and push, or commit and sync. A rejected commit keeps the message and staging. |
 | Branches | Select the branch name in the status bar to switch or create a branch. Use **More Actions → Branch** to manage branches. |
-| Remotes | Use the status bar to publish a branch, sync, or compare diverged branches. Sync pulls with fast-forward only, then pushes. **More Actions** has separate Fetch, Pull, Push, and Add Remote commands. |
+| Remotes | Use the status bar to publish or sync. Sync pulls with fast-forward only, then pushes. Open **Reconcile Branch** when branches diverge, or choose **More Actions → Branch → Reconcile with Upstream**. Fetch to update the incoming and outgoing lists. The view marks equivalent patches and offers rebase and merge. **More Actions** also has separate Fetch, Pull, Push, and Add Remote commands. |
 | History | Open **Source Control Graph** and select a commit to review its files. **More Actions → History** also has Compare Revisions, Tags, Reflog, and Line History. |
-| Stashes | **More Actions → Stash** creates and manages stashes. Applying a stash keeps it available. |
+| Stashes | **More Actions → Stash** creates and manages stashes. Choose **Preview** to review staged, unstaged, and untracked files before applying or dropping a stash. Applying a stash keeps it available. |
 | Discard and undo | In a diff, **Discard…** backs up the working version before discarding it. **More Actions → Commit → Undo Last Commit…** leaves the changes staged. |
 | Repositories | Use **More Actions** to open or clone a repository. When several repositories are open, switch between them at the top of Source Control. Removing an Explorer folder closes its repository view when no other open folder shares the repository. Open editor tabs and commit drafts are kept. |
 
