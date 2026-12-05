@@ -343,8 +343,11 @@ impl Client {
                         let reply: Reply = protocol::read_frame(&mut output)
                             .map_err(|_| Error::Protocol)?
                             .ok_or(Error::Unavailable)?;
-                        if reply.version != VERSION || reply.id != envelope.id {
+                        if reply.id != envelope.id {
                             return Err(Error::Protocol);
+                        }
+                        if reply.version != VERSION {
+                            return Err(Error::IncompatibleVersion(reply.version));
                         }
                         match reply.result {
                             Ok(response) => replies.push(response),
@@ -357,7 +360,10 @@ impl Client {
                         Ok(replies)
                     }
                 })();
-                let failed = matches!(result, Err(Error::Protocol | Error::Unavailable));
+                let failed = matches!(
+                    result,
+                    Err(Error::Protocol | Error::Unavailable | Error::IncompatibleVersion(_))
+                );
                 let _ = job.reply.send(result);
                 if failed {
                     break;
@@ -536,7 +542,10 @@ impl Client {
             .map_err(|_| Error::Busy)?;
         match rx.recv_timeout(self.deadline) {
             Ok(result) => {
-                if matches!(result, Err(Error::Protocol | Error::Unavailable)) {
+                if matches!(
+                    result,
+                    Err(Error::Protocol | Error::Unavailable | Error::IncompatibleVersion(_))
+                ) {
                     self.failed = true;
                     let _ = self.child.kill();
                 }
@@ -579,6 +588,8 @@ def reply(i,body):
     sys.stdout.buffer.write(struct.pack('>I',len(b))+b);sys.stdout.buffer.flush()
 r=request();wire_version=r['version'];mode=sys.argv[1]
 assert r['request']['op']=='hello'
+if mode=='old_wire':
+    wire_version -= 1
 reply(r['id'],dict(kind='hello',version=wire_version,max_frame=42 if mode=='wrong_frame' else 65536,session='a'*64,worker_pid=1))
 if mode=='wrong_frame':sys.exit(0)
 r=request()
@@ -611,6 +622,14 @@ time.sleep(10)
             Ok(Response::Pong {})
         ));
         assert!(Client::spawn_with_session(fake_command("wrong_frame"), RPC_TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn older_worker_is_reported_before_opening_a_workspace() {
+        assert!(matches!(
+            Client::spawn(fake_command("old_wire")),
+            Err(Error::IncompatibleVersion(version)) if version == VERSION - 1
+        ));
     }
 
     #[test]

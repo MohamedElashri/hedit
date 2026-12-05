@@ -24,10 +24,17 @@ pub enum Error {
     Storage,
     Corrupt,
     Unavailable,
+    IncompatibleVersion(u32),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::IncompatibleVersion(actual) => write!(
+                f,
+                "The running SSH helper uses protocol {actual}. This editor requires protocol {VERSION}. Close the older SSH workspace and start the matching helper."
+            ),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 impl std::error::Error for Error {}
