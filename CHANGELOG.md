@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.9] - 2026-12-05
+
+- Remove repositories from Source Control when their last workspace folder closes, while keeping open tabs and commit drafts.
+- Add branch reconciliation, stash previews, and safer staging and undo. Speed up review of large change lists.
+- Undo workspace-wide edits and improve selection-only Find and regex search in large files.
+- Navigate language-server snippet placeholders and see the active parameter in local calls.
+
 ## [0.7.8] - 2026-11-27
 
 - Rework Source Control and resolve Git conflicts block by block.
