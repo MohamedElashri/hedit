@@ -850,11 +850,10 @@ fn execute(
             options,
             open: client_open,
         } => {
-            let mut merged = HashMap::new();
+            let mut merged = open;
             for (path, text) in client_open {
                 let actual = files.actual(&path).map_err(|e| e.to_string())?;
-                let text = open.get(&actual).cloned().unwrap_or(text);
-                merged.insert(actual, text);
+                merged.entry(actual).or_insert(text);
             }
             serde_json::to_value(files.search(
                 &roots,
