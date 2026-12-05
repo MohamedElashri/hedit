@@ -3166,6 +3166,22 @@ fn closing_the_workspace_folder_removes_scm_even_with_an_open_file_and_a_pending
     assert_eq!(app.source_control.draft, "Keep this draft when reopening");
 }
 
+#[cfg(unix)]
+#[test]
+fn closing_a_folder_alias_detaches_the_canonical_repository() {
+    let (directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let alias = directory.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    app.workspace.folders[0].path = alias.to_str().unwrap().into();
+    app.open(&ctx, Some(root.join("main.rs")));
+    finish_app_job(&mut app, &ctx);
+    app.close_folder();
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.root.is_none());
+    assert!(app.source_control.repos.is_empty());
+}
+
 #[test]
 fn removing_one_of_two_folders_in_the_same_repository_keeps_source_control_attached() {
     let (_directory, ctx, mut app, _git) = fixture();
