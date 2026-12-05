@@ -61,6 +61,34 @@ fn run() -> Result<(), String> {
     assert!(doc.is_ephemeral());
     assert!(doc.info().name == "file");
     let original = doc.text(10 * 1024 * 1024)?;
+    if args.get(5).is_some_and(|mode| mode == "session_terminal") {
+        remote.trust(true)?;
+        let terminal = Backend::terminal(remote.as_ref(), &remote.root())?;
+        (terminal.resize)(100, 30, 0, 0)?;
+        terminal
+            .input
+            .send(b"printf 'HEDIT_%s\\n' PTY_OK; stty size; exit\r".to_vec())
+            .map_err(|error| error.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut output = Vec::new();
+        loop {
+            match terminal
+                .output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|error| error.to_string())?
+            {
+                PtyEvent::Bytes(bytes) => output.extend(bytes),
+                PtyEvent::Exit => break,
+                PtyEvent::Error(error) => return Err(error),
+            }
+        }
+        let output = String::from_utf8_lossy(&output);
+        assert!(output.contains("HEDIT_PTY_OK"), "{output}");
+        assert!(output.contains("30 100"), "{output}");
+        remote.disconnect()?;
+        println!("SESSION_TERMINAL_OK");
+        return Ok(());
+    }
     if args.get(5).is_some_and(|mode| mode == "session_build") {
         remote.trust(true)?;
         let build = Backend::build(
