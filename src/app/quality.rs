@@ -97,7 +97,7 @@ pub(super) struct Quality {
     pub filter: String,
     pub results: search::Results,
     /// Open files changed by the last replacement, and why others were not.
-    pub open_applied: (usize, Vec<String>),
+    pub open_applied: (Vec<workspace_undo::BufferChange>, Vec<String>),
     /// The match F4 went to last, and whether these results are newer than
     /// the build's, so F4 goes through them.
     pub result_current: Option<usize>,
@@ -106,6 +106,8 @@ pub(super) struct Quality {
     pub results_newer: bool,
     /// How to undo the last replacement in folders, file by file.
     pub replace_undo: Vec<search::Restore>,
+    pub undo_buffers: Vec<workspace_undo::BufferChange>,
+    pub undo_review: Option<workspace_undo::Review>,
     pub preview_query: Option<(String, String, String, search::Options)>,
     pub preview_diff: Option<usize>,
     pub preview_rendered: Option<(usize, String)>,
@@ -214,7 +216,8 @@ pub(super) enum Event {
     Found(u64, Page, usize, usize, usize, String, search::Options),
     Results(search::Results),
     Applied(Vec<(u64, Page)>, usize, Vec<String>, Vec<search::Restore>),
-    Restored(usize, Vec<String>, Vec<search::Restore>),
+    WorkspaceUndoReview(workspace_undo::Review),
+    Restored(workspace_undo::Outcome),
     Symbols(Vec<intelligence::Symbol>),
     /// Definitions (false) or references (true) of a name.
     Locations(bool, String, Vec<definitions::Location>),
@@ -360,24 +363,33 @@ impl HeditApp {
                 self.quality.preview_rendered = None;
             }
             Event::Applied(pages, count, mut errors, restore) => {
-                let paged_edited = pages.len();
+                let mut records: Vec<_> = pages
+                    .iter()
+                    .filter_map(|(_, page)| workspace_undo::BufferChange::from_page(page))
+                    .collect();
                 for (id, page) in pages {
                     if let Some(b) = self.workspace.open.iter_mut().find(|b| b.view.id == id) {
+                        b.cursor_undo.push(buffer_selections(b));
+                        if b.cursor_undo.len() > 256 {
+                            b.cursor_undo.remove(0);
+                        }
+                        b.cursor_redo.clear();
                         b.set_page(page);
                     }
                 }
                 // Replacements in open files were made already; add them up.
                 let (edited, open_errors) = std::mem::take(&mut self.quality.open_applied);
+                records.extend(edited);
                 errors.extend(open_errors);
-                self.quality.replace_undo = restore;
+                let edited = records.len();
+                self.record_workspace_edit(records, restore);
                 self.quality.results = Default::default();
                 self.quality.preview_query = None;
-                let edited = edited + paged_edited;
                 self.notice = match edited {
                     0 => format!("Updated {count} files."),
-                    _ => format!(
-                        "Updated {count} files on disk and {edited} open files (unsaved; undo in each file)."
-                    ),
+                    _ => {
+                        format!("Updated {count} files on disk and {edited} open files (unsaved).")
+                    }
                 };
                 self.quality.folder_state = folder_search::State::Applied(self.notice.clone());
                 self.changed();
@@ -385,12 +397,44 @@ impl HeditApp {
                     self.error = Some(errors.join("\n"));
                 }
             }
-            Event::Restored(count, errors, pending) => {
-                self.quality.replace_undo = pending;
-                self.notice = format!("Restored {count} files.");
+            Event::WorkspaceUndoReview(review) => self.quality.undo_review = Some(review),
+            Event::Restored(outcome) => {
+                self.quality.replace_undo = outcome.disk;
+                self.quality.undo_buffers = outcome.buffers;
+                for (id, page, buffer_undo) in outcome.pages {
+                    if let Some(buffer) = self.workspace.open.iter_mut().find(|b| b.view.id == id) {
+                        let before = if buffer_undo {
+                            let before = buffer.cursor_undo.pop();
+                            if before.is_some() {
+                                buffer.cursor_redo.push(buffer_selections(buffer));
+                            }
+                            before
+                        } else {
+                            buffer.cursor_undo.clear();
+                            buffer.cursor_redo.clear();
+                            None
+                        };
+                        buffer.set_page(page);
+                        let end = buffer.page.text.chars().count();
+                        if let Some(mut ranges) = before {
+                            ranges = hedit::advanced::normalize(&ranges, end);
+                            if let Some(primary) = ranges.pop() {
+                                buffer.view.anchor = primary.anchor;
+                                buffer.view.head = primary.head;
+                                buffer.view.selections = ranges;
+                            }
+                        }
+                        buffer.view.anchor = buffer.view.anchor.min(end);
+                        buffer.view.head = buffer.view.head.min(end);
+                        buffer.view.folds.clear();
+                        buffer.restore_cursor = true;
+                    }
+                }
+                self.changed();
+                self.notice = format!("Restored {} files.", outcome.count);
                 self.quality.folder_state = folder_search::State::Applied(self.notice.clone());
-                if !errors.is_empty() {
-                    self.error = Some(errors.join("\n"));
+                if !outcome.errors.is_empty() {
+                    self.error = Some(outcome.errors.join("\n"));
                 }
             }
             Event::FileRemovalFailed(error, states) => {
@@ -527,6 +571,9 @@ impl HeditApp {
                     self.error = Some(e);
                     return;
                 }
+                self.quality.undo_buffers.clear();
+                self.quality.replace_undo.clear();
+                self.quality.undo_review = None;
                 let count = self.workspace.open.len();
                 for _ in 0..count {
                     if self.workspace.open[0].page.info.dirty
@@ -822,37 +869,31 @@ impl HeditApp {
         let old_anchor = self.active().page.start
             + hedit::advanced::byte(&self.active().page.text, self.active().view.anchor) as u64;
         let scope = if self.quality.selection_only {
-            self.quality
-                .scope
-                .filter(|(i, _, _)| *i == id)
-                .map(|(_, a, z)| a..z)
+            let Some((_, start, end)) = self.quality.scope.filter(|(view, _, _)| *view == id)
+            else {
+                self.quality.match_status = "Select text in this tab to search within it.".into();
+                return;
+            };
+            Some(start..end)
         } else {
             None
         };
         let editor = Arc::clone(&self.workspace.editor);
+        let cancel = Arc::clone(&self.cancel);
         self.job(ctx, move || {
             let shared = editor.get(id)?;
             let mut doc = shared.lock().map_err(|e| e.to_string())?;
-            let text = doc.text(32 * 1024 * 1024)?;
-            let scope = scope.unwrap_or(0..text.len());
-            let found = search::matches(&text, &query, &options, scope)?;
-            let count = found.len();
-            let selected = if previous {
-                found
-                    .iter()
-                    .rev()
-                    .find(|m| (m.start as u64) < old_anchor)
-                    .or_else(|| found.last())
-            } else {
-                found
-                    .iter()
-                    .find(|m| {
-                        (m.start as u64) >= anchor
-                            && !(skip_zero && m.is_empty() && m.start as u64 == anchor)
-                    })
-                    .or_else(|| found.first())
-            }
-            .ok_or("No matches found.")?;
+            let pattern = options.compile(&query)?;
+            let (selected, count) = doc
+                .find_pattern(
+                    &pattern,
+                    scope,
+                    if previous { old_anchor } else { anchor },
+                    previous,
+                    skip_zero,
+                    || cancel.load(Ordering::Relaxed),
+                )?
+                .ok_or("No matches found.")?;
             let page = doc.page((selected.start as u64).saturating_sub(4096))?;
             if selected.end as u64 > page.end {
                 return Err(
@@ -900,6 +941,7 @@ impl HeditApp {
                 )
         };
         if selection_scope
+            .as_ref()
             .is_some_and(|selection| scope.start < selection.start || scope.end > selection.end)
         {
             self.notice = "Find a match inside the selected text before replacing.".into();
@@ -920,19 +962,28 @@ impl HeditApp {
         })();
         match result {
             Ok((text, count)) => {
+                let retained_scope = selection_scope.map(|selection| {
+                    (
+                        id,
+                        selection.start,
+                        selection.end + text.len() - self.active().page.text.len(),
+                    )
+                });
                 let n = text.chars().count();
                 let cursor = self.active().view.anchor.min(n);
-                self.apply_edit(
+                if self.apply_edit(
                     hedit::editing::Edit {
                         text,
                         anchor: cursor,
                         head: cursor,
                     },
                     None,
-                );
-                self.quality.match_status = format!("Replaced {count} matches");
-                self.quality.scope = None;
-                self.quality.selection_only = false;
+                ) {
+                    self.quality.match_status = format!("Replaced {count} matches");
+                    if self.quality.selection_only {
+                        self.quality.scope = retained_scope;
+                    }
+                }
             }
             Err(e) => self.error = Some(e),
         }
@@ -1031,7 +1082,7 @@ impl HeditApp {
             .into_iter()
             .filter(|p| p.selected)
             .partition(|p| p.open);
-        let mut edited = 0;
+        let mut edited = Vec::new();
         let mut open_errors = vec![];
         for plan in open_plans {
             let index = self.workspace.open.iter().position(|b| {
@@ -1066,7 +1117,7 @@ impl HeditApp {
                     b.view.selections.clear();
                     b.view.folds.clear();
                     b.restore_cursor = true;
-                    edited += 1;
+                    edited.extend(workspace_undo::BufferChange::from_page(&b.page));
                 }
                 Err(e) => {
                     self.workspace.open[index].page.text = old;
@@ -1142,47 +1193,6 @@ impl HeditApp {
             }
             Ok(Action::Quality(Box::new(Event::Applied(
                 pages, count, errors, restore,
-            ))))
-        });
-    }
-    /// Put back the files the last replacement wrote, where unchanged since.
-    pub(super) fn undo_folder_replacements(&mut self, ctx: &egui::Context) {
-        if self.busy || self.closing || self.quality.replace_undo.is_empty() {
-            return;
-        }
-        let records = std::mem::take(&mut self.quality.replace_undo);
-        // A file opened and edited since keeps its edits; it is not reverted
-        // underneath them.
-        let edited: Vec<PathBuf> = self
-            .workspace
-            .open
-            .iter()
-            .filter(|b| b.page.info.dirty)
-            .filter_map(|b| b.page.info.path.as_deref().map(search_path))
-            .collect();
-        self.job(ctx, move || {
-            let mut count = 0;
-            let mut errors = vec![];
-            let mut pending = Vec::new();
-            for record in records {
-                if edited.contains(&record.path) {
-                    errors.push(format!(
-                        "{} has unsaved changes in hedit; it was left as it is.",
-                        record.path.display()
-                    ));
-                    pending.push(record);
-                    continue;
-                }
-                match search::restore(&record) {
-                    Ok(()) => count += 1,
-                    Err(e) => {
-                        errors.push(e);
-                        pending.push(record);
-                    }
-                }
-            }
-            Ok(Action::Quality(Box::new(Event::Restored(
-                count, errors, pending,
             ))))
         });
     }
@@ -2025,7 +2035,16 @@ pub(super) fn refocused(ctx: &egui::Context) -> bool {
     })
 }
 
-fn search_path(path: &str) -> PathBuf {
+fn buffer_selections(buffer: &hedit::workspace::Buffer) -> Vec<hedit::advanced::Selection> {
+    let mut selections = buffer.view.selections.clone();
+    selections.push(hedit::advanced::Selection {
+        anchor: buffer.view.anchor,
+        head: buffer.view.head,
+    });
+    selections
+}
+
+pub(super) fn search_path(path: &str) -> PathBuf {
     let p = PathBuf::from(path);
     if hedit_core::backend::is_remote(&p) {
         p

@@ -313,9 +313,8 @@ impl HeditApp {
                     )
                     .clicked();
                 }
-                if !self.quality.replace_undo.is_empty() && ui.button("Undo replacements").clicked()
-                {
-                    self.undo_folder_replacements(ctx);
+                if self.can_undo_workspace_edit() && ui.button("Undo replacements").clicked() {
+                    self.review_workspace_undo(ctx);
                 }
                 if roots.is_empty() && ui.button("Open folder…").clicked() {
                     self.open_folder(ctx);
@@ -572,7 +571,7 @@ impl HeditApp {
                             apply = controls::primary_button(ui, &self.theme, &format!("Apply to {count} {}", if count == 1 { "file" } else { "files" }),
                                 !self.busy && !self.closing && self.folder_preview_valid() && !self.quality.results.truncated && count > 0).clicked();
                         }
-                        if !self.quality.replace_undo.is_empty() {
+                        if self.can_undo_workspace_edit() {
                             undo = ui.add_enabled(!self.busy && !self.closing, egui::Button::new("Undo replacements")).clicked();
                         }
                     });
@@ -589,7 +588,7 @@ impl HeditApp {
             self.apply_folder_replacements(ctx);
         }
         if undo {
-            self.undo_folder_replacements(ctx);
+            self.review_workspace_undo(ctx);
         }
         if let Some(forward) = navigate {
             self.quality.results_newer = true;
@@ -822,7 +821,7 @@ impl HeditApp {
                 }
             }
             ui.weak("Open files stay unsaved.").on_hover_text(
-                "Other files are updated on disk. Undo replacements restores those files.",
+                "Other files are updated on disk. Undo replacements reviews both kinds of change.",
             );
         });
         let height = (height - header_height).max(60.0);

@@ -967,7 +967,7 @@ fn resting_on_a_name_lists_its_definitions_from_open_files() {
 }
 
 #[test]
-fn replace_in_folders_edits_open_files_unsaved_and_undoes_disk_files() {
+fn workspace_undo_restores_open_and_disk_folder_replacements_together() {
     let directory = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(directory.path())
         .unwrap()
@@ -1010,18 +1010,19 @@ fn replace_in_folders_edits_open_files_unsaved_and_undoes_disk_files() {
         "new closed\n"
     );
     assert!(app.notice.contains("1 open files"), "{}", app.notice);
-    // Undo in the open file brings its text back.
-    app.history(&ctx, false);
+    app.review_workspace_undo(&ctx);
+    finish_app_job(&mut app, &ctx);
+    assert!(app.quality.undo_review.is_some());
+    assert_eq!(app.active().page.text, "new new on disk\n");
+    app.undo_workspace_edit(&ctx);
     finish_app_job(&mut app, &ctx);
     assert_eq!(app.active().page.text, "old old on disk\n");
-    // Undo replacements puts the closed file back.
-    app.undo_folder_replacements(&ctx);
-    finish_app_job(&mut app, &ctx);
+    assert!(app.active().page.info.dirty);
     assert_eq!(
         std::fs::read_to_string(root.join("closed.txt")).unwrap(),
         "old closed\n"
     );
-    assert!(app.quality.replace_undo.is_empty());
+    assert!(!app.can_undo_workspace_edit());
 }
 
 #[test]
@@ -1314,7 +1315,9 @@ fn undo_replacements_leaves_files_edited_since_alone() {
     finish_app_job(&mut app, &ctx);
     app.set_selections(vec![hedit::advanced::Selection::caret(0)]);
     type_text(&ctx, &mut app, "x");
-    app.undo_folder_replacements(&ctx);
+    app.review_workspace_undo(&ctx);
+    finish_app_job(&mut app, &ctx);
+    app.undo_workspace_edit(&ctx);
     while app.busy || app.opens.pending() {
         app.receive(&ctx);
         thread::sleep(Duration::from_millis(5));

@@ -245,6 +245,27 @@ impl FieldParser<'_> {
     fn field(&mut self, number: u32, start: usize) {
         self.fields.push((number, (start, self.count)));
     }
+    // A choice starts with its first value selected for editing.
+    fn choice(&self, mut at: usize) -> Option<(usize, String)> {
+        let mut first = String::new();
+        let mut picking_first = true;
+        while let Some(&ch) = self.chars.get(at) {
+            at += 1;
+            match ch {
+                '|' if self.chars.get(at) == Some(&'}') => return Some((at + 1, first)),
+                ',' => picking_first = false,
+                '\\' if matches!(self.chars.get(at), Some(',' | '|' | '\\' | '}' | '$')) => {
+                    if picking_first {
+                        first.push(self.chars[at]);
+                    }
+                    at += 1;
+                }
+                _ if picking_first => first.push(ch),
+                _ => {}
+            }
+        }
+        None
+    }
     /// Skip a repeated default and any placeholders inside its unused text.
     fn skip_default(&self, at: &mut usize) {
         let mut depth = 1;
@@ -261,6 +282,11 @@ impl FieldParser<'_> {
                                 *at = inner + 1;
                             }
                             Some('}') => *at = inner + 1,
+                            Some('|') => {
+                                if let Some((end, _)) = self.choice(inner + 1) {
+                                    *at = end;
+                                }
+                            }
                             _ => {}
                         }
                     } else if let Some(end) = ["{SELECTION}", "{FILE_BASENAME}"]
@@ -358,6 +384,18 @@ impl FieldParser<'_> {
                                     }
                                     self.field(number, start);
                                     continue;
+                                }
+                                Some('|') => {
+                                    if let Some((end, choice)) = self.choice(inner + 1) {
+                                        let start = self.count;
+                                        self.defined.insert(number);
+                                        let value =
+                                            self.defaults.entry(number).or_insert(choice).clone();
+                                        self.push(&value)?;
+                                        self.field(number, start);
+                                        *at = end;
+                                        continue;
+                                    }
                                 }
                                 _ => {}
                             }

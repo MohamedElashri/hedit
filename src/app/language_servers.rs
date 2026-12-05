@@ -55,6 +55,7 @@ enum Intent {
 mod inlay;
 mod problems;
 pub(super) mod refactor;
+mod signature;
 use problems::ProblemRow;
 
 struct Diagnostics {
@@ -92,6 +93,7 @@ pub(super) struct LanguageServers {
     semantic_request: Option<SemanticKey>,
     semantic: Option<(SemanticKey, Arc<Vec<text::SemanticToken>>)>,
     pub(super) inlay: inlay::State,
+    signature: signature::State,
 }
 struct Configuration {
     id: String,
@@ -277,6 +279,7 @@ pub(super) struct Completion {
     pub detail: String,
     pub edits: Vec<TextEdit>,
     pub encoding: Encoding,
+    pub fields: Option<Vec<Vec<(usize, usize)>>>,
 }
 impl HeditApp {
     fn ensure_language_servers(&mut self, ctx: &egui::Context) {
@@ -478,6 +481,7 @@ impl HeditApp {
         let _ = self.sync_language_documents(false);
         self.schedule_semantics();
         self.request_inlays();
+        self.poll_signature_help(ctx);
         if !self.languages.installed.is_empty()
             && self.languages.snapshots != self.language_snapshots()
         {
@@ -760,6 +764,8 @@ impl HeditApp {
                             && self.workspace.remote.is_none()
                         {
                             self.look_up_indexed(ctx, guard.feature == Feature::References);
+                        } else if guard.feature == Feature::SignatureHelp {
+                            self.languages.signature.dismiss();
                         } else if guard.feature != Feature::Completion {
                             self.notice = e;
                         } else if self.auto.popup.is_none() {
@@ -870,6 +876,7 @@ impl HeditApp {
             Feature::SemanticTokens => {}
             Feature::InlayHints => {}
             Feature::Completion => self.publish_language_completions(reply.value, reply.encoding),
+            Feature::SignatureHelp => self.languages.signature.receive(&reply.value),
             Feature::Hover => {
                 fn collect(value: &Value, out: &mut String) {
                     match value {
@@ -1463,6 +1470,7 @@ impl HeditApp {
             .pending
             .retain(|_, intent| !matches!(intent, Intent::Feature(_)));
         self.languages.last_completion = None;
+        self.languages.signature.dismiss();
     }
 }
 
@@ -2021,6 +2029,50 @@ mod tests {
         app.history(&ctx, false);
         finish_app_job(&mut app, &ctx);
         assert_eq!(app.active().page.text, "fo");
+    }
+    #[test]
+    fn language_completion_starts_snippet_fields_after_additional_edits() {
+        let (_dir, ctx, mut app) = app();
+        app.open_completion(&ctx);
+        pump(&ctx, &mut app, |a| !a.language_completion_pending());
+        let index = app.auto.popup.as_ref().unwrap().choices.iter()
+            .position(|choice| matches!(choice, auto_complete::Choice::Language(item) if item.fields.is_some()))
+            .unwrap();
+        app.commit_choice(index);
+        assert_eq!(app.active().page.text, "// 🦀\ncall(first, second)");
+        let buffer = app.active();
+        assert_eq!(
+            buffer
+                .page
+                .text
+                .chars()
+                .skip(buffer.view.anchor)
+                .take(buffer.view.head - buffer.view.anchor)
+                .collect::<String>(),
+            "first"
+        );
+        app.history(&ctx, false);
+        finish_app_job(&mut app, &ctx);
+        assert_eq!(app.active().page.text, "fo");
+    }
+
+    #[test]
+    fn signature_help_requests_the_active_parameter_while_editing_a_call() {
+        let (_dir, ctx, mut app) = app();
+        let text = "call(first, ";
+        assert!(app.apply_edit(
+            hedit::editing::Edit {
+                text: text.into(),
+                anchor: text.len(),
+                head: text.len(),
+            },
+            None
+        ));
+        frame(&ctx, &mut app, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(app.editor_id()));
+        pump(&ctx, &mut app, |app| {
+            app.languages.signature.active_parameter() == Some("second")
+        });
     }
     #[test]
     fn navigation_converts_utf8_server_columns_before_opening_unicode_target() {

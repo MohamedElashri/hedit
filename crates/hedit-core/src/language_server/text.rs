@@ -63,6 +63,16 @@ impl Encoding {
                 + 1;
         }
         let end = text[start..].find('\n').map_or(text.len(), |n| start + n);
+        self.byte_in_line(text, start, end, p.character)
+    }
+
+    fn byte_in_line(
+        self,
+        text: &str,
+        start: usize,
+        end: usize,
+        column: u32,
+    ) -> Result<usize, String> {
         let end = if end < text.len() && end > start && text.as_bytes()[end - 1] == b'\r' {
             end - 1
         } else {
@@ -70,15 +80,15 @@ impl Encoding {
         };
         let mut units = 0;
         for (at, ch) in text[start..end].char_indices() {
-            if units == p.character as usize {
+            if units == column as usize {
                 return Ok(start + at);
             }
             units += self.width(ch);
-            if units > p.character as usize {
+            if units > column as usize {
                 return Err("LSP position splits a Unicode character.".into());
             }
         }
-        if units == p.character as usize {
+        if units == column as usize {
             Ok(end)
         } else {
             Err("LSP column is outside the line.".into())
@@ -254,9 +264,67 @@ pub struct TextEdit {
     pub range: Range,
     pub new_text: String,
 }
+/// Reuse line offsets when checking several alternatives for the same document.
+pub struct EditValidator<'a> {
+    text: &'a str,
+    encoding: Encoding,
+    lines: Vec<usize>,
+}
+
+impl<'a> EditValidator<'a> {
+    pub fn new(text: &'a str, encoding: Encoding) -> Self {
+        let lines = std::iter::once(0)
+            .chain(memchr::memchr_iter(b'\n', text.as_bytes()).map(|offset| offset + 1))
+            .collect();
+        Self {
+            text,
+            encoding,
+            lines,
+        }
+    }
+
+    fn byte(&self, position: Position) -> Result<usize, String> {
+        let line = position.line as usize;
+        let start = *self
+            .lines
+            .get(line)
+            .ok_or("LSP line is outside the document.")?;
+        let end = self
+            .lines
+            .get(line + 1)
+            .map_or(self.text.len(), |next| next - 1);
+        self.encoding
+            .byte_in_line(self.text, start, end, position.character)
+    }
+
+    pub fn validate(&self, edits: &[TextEdit]) -> Result<(), String> {
+        edit_ranges(self.text.len(), edits, |position| self.byte(position)).map(|_| ())
+    }
+}
+
 /// Validate the entire edit set before changing anything. Equal-position inserts
 /// preserve server order. Overlaps and excessive growth fail without mutation.
 pub fn apply(text: &str, edits: &[TextEdit], encoding: Encoding) -> Result<String, String> {
+    let validator = EditValidator::new(text, encoding);
+    let (ranges, length) = edit_ranges(text.len(), edits, |position| validator.byte(position))?;
+    let mut out = String::with_capacity(length);
+    let mut end = 0;
+    for (a, b, _, replacement) in ranges {
+        out.push_str(&text[end..a]);
+        out.push_str(replacement);
+        end = b;
+    }
+    out.push_str(&text[end..]);
+    Ok(out)
+}
+
+type EditRange<'a> = (usize, usize, usize, &'a str);
+
+fn edit_ranges(
+    text_len: usize,
+    edits: &[TextEdit],
+    byte: impl Fn(Position) -> Result<usize, String>,
+) -> Result<(Vec<EditRange<'_>>, usize), String> {
     if edits.len() > 10_000 {
         return Err("Too many language-server edits.".into());
     }
@@ -264,17 +332,17 @@ pub fn apply(text: &str, edits: &[TextEdit], encoding: Encoding) -> Result<Strin
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let a = encoding.byte(text, e.range.start)?;
-            let b = encoding.byte(text, e.range.end)?;
+            let a = byte(e.range.start)?;
+            let b = byte(e.range.end)?;
             if a > b {
                 return Err("Reversed language-server edit.".into());
             }
-            Ok((a, b, i, &e.new_text))
+            Ok((a, b, i, e.new_text.as_str()))
         })
         .collect::<Result<Vec<_>, String>>()?;
     ranges.sort_by_key(|&(a, b, i, _)| (a, b, i));
     let mut end = 0;
-    let mut length = text.len();
+    let mut length = text_len;
     for &(a, b, _, replacement) in &ranges {
         if a < end {
             return Err("Overlapping language-server edits.".into());
@@ -288,15 +356,7 @@ pub fn apply(text: &str, edits: &[TextEdit], encoding: Encoding) -> Result<Strin
         }
         end = b;
     }
-    let mut out = String::with_capacity(length);
-    end = 0;
-    for (a, b, _, replacement) in ranges {
-        out.push_str(&text[end..a]);
-        out.push_str(replacement);
-        end = b;
-    }
-    out.push_str(&text[end..]);
-    Ok(out)
+    Ok((ranges, length))
 }
 
 #[cfg(test)]

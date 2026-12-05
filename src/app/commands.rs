@@ -164,6 +164,7 @@ pub(super) enum Command {
     Rename,
     Quit,
     Undo,
+    WorkspaceUndo,
     Redo,
     Cut,
     Copy,
@@ -443,6 +444,7 @@ impl Command {
         Self::Shelf,
         Self::Rename,
         Self::Undo,
+        Self::WorkspaceUndo,
         Self::Redo,
         Self::Cut,
         Self::Copy,
@@ -743,6 +745,7 @@ impl Command {
             Self::Rename => "Name unsaved file…",
             Self::Quit => "Quit hedit",
             Self::Undo => "Undo",
+            Self::WorkspaceUndo => "Undo Workspace Edit…",
             Self::Redo => "Redo",
             Self::Cut => "Cut",
             Self::Copy => "Copy",
@@ -1250,6 +1253,7 @@ impl HeditApp {
             Command::TestAtCursor | Command::TestFile => self.rust_tests_available(),
             Command::TablePreview => self.table_delimiter().is_some(),
             Command::PinSearchResults => self.can_pin_search(),
+            Command::WorkspaceUndo => self.can_undo_workspace_edit(),
             Command::Close if self.showing_pinned_search() => true,
             Command::ExplorerNewFile | Command::ExplorerNewFolder | Command::ExplorerRename => {
                 !self.workspace.folders.is_empty()
@@ -1934,6 +1938,7 @@ impl HeditApp {
                 self.request_quit();
             }
             Command::Undo => self.history(ctx, false),
+            Command::WorkspaceUndo => self.review_workspace_undo(ctx),
             Command::Redo => self.history(ctx, true),
             Command::Copy | Command::Cut if !self.active().view.selections.is_empty() => {
                 let ranges = self.selections();

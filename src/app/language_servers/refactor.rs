@@ -355,6 +355,14 @@ impl HeditApp {
     pub(in crate::app) fn finish_refactor(&mut self, ctx: &egui::Context, applied: Applied) {
         let active = self.active().view.id;
         let count = applied.updates.len() + applied.created.len();
+        let undo = applied
+            .updates
+            .iter()
+            .map(|(_, page)| page)
+            .chain(applied.created.iter().map(|(_, page)| page))
+            .filter_map(workspace_undo::BufferChange::from_page)
+            .collect();
+        self.record_workspace_edit(undo, vec![]);
         for (id, page) in applied.updates {
             if let Some(index) = self.workspace.open.iter().position(|b| b.view.id == id) {
                 let buffer = &mut self.workspace.open[index];
@@ -433,20 +441,24 @@ mod tests {
         assert!(app.active().page.info.dirty);
         assert_eq!(std::fs::read_to_string(&source).unwrap(), "fo");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "😀 target\n");
-        app.history(&ctx, false);
+        app.review_workspace_undo(&ctx);
         finish_app_job(&mut app, &ctx);
-        assert_eq!(app.active().page.text, before);
+        assert!(app.quality.undo_review.is_some());
         let index = app
             .workspace
             .open
             .iter()
             .position(|b| b.page.info.path.as_deref() == target.to_str())
             .unwrap();
-        app.select_tab(index);
-        assert!(app.active().page.text.starts_with("// renamed\n"));
-        app.history(&ctx, false);
+        assert!(app.workspace.open[index]
+            .page
+            .text
+            .starts_with("// renamed\n"));
+        app.undo_workspace_edit(&ctx);
         finish_app_job(&mut app, &ctx);
-        assert_eq!(app.active().page.text, "😀 target\n");
+        assert_eq!(app.active().view.id, active);
+        assert_eq!(app.active().page.text, before);
+        assert_eq!(app.workspace.open[index].page.text, "😀 target\n");
         app.workspace.checkpoint().unwrap();
         let started = Instant::now();
         while app.checkpoint_pending {

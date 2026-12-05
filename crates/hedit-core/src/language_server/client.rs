@@ -235,7 +235,7 @@ impl Client {
             "formats":["relative"],
             "overlappingTokenSupport":false,
             "multilineTokenSupport":false
-        },"synchronization":{"didSave":true},"publishDiagnostics":{"versionSupport":true},"completion":{"completionItem":{"snippetSupport":false,"insertReplaceSupport":false}},"hover":{"contentFormat":["plaintext"]},"definition":{"linkSupport":true},"rename":{"prepareSupport":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"isPreferredSupport":true,"disabledSupport":true}}},"initializationOptions":settings.initialization_options}),cancel,Duration::from_secs(30))?;
+        },"synchronization":{"didSave":true},"publishDiagnostics":{"versionSupport":true},"completion":{"completionItem":{"snippetSupport":true,"insertReplaceSupport":false}},"signatureHelp":{"signatureInformation":{"documentationFormat":["plaintext"],"parameterInformation":{"labelOffsetSupport":true},"activeParameterSupport":true}},"hover":{"contentFormat":["plaintext"]},"definition":{"linkSupport":true},"rename":{"prepareSupport":false},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"isPreferredSupport":true,"disabledSupport":true}}},"initializationOptions":settings.initialization_options}),cancel,Duration::from_secs(30))?;
         client.encoding = Encoding::parse(response["capabilities"]["positionEncoding"].as_str())?;
         client.capabilities = response["capabilities"].clone();
         client.notify("initialized", json!({}))?;

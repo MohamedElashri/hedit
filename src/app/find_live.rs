@@ -287,6 +287,14 @@ pub(super) struct LiveFind {
 }
 
 impl HeditApp {
+    fn find_scope_available(&self) -> bool {
+        !self.quality.selection_only
+            || self
+                .quality
+                .scope
+                .is_some_and(|(id, start, end)| id == self.active().view.id && start < end)
+    }
+
     fn live_key(&self, query: &str, options: Options) -> Key {
         let b = self.active();
         Key {
@@ -336,7 +344,7 @@ impl HeditApp {
         ctx: &egui::Context,
         pane: usize,
     ) -> Option<Ranges> {
-        if !self.find_open || self.query.is_empty() {
+        if !self.find_open || self.query.is_empty() || !self.find_scope_available() {
             return None;
         }
         self.find_set(ctx, pane, None)?
@@ -492,6 +500,14 @@ impl HeditApp {
         }
     }
     pub(super) fn poll_live_find(&mut self, ctx: &egui::Context) {
+        if self.find_open && !self.find_scope_available() {
+            if let Some(pending) = self.live_find.pending.take() {
+                self.live_find.caches[pending.pane].cancel();
+            }
+            self.live_find.error = None;
+            self.quality.match_status = "Select text in this tab to search within it.".into();
+            return;
+        }
         if self.active().page.info.paged {
             self.live_find.pending = None;
             return;

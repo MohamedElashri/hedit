@@ -2242,6 +2242,77 @@ impl Document {
         }
         Ok((self.page(0)?, count))
     }
+    /// Search the logical UTF-8 document with full regex context and bounded
+    /// heap use, including matches that cross an editor page boundary.
+    pub fn find_pattern(
+        &self,
+        regex: &regex::Regex,
+        scope: Option<std::ops::Range<usize>>,
+        anchor: u64,
+        previous: bool,
+        skip_zero: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<(std::ops::Range<usize>, usize)>, String> {
+        self.check_source()?;
+        let scan = |text: &str| {
+            let scope = scope.unwrap_or(0..text.len());
+            if text.get(scope.clone()).is_none() {
+                return Err("Invalid search selection.".into());
+            }
+            let mut first = None;
+            let mut last = None;
+            let mut selected = None;
+            let mut count = 0;
+            for hit in crate::search::scoped_matches(regex, text, scope) {
+                if cancelled() {
+                    return Err("Search cancelled.".into());
+                }
+                let at = hit.start() as u64;
+                let range = hit.range();
+                first.get_or_insert_with(|| range.clone());
+                if (previous && at < anchor)
+                    || (!previous
+                        && selected.is_none()
+                        && at >= anchor
+                        && !(skip_zero && range.is_empty() && at == anchor))
+                {
+                    selected = Some(range.clone());
+                }
+                last = Some(range);
+                count += 1;
+            }
+            if cancelled() {
+                return Err("Search cancelled.".into());
+            }
+            Ok(selected
+                .or(if previous { last } else { first })
+                .map(|hit| (hit, count)))
+        };
+        let result = if self.size <= SMALL_LIMIT {
+            scan(&self.text(SMALL_LIMIT)?)
+        } else {
+            let mut snapshot = tempfile::tempfile().map_err(err)?;
+            let mut start = 0;
+            while start < self.size {
+                if cancelled() {
+                    return Err("Search cancelled.".into());
+                }
+                let len = IO_SIZE.min(self.size - start);
+                snapshot
+                    .write_all(&self.read_range(start, len)?)
+                    .map_err(err)?;
+                start += len;
+            }
+            self.check_source()?;
+            // The anonymous file belongs to this call. No code can mutate or
+            // truncate it while the read-only mapping is in use.
+            let mapped = unsafe { memmap2::Mmap::map(&snapshot) }.map_err(err)?;
+            scan(std::str::from_utf8(&mapped).map_err(err)?)
+        };
+        self.check_source()?;
+        result
+    }
+
     // Count and locate adjacent matches without retaining an unbounded result list.
     pub fn scan_search(&self, query: &str, start: u64, anchor: u64) -> Result<SearchScan, String> {
         self.check_source()?;
@@ -2295,6 +2366,38 @@ impl Document {
 #[cfg(test)]
 mod location_tests {
     use super::*;
+
+    #[test]
+    fn advanced_find_preserves_multiline_unicode_matches_beyond_32_mib() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("paged.txt");
+        let mut file = File::create(&path).unwrap();
+        let block = "x".repeat(1024 * 1024);
+        for _ in 0..33 {
+            file.write_all(block.as_bytes()).unwrap();
+        }
+        file.write_all("\r\nΣIGNAL\r\nDone".as_bytes()).unwrap();
+        drop(file);
+        let doc = Document::open(1, &path).unwrap();
+        let regex = crate::search::Options {
+            regex: true,
+            case_sensitive: false,
+            whole_word: false,
+        }
+        .compile("^σignal\\r?\\ndone$")
+        .unwrap();
+        let (range, count) = doc
+            .find_pattern(&regex, None, 0, false, false, || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(range.start, 33 * 1024 * 1024 + 2);
+        assert_eq!(count, 1);
+        assert_eq!(
+            doc.read_range(range.start as u64, range.len() as u64)
+                .unwrap(),
+            "ΣIGNAL\r\nDone".as_bytes()
+        );
+    }
 
     #[test]
     fn regression_location_counts_every_newline_in_a_mixed_file() {

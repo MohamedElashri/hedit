@@ -274,6 +274,8 @@ impl HeditApp {
             self.encoding_window(ctx);
         }
         self.completion_popup(ctx);
+        self.signature_popup(ctx);
+        self.workspace_undo_window(ctx);
         self.hover_definitions(ctx);
         self.macro_name_window(ctx);
         if self.quality.snippets_open {
