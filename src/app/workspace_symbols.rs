@@ -8,10 +8,17 @@ const TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Index {
-    roots: Vec<PathBuf>,
+    input: Input,
     cancel: Option<Arc<AtomicBool>>,
     pending: Option<std::sync::mpsc::Receiver<Result<Results, String>>>,
     results: Option<Result<Results, String>>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Input {
+    roots: Vec<PathBuf>,
+    project_generation: u64,
+    dirty_documents: Vec<(PathBuf, u64, u64)>,
 }
 
 pub(super) struct Results {
@@ -28,19 +35,12 @@ impl Drop for Index {
 }
 
 impl Index {
-    pub fn start(
-        &mut self,
-        ctx: &egui::Context,
-        roots: Vec<PathBuf>,
-        unsaved: BTreeMap<PathBuf, String>,
-    ) {
-        if self.roots == roots && (self.pending.is_some() || self.results.is_some()) {
-            return;
-        }
+    fn start(&mut self, ctx: &egui::Context, input: Input, unsaved: BTreeMap<PathBuf, String>) {
+        let roots = input.roots.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
         *self = Self {
-            roots: roots.clone(),
+            input,
             cancel: Some(cancel.clone()),
             pending: Some(rx),
             results: None,
@@ -53,7 +53,7 @@ impl Index {
     }
 
     pub fn roots(&self) -> &[PathBuf] {
-        &self.roots
+        &self.input.roots
     }
 
     pub fn get(&mut self) -> Option<&Result<Results, String>> {
@@ -71,8 +71,8 @@ impl Index {
         self.results.as_ref()
     }
 
-    pub fn needs_start(&self, roots: &[PathBuf]) -> bool {
-        self.roots != roots || (self.pending.is_none() && self.results.is_none())
+    fn needs_start(&self, input: &Input) -> bool {
+        self.input != *input || (self.pending.is_none() && self.results.is_none())
     }
 }
 
@@ -137,11 +137,8 @@ impl HeditApp {
             .iter()
             .map(|folder| PathBuf::from(&folder.path))
             .collect();
-        if !self.workspace_symbols.needs_start(&roots) {
-            return;
-        }
         let mut bytes_left = TOTAL_BYTES;
-        let unsaved = self
+        let sources: Vec<_> = self
             .workspace
             .open
             .iter()
@@ -157,10 +154,24 @@ impl HeditApp {
                     return None;
                 }
                 bytes_left -= len;
-                Some((path, buffer.page.text.clone()))
+                Some((path, buffer))
             })
             .collect();
-        self.workspace_symbols.start(ctx, roots, unsaved);
+        let input = Input {
+            roots,
+            project_generation: self.project.generation(),
+            dirty_documents: sources
+                .iter()
+                .map(|(path, buffer)| (path.clone(), buffer.view.id, buffer.page.info.revision))
+                .collect(),
+        };
+        if self.workspace_symbols.needs_start(&input) {
+            let unsaved = sources
+                .into_iter()
+                .map(|(path, buffer)| (path, buffer.page.text.clone()))
+                .collect();
+            self.workspace_symbols.start(ctx, input, unsaved);
+        }
     }
 }
 
@@ -204,6 +215,53 @@ mod tests {
             .symbols
             .iter()
             .any(|symbol| symbol.name == "from_disk"));
+    }
+
+    #[test]
+    fn open_workspace_symbol_search_updates_after_disk_and_buffer_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("lib.rs");
+        std::fs::write(&file, "fn original() {}\n").unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.settings.auto_refresh_workspace = true;
+        app.set_folder(hedit::folder::read_directory(root).unwrap());
+
+        let wait_for_symbol = |app: &mut HeditApp, name: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                app.poll_workspace_watch(&ctx);
+                app.prepare_workspace_symbols(&ctx);
+                if app.workspace_watch.status.starts_with("Automatic refresh:")
+                    && app.workspace_symbols.get().is_some_and(|result| {
+                        let symbols = &result.as_ref().unwrap().symbols;
+                        symbols.len() == 1 && symbols[0].name == name
+                    })
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "missing updated symbol {name}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for_symbol(&mut app, "original");
+        std::fs::write(&file, "fn changed_on_disk() {}\n").unwrap();
+        wait_for_symbol(&mut app, "changed_on_disk");
+
+        app.open(&ctx, Some(file));
+        crate::app::tests::finish_app_job(&mut app, &ctx);
+        let active = app.workspace.active;
+        for name in ["unsaved", "edited_again"] {
+            let old = std::mem::replace(
+                &mut app.workspace.open[active].page.text,
+                format!("fn {name}() {{}}\n"),
+            );
+            app.workspace.edit(active, &old).unwrap();
+            wait_for_symbol(&mut app, name);
+        }
     }
 
     #[test]

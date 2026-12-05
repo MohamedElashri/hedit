@@ -92,6 +92,9 @@ impl ProjectBrowser {
         self.names.invalidate();
         self.search = None;
     }
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
     pub fn poll(&mut self) {
         while let Ok(result) = self.rx.try_recv() {
             self.active_listings = self.active_listings.saturating_sub(1);
