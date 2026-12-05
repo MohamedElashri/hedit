@@ -1,7 +1,9 @@
 //! Host-only transactional edit history. A reply is constructed after commit.
 use crate::{
     host,
-    protocol::{Action, DocumentInfo, Error, Result, MAX_DOCUMENT, MAX_INSERT, PAGE_BYTES},
+    protocol::{
+        Action, DocumentInfo, Error, Result, SaveOutcome, MAX_DOCUMENT, MAX_INSERT, PAGE_BYTES,
+    },
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -18,7 +20,14 @@ const MAX_DOCUMENTS: i64 = 128;
 const MAX_EVENTS: u64 = i64::MAX as u64 - 1;
 const MAX_JOURNAL: u64 = 128 * 1024 * 1024;
 const APPLICATION_ID: i64 = 0x48454452;
-type SaveReceipt = (u64, u64, Vec<u8>, Vec<u8>, i64);
+struct SaveRecord {
+    document: u64,
+    sequence: u64,
+    path: Vec<u8>,
+    proof: Vec<u8>,
+    committed: bool,
+    logical: u64,
+}
 type WorkspaceIdentity = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -469,59 +478,24 @@ impl Journal {
         operation: &str,
         target: Option<&[u8]>,
     ) -> Result<DocumentInfo> {
-        if operation.len() != 64 || !operation.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Error::Protocol);
-        }
         let info = self.info(id)?;
-        let doc = self.load(id)?.clone();
         if info.revision != sequence {
             return Err(Error::Conflict);
         }
         let path = target.unwrap_or(&info.path).to_vec();
+        match self.save_status(id, sequence, operation, &path)? {
+            SaveOutcome::Committed { info } => return Ok(info),
+            SaveOutcome::Unresolved {} => return Err(Error::Conflict),
+            SaveOutcome::Absent {} => (),
+        }
+        let doc = self.load(id)?.clone();
         let bytes = hedit_core::text_encoding::encode(&doc.text, &info.encoding, info.bom)
             .map_err(|_| Error::Unsupported)?;
-        let digest = Sha256::digest(&bytes).to_vec();
-        let prior: Option<SaveReceipt> = self
-            .db
-            .query_row(
-                "SELECT document,sequence,path,digest,status FROM operations WHERE id=?1",
-                [operation],
-                |r| {
-                    Ok((
-                        number(r, 0)?,
-                        number(r, 1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(storage)?;
-        if let Some((old_id, old_seq, old_path, old_digest, status)) = prior {
-            if old_id != id || old_seq != sequence || old_path != path || old_digest != digest {
-                return Err(Error::Conflict);
-            }
-            if status == 1 {
-                return self.info(id);
-            }
-            // A previous attempt crossed an unknown publication boundary. Inspect
-            // the destination; never blindly repeat a replacement.
-            if host::read_encoded(self.root.as_ref().ok_or(Error::Missing)?, &path)
-                .ok()
-                .is_some_and(|(_, _, _, hash)| hash == digest)
-            {
-                self.finish_save(id, sequence, doc.logical, &path, &digest, operation)?;
-                return self.info(id);
-            }
-            return Err(Error::Conflict);
-        }
+        let digest = Sha256::digest(&bytes);
         if self.used()?.saturating_add(path.len() as u64 + 256) > MAX_JOURNAL {
             return Err(Error::Limit);
         }
-        self.db.execute("INSERT INTO operations(id,document,sequence,path,digest,logical) VALUES(?1,?2,?3,?4,?5,?6)",params![operation,sql(id)?,sql(sequence)?,path,digest,sql(doc.logical)?]).map_err(storage)?;
-        let expected: Option<Vec<u8>> = if target.is_none() || target == Some(info.path.as_slice())
-        {
+        let expected: Option<Vec<u8>> = if path == info.path {
             Some(
                 self.db
                     .query_row(
@@ -534,16 +508,132 @@ impl Journal {
         } else {
             None
         };
-        host::atomic_save(
+        let result = host::atomic_save_with(
             self.root.as_ref().ok_or(Error::Missing)?,
             &path,
             &bytes,
             expected.as_deref(),
-        )?;
+            |staged, temporary| {
+                // A digest alone cannot distinguish our publication from a
+                // pre-existing Save As target with identical bytes.
+                let mut proof = digest.to_vec();
+                proof.extend_from_slice(&staged.dev().to_be_bytes());
+                proof.extend_from_slice(&staged.ino().to_be_bytes());
+                proof.extend_from_slice(temporary.as_bytes());
+                self.db.execute(
+                    "INSERT INTO operations(id,document,sequence,path,digest,logical) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![operation, sql(id)?, sql(sequence)?, path, proof, sql(doc.logical)?],
+                ).map_err(storage)?;
+                #[cfg(feature = "test-faults")]
+                fault_gate("save_before_publish");
+                Ok(())
+            },
+        );
+        if let Err(error) = result {
+            // A conflict or permission rejection comes before publication.
+            // Retain the proof on storage errors, which can occur after rename.
+            if matches!(error, Error::Conflict | Error::Permission) {
+                self.db
+                    .execute(
+                        "DELETE FROM operations WHERE id=?1 AND status=0",
+                        [operation],
+                    )
+                    .map_err(storage)?;
+            }
+            return Err(error);
+        }
         #[cfg(feature = "test-faults")]
         fault_gate("save_after_publish");
         self.finish_save(id, sequence, doc.logical, &path, &digest, operation)?;
         self.info(id)
+    }
+
+    fn save_record(&self, operation: &str) -> Result<Option<SaveRecord>> {
+        self.db
+            .query_row(
+                "SELECT document,sequence,path,digest,status,logical FROM operations WHERE id=?1",
+                [operation],
+                |r| {
+                    Ok(SaveRecord {
+                        document: number(r, 0)?,
+                        sequence: number(r, 1)?,
+                        path: r.get(2)?,
+                        proof: r.get(3)?,
+                        committed: r.get::<_, i64>(4)? == 1,
+                        logical: number(r, 5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(storage)
+    }
+
+    pub fn save_status(
+        &mut self,
+        document: u64,
+        sequence: u64,
+        operation: &str,
+        path: &[u8],
+    ) -> Result<SaveOutcome> {
+        if operation.len() != 64 || !operation.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Protocol);
+        }
+        let Some(record) = self.save_record(operation)? else {
+            return Ok(SaveOutcome::Absent {});
+        };
+        if record.document != document || record.sequence != sequence || record.path != path {
+            return Err(Error::Conflict);
+        }
+        let info = self.info(document)?;
+        if info.revision != sequence {
+            return Ok(SaveOutcome::Unresolved {});
+        }
+        if record.committed {
+            return Ok(
+                if info.path == path && info.saved_revision == sequence && !info.dirty {
+                    SaveOutcome::Committed { info }
+                } else {
+                    SaveOutcome::Unresolved {}
+                },
+            );
+        }
+        // Never allow an older intent to retarget a newer completed save.
+        let superseded: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE document=?1 AND status=1
+                AND rowid > (SELECT rowid FROM operations WHERE id=?2))",
+                params![sql(document)?, operation],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        let root = self.root.as_ref().ok_or(Error::Missing)?;
+        if superseded {
+            return Ok(SaveOutcome::Unresolved {});
+        }
+        if !host::confirm_save(root, path, &record.proof)? {
+            if host::discard_unpublished_save(root, path, &record.proof)? {
+                self.db
+                    .execute(
+                        "DELETE FROM operations WHERE id=?1 AND status=0",
+                        [operation],
+                    )
+                    .map_err(storage)?;
+                return Ok(SaveOutcome::Absent {});
+            }
+            return Ok(SaveOutcome::Unresolved {});
+        }
+        self.finish_save(
+            document,
+            sequence,
+            record.logical,
+            path,
+            &record.proof[..32],
+            operation,
+        )?;
+        Ok(SaveOutcome::Committed {
+            info: self.info(document)?,
+        })
     }
     fn finish_save(
         &mut self,
@@ -556,8 +646,11 @@ impl Journal {
     ) -> Result<()> {
         let tx = self.db.transaction().map_err(storage)?;
         tx.execute("UPDATE documents SET source_digest=?1,saved_revision=?2,save_version=?3,path=?4 WHERE id=?5",params![digest,sql(sequence)?,sql(logical)?,path,sql(id)?]).map_err(storage)?;
-        tx.execute("UPDATE operations SET status=1 WHERE id=?1", [operation])
-            .map_err(storage)?;
+        tx.execute(
+            "UPDATE operations SET status=1,digest=?2 WHERE id=?1",
+            params![operation, digest],
+        )
+        .map_err(storage)?;
         tx.execute("UPDATE state SET used=used+?1", [path.len() as i64 + 256])
             .map_err(storage)?;
         tx.commit().map_err(storage)?;
@@ -698,7 +791,7 @@ impl Journal {
             self.finish_move(&id)?;
         }
         let pending = {
-            let mut stmt=self.db.prepare("SELECT id,document,sequence,path,digest,logical FROM operations WHERE status=0").map_err(storage)?;
+            let mut stmt = self.db.prepare("SELECT id,document,sequence,path FROM operations WHERE status=0 ORDER BY rowid").map_err(storage)?;
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
@@ -706,8 +799,6 @@ impl Journal {
                         number(r, 1)?,
                         number(r, 2)?,
                         r.get::<_, Vec<u8>>(3)?,
-                        r.get::<_, Vec<u8>>(4)?,
-                        number(r, 5)?,
                     ))
                 })
                 .map_err(storage)?
@@ -715,13 +806,8 @@ impl Journal {
                 .map_err(storage)?;
             rows
         };
-        for (id, doc, sequence, path, digest, logical) in pending {
-            if host::read_encoded(self.root.as_ref().ok_or(Error::Missing)?, &path)
-                .ok()
-                .is_some_and(|(_, _, _, hash)| hash == digest)
-            {
-                self.finish_save(doc, sequence, logical, &path, &digest, &id)?;
-            }
+        for (operation, document, sequence, path) in pending {
+            self.save_status(document, sequence, &operation, &path)?;
         }
         Ok(())
     }

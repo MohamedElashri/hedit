@@ -712,6 +712,21 @@ impl Document {
         Ok(())
     }
 
+    pub fn confirm_remote_save(
+        &mut self,
+        from: &Path,
+        target: &Path,
+        sequence: u64,
+    ) -> Option<Info> {
+        if !self.ephemeral || self.path.as_deref() != Some(from) || self.remote_sequence != sequence
+        {
+            return None;
+        }
+        self.path = Some(target.to_owned());
+        self.saved_version = Some(self.version);
+        self.dirty = false;
+        Some(self.info())
+    }
     pub fn empty(id: u64) -> Self {
         Self {
             id,
@@ -2098,13 +2113,10 @@ impl Document {
         if self.ephemeral {
             let path = self.path.clone().ok_or("Remote location missing.")?;
             let backend = crate::backend::lookup(&path)?.ok_or("Remote workspace unavailable.")?;
-            backend.save(&path, target.as_deref(), self.remote_sequence)?;
-            if let Some(target) = target {
-                self.path = Some(target);
-            }
-            self.saved_version = Some(self.version);
-            self.dirty = false;
-            return Ok(self.info());
+            let saved = backend.save(&path, target.as_deref(), self.remote_sequence)?;
+            return self
+                .confirm_remote_save(&path, &saved, self.remote_sequence)
+                .ok_or("The SSH document changed before applying the save receipt.".into());
         }
 
         self.check_source()?;

@@ -399,6 +399,20 @@ impl Runtime {
                     view: journal.metadata(None)?,
                 })
             })()),
+            Request::SaveStatus {
+                session,
+                epoch,
+                document,
+                sequence,
+                operation,
+                path,
+            } => Some((|| {
+                self.authorized(connection, *epoch)?;
+                self.check_session(journal, session)?;
+                Ok(Response::SaveStatus {
+                    outcome: journal.save_status(*document, *sequence, operation, path)?,
+                })
+            })()),
             Request::New { epoch, path } => Some((|| {
                 self.authorized(connection, *epoch)?;
                 Ok(Response::Document {

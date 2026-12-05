@@ -25,7 +25,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FRAME = 65536
-PROTOCOL_VERSION = 8
+PROTOCOL_VERSION = 9
 ARGS = None
 LAB = None
 
@@ -371,6 +371,11 @@ class LiveTests(unittest.TestCase):
         self.assertGreater(new_epoch, epoch)
         first.send(**self.edit(first, epoch, doc))
         self.assertEqual(first.receive(), {"Err": "fenced"})
+        first.send(op="save_status", session=first.session, epoch=epoch, document=doc,
+                   sequence=0, operation="a" * 64, path=list(b"file"))
+        self.assertEqual(first.receive(), {"Err": "fenced"})
+        first.send(op="manifest", epoch=epoch)
+        self.assertEqual(first.receive(), {"Err": "fenced"})
         second.send(**self.edit(second, new_epoch, doc, session="0"*64))
         self.assertEqual(second.receive(), {"Err": "conflict"})
         second.call(**self.edit(second, new_epoch, doc, text="once"))
@@ -515,9 +520,57 @@ class LiveTests(unittest.TestCase):
         epoch = recovered.call(op="acquire", takeover=False)["epoch"]
         info = recovered.call(op="list")["items"][0]
         self.assertFalse(info["dirty"])
+        outcome = recovered.call(op="save_status", session=recovered.session, epoch=epoch,
+                                 document=doc, sequence=1, operation=operation,
+                                 path=list(b"file"))["outcome"]
+        self.assertEqual(outcome, {"state": "committed", "info": info})
         recovered.call(op="save", session=recovered.session, epoch=epoch, document=doc,
                        sequence=1, operation=operation, target=None)
         self.assertEqual(self.text(recovered, doc), "saved base")
+
+    def test_editor_reconciles_save_as_after_worker_crash(self):
+        self.reconcile_editor_save("save_after_publish", "recover_saved")
+
+    def test_editor_keeps_dirty_text_when_save_never_published(self):
+        self.reconcile_editor_save("save_before_publish", "recover_unsaved")
+
+    def test_manual_reconnect_delivers_previous_save_receipt(self):
+        self.reconcile_editor_save("save_after_publish", "recover_saved_manually")
+
+    def reconcile_editor_save(self, stage, mode):
+        worker, marker = self.worker(stage)
+        source = self.root / "file"
+        target = self.root / "save-result.txt"
+        source.write_text("base")
+        process = subprocess.Popen(
+            [str(ARGS.probe_binary), str(LAB.client_config), str(ARGS.binary), str(self.state),
+             str(self.root), str(LAB.port), mode],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.clients.append(process)
+        wait_for(marker.exists)
+        if stage == "save_before_publish":
+            self.assertFalse(target.exists())
+            # Identical bytes from an outside write are not a save receipt.
+            target.write_text("SAVED_ONCEbase")
+        else:
+            self.assertEqual(target.read_text(), "SAVED_ONCEbase")
+        identity = target.stat().st_ino
+        worker.kill()
+        worker.wait(timeout=5)
+        manual = mode == "recover_saved_manually"
+        if manual:
+            self.assertTrue(select.select([process.stdout], [], [], 10)[0],
+                            "editor did not pause for manual reconnect")
+            self.assertEqual(process.stdout.readline(), b"READY_TO_RECONNECT\n")
+        self.worker()
+        stdout, stderr = process.communicate(input=b"x" if manual else None, timeout=40)
+        self.assertEqual(process.returncode, 0, stderr.decode())
+        self.assertIn(b"SAVE_RECONCILIATION_OK", stdout)
+        self.assertEqual(source.read_text(), "base")
+        self.assertEqual(target.read_text(), "SAVED_ONCEbase")
+        self.assertEqual(target.stat().st_ino, identity, "Save was unexpectedly repeated")
+        self.assertEqual(list(self.root.glob(".hedit-*")), [])
 
     def test_worker_crash_during_compaction_preserves_last_commit(self):
         for stage in ["compact_before_commit", "compact_after_commit"]:

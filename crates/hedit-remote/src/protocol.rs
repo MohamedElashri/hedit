@@ -2,7 +2,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
@@ -104,6 +104,14 @@ pub enum Request {
         operation: String,
         target: Option<Vec<u8>>,
     },
+    SaveStatus {
+        session: String,
+        epoch: u64,
+        document: u64,
+        sequence: u64,
+        operation: String,
+        path: Vec<u8>,
+    },
     Reload {
         session: String,
         epoch: u64,
@@ -202,6 +210,13 @@ pub struct DocumentInfo {
     pub dirty: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SaveOutcome {
+    Absent {},
+    Committed { info: DocumentInfo },
+    Unresolved {},
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
     Hello {
@@ -225,6 +240,9 @@ pub enum Response {
     Manifest {
         items: Vec<DocumentInfo>,
         view: serde_json::Value,
+    },
+    SaveStatus {
+        outcome: SaveOutcome,
     },
     Buffer {
         info: DocumentInfo,

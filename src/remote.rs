@@ -66,6 +66,7 @@ enum Work {
         deadline: Instant,
         reply: Reply,
     },
+    Save(SaveAttempt, mpsc::SyncSender<Result<PathBuf, String>>),
     Edit(Request, String),
     Barrier(Vec<(u64, u64)>, mpsc::SyncSender<Result<(), String>>),
     Reconnect(Reply),
@@ -128,6 +129,9 @@ struct State {
     diagnostics: diagnostics::Log,
     pending: VecDeque<PendingEdit>,
     pending_bytes: usize,
+    save_pending: bool,
+    recovered_save: Option<RecoveredSave>,
+    save_notice: Option<String>,
     infos: HashMap<String, DocumentInfo>,
     changed: HashMap<u64, bool>,
     trusted: bool,
@@ -138,6 +142,23 @@ struct PendingEdit {
     request: Request,
     path: String,
     queued_at: Instant,
+}
+struct SaveAttempt {
+    epoch: u64,
+    session: String,
+    document: u64,
+    sequence: u64,
+    operation: String,
+    from: PathBuf,
+    path: Vec<u8>,
+    target: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
+pub struct RecoveredSave {
+    pub sequence: u64,
+    pub from: PathBuf,
+    pub target: PathBuf,
 }
 impl State {
     fn record_connection_loss(&mut self, error: Option<String>) {
@@ -162,6 +183,8 @@ impl State {
     fn can_edit_until_deadline(&self) -> bool {
         self.connected
             && self.error.is_none()
+            && !self.save_pending
+            && self.recovered_save.is_none()
             && self.pending.len() < MAX_PENDING_EDITS
             && self.pending_bytes < MAX_PENDING_BYTES
     }
@@ -352,6 +375,7 @@ fn reconnect(
     client: &mut Client,
     shared: &Mutex<State>,
     automatic: bool,
+    before_ready: impl FnOnce(&mut Client, u64) -> Result<(), String>,
 ) -> Result<Response, String> {
     let expected = {
         let mut state = shared.lock().unwrap();
@@ -377,6 +401,7 @@ fn reconnect(
             state.token = token;
         }
         replay_pending(shared, epoch, |request| rpc(client, request))?;
+        before_ready(client, epoch)?;
         Ok(Response::Pong {})
     })();
     {
@@ -475,6 +500,9 @@ impl Connection {
             diagnostics,
             pending: VecDeque::new(),
             pending_bytes: 0,
+            save_pending: false,
+            recovered_save: None,
+            save_notice: None,
             infos: HashMap::new(),
             changed: HashMap::new(),
             trusted: false,
@@ -484,9 +512,10 @@ impl Connection {
         let prefix = format!("hedit-ssh://{session}/");
         let settings = config.clone();
         let shared = state.clone();
+        let session_prefix = prefix.clone();
         std::thread::Builder::new()
             .name("hedit-ssh-session".into())
-            .spawn(move || session::run(settings, client, shared, rx))
+            .spawn(move || session::run(settings, client, shared, session_prefix, rx))
             .map_err(|error| format!("Cannot start the SSH session supervisor: {error}"))?;
         let connection = Arc::new(Self {
             config,
@@ -674,7 +703,9 @@ impl Connection {
                 )
             } else {
                 s.error.clone().unwrap_or_else(|| {
-                    if s.pending.is_empty() {
+                    if s.save_pending {
+                        "Waiting for SSH Save confirmation".into()
+                    } else if s.pending.is_empty() {
                         "Durable on SSH host".into()
                     } else {
                         "Waiting for host durability".into()
@@ -685,6 +716,16 @@ impl Connection {
     }
     pub fn take_diagnostics(&self) -> Vec<Diagnostic> {
         self.state.lock().unwrap().diagnostics.drain()
+    }
+    pub fn recovered_save(&self) -> Option<RecoveredSave> {
+        self.state.lock().unwrap().recovered_save.clone()
+    }
+
+    pub fn acknowledge_recovered_save(&self) {
+        self.state.lock().unwrap().recovered_save = None;
+    }
+    pub fn take_save_notice(&self) -> Option<String> {
+        self.state.lock().unwrap().save_notice.take()
     }
     fn service(&self) -> Result<Client, String> {
         self.flush()?;
@@ -855,7 +896,7 @@ impl Connection {
     fn action(&self, path: &Path, action: Action, expected_revision: u64) -> Result<(), String> {
         let key = path.to_string_lossy().into_owned();
         let mut s = self.state.lock().unwrap();
-        if !s.connected || s.error.is_some() {
+        if !s.connected || s.error.is_some() || s.save_pending || s.recovered_save.is_some() {
             return Err("Remote connection paused. Reconnect to keep editing; pending text remains in memory.".into());
         }
         let cost = match &action {
@@ -1059,32 +1100,42 @@ impl Backend for Connection {
         path: &Path,
         target: Option<&Path>,
         expected_revision: u64,
-    ) -> Result<(), String> {
+    ) -> Result<PathBuf, String> {
         self.flush()?;
-        let info = self.info(path)?;
-        if info.revision != expected_revision {
-            return Err("This remote view is stale. Its text is preserved; reopen it before changing host state.".into());
-        }
-        let s = self.state.lock().unwrap();
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce).map_err(|_| "Cannot generate save identity.")?;
-        let request = Request::Save {
-            session: s.session.clone(),
-            epoch: s.epoch,
-            document: info.document,
-            sequence: info.revision,
-            operation: nonce.iter().map(|b| format!("{b:02x}")).collect(),
-            target: target.map(|p| self.relative(p)).transpose()?,
-        };
-        drop(s);
-        let Response::Document { info } = self.call(request)? else {
-            return Err("Invalid saved document receipt.".into());
-        };
-        let mut s = self.state.lock().unwrap();
-        s.infos.remove(&path.to_string_lossy().into_owned());
-        s.infos
-            .insert(self.uri(&info.path).to_string_lossy().into_owned(), info);
-        Ok(())
+        let target = target.map(|p| self.relative(p)).transpose()?;
+        let (reply, result) = mpsc::sync_channel(1);
+        {
+            let mut s = self.state.lock().unwrap();
+            if !s.connected || s.save_pending || s.recovered_save.is_some() {
+                return Err(
+                    "The SSH session has an unresolved operation. Reconnect before saving.".into(),
+                );
+            }
+            let info = s
+                .infos
+                .get(path.to_string_lossy().as_ref())
+                .filter(|info| info.revision == expected_revision)
+                .ok_or("This remote view is stale. Reopen it before saving.")?;
+            let attempt = SaveAttempt {
+                session: s.session.clone(),
+                epoch: s.epoch,
+                document: info.document,
+                sequence: info.revision,
+                operation: nonce.iter().map(|b| format!("{b:02x}")).collect(),
+                from: path.to_owned(),
+                path: target.clone().unwrap_or_else(|| info.path.clone()),
+                target,
+            };
+            self.tx
+                .try_send(Work::Save(attempt, reply))
+                .map_err(|_| "Remote request queue is full.")?;
+            s.save_pending = true;
+        }
+        result
+            .recv()
+            .map_err(|_| "The SSH session ended before confirming Save.")?
     }
     fn history(
         &self,
@@ -1658,6 +1709,9 @@ pub(crate) mod tests {
                 diagnostics: diagnostics::Log::default(),
                 pending: VecDeque::new(),
                 pending_bytes: 0,
+                save_pending: false,
+                recovered_save: None,
+                save_notice: None,
                 infos: HashMap::new(),
                 changed: HashMap::new(),
                 trusted: false,
