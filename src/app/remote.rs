@@ -76,7 +76,8 @@ struct DiscoveredHosts {
 
 struct Connecting {
     events: mpsc::Receiver<ConnectEvent>,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    host: String,
     implicit_home: bool,
     original_profile: Option<RemoteConfig>,
 }
@@ -84,11 +85,11 @@ struct WorkspaceOpen {
     config: RemoteConfig,
     original: Option<RemoteConfig>,
     implicit_home: bool,
+    cancel: Arc<AtomicBool>,
 }
 impl Drop for Connecting {
     fn drop(&mut self) {
-        self.cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 enum ConnectEvent {
@@ -167,6 +168,8 @@ impl RemoteUi {
         self.dialog
             || self.picker.is_some()
             || self.connect_picker.is_some()
+            || self.connecting.is_some()
+            || self.opening_profile.is_some()
             || self.folder_picker.is_some()
             || self.workspace_picker.is_some()
             || self.import_hosts.is_some()
@@ -578,10 +581,11 @@ impl HeditApp {
             (!config.takeover).then(|| (config.clone(), original_profile.clone()));
         if config.managed {
             let (tx, rx) = mpsc::channel();
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel = Arc::new(AtomicBool::new(false));
             self.remote_ui.connecting = Some(Connecting {
                 events: rx,
                 cancel: cancel.clone(),
+                host: config.target.host.clone(),
                 implicit_home: config.root.is_empty() && config.target.state.is_empty(),
                 original_profile,
             });
@@ -604,6 +608,7 @@ impl HeditApp {
             config,
             original: original_profile,
             implicit_home: false,
+            cancel: Arc::default(),
         };
         self.spawn_remote_window(ctx, opening);
     }
@@ -613,9 +618,12 @@ impl HeditApp {
             return;
         }
         let config = opening.config.clone();
+        let cancel = opening.cancel.clone();
         self.remote_ui.opening_profile = Some(opening);
         self.remote_ui.diagnostics.record(Diagnostic::Launch);
         self.remote_background(ctx, move || {
+            let control = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let cancel_file = control.path().join("cancel");
             config
                 .target
                 .validate_settings(false)
@@ -655,6 +663,7 @@ impl HeditApp {
                 command.arg("--ssh-interactive");
             }
             let child = command
+                .env(crate::launcher::STARTUP_CANCEL_VARIABLE, &cancel_file)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
@@ -666,7 +675,7 @@ impl HeditApp {
                 } else {
                     Duration::ZERO
                 };
-            wait_for_window(child, timeout)
+            wait_for_window(child, timeout, &cancel, &cancel_file)
         });
     }
 
@@ -678,6 +687,13 @@ impl HeditApp {
             return;
         };
         if let Err(error) = result {
+            if opening.cancel.load(Ordering::Relaxed) {
+                self.notice = "SSH connection cancelled.".into();
+                self.remote_ui
+                    .diagnostics
+                    .record(Diagnostic::SetupCancelled);
+                return;
+            }
             let event = Diagnostic::LaunchFailed(DiagnosticFailure::classify(&error));
             self.remote_ui.diagnostics.record(event);
             self.error = Some(event.to_string());
@@ -756,17 +772,9 @@ impl HeditApp {
             ui.spinner();
             ui.label("Reading SSH configuration…");
         }
-        if self.remote_ui.pending.is_some() {
+        if self.remote_ui.pending.is_some() && self.remote_ui.opening_profile.is_none() {
             ui.spinner();
-            ui.label("Connecting / updating SSH session…");
-        }
-        if let Some(task) = &self.remote_ui.connecting {
-            ui.spinner();
-            ui.label(self.remote_ui.connection_stage.label());
-            if ui.button("Cancel connection").clicked() {
-                task.cancel
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+            ui.label("Updating SSH session…");
         }
         if self.remote_ui.saving.is_some() {
             ui.label("Saving SSH settings…");
@@ -899,7 +907,7 @@ impl HeditApp {
                     let connecting = self.remote_ui.connecting.take();
                     let cancelled = connecting
                         .as_ref()
-                        .is_some_and(|t| t.cancel.load(std::sync::atomic::Ordering::Relaxed));
+                        .is_some_and(|t| t.cancel.load(Ordering::Relaxed));
                     if cancelled {
                         self.notice = "SSH connection cancelled.".into();
                         self.remote_ui
@@ -917,6 +925,7 @@ impl HeditApp {
                                 implicit_home: connecting
                                     .as_ref()
                                     .is_some_and(|task| task.implicit_home),
+                                cancel: Arc::default(),
                             };
                             self.spawn_remote_window(ctx, opening);
                         }
@@ -1187,6 +1196,7 @@ impl HeditApp {
                 }
             }
         }
+        self.ssh_connection_progress(ctx);
         schedule_backpressure_repaint(
             ctx,
             self.workspace
@@ -1194,6 +1204,40 @@ impl HeditApp {
                 .as_deref()
                 .and_then(hedit::remote::Connection::backpressure_repaint_after),
         );
+    }
+
+    fn ssh_connection_progress(&self, ctx: &egui::Context) {
+        let (host, phase, cancel) = if let Some(task) = &self.remote_ui.connecting {
+            (
+                task.host.as_str(),
+                self.remote_ui.connection_stage.label(),
+                &task.cancel,
+            )
+        } else if let Some(opening) = &self.remote_ui.opening_profile {
+            (
+                opening.config.target.host.as_str(),
+                "Opening workspace and restoring buffers",
+                &opening.cancel,
+            )
+        } else {
+            return;
+        };
+        let cancelling = cancel.load(Ordering::Relaxed);
+        let modal = egui::Modal::new(egui::Id::unique("ssh-connection-progress")).show(ctx, |ui| {
+            ui.heading(format!("Connecting to {host}"));
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if cancelling { "Cancelling…" } else { phase });
+            });
+            ui.add_enabled(!cancelling, egui::Button::new("Cancel"))
+                .clicked()
+        });
+        let escape = modal.is_top_modal
+            && !modal.any_popup_open
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        if modal.inner || escape {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
     /// Host identity and execution permissions remain visible in the menu bar,
     /// including distraction-free mode and when the status bar is hidden.
@@ -1498,7 +1542,12 @@ fn schedule_backpressure_repaint(ctx: &egui::Context, delay: Option<Duration>) {
     }
 }
 
-fn wait_for_window(mut child: std::process::Child, timeout: Duration) -> Result<(), String> {
+fn wait_for_window(
+    mut child: std::process::Child,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    cancel_file: &std::path::Path,
+) -> Result<(), String> {
     use std::io::Read;
     // Keep a bounded sample for classification while draining the pipe so a
     // noisy launcher cannot stall waiting for stderr to become writable.
@@ -1521,21 +1570,37 @@ fn wait_for_window(mut child: std::process::Child, timeout: Duration) -> Result<
         rx
     });
     let start = Instant::now();
+    let mut stopping = None;
+    let timeout_error = "SSH window startup timed out. Check the host and helper configuration.";
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
         }
-        if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(
-                "SSH window startup timed out. Check the host and helper configuration.".into(),
-            );
+        if let Some((since, timed_out)) = stopping {
+            if Instant::now().saturating_duration_since(since) > Duration::from_secs(2) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(if timed_out {
+                    timeout_error
+                } else {
+                    "SSH window startup cancelled."
+                }
+                .into());
+            }
+        } else {
+            let timed_out = start.elapsed() >= timeout;
+            if timed_out || cancel.load(Ordering::Relaxed) {
+                let _ = std::fs::write(cancel_file, []);
+                stopping = Some((Instant::now(), timed_out));
+            }
         }
         thread::sleep(Duration::from_millis(50));
     };
     if status.success() {
         return Ok(());
+    }
+    if stopping.is_some_and(|(_, timed_out)| timed_out) {
+        return Err(timeout_error.into());
     }
     let bytes = diagnostics
         .and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
@@ -1660,6 +1725,66 @@ mod tests {
     }
 
     #[test]
+    fn escape_cancels_setup_and_window_startup_without_saving_a_profile() {
+        let (_dir, ctx, mut app) = app();
+        let size = egui::vec2(720.0, 480.0);
+        let (events, rx) = mpsc::channel();
+        let cancel_setup = Arc::<AtomicBool>::default();
+        app.remote_ui.connecting = Some(Connecting {
+            events: rx,
+            cancel: cancel_setup.clone(),
+            host: "devbox".into(),
+            implicit_home: true,
+            original_profile: None,
+        });
+        frame(&ctx, &mut app, size, vec![]);
+        frame(
+            &ctx,
+            &mut app,
+            size,
+            vec![crate::app::tests::key(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(cancel_setup.load(Ordering::Relaxed));
+        let config = ConnectChoice::Host("devbox").config(None);
+        events
+            .send(ConnectEvent::Prepared(Ok(config.clone())))
+            .unwrap();
+        frame(&ctx, &mut app, size, vec![]);
+        assert!(!app.remote_ui.overlay_open());
+
+        let (opened, rx) = mpsc::channel();
+        let cancel_launch = Arc::<AtomicBool>::default();
+        app.remote_ui.pending = Some(rx);
+        app.remote_ui.opening_profile = Some(WorkspaceOpen {
+            config,
+            original: None,
+            implicit_home: true,
+            cancel: cancel_launch.clone(),
+        });
+        frame(&ctx, &mut app, size, vec![]);
+        frame(
+            &ctx,
+            &mut app,
+            size,
+            vec![crate::app::tests::key(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(cancel_launch.load(Ordering::Relaxed));
+        opened
+            .send(Err("SSH window startup cancelled.".into()))
+            .unwrap();
+        frame(&ctx, &mut app, size, vec![]);
+        assert!(!app.remote_ui.overlay_open());
+        assert!(app
+            .remote_ui
+            .catalog
+            .as_ref()
+            .unwrap()
+            .workspaces
+            .is_empty());
+        assert_eq!(app.notice, "SSH connection cancelled.");
+    }
+
+    #[test]
     fn ssh_picker_distinguishes_host_home_from_saved_workspace() {
         let (dir, ctx, mut app) = app();
         let key = |key| crate::app::tests::key(key, Modifiers::NONE);
@@ -1775,6 +1900,7 @@ mod tests {
                 config: resolved.clone(),
                 implicit_home: false,
                 original: Some(original.clone()),
+                cancel: Arc::default(),
             });
             app.complete_remote_workspace_open(&ctx, result);
             let expected = if success { &resolved } else { &original };
@@ -1841,6 +1967,7 @@ mod tests {
         app.remote_ui.connecting = Some(Connecting {
             events,
             cancel: Arc::new(AtomicBool::new(false)),
+            host: "private.example".into(),
             implicit_home: false,
             original_profile: None,
         });

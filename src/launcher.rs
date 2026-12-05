@@ -76,6 +76,8 @@ impl Startup {
 
 /// The child learns where to signal `hedit -w` through this variable.
 pub const WAIT_VARIABLE: &str = "HEDIT_WAIT_FILE";
+/// A GUI parent can ask the launcher to stop a window that is still starting.
+pub const STARTUP_CANCEL_VARIABLE: &str = "HEDIT_STARTUP_CANCEL_FILE";
 
 pub fn launch(
     args: &[OsString],
@@ -134,13 +136,15 @@ fn launch_executable(
         .arg(&status)
         .arg(spool.as_deref().unwrap_or_else(|| Path::new("")))
         .args(args)
-        .env_remove(WAIT_VARIABLE);
+        .env_remove(WAIT_VARIABLE)
+        .env_remove(STARTUP_CANCEL_VARIABLE);
     let closed = status_directory.path().join("closed");
     if wait {
         command.env(WAIT_VARIABLE, &closed);
     }
     let mut child = spawn_detached(&mut command, &log)?;
-    wait_for_startup(&mut child, &status, &log)?;
+    let cancel = std::env::var_os(STARTUP_CANCEL_VARIABLE).map(PathBuf::from);
+    wait_for_startup(&mut child, &status, &log, cancel.as_deref())?;
     if wait {
         // The window creates the file when the files are closed or it exits.
         // Stop waiting too if the window goes away without doing so.
@@ -184,7 +188,12 @@ fn spawn_detached(command: &mut Command, log: &Path) -> io::Result<Child> {
     command.spawn()
 }
 
-fn wait_for_startup(child: &mut Child, status: &Path, log: &Path) -> io::Result<()> {
+fn wait_for_startup(
+    child: &mut Child,
+    status: &Path,
+    log: &Path,
+    cancel: Option<&Path>,
+) -> io::Result<()> {
     loop {
         if let Some(report) = read_report(status) {
             return match report {
@@ -207,6 +216,20 @@ fn wait_for_startup(child: &mut Child, status: &Path, log: &Path) -> io::Result<
                 ),
             };
             return Err(io::Error::other(error));
+        }
+        if cancel.is_some_and(Path::exists) {
+            // Handle cancellation in the process that owns the detached window.
+            // Return success above if the ready report was already published.
+            return match child.kill() {
+                Ok(()) => {
+                    child.wait()?;
+                    Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "SSH window startup cancelled.",
+                    ))
+                }
+                Err(error) => Err(error),
+            };
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -365,6 +388,9 @@ printf '%s' '"Ready"' > "$2"
             startup.failed("fixture startup failed".into());
             return;
         }
+        if std::env::var_os("HEDIT_TEST_LAUNCH_PAUSE").is_some() {
+            thread::sleep(Duration::from_secs(8));
+        }
         eprintln!("detached fixture diagnostic");
         startup.ready().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -391,7 +417,12 @@ printf '%s' '"Ready"' > "$2"
         let log = directory.path().join(LOG_NAME);
         let mut child = spawn_detached(&mut fixture(directory.path()), &log).unwrap();
         let start = Instant::now();
-        let result = wait_for_startup(&mut child, &directory.path().join("status.json"), &log);
+        let result = wait_for_startup(
+            &mut child,
+            &directory.path().join("status.json"),
+            &log,
+            None,
+        );
         let running = child.try_wait().unwrap().is_none();
         fs::write(directory.path().join("stop"), "").unwrap();
         let exit = child.wait().unwrap();
@@ -411,9 +442,33 @@ printf '%s' '"Ready"' > "$2"
         let mut command = fixture(directory.path());
         command.env("HEDIT_TEST_LAUNCH_FAIL", "1");
         let mut child = spawn_detached(&mut command, &log).unwrap();
-        let error =
-            wait_for_startup(&mut child, &directory.path().join("status.json"), &log).unwrap_err();
+        let error = wait_for_startup(
+            &mut child,
+            &directory.path().join("status.json"),
+            &log,
+            None,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("fixture startup failed"));
         assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn cancels_and_reaps_the_detached_window_before_it_is_ready() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join(LOG_NAME);
+        let status = directory.path().join("status.json");
+        let cancel = directory.path().join("cancel");
+        let mut command = fixture(directory.path());
+        command.env("HEDIT_TEST_LAUNCH_PAUSE", "1");
+        let mut child = spawn_detached(&mut command, &log).unwrap();
+        fs::write(&cancel, "").unwrap();
+        let error = wait_for_startup(&mut child, &status, &log, Some(&cancel)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(child
+            .try_wait()
+            .unwrap()
+            .is_some_and(|exit| !exit.success()));
+        assert!(!status.exists());
     }
 }
