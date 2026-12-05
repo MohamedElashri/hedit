@@ -390,6 +390,7 @@ pub(super) fn run(
                 deadline,
                 reply,
             } => {
+                let starts_process = matches!(&request, Request::ProcessStart { .. });
                 let result = if !connected || epoch != shared.lock().unwrap().epoch {
                     Err("The SSH session changed before sending this request.".into())
                 } else if Instant::now() >= deadline {
@@ -412,7 +413,16 @@ pub(super) fn run(
                     }
                     result
                 };
-                let _ = reply.send(result);
+                if let Err(mpsc::SendError(Ok(Response::Started { id }))) = reply.send(result) {
+                    if starts_process {
+                        stop_process(&mut client, &shared, id);
+                    }
+                }
+            }
+            Work::StopProcess { epoch, id } => {
+                if connected && epoch == shared.lock().unwrap().epoch {
+                    stop_process(&mut client, &shared, id);
+                }
             }
             Work::Edit(request, path) => {
                 {
@@ -472,6 +482,13 @@ pub(super) fn run(
             }
         }
         notify(&shared);
+    }
+}
+
+fn stop_process(client: &mut Client, shared: &Mutex<State>, id: u64) {
+    let result = rpc(client, Request::ProcessStop { id });
+    if client.is_failed() {
+        shared.lock().unwrap().record_connection_loss(result.err());
     }
 }
 
