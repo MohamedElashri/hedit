@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-plugin"
-version = "0.7.0"
+version = "0.7.8"
 dependencies = [
  "getrandom",
  "hex",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-protocol"
-version = "0.7.0"
+version = "0.7.8"
 dependencies = [
  "serde",
  "serde_json",
