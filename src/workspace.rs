@@ -33,6 +33,28 @@ pub struct Buffer {
     pub format_indent: Option<&'static str>,
     pub format_tab_size: Option<u8>,
 }
+
+fn tab_view(id: u64, page_start: u64, name: String) -> TabView {
+    TabView {
+        pinned: false,
+        id,
+        name,
+        page_start,
+        anchor: 0,
+        head: 0,
+        selections: vec![],
+        folds: vec![],
+        scroll_top: 0.0,
+        scroll_left: 0.0,
+        language_override: None,
+        indent: None,
+        tab_size: Some(4),
+        custom_name: None,
+        bookmarks: vec![],
+        markdown_view: Default::default(),
+    }
+}
+
 impl Buffer {
     pub fn language_override(&self) -> Option<Language> {
         self.view
@@ -58,24 +80,7 @@ impl Buffer {
     }
     pub fn new(page: Page, view: Option<TabView>) -> Self {
         let detect = view.is_none() && page.info.path.is_some();
-        let mut view = view.unwrap_or_else(|| TabView {
-            pinned: false,
-            id: page.info.id,
-            name: String::new(),
-            page_start: page.start,
-            anchor: 0,
-            head: 0,
-            selections: vec![],
-            folds: vec![],
-            scroll_top: 0.0,
-            scroll_left: 0.0,
-            language_override: None,
-            indent: None,
-            tab_size: Some(4),
-            custom_name: None,
-            bookmarks: vec![],
-            markdown_view: Default::default(),
-        });
+        let mut view = view.unwrap_or_else(|| tab_view(page.info.id, page.start, String::new()));
         view.tab_size = Some(view.tab_size.unwrap_or(4).clamp(1, 8));
         if detect {
             let (tabs, width) = crate::advanced::detect_indentation(&page.text);
@@ -220,84 +225,120 @@ impl Workspace {
                 collapsed: false,
             }],
         };
-        let saved = remote.metadata(None).ok().and_then(|value| {
-            let saved_folders = value.get("folders").is_some() || value.get("folder").is_some();
-            serde_json::from_value::<SessionView>(value)
-                .ok()
-                .map(|view| (view, saved_folders))
-        });
-        let mut identities = std::collections::HashMap::new();
-        for info in remote.list()? {
-            let host_id = info.document;
-            let id = workspace.editor.id();
-            identities.insert(host_id, id);
-            let mut document = remote.recover(id, info)?;
-            let page = document.page(0)?;
-            workspace.add(document, page)?;
-        }
-        if let Some((saved, saved_folders)) = saved {
+        let (items, value) = remote.manifest()?;
+        let saved_folders = value.get("folders").is_some() || value.get("folder").is_some();
+        let mut errors = Vec::new();
+        let saved = if value.is_null() {
+            None
+        } else {
+            match serde_json::from_value::<SessionView>(value) {
+                Ok(view) => Some(view),
+                Err(_) => {
+                    errors.push("The SSH workspace layout could not be restored. Host files and drafts are still available.".into());
+                    None
+                }
+            }
+        };
+        let mut remaining: std::collections::BTreeMap<_, _> = items
+            .into_iter()
+            .map(|info| (info.document, info))
+            .collect();
+        let mut open = Vec::new();
+        let mut shelved = Vec::new();
+        let had_layout = saved.is_some();
+        let active = saved.as_ref().and_then(|view| view.active);
+
+        if let Some(saved) = saved {
             if saved_folders {
                 if let Some(folders) = restore_remote_folders(&remote, saved.folder, saved.folders)
                 {
                     workspace.folders = folders;
                 }
             }
-            let mut buffers = std::mem::take(&mut workspace.open);
-            let mut open = vec![];
             for mut view in saved.open {
-                view.markdown_view = Default::default();
-                if let Some(id) = identities.get(&view.id) {
-                    view.id = *id;
-                    if let Some(n) = buffers.iter().position(|b| b.view.id == *id) {
-                        let mut b = buffers.remove(n);
-                        if let Ok(doc) = workspace.editor.get(*id) {
-                            if let Ok(mut doc) = doc.lock() {
-                                if let Ok(page) = doc.page(view.page_start) {
-                                    b = Buffer::new(page, Some(view));
-                                }
-                            }
-                        }
-                        open.push(b);
-                    }
+                if let Some(info) = remaining.remove(&view.id) {
+                    view.markdown_view = Default::default();
+                    open.push((info, Some(view)));
                 }
             }
             for mut view in saved.closed {
-                view.markdown_view = Default::default();
-                if let Some(id) = identities.get(&view.id) {
-                    view.id = *id;
-                    if let Some(n) = buffers.iter().position(|b| b.view.id == *id) {
-                        buffers.remove(n);
-                        workspace.closed.push(view);
-                    }
+                if let Some(info) = remaining.remove(&view.id) {
+                    view.markdown_view = Default::default();
+                    shelved.push((info, Some(view)));
                 }
-            }
-            // A cancelled read can finish on the host after the view was saved.
-            // Keep its clean baseline recoverable without reopening an unwanted
-            // tab; unlisted drafts must always remain visible after a crash.
-            for buffer in buffers {
-                if buffer.page.info.path.is_some() && !buffer.page.info.dirty {
-                    workspace.closed.push(buffer.view);
-                } else {
-                    open.push(buffer);
-                }
-            }
-            workspace.active = saved
-                .active
-                .and_then(|id| identities.get(&id))
-                .and_then(|id| open.iter().position(|b| b.view.id == *id))
-                .unwrap_or(0);
-            workspace.open = open;
-            workspace.refresh_untitled_names();
-            for view in &workspace.closed {
-                workspace.editor.close_document_lifetime(view.id)?;
             }
         }
+        // Unlisted drafts must remain visible after a crash. A cancelled
+        // open may leave a clean host baseline that belongs on the shelf.
+        for (_, info) in remaining {
+            if had_layout && !info.dirty && info.path.first() != Some(&0) {
+                shelved.push((info, None));
+            } else {
+                open.push((info, None));
+            }
+        }
+        let preferred = open
+            .iter()
+            .position(|(info, _)| Some(info.document) == active)
+            .unwrap_or(0);
+        let mut work: Vec<_> = open.into_iter().enumerate().collect();
+        if !work.is_empty() {
+            work.swap(0, preferred);
+        }
+        let mut restored = Vec::new();
+        for (index, (info, mut view)) in work {
+            let id = workspace.editor.id();
+            let offset = view.as_ref().map_or(0, |view| view.page_start);
+            match remote.recover(id, info.clone()).and_then(|mut document| {
+                let page = document.page(offset)?;
+                Ok((document, page))
+            }) {
+                Ok((document, page)) => {
+                    workspace.editor.insert(document)?;
+                    if let Some(view) = &mut view {
+                        view.id = id;
+                    }
+                    restored.push((index, Buffer::new(page, view)));
+                }
+                Err(error) => {
+                    let path = remote.uri(&info.path);
+                    errors.push(format!(
+                        "{}: {error} Retained on the SSH shelf.",
+                        path.display()
+                    ));
+                    shelved.push((info, view));
+                }
+            }
+        }
+        restored.sort_unstable_by_key(|(index, _)| *index);
+        workspace.active = restored
+            .iter()
+            .position(|(index, _)| *index == preferred)
+            .unwrap_or(0);
+        workspace.open = restored.into_iter().map(|(_, buffer)| buffer).collect();
+        for (info, view) in shelved {
+            let id = workspace.editor.id();
+            let document = remote.shelved(id, info)?;
+            let info = document.info();
+            let mut view = view.unwrap_or_else(|| {
+                tab_view(
+                    id,
+                    0,
+                    info.path.map_or_else(|| "Untitled".into(), |_| info.name),
+                )
+            });
+            view.id = id;
+            workspace.editor.insert(document)?;
+            workspace.editor.close_document_lifetime(id)?;
+            workspace.closed.push(view);
+        }
+        workspace.refresh_untitled_names();
         if workspace.open.is_empty() {
             let mut document = remote.scratch(workspace.editor.id())?;
             let page = document.page(0)?;
             workspace.add(document, page)?;
         }
-        Ok((workspace, vec![]))
+        Ok((workspace, errors))
     }
     pub fn restore(directory: PathBuf) -> Result<(Self, Vec<String>), String> {
         let editor = Arc::new(Editor::default());

@@ -132,6 +132,7 @@ struct SavedHistory {
 pub struct Document {
     pub id: u64,
     ephemeral: bool,
+    remote_unloaded: bool,
     remote_sequence: u64,
     workspace_lease: Option<u128>,
     path: Option<PathBuf>,
@@ -532,6 +533,7 @@ impl Document {
         Self {
             id: self.id,
             ephemeral: self.ephemeral,
+            remote_unloaded: self.remote_unloaded,
             remote_sequence: self.remote_sequence,
             workspace_lease: self.workspace_lease,
             path: self.path.clone(),
@@ -669,10 +671,52 @@ impl Document {
         doc.bom = bom;
         Ok(doc)
     }
+    pub fn remote_manifest(
+        id: u64,
+        path: PathBuf,
+        size: u64,
+        revision: u64,
+        dirty: bool,
+        encoding: String,
+        bom: bool,
+    ) -> Result<Self, String> {
+        let mut doc = Self::remote_memory(id, path, String::new(), revision, dirty, encoding, bom)?;
+        doc.pieces.clear();
+        doc.size = size;
+        doc.paged = size > SMALL_LIMIT;
+        doc.remote_unloaded = true;
+        Ok(doc)
+    }
+
+    pub fn load_remote_content(&mut self) -> Result<(), String> {
+        if !self.remote_unloaded {
+            return Ok(());
+        }
+        let path = self.path.clone().ok_or("Remote location missing.")?;
+        let backend = crate::backend::lookup(&path)?.ok_or("Remote workspace unavailable.")?;
+        let buffer = backend.load(&path, self.remote_sequence)?;
+        let loaded = Self::remote_memory(
+            self.id,
+            path,
+            buffer.text,
+            buffer.revision,
+            buffer.dirty,
+            buffer.encoding,
+            buffer.bom,
+        )?;
+        self.pieces = loaded.pieces;
+        self.eol = loaded.eol;
+        self.dirty = loaded.dirty;
+        self.saved_version = (!self.dirty).then_some(self.version);
+        self.remote_unloaded = false;
+        Ok(())
+    }
+
     pub fn empty(id: u64) -> Self {
         Self {
             id,
             ephemeral: false,
+            remote_unloaded: false,
             remote_sequence: 0,
             workspace_lease: None,
             path: None,
@@ -1206,6 +1250,7 @@ impl Document {
         let mut doc = Self {
             id,
             ephemeral: false,
+            remote_unloaded: false,
             remote_sequence: 0,
             workspace_lease: None,
             path,
@@ -1474,6 +1519,9 @@ impl Document {
         self.page(offset)
     }
     fn read_range(&self, start: u64, len: u64) -> Result<Vec<u8>, String> {
+        if self.remote_unloaded {
+            return Err("Open the SSH document to load its text.".into());
+        }
         if start > self.size || len > self.size - start {
             return Err("Invalid document range.".into());
         }
@@ -1503,6 +1551,7 @@ impl Document {
         Ok(output)
     }
     pub fn page(&mut self, offset: u64) -> Result<Page, String> {
+        self.load_remote_content()?;
         self.check_source()?;
         let mut start = if self.paged { offset.min(self.size) } else { 0 };
         // A requested byte can be in the middle of a UTF-8 scalar or CRLF.
@@ -1967,6 +2016,7 @@ impl Document {
             return Ok(Self {
                 id,
                 ephemeral: false,
+                remote_unloaded: false,
                 remote_sequence: 0,
                 workspace_lease: None,
                 path: saved.path.clone(),
@@ -2015,6 +2065,7 @@ impl Document {
         Ok(Self {
             id,
             ephemeral: false,
+            remote_unloaded: false,
             remote_sequence: 0,
             workspace_lease: None,
             path: saved.path.clone(),

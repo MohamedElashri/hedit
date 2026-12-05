@@ -2,7 +2,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
@@ -66,6 +66,9 @@ pub enum Request {
         path: Vec<u8>,
     },
     List {},
+    Manifest {
+        epoch: u64,
+    },
     Changes {
         documents: Vec<u64>,
     },
@@ -218,6 +221,10 @@ pub enum Response {
     },
     Documents {
         items: Vec<DocumentInfo>,
+    },
+    Manifest {
+        items: Vec<DocumentInfo>,
+        view: serde_json::Value,
     },
     Buffer {
         info: DocumentInfo,

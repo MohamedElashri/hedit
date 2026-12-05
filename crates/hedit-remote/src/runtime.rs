@@ -392,6 +392,13 @@ impl Runtime {
                     value: journal.metadata(value.as_ref())?,
                 })
             })()),
+            Request::Manifest { epoch } => Some((|| {
+                self.authorized(connection, *epoch)?;
+                Ok(Response::Manifest {
+                    items: journal.list()?,
+                    view: journal.metadata(None)?,
+                })
+            })()),
             Request::New { epoch, path } => Some((|| {
                 self.authorized(connection, *epoch)?;
                 Ok(Response::Document {

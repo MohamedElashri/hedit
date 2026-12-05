@@ -882,7 +882,12 @@ impl HeditApp {
                 let editor = self.workspace.editor.clone();
                 let label = view.name.clone();
                 self.read_open(ctx, label, move || {
-                    let mut doc = editor.get(id)?.lock().map_err(|e| e.to_string())?.clone();
+                    let mut doc = {
+                        let shared = editor.get(id)?;
+                        let mut doc = shared.lock().map_err(|e| e.to_string())?;
+                        doc.load_remote_content()?;
+                        doc.clone()
+                    };
                     let (page, cursor) = if let Some((line, column)) = location {
                         let (page, cursor) = opening::page_at_location(&mut doc, line, column)?;
                         (page, Some(cursor))

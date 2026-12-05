@@ -728,6 +728,14 @@ impl Connection {
         };
         Ok(items)
     }
+    pub fn manifest(&self) -> Result<(Vec<DocumentInfo>, Value), String> {
+        self.flush()?;
+        let epoch = self.state.lock().unwrap().epoch;
+        let Response::Manifest { items, view } = self.call(Request::Manifest { epoch })? else {
+            return Err("Invalid SSH workspace manifest.".into());
+        };
+        Ok((items, view))
+    }
     fn read(&self, info: DocumentInfo) -> Result<RemoteBuffer, String> {
         let Response::Buffer {
             info: current,
@@ -759,9 +767,8 @@ impl Connection {
             bom: info.bom,
         })
     }
-    fn hydrate(&self, id: u64, info: DocumentInfo) -> Result<crate::document::Document, String> {
+    fn register_info(&self, info: &DocumentInfo) -> PathBuf {
         let path = self.uri(&info.path);
-        let buffer = self.read(info.clone())?;
         let mut state = self.state.lock().unwrap();
         let entry = state
             .infos
@@ -773,7 +780,29 @@ impl Connection {
         if (info.document, info.revision) > (entry.document, entry.revision) {
             *entry = info.clone();
         }
-        drop(state);
+        path
+    }
+
+    pub fn shelved(
+        &self,
+        id: u64,
+        info: DocumentInfo,
+    ) -> Result<crate::document::Document, String> {
+        let path = self.register_info(&info);
+        crate::document::Document::remote_manifest(
+            id,
+            path,
+            info.bytes,
+            info.revision,
+            info.dirty,
+            info.encoding,
+            info.bom,
+        )
+    }
+
+    fn hydrate(&self, id: u64, info: DocumentInfo) -> Result<crate::document::Document, String> {
+        let buffer = self.read(info.clone())?;
+        let path = self.register_info(&info);
         crate::document::Document::remote_memory(
             id,
             path,
@@ -1017,6 +1046,13 @@ impl Backend for Connection {
             } => (Action::Format { encoding, bom }, expected_revision),
         };
         self.action(path, action, expected)
+    }
+    fn load(&self, path: &Path, expected_revision: u64) -> Result<RemoteBuffer, String> {
+        let info = self.info(path)?;
+        if info.revision != expected_revision {
+            return Err("The SSH document changed before its contents were loaded.".into());
+        }
+        self.read(info)
     }
     fn save(
         &self,

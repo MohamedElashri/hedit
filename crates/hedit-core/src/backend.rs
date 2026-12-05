@@ -262,6 +262,7 @@ pub trait Backend: Send + Sync {
     ) -> Result<RemoteBuild, String>;
     fn terminal(&self, dir: &Path) -> Result<RemotePty, String>;
     fn document(&self, path: &Path, change: DocumentChange) -> Result<(), String>;
+    fn load(&self, path: &Path, expected_revision: u64) -> Result<RemoteBuffer, String>;
     fn save(
         &self,
         path: &Path,
