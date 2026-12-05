@@ -37,7 +37,8 @@ pub struct SetupInfo {
     pub state: String,
 }
 // Advance when an installed helper can no longer serve this editor's wire protocol.
-pub const SETUP_VERSION: u32 = 2;
+// Managed setup must replace cached helpers that still serve the old wire version.
+pub const SETUP_VERSION: u32 = 3;
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -410,6 +411,10 @@ impl Client {
             .collect()
     }
     pub fn call(&mut self, request: Request) -> Result<Response> {
+        let content = match &request {
+            Request::Content { document } => Some(*document),
+            _ => None,
+        };
         let response = if protocol::encode(&Envelope {
             version: VERSION,
             id: self.next,
@@ -427,7 +432,11 @@ impl Client {
             else {
                 return Err(Error::Protocol);
             };
-            for window in bytes.chunks(40 * 1024).collect::<Vec<_>>().chunks(4) {
+            for window in bytes
+                .chunks(protocol::CHUNK_BYTES)
+                .collect::<Vec<_>>()
+                .chunks(4)
+            {
                 self.frames(
                     window
                         .iter()
@@ -440,43 +449,59 @@ impl Client {
             }
             self.frame(Request::UploadRun { id })?
         };
-        if let Response::Transfer { id, length } = response {
-            let length = usize::try_from(length).map_err(|_| Error::Limit)?;
-            if length > protocol::MAX_VALUE {
-                return Err(Error::Limit);
-            }
-            let mut bytes = Vec::new();
-            while bytes.len() < length {
-                let start = bytes.len();
-                let requests = (start..length)
-                    .step_by(40 * 1024)
-                    .take(4)
-                    .map(|offset| Request::Download {
-                        id,
-                        offset: offset as u64,
-                    })
-                    .collect();
-                for response in self.frames(requests)? {
-                    let Response::Bytes { bytes: chunk, done } = response else {
-                        return Err(Error::Protocol);
-                    };
-                    if chunk.is_empty() || bytes.len() + chunk.len() > length {
-                        return Err(Error::Protocol);
-                    }
-                    bytes.extend_from_slice(&chunk);
-                    if done && bytes.len() != length {
-                        return Err(Error::Protocol);
-                    }
+        match response {
+            Response::ContentTransfer { info, id } => {
+                if Some(info.document) != content {
+                    return Err(Error::Protocol);
                 }
+                let bytes = self.download(id, info.bytes, protocol::MAX_DOCUMENT)?;
+                let text = String::from_utf8(bytes).map_err(|_| Error::Protocol)?;
+                Ok(Response::Buffer { info, text })
             }
-            let result: Response = serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)?;
-            if matches!(result, Response::Transfer { .. }) {
-                return Err(Error::Protocol);
+            Response::Transfer { id, length } => {
+                let bytes = self.download(id, length, protocol::MAX_VALUE)?;
+                let result = serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)?;
+                if matches!(
+                    result,
+                    Response::Transfer { .. } | Response::ContentTransfer { .. }
+                ) {
+                    return Err(Error::Protocol);
+                }
+                Ok(result)
             }
-            Ok(result)
-        } else {
-            Ok(response)
+            response => Ok(response),
         }
+    }
+
+    fn download(&mut self, id: u64, length: u64, limit: usize) -> Result<Vec<u8>> {
+        let length = usize::try_from(length).map_err(|_| Error::Limit)?;
+        if length == 0 || length > limit {
+            return Err(Error::Limit);
+        }
+        let mut bytes = Vec::new();
+        while bytes.len() < length {
+            let requests = (bytes.len()..length)
+                .step_by(protocol::CHUNK_BYTES)
+                .take(4)
+                .map(|offset| Request::Download {
+                    id,
+                    offset: offset as u64,
+                })
+                .collect();
+            for response in self.frames(requests)? {
+                let Response::Bytes { bytes: chunk, done } = response else {
+                    return Err(Error::Protocol);
+                };
+                let remaining = length - bytes.len();
+                if chunk.len() != remaining.min(protocol::CHUNK_BYTES)
+                    || done != (chunk.len() == remaining)
+                {
+                    return Err(Error::Protocol);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        Ok(bytes)
     }
     fn frame(&mut self, request: Request) -> Result<Response> {
         self.frames(vec![request])?.pop().ok_or(Error::Protocol)

@@ -200,17 +200,29 @@ impl Runtime {
         if protocol::encode(&response).is_ok_and(|bytes| bytes.len() <= protocol::MAX_FRAME - 512) {
             return Ok(response);
         }
+        if let Response::Buffer { info, text } = response {
+            if text.len() > protocol::MAX_DOCUMENT || text.len() as u64 != info.bytes {
+                return Err(Error::Limit);
+            }
+            let id = self.download(connection, text.into_bytes())?;
+            return Ok(Response::ContentTransfer { info, id });
+        }
         let bytes =
             protocol::encode_limit(&response, protocol::MAX_VALUE).map_err(|_| Error::Limit)?;
+        let length = bytes.len() as u64;
+        let id = self.download(connection, bytes)?;
+        Ok(Response::Transfer { id, length })
+    }
+
+    fn download(&mut self, connection: u64, bytes: Vec<u8>) -> Result<u64> {
         if self.downloads.values().map(Vec::len).sum::<usize>() + bytes.len()
             > protocol::MAX_VALUE * 2
         {
             return Err(Error::Limit);
         }
         let id = self.id();
-        let length = bytes.len() as u64;
         self.downloads.insert((connection, id), bytes);
-        Ok(Response::Transfer { id, length })
+        Ok(id)
     }
     pub fn uploaded(&mut self, connection: u64, id: u64) -> Result<Request> {
         let (length, bytes) = self
@@ -299,7 +311,7 @@ impl Runtime {
                 Ok(Response::Upload { id })
             })()),
             Request::UploadWrite { id, bytes } => Some((|| {
-                if bytes.len() > 40 * 1024
+                if bytes.len() > protocol::CHUNK_BYTES
                     || self.uploads.values().map(|(_, b)| b.len()).sum::<usize>() + bytes.len()
                         > protocol::MAX_VALUE * 2
                 {
@@ -324,7 +336,7 @@ impl Runtime {
                 if at > data.len() {
                     return Err(Error::Protocol);
                 }
-                let end = (at + 40 * 1024).min(data.len());
+                let end = (at + protocol::CHUNK_BYTES).min(data.len());
                 let bytes = data[at..end].to_vec();
                 let done = end == data.len();
                 if done {
