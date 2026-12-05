@@ -278,38 +278,25 @@ impl Git {
     }
     /// Read only working-tree status; no history, branches, remotes or diffs.
     pub fn status_files(&self, root: &Path) -> Result<Vec<FileStatus>> {
-        if let Some(result) = self.remote::<Snapshot>(root, crate::backend::GitQuery::Snapshot(0)) {
-            return result.map(|snapshot| snapshot.files);
+        if let Some(result) = self.remote(root, crate::backend::GitQuery::StatusFiles) {
+            return result;
         }
         self.require_root(root)?;
-        let raw = self.checked(
-            root,
-            &args(&["status", "--porcelain=v2", "-z", "--untracked-files=all"]),
-            None,
-            false,
-        )?;
-        Ok(parse_status(&raw)?.files)
+        Ok(self.read_status(root, &[])?.files)
     }
+
+    fn read_status(&self, root: &Path, flags: &[&str]) -> Result<Snapshot> {
+        let mut arguments = args(&["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
+        arguments.extend(flags.iter().map(OsString::from));
+        parse_status(&self.checked(root, &arguments, None, false)?)
+    }
+
     pub fn snapshot(&self, root: &Path, limit: usize) -> Result<Snapshot> {
         if let Some(result) = self.remote(root, crate::backend::GitQuery::Snapshot(limit)) {
             return result;
         }
-
         self.require_root(root)?;
-        let raw = self.checked(
-            root,
-            &args(&[
-                "status",
-                "--porcelain=v2",
-                "-z",
-                "--branch",
-                "--ahead-behind",
-                "--untracked-files=all",
-            ]),
-            None,
-            false,
-        )?;
-        let mut snapshot = parse_status(&raw)?;
+        let mut snapshot = self.read_status(root, &["--branch", "--ahead-behind"])?;
         snapshot.root = root.to_owned();
         snapshot.branches = self.command(root, &["for-each-ref", "--sort=refname", "--format=%(refname:short)%00%(refname)%00%(objectname)%00%(upstream)%00%(HEAD)%00%(symref)", "refs/heads", "refs/remotes"])?
             .lines().filter_map(|s| {
@@ -321,49 +308,62 @@ impl Git {
             snapshot.push_remote = remote;
             snapshot.push_ref = reference;
             if let Some(tracking) = tracking {
-                let output = self.run(
-                    root,
-                    &args(&[
-                        "rev-list",
-                        "--count",
-                        &format!("{}..{tracking}", snapshot.oid),
-                    ]),
-                    None,
-                    false,
-                )?;
-                if output.success {
-                    snapshot.push_behind =
-                        String::from_utf8_lossy(&output.stdout).trim().parse().ok();
+                if tracking == current.upstream && !snapshot.upstream_missing {
+                    snapshot.push_behind = Some(snapshot.behind);
+                } else {
+                    let output = self.run(
+                        root,
+                        &args(&[
+                            "rev-list",
+                            "--count",
+                            &format!("{}..{tracking}", snapshot.oid),
+                        ]),
+                        None,
+                        false,
+                    )?;
+                    if output.success {
+                        snapshot.push_behind =
+                            String::from_utf8_lossy(&output.stdout).trim().parse().ok();
+                    }
                 }
             }
-        }
-        if !snapshot.unborn {
-            snapshot.can_undo = self.first_parent(root, &snapshot.oid)?.is_some();
         }
         snapshot.remotes = self
             .command(root, &["remote"])?
             .lines()
             .map(str::to_owned)
             .collect();
-        snapshot.stashes = self
-            .command(root, &["stash", "list", "--format=%H%x00%gd%x00%gs"])?
-            .lines()
-            .filter_map(|s| {
-                let v: Vec<_> = s.splitn(3, '\0').collect();
-                (v.len() == 3).then(|| Stash {
-                    oid: v[0].into(),
-                    name: v[1].into(),
-                    subject: v[2].into(),
-                })
-            })
-            .collect();
+        snapshot.stashes = self.stashes(root)?;
         if !snapshot.unborn {
             snapshot.commits = self.history(root, limit)?;
+            snapshot.can_undo = match snapshot
+                .commits
+                .iter()
+                .find(|commit| commit.oid == snapshot.oid)
+            {
+                Some(commit) => !commit.parents.is_empty(),
+                None => self.first_parent(root, &snapshot.oid)?.is_some(),
+            };
             snapshot.graph = history_graph(&snapshot.commits);
         }
         snapshot.operation = self.operation_in_progress(root)?.map(str::to_owned);
         Ok(snapshot)
     }
+    fn stashes(&self, root: &Path) -> Result<Vec<Stash>> {
+        Ok(self
+            .command(root, &["stash", "list", "--format=%H%x00%gd%x00%gs"])?
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.splitn(3, '\0');
+                Some(Stash {
+                    oid: fields.next()?.into(),
+                    name: fields.next()?.into(),
+                    subject: fields.next()?.into(),
+                })
+            })
+            .collect())
+    }
+
     fn push_target(
         &self,
         root: &Path,
@@ -683,6 +683,18 @@ impl Git {
             .then(|| String::from_utf8_lossy(&head.stdout).trim().to_owned()))
     }
 
+    fn symbolic_head(&self, root: &Path) -> Result<Option<String>> {
+        let output = self.run(
+            root,
+            &args(&["symbolic-ref", "--quiet", "HEAD"]),
+            None,
+            false,
+        )?;
+        Ok(output
+            .success
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+    }
+
     pub fn stage_review(&self, root: &Path, paths: &[PathBuf]) -> Result<StageReview> {
         if let Some(result) =
             self.remote(root, crate::backend::GitQuery::StageReview(paths.to_vec()))
@@ -692,12 +704,14 @@ impl Git {
         self.require_root(root)?;
         if self.operation_in_progress(root)?.is_some()
             || self
-                .status_files(root)?
+                .read_status(root, &[])?
+                .files
                 .iter()
                 .any(|file| file.conflict || file.staged())
         {
             return Err("The index changed. Review the staged changes before committing.".into());
         }
+        let branch = self.symbolic_head(root)?;
         let head = self.head_oid(root)?;
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let index = directory.path().join("index");
@@ -714,6 +728,7 @@ impl Git {
         run(&path_args(&["add", "--all"], paths)?)?;
         let tree = run(&args(&["write-tree"]))?;
         Ok(StageReview {
+            branch,
             head,
             base: String::from_utf8_lossy(&base).trim().to_owned(),
             tree: String::from_utf8_lossy(&tree).trim().to_owned(),
@@ -825,7 +840,7 @@ impl Git {
                     return Err("Enter a commit message first.".into());
                 }
                 if self.stage_review(root, paths)? != *review {
-                    return Err("The files or HEAD changed after review. Review the changes before committing.".into());
+                    return Err("The files or checked-out branch changed after review. Review the changes before committing.".into());
                 }
                 if review.base == review.tree {
                     return Err("There are no reviewed changes to commit.".into());
@@ -840,6 +855,7 @@ impl Git {
                 )?;
                 if self.command(root, &["write-tree"])?.trim() != review.tree
                     || self.head_oid(root)? != review.head
+                    || self.symbolic_head(root)? != review.branch
                 {
                     return Err(
                         "The index or HEAD changed. Review the staged changes before committing."
@@ -950,10 +966,16 @@ impl Git {
                 // Compare-and-delete the reviewed object, including annotated tags.
                 args(&["update-ref", "-d", &reference, expected])
             }
-            Operation::UndoCommit { expected } => {
+            Operation::UndoCommit { expected, branch } => {
                 check_oid(expected)?;
-                if self.command(root, &["rev-parse", "HEAD"])?.trim() != expected {
-                    return Err("HEAD changed. Refresh before undoing the last commit.".into());
+                let reference = (branch != "(detached)").then(|| format!("refs/heads/{branch}"));
+                if self.symbolic_head(root)? != reference
+                    || self.head_oid(root)?.as_ref() != Some(expected)
+                {
+                    return Err(
+                        "The branch or HEAD changed. Refresh before undoing the last commit."
+                            .into(),
+                    );
                 }
                 let snapshot = self.snapshot(root, 1)?;
                 if snapshot.operation.is_some() || snapshot.files.iter().any(|f| f.conflict) {
@@ -965,8 +987,10 @@ impl Git {
                 // Soft-reset semantics, but check HEAD's old value atomically.
                 // Updating ORIG_HEAD in the same transaction preserves Git's
                 // conventional recovery point without touching index/worktree.
-                let transaction =
-                    format!("update HEAD {parent} {expected}\nupdate ORIG_HEAD {expected}\n");
+                let transaction = match reference.as_deref() {
+                    Some(reference) => format!("update {reference} {parent} {expected}\n"),
+                    None => format!("option no-deref\nupdate HEAD {parent} {expected}\n"),
+                } + &format!("update ORIG_HEAD {expected}\n");
                 self.operation_output(
                     root,
                     &args(&["update-ref", "-m", "hedit: undo last commit", "--stdin"]),
@@ -1015,12 +1039,10 @@ impl Git {
                 check_oid(oid)?;
                 args(&["stash", "apply", "--index", oid])
             }
-            Operation::DropStash { name, oid } => {
-                if !name.starts_with("stash@{") || !name.ends_with('}') {
-                    return Err("Invalid stash reference.".into());
-                }
-                let current = self.command(root, &["rev-parse", "--verify", name])?;
-                if current.trim() != oid {
+            Operation::DropStash { name, oid, subject } => {
+                if !self.stashes(root)?.iter().any(|entry| {
+                    &entry.name == name && &entry.oid == oid && &entry.subject == subject
+                }) {
                     return Err("The stash list changed. Refresh and try again.".into());
                 }
                 args(&["stash", "drop", name])
@@ -1537,6 +1559,7 @@ impl FileStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StageReview {
+    branch: Option<String>,
     head: Option<String>,
     base: String,
     tree: String,
@@ -1609,6 +1632,7 @@ pub enum Operation {
     },
     UndoCommit {
         expected: String,
+        branch: String,
     },
     Merge(String),
     CherryPick(String),
@@ -1620,6 +1644,7 @@ pub enum Operation {
     DropStash {
         name: String,
         oid: String,
+        subject: String,
     },
     Fetch,
     AddRemote {

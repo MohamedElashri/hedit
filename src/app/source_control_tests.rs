@@ -3,6 +3,57 @@ use super::super::tests::{
 };
 use super::*;
 
+#[derive(Default)]
+struct Storage(BTreeMap<String, String>);
+impl eframe::Storage for Storage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.into(), value);
+    }
+    fn remove_string(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn change_groups_reuse_rows_until_the_snapshot_changes() {
+    let mut groups = ChangeGroups::default();
+    let snapshot = Arc::new(Snapshot {
+        files: vec![
+            FileStatus {
+                path: "edited".into(),
+                original: None,
+                index: 'M',
+                worktree: 'M',
+                conflict: false,
+            },
+            FileStatus {
+                path: "conflicted".into(),
+                original: None,
+                index: 'U',
+                worktree: 'U',
+                conflict: true,
+            },
+        ],
+        ..Default::default()
+    });
+    let [conflicts, staged, working] = groups.for_snapshot(&snapshot);
+    assert_eq!(conflicts[0].path, Path::new("conflicted"));
+    assert_eq!(staged[0].path, Path::new("edited"));
+    assert_eq!(working[0].path, Path::new("edited"));
+    let [_, repeated, _] = groups.for_snapshot(&snapshot);
+    assert!(Arc::ptr_eq(&staged, &repeated));
+
+    let clean = Arc::new(Snapshot::default());
+    assert!(groups
+        .for_snapshot(&clean)
+        .iter()
+        .all(|files| files.is_empty()));
+}
+
 fn fixture() -> (tempfile::TempDir, egui::Context, HeditApp, Git) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("project");
@@ -1658,20 +1709,6 @@ fn source_control_history_and_compact_layout_keep_actions_visible() {
 
 #[test]
 fn shortcut_close_and_commit_drafts_preserve_editor_state() {
-    #[derive(Default)]
-    struct Storage(BTreeMap<String, String>);
-    impl eframe::Storage for Storage {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.into(), value);
-        }
-        fn remove_string(&mut self, key: &str) {
-            self.0.remove(key);
-        }
-        fn flush(&mut self) {}
-    }
     let (_directory, ctx, mut app, _git) = fixture();
     let root = app.source_control.root.clone().unwrap();
     app.source_control.draft = "Keep this message across restarts".into();
@@ -2146,7 +2183,13 @@ fn recovery_branch_and_soft_undo_preserve_unsaved_editor_text_but_rebase_is_bloc
     finish_git(&ctx, &mut app);
     assert_eq!(git.resolve_commit(&root, "recovered").unwrap(), oid);
     assert_eq!(git.snapshot(&root, 10).unwrap().branch, "main");
-    app.git_action(&ctx, Operation::UndoCommit { expected: oid });
+    app.git_action(
+        &ctx,
+        Operation::UndoCommit {
+            expected: oid,
+            branch: "main".into(),
+        },
+    );
     finish_git(&ctx, &mut app);
     assert!(app.active().page.text.ends_with("// unsaved idea\n"));
     assert!(app.active().page.info.dirty);
@@ -3155,6 +3198,7 @@ fn sidebar_confirmation_is_visible_without_an_active_git_review() {
         Operation::DropStash {
             name: "stash@{0}".into(),
             oid: "placeholder".into(),
+            subject: String::new(),
         },
     );
     frame(&ctx, &mut app, vec![]);
@@ -3217,6 +3261,13 @@ fn closing_the_workspace_folder_removes_scm_even_with_an_open_file_and_a_pending
         app.source_control.drafts[&root],
         "Keep this draft when reopening"
     );
+
+    let mut storage = Storage::default();
+    app.source_control.save(&mut storage);
+    app.source_control = SourceControl::load(Some(&storage));
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.root.is_none());
+    assert!(app.source_control.snapshot.is_none());
 
     app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
     finish_git(&ctx, &mut app);
@@ -3285,4 +3336,39 @@ fn removing_one_of_two_folders_in_the_same_repository_keeps_source_control_attac
     app.execute(&ctx, Command::CloseFolder);
     finish_git(&ctx, &mut app);
     assert!(app.source_control.repos.is_empty());
+}
+
+#[test]
+fn reconciliation_uses_the_upstream_recovered_by_the_current_fetch() {
+    let (directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let bare = directory.path().join("upstream");
+    std::fs::create_dir(&bare).unwrap();
+    git.command(&bare, &["init", "--bare", "-b", "main"])
+        .unwrap();
+    git.command(&root, &["remote", "add", "origin", bare.to_str().unwrap()])
+        .unwrap();
+    git.command(&root, &["push", "-u", "origin", "main"])
+        .unwrap();
+    git.command(&root, &["update-ref", "-d", "refs/remotes/origin/main"])
+        .unwrap();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+    assert!(
+        app.source_control
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .upstream_missing
+    );
+    app.git_open_reconciliation(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.inspection_data().is_none());
+
+    app.git_action(&ctx, Operation::Fetch);
+    finish_git(&ctx, &mut app);
+    assert!(matches!(
+        app.source_control.inspection_data().as_deref(),
+        Some(inspect::Data::Reconcile(_))
+    ));
 }

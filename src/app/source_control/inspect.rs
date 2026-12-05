@@ -46,6 +46,13 @@ pub(super) enum Data {
     Blame(Vec<BlameLine>),
 }
 impl Query {
+    pub(super) fn reconciliation(snapshot: &Snapshot, limit: usize) -> Option<Self> {
+        (!snapshot.upstream.is_empty() && !snapshot.upstream_missing).then(|| Self::Reconcile {
+            upstream: snapshot.upstream_reference().into(),
+            limit,
+        })
+    }
+
     pub(super) fn run(&self, git: &Git, root: &Path) -> Result<Data, String> {
         match self {
             Self::History(scope, limit) => {
@@ -220,11 +227,7 @@ impl SourceControl {
             View::Reconcile => self
                 .snapshot
                 .as_ref()
-                .filter(|snapshot| !snapshot.upstream.is_empty() && !snapshot.upstream_missing)
-                .map(|snapshot| Query::Reconcile {
-                    upstream: snapshot.upstream_reference().into(),
-                    limit: self.limit,
-                }),
+                .and_then(|snapshot| Query::reconciliation(snapshot, self.limit)),
             View::Tags => Some(Query::Tags),
             View::Recovery => Some(Query::Recovery(self.limit)),
             View::Blame => self.inspection.blame.clone(),
@@ -455,7 +458,14 @@ impl HeditApp {
                 )
                 .clicked()
             {
-                self.git_confirm("Undo last commit", "Move this branch back one commit and keep its changes staged. Working files and unsaved editor text stay in place. This rewrites history; use Revert for shared commits.".into(), Operation::UndoCommit { expected: snapshot.oid.clone() });
+                self.git_confirm(
+                    "Undo last commit",
+                    "Move this branch back one commit and keep its changes staged. Working files and unsaved editor text stay in place. This rewrites history; use Revert for shared commits.".into(),
+                    Operation::UndoCommit {
+                        expected: snapshot.oid.clone(),
+                        branch: snapshot.branch.clone(),
+                    },
+                );
             }
             ui.separator();
         }
@@ -522,6 +532,7 @@ impl HeditApp {
                             Operation::DropStash {
                                 name: stash.name.clone(),
                                 oid: stash.oid.clone(),
+                                subject: stash.subject.clone(),
                             },
                         );
                     }

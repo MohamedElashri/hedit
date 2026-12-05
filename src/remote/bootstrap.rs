@@ -245,12 +245,17 @@ trap 'rm -f "$stage/hedit-remote"; rmdir "$stage"' 0
 trap 'exit 1' 1 2 15
 cat > "$stage/hedit-remote"
 chmod 700 "$stage/hedit-remote"
-test "$("$stage/hedit-remote" --version)" = {expected}
+if ! test "$("$stage/hedit-remote" --version)" = {expected} ||
+   ! test "$("$stage/hedit-remote" --setup-version)" = {setup_version}; then
+    printf '%s\n' 'The SSH helper is incompatible with this hedit build.' >&2
+    exit 1
+fi
 "$stage/hedit-remote" setup --workspace {workspace} --state {state}
 "#,
         uid = account.uid,
         home = quote(&account.home),
         expected = quote(&format!("hedit-remote {VERSION}")),
+        setup_version = SETUP_VERSION,
         workspace = quote(&config.root),
         state = quote(&config.target.state),
     );
@@ -288,17 +293,24 @@ fn bundled(account: &Account, cancel: &AtomicBool) -> Result<Option<PathBuf>, St
             candidates.push(parent.join("hedit-remote"));
         }
     }
+    let version = format!("hedit-remote {VERSION}");
+    let setup_version = SETUP_VERSION.to_string();
     for path in candidates {
         if std::fs::symlink_metadata(&path)
             .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024 * 1024)
+            && [
+                ("--version", version.as_str()),
+                ("--setup-version", setup_version.as_str()),
+            ]
+            .into_iter()
+            .all(|(flag, expected)| {
+                let mut command = Command::new(&path);
+                command.arg(flag);
+                run(command, None, cancel)
+                    .is_ok_and(|(status, output)| status.success() && output.trim() == expected)
+            })
         {
-            let mut command = Command::new(&path);
-            command.arg("--version");
-            if let Ok((status, output)) = run(command, None, cancel) {
-                if status.success() && output.trim() == format!("hedit-remote {VERSION}") {
-                    return Ok(Some(path));
-                }
-            }
+            return Ok(Some(path));
         }
     }
     Ok(None)

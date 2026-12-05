@@ -4,6 +4,7 @@ use hedit::git::{self, Diff, DiffKind, FileStatus, Git, Operation, Selection, Sn
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Weak,
 };
 mod diff_view;
 mod file_tree;
@@ -73,6 +74,36 @@ struct Reply {
     committed: Option<String>,
     inspection: Option<(inspect::Query, Result<inspect::Data, String>)>,
 }
+
+#[derive(Default)]
+struct ChangeGroups {
+    snapshot: Weak<Snapshot>,
+    files: [Arc<[FileStatus]>; 3],
+}
+
+impl ChangeGroups {
+    fn for_snapshot(&mut self, snapshot: &Arc<Snapshot>) -> [Arc<[FileStatus]>; 3] {
+        let current = Arc::downgrade(snapshot);
+        if !self.snapshot.ptr_eq(&current) {
+            let [mut conflicts, mut staged, mut working] = std::array::from_fn(|_| Vec::new());
+            for file in &snapshot.files {
+                if file.conflict {
+                    conflicts.push(file.clone());
+                }
+                if file.staged() {
+                    staged.push(file.clone());
+                }
+                if file.working() {
+                    working.push(file.clone());
+                }
+            }
+            self.files = [conflicts.into(), staged.into(), working.into()];
+            self.snapshot = current;
+        }
+        self.files.clone()
+    }
+}
+
 pub(super) struct SourceControl {
     pub open: bool,
     pub review_tab: bool,
@@ -95,6 +126,7 @@ pub(super) struct SourceControl {
     root: Option<PathBuf>,
     repos: Vec<PathBuf>,
     snapshot: Option<Arc<Snapshot>>,
+    change_groups: ChangeGroups,
     selection: Option<Selection>,
     diff: Option<Arc<Diff>>,
     commit: Option<String>,
@@ -156,6 +188,7 @@ impl Default for SourceControl {
             root: None,
             repos: vec![],
             snapshot: None,
+            change_groups: ChangeGroups::default(),
             selection: None,
             diff: None,
             commit: None,
@@ -206,6 +239,9 @@ impl SourceControl {
         state.tree_view = storage
             .and_then(|s| eframe::get_value(s, "git-tree-view"))
             .unwrap_or(false);
+        state.removed_folders = storage
+            .and_then(|s| eframe::get_value(s, "git-removed-folders"))
+            .unwrap_or_default();
         state.drafts.extend(
             drafts
                 .into_iter()
@@ -225,6 +261,7 @@ impl SourceControl {
             .collect();
         eframe::set_value(storage, "git-commit-drafts", &drafts);
         eframe::set_value(storage, "git-tree-view", &self.tree_view);
+        eframe::set_value(storage, "git-removed-folders", &self.removed_folders);
     }
     pub(super) fn change_count(&self) -> usize {
         self.snapshot
@@ -284,6 +321,7 @@ impl SourceControl {
         let commit = self.commit.clone();
         let limit = self.limit;
         let query = self.inspection_query();
+        let reconciling = self.view == View::Reconcile;
         let stage_request = self.stage_request.take();
         if stage_request.is_some() {
             self.ux.activity = Some("Preparing files for commit…");
@@ -320,6 +358,14 @@ impl SourceControl {
             // explicit refresh reads the actual repository instead of guessing.
             let snapshot = git.snapshot(&directory, limit);
             let root = snapshot.as_ref().ok().map(|s| s.root.clone());
+            let query = if reconciling {
+                snapshot
+                    .as_ref()
+                    .ok()
+                    .and_then(|state| inspect::Query::reconciliation(state, limit))
+            } else {
+                query
+            };
             let inspection = query.map(|q| {
                 let data = snapshot
                     .as_ref()
@@ -411,6 +457,7 @@ impl SourceControl {
         self.inspection = inspect::State::default();
         self.ux = ux::State::default();
         self.snapshot = None;
+        self.change_groups = ChangeGroups::default();
         self.selection = None;
         self.diff = None;
         self.commit = None;
@@ -475,6 +522,9 @@ impl HeditApp {
             .iter()
             .map(|folder| folder.path.clone())
             .collect();
+        for path in &self.source_control.discovered_folders {
+            self.source_control.removed_folders.remove(Path::new(path));
+        }
         let mut directories: Vec<_> = self
             .source_control
             .discovered_folders
@@ -758,21 +808,6 @@ impl HeditApp {
                 }
                 continue;
             }
-            if let Some((query, result)) = reply.inspection {
-                if state.inspection_query().as_ref() == Some(&query) {
-                    match result {
-                        Ok(data) => {
-                            state.inspection.loaded = Some(query);
-                            state.inspection.data = Some(Arc::new(data));
-                        }
-                        Err(error) => {
-                            state.inspection.data = None;
-                            state.inspection.loaded = None;
-                            state.error = Some(error);
-                        }
-                    }
-                }
-            }
             match reply.snapshot {
                 Ok(snapshot) => {
                     state.snapshot = Some(Arc::new(snapshot));
@@ -812,11 +847,27 @@ impl HeditApp {
                 }
                 Err(error) => {
                     state.snapshot = None;
+                    state.change_groups = ChangeGroups::default();
                     state.selection = None;
                     state.diff = None;
                     state.clear_line_selection();
                     if state.error.is_none() {
                         state.error = Some(error);
+                    }
+                }
+            }
+            if let Some((query, result)) = reply.inspection {
+                if state.inspection_query().as_ref() == Some(&query) {
+                    match result {
+                        Ok(data) => {
+                            state.inspection.loaded = Some(query);
+                            state.inspection.data = Some(Arc::new(data));
+                        }
+                        Err(error) => {
+                            state.inspection.data = None;
+                            state.inspection.loaded = None;
+                            state.error = Some(error);
+                        }
                     }
                 }
             }
@@ -1121,7 +1172,7 @@ impl HeditApp {
             }
         });
     }
-    fn git_changes(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Snapshot) {
+    fn git_changes(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Arc<Snapshot>) {
         use hedit::icons::Icon;
 
         if snapshot.files.is_empty() {
@@ -1129,7 +1180,11 @@ impl HeditApp {
             return;
         }
         let filtered = !self.source_control.filter.is_empty();
-        for kind in [DiffKind::Conflict, DiffKind::Staged, DiffKind::Working] {
+        let groups = self.source_control.change_groups.for_snapshot(snapshot);
+        for (kind, files) in [DiffKind::Conflict, DiffKind::Staged, DiffKind::Working]
+            .into_iter()
+            .zip(groups)
+        {
             let (title, action) = match kind {
                 DiffKind::Conflict => ("Merge Changes", None),
                 DiffKind::Staged => (
@@ -1149,16 +1204,6 @@ impl HeditApp {
                     }),
                 ),
             };
-            let files: Vec<_> = snapshot
-                .files
-                .iter()
-                .filter(|f| match kind {
-                    DiffKind::Conflict => f.conflict,
-                    DiffKind::Staged => f.staged(),
-                    _ => f.working(),
-                })
-                .cloned()
-                .collect();
             if files.is_empty() {
                 continue;
             }
@@ -1687,6 +1732,7 @@ impl HeditApp {
                             Operation::DropStash {
                                 name: stash.name.clone(),
                                 oid: stash.oid.clone(),
+                                subject: stash.subject.clone(),
                             },
                         );
                     }

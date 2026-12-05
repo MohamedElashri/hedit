@@ -611,6 +611,7 @@ fn branches_stashes_and_history_round_trip() {
         &Operation::DropStash {
             name: stash.name.clone(),
             oid: stash.oid.clone(),
+            subject: stash.subject.clone(),
         },
     )
     .unwrap();
@@ -1293,7 +1294,8 @@ fn undo_and_reflog_recovery_preserve_the_index_worktree_and_checkout() {
         .execute(
             root,
             &Operation::UndoCommit {
-                expected: first.clone()
+                expected: first.clone(),
+                branch: "main".into()
             }
         )
         .is_err());
@@ -1308,7 +1310,8 @@ fn undo_and_reflog_recovery_preserve_the_index_worktree_and_checkout() {
         .execute(
             root,
             &Operation::UndoCommit {
-                expected: first.clone()
+                expected: first.clone(),
+                branch: "main".into()
             }
         )
         .is_err());
@@ -1316,6 +1319,7 @@ fn undo_and_reflog_recovery_preserve_the_index_worktree_and_checkout() {
         root,
         &Operation::UndoCommit {
             expected: second.clone(),
+            branch: "main".into(),
         },
     )
     .unwrap();
@@ -1389,7 +1393,11 @@ fn branch_rename_upstream_and_rebase_work_without_shell_or_checkout_shortcuts() 
     assert_ne!(git.resolve_commit(root, "HEAD").unwrap(), old);
     assert!(root.join("main").exists() && root.join("topic").exists());
     assert!(Operation::Rebase("main".into()).changes_worktree());
-    assert!(!Operation::UndoCommit { expected: old }.changes_worktree());
+    assert!(!Operation::UndoCommit {
+        expected: old,
+        branch: "main".into()
+    }
+    .changes_worktree());
 }
 
 #[test]
@@ -1434,7 +1442,8 @@ fn rebase_refuses_dirty_saved_files_and_supports_conflict_abort_and_continue() {
         .execute(
             root,
             &Operation::UndoCommit {
-                expected: snapshot.oid
+                expected: snapshot.oid,
+                branch: snapshot.branch.clone()
             }
         )
         .is_err());
@@ -1679,13 +1688,40 @@ fn stale_stash_identifiers_cannot_drop_a_newer_stash() {
         .execute(
             root,
             &Operation::DropStash {
-                name: old.name,
-                oid: old.oid
+                name: old.name.clone(),
+                oid: old.oid.clone(),
+                subject: old.subject.clone(),
             }
         )
         .unwrap_err()
         .contains("changed"));
     assert_eq!(git.snapshot(root, 20).unwrap().stashes.len(), 2);
+    git.command(
+        root,
+        &[
+            "stash",
+            "store",
+            "-m",
+            "New entry for the same object",
+            &old.oid,
+        ],
+    )
+    .unwrap();
+    let stashes = git.snapshot(root, 20).unwrap().stashes;
+    assert_eq!(stashes[0].oid, old.oid);
+    assert_ne!(stashes[0].subject, old.subject);
+    assert!(git
+        .execute(
+            root,
+            &Operation::DropStash {
+                name: old.name,
+                oid: old.oid,
+                subject: old.subject,
+            }
+        )
+        .unwrap_err()
+        .contains("changed"));
+    assert_eq!(git.snapshot(root, 20).unwrap().stashes.len(), 3);
 }
 
 #[test]
@@ -2077,8 +2113,14 @@ fn sha256_repositories_support_review_tags_partial_staging_and_undo() {
         git.compare(root, &base, &head, false).unwrap().files.len(),
         1
     );
-    git.execute(root, &Operation::UndoCommit { expected: head })
-        .unwrap();
+    git.execute(
+        root,
+        &Operation::UndoCommit {
+            expected: head,
+            branch: "main".into(),
+        },
+    )
+    .unwrap();
     assert_eq!(git.resolve_commit(root, "HEAD").unwrap(), base);
     assert!(git.snapshot(root, 20).unwrap().files[0].staged());
 }
@@ -2158,6 +2200,7 @@ fn detached_undo_and_occupied_worktree_branches_preserve_other_checkouts() {
         root,
         &Operation::UndoCommit {
             expected: head.clone(),
+            branch: "(detached)".into(),
         },
     )
     .unwrap();
@@ -2302,6 +2345,46 @@ fn staged_commit_checks_the_reviewed_contents_and_commits_only_selected_paths() 
         git.status_files(root).unwrap()[0].path,
         Path::new("outside")
     );
+}
+
+#[test]
+fn stage_and_commit_refuses_a_branch_switch_at_the_same_commit() {
+    let (directory, git) = repo();
+    let root = directory.path();
+    write(root, "first", "base\n");
+    stage(&git, root, "first");
+    commit(&git, root, "Base");
+    let base = git.resolve_commit(root, "HEAD").unwrap();
+    git.command(root, &["branch", "another"]).unwrap();
+    write(root, "first", "reviewed\n");
+    let paths = vec!["first".into()];
+    let review = git.stage_review(root, &paths).unwrap();
+    git.command(root, &["switch", "another"]).unwrap();
+    assert!(git
+        .execute(
+            root,
+            &Operation::StageCommit {
+                paths,
+                message: "Must stay on main".into(),
+                review,
+            }
+        )
+        .unwrap_err()
+        .contains("changed after review"));
+    assert_eq!(git.resolve_commit(root, "HEAD").unwrap(), base);
+    let status = git.status_files(root).unwrap();
+    assert!(status[0].working() && !status[0].staged());
+    assert!(git
+        .execute(
+            root,
+            &Operation::UndoCommit {
+                expected: base.clone(),
+                branch: "main".into(),
+            }
+        )
+        .unwrap_err()
+        .contains("branch or HEAD changed"));
+    assert_eq!(git.resolve_commit(root, "main").unwrap(), base);
 }
 
 #[test]

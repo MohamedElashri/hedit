@@ -566,6 +566,7 @@ impl HeditApp {
                             "Undo the last commit and keep its changes staged?".into(),
                             Operation::UndoCommit {
                                 expected: snapshot.oid.clone(),
+                                branch: snapshot.branch.clone(),
                             },
                         );
                         ui.close();
