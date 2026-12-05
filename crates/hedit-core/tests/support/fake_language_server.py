@@ -62,7 +62,8 @@ while True:
         send({'id': request_id, 'result': {'capabilities': {
             'positionEncoding': args.encoding,
             'textDocumentSync': {'openClose': True, 'change': 2, 'save': {'includeText': True}},
-            'completionProvider': {}, 'hoverProvider': True, 'definitionProvider': not args.unsupported_definitions,
+            'completionProvider': {}, 'signatureHelpProvider': {'triggerCharacters': ['(', ',']},
+            'hoverProvider': True, 'definitionProvider': not args.unsupported_definitions,
             'referencesProvider': True, 'documentFormattingProvider': True, 'renameProvider': True, 'codeActionProvider': True,
         }}})
     elif method in ('textDocument/didOpen', 'textDocument/didChange'):
@@ -84,7 +85,19 @@ while True:
         send({'id': request_id, 'result': {'items': [{
             'label': 'format_value', 'detail': 'Fixture completion',
             'textEdit': {'range': {'start': dict(pos, character=max(0, pos['character'] - 2)), 'end': pos}, 'newText': 'format_value'},
+        }, {
+            'label': 'call', 'insertTextFormat': 2,
+            'textEdit': {'range': {'start': dict(pos, character=max(0, pos['character'] - 2)), 'end': pos},
+                         'newText': 'call(${1:first}, ${2:second})$0'},
+            'additionalTextEdits': [{
+                'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 0}},
+                'newText': '// 🦀\n',
+            }],
         }], 'isIncomplete': False}})
+    elif method == 'textDocument/signatureHelp':
+        send({'id': request_id, 'result': {'signatures': [{
+            'label': 'call(first, second)', 'parameters': [{'label': 'first'}, {'label': 'second'}],
+        }], 'activeSignature': 0, 'activeParameter': 1}})
     elif method == 'textDocument/hover':
         send({'id': request_id, 'result': {'contents': {'kind': 'plaintext', 'value': args.label or 'Fixture hover information'}}})
     elif method == 'test/diagnostics':

@@ -309,7 +309,7 @@ Install script fonts if glyphs are missing.
 | Find in folders | **Ctrl+Shift+F** searches open folders and unsaved buffers, honoring Git ignores. Filter with `*.rs, *.cu`; Context shows surrounding lines; **F4/Shift+F4** navigates |
 | Saved searches | In the local Search sidebar, open **More… → Saved Searches**. Name and save a query with its filters and scope, then select its name to run it again. |
 | Search one folder | Right-click an Explorer folder and choose **Find in This Folder**. Use **Clear scope** in Search to return to all open folders |
-| Replace in folders | Enable Replace, enter text, then **Preview**. Review/select files and **Apply**. Open files remain unsaved/undoable; unopened files are written only if unchanged since preview, with **Undo replacements** available |
+| Replace in folders | Enable Replace, enter text, then **Preview**. Review/select files and **Apply**. Open files remain unsaved. Closed files are written only if unchanged since preview. **Undo replacements** reviews the last batch, including open files, and skips files that changed afterward |
 | Go to anything | **Ctrl+P** finds by letters in order (`srcprj` → `src/project.rs`). Append `@symbol`, `:42:7`, or `#text`; alone these search the current file. Esc cancels previews |
 | Workspace symbols | Open **Go to Symbol in Workspace…** or type `@@name` in **Ctrl+P** to search functions and types in local project folders. Results include the file and line. |
 | Share a file location | **Copy File Location** in the Command Palette or tab menu copies `path:line:column` at the cursor. Paste it into Go to Anything to jump back |
@@ -361,6 +361,9 @@ appear in **Settings → General**.
 Completion uses language servers, matching snippets, and words from fully
 loaded open files. Background indexing prioritizes the active file. Set
 `auto_complete_commit_on_tab` to keep Enter for new lines.
+Language-server snippets can insert argument placeholders. Use Tab and
+Shift+Tab to move between them. Local servers that support signature help
+show the active parameter while you edit a call.
 
 | Snippet syntax | Effect |
 | --- | --- |
@@ -476,7 +479,9 @@ registration and hedit-owned packages.
 
 Compare **Before** and **After**, then choose **Apply all text changes**. The
 preview shows up to 500 characters per line. Changes stay unsaved. Each file has
-its own Undo and recovery. Enable these features per server in **Configure**.
+its own Undo and recovery. **Edit → Undo Workspace Edit…** reviews the last
+folder replacement or refactor as a batch and skips files changed since the edit.
+Enable language-server features per server in **Configure**.
 
 Batches accept up to 64 complete files, 2 MiB per file, and 8 MiB of combined
 source and proposed text. The editor rejects stale previews, overlapping edits,
@@ -714,7 +719,7 @@ tabs. Recovery keeps the documents and view positions.
 | Need | Use |
 | --- | --- |
 | Browse a file over 2 MiB | **Start**, **Previous**, **Next**, or **End**. Pages are about 256 KiB. |
-| Find text or go to a line | Find and **Go to line** can use the whole file. |
+| Find text or go to a line | Find and **Go to line** can use the whole file. Regex, case-insensitive, and whole-word Find work in paged files. Advanced Find uses temporary disk space for a search snapshot. |
 | Follow a log | **View → Follow log (read only)** follows the end of a saved file. |
 | Handle an outside change | Clean files reload. For a modified file, **Compare changes…** keeps replaced editor text in Undo. |
 

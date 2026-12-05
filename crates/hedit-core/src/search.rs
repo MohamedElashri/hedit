@@ -607,14 +607,8 @@ pub fn restore(record: &Restore) -> Result<(), String> {
         return result;
     }
 
-    let current = std::fs::read(&record.path).map_err(|e| e.to_string())?;
-    if <[u8; 32]>::from(Sha256::digest(&current)) != record.written {
-        return Err(format!(
-            "{} changed after the replacement; it was left as it is.",
-            record.path.display()
-        ));
-    }
     let mut doc = crate::document::Document::open(1, &record.path)?;
+    verify_restore(record)?;
     doc.replace(
         0,
         doc.info().size,
@@ -622,6 +616,24 @@ pub fn restore(record: &Restore) -> Result<(), String> {
         doc.info().revision,
     )?;
     doc.save(None)?;
+    Ok(())
+}
+
+pub fn verify_restore(record: &Restore) -> Result<(), String> {
+    let changed = || {
+        format!(
+            "{} changed after the replacement; it was left as it is.",
+            record.path.display()
+        )
+    };
+    let metadata = std::fs::symlink_metadata(&record.path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() > crate::text_encoding::DECODE_LIMIT {
+        return Err(changed());
+    }
+    let current = std::fs::read(&record.path).map_err(|e| e.to_string())?;
+    if <[u8; 32]>::from(Sha256::digest(&current)) != record.written {
+        return Err(changed());
+    }
     Ok(())
 }
 /// Apply a reviewed replacement and return how to undo it.

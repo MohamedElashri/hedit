@@ -28,6 +28,7 @@ pub struct Document {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Feature {
     Completion,
+    SignatureHelp,
     Hover,
     Definition,
     References,
@@ -41,6 +42,7 @@ impl Feature {
     fn method(self) -> &'static str {
         match self {
             Self::Completion => "textDocument/completion",
+            Self::SignatureHelp => "textDocument/signatureHelp",
             Self::Hover => "textDocument/hover",
             Self::Definition => "textDocument/definition",
             Self::References => "textDocument/references",
@@ -54,6 +56,7 @@ impl Feature {
     fn capability(self) -> &'static str {
         match self {
             Self::Completion => "completionProvider",
+            Self::SignatureHelp => "signatureHelpProvider",
             Self::Hover => "hoverProvider",
             Self::Definition => "definitionProvider",
             Self::References => "referencesProvider",
@@ -487,7 +490,7 @@ impl Worker {
                 .position(&document.text, document.text.chars().count())?;
             params = json!({"textDocument":{"uri":text::uri(&path)?},"range":{"start":position,"end":end}});
             Duration::from_millis(750)
-        } else if feature == Feature::SemanticTokens {
+        } else if matches!(feature, Feature::SemanticTokens | Feature::SignatureHelp) {
             Duration::from_millis(800)
         } else {
             Duration::from_secs(15)
