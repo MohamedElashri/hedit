@@ -17,7 +17,9 @@ use std::{
 const OUTPUT_LIMIT: usize = 24 * 1024 * 1024;
 pub type Result<T> = std::result::Result<T, String>;
 mod inspect;
-pub use inspect::{BlameLine, Comparison, HistoryScope, ReflogEntry, Tag};
+pub use inspect::{
+    BlameLine, Comparison, HistoryScope, Reconciliation, ReflogEntry, StashPreview, Tag,
+};
 
 #[derive(Clone, Default)]
 pub struct Git {
@@ -81,6 +83,16 @@ impl Git {
         input: Option<&[u8]>,
         remote: bool,
     ) -> Result<Output> {
+        self.run_with_index(root, args, input, remote, None)
+    }
+    fn run_with_index(
+        &self,
+        root: &Path,
+        args: &[OsString],
+        input: Option<&[u8]>,
+        remote: bool,
+        index: Option<&Path>,
+    ) -> Result<Output> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err("Git operation cancelled.".into());
         }
@@ -139,6 +151,9 @@ impl Git {
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(index) = index {
+            command.env("GIT_INDEX_FILE", index);
+        }
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         #[cfg(windows)]
@@ -263,68 +278,142 @@ impl Git {
     }
     /// Read only working-tree status; no history, branches, remotes or diffs.
     pub fn status_files(&self, root: &Path) -> Result<Vec<FileStatus>> {
-        if let Some(result) = self.remote::<Snapshot>(root, crate::backend::GitQuery::Snapshot(0)) {
-            return result.map(|snapshot| snapshot.files);
+        if let Some(result) = self.remote(root, crate::backend::GitQuery::StatusFiles) {
+            return result;
         }
         self.require_root(root)?;
-        let raw = self.checked(
-            root,
-            &args(&["status", "--porcelain=v2", "-z", "--untracked-files=all"]),
-            None,
-            false,
-        )?;
-        Ok(parse_status(&raw)?.files)
+        Ok(self.read_status(root, &[])?.files)
     }
+
+    fn read_status(&self, root: &Path, flags: &[&str]) -> Result<Snapshot> {
+        let mut arguments = args(&["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
+        arguments.extend(flags.iter().map(OsString::from));
+        parse_status(&self.checked(root, &arguments, None, false)?)
+    }
+
     pub fn snapshot(&self, root: &Path, limit: usize) -> Result<Snapshot> {
         if let Some(result) = self.remote(root, crate::backend::GitQuery::Snapshot(limit)) {
             return result;
         }
-
         self.require_root(root)?;
-        let raw = self.checked(
-            root,
-            &args(&[
-                "status",
-                "--porcelain=v2",
-                "-z",
-                "--branch",
-                "--ahead-behind",
-                "--untracked-files=all",
-            ]),
-            None,
-            false,
-        )?;
-        let mut snapshot = parse_status(&raw)?;
+        let mut snapshot = self.read_status(root, &["--branch", "--ahead-behind"])?;
         snapshot.root = root.to_owned();
         snapshot.branches = self.command(root, &["for-each-ref", "--sort=refname", "--format=%(refname:short)%00%(refname)%00%(objectname)%00%(upstream)%00%(HEAD)%00%(symref)", "refs/heads", "refs/remotes"])?
             .lines().filter_map(|s| {
                 let v: Vec<_> = s.split('\0').collect();
                 (v.len() == 6 && v[5].is_empty()).then(|| Branch { name: v[1].strip_prefix("refs/heads/").or_else(|| v[1].strip_prefix("refs/remotes/")).unwrap_or(v[0]).into(), reference: v[1].into(), oid: v[2].into(), upstream: v[3].into(), current: v[4] == "*", remote: v[1].starts_with("refs/remotes/") })
             }).collect();
+        if let Some(current) = snapshot.branches.iter().find(|branch| branch.current) {
+            let (remote, reference, tracking) = self.push_target(root, current)?;
+            snapshot.push_remote = remote;
+            snapshot.push_ref = reference;
+            if let Some(tracking) = tracking {
+                if tracking == current.upstream && !snapshot.upstream_missing {
+                    snapshot.push_behind = Some(snapshot.behind);
+                } else {
+                    let output = self.run(
+                        root,
+                        &args(&[
+                            "rev-list",
+                            "--count",
+                            &format!("{}..{tracking}", snapshot.oid),
+                        ]),
+                        None,
+                        false,
+                    )?;
+                    if output.success {
+                        snapshot.push_behind =
+                            String::from_utf8_lossy(&output.stdout).trim().parse().ok();
+                    }
+                }
+            }
+        }
         snapshot.remotes = self
             .command(root, &["remote"])?
             .lines()
             .map(str::to_owned)
             .collect();
-        snapshot.stashes = self
-            .command(root, &["stash", "list", "--format=%H%x00%gd%x00%gs"])?
-            .lines()
-            .filter_map(|s| {
-                let v: Vec<_> = s.splitn(3, '\0').collect();
-                (v.len() == 3).then(|| Stash {
-                    oid: v[0].into(),
-                    name: v[1].into(),
-                    subject: v[2].into(),
-                })
-            })
-            .collect();
+        snapshot.stashes = self.stashes(root)?;
         if !snapshot.unborn {
             snapshot.commits = self.history(root, limit)?;
+            snapshot.can_undo = match snapshot
+                .commits
+                .iter()
+                .find(|commit| commit.oid == snapshot.oid)
+            {
+                Some(commit) => !commit.parents.is_empty(),
+                None => self.first_parent(root, &snapshot.oid)?.is_some(),
+            };
             snapshot.graph = history_graph(&snapshot.commits);
         }
         snapshot.operation = self.operation_in_progress(root)?.map(str::to_owned);
         Ok(snapshot)
     }
+    fn stashes(&self, root: &Path) -> Result<Vec<Stash>> {
+        Ok(self
+            .command(root, &["stash", "list", "--format=%H%x00%gd%x00%gs"])?
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.splitn(3, '\0');
+                Some(Stash {
+                    oid: fields.next()?.into(),
+                    name: fields.next()?.into(),
+                    subject: fields.next()?.into(),
+                })
+            })
+            .collect())
+    }
+
+    fn push_target(
+        &self,
+        root: &Path,
+        branch: &Branch,
+    ) -> Result<(String, String, Option<String>)> {
+        let push = self.command(root, &[
+            "for-each-ref",
+            "--format=%(push:remotename)%00%(push:remoteref)%00%(push)%00%(upstream:remotename)",
+            &branch.reference,
+        ])?;
+        let mut fields = push.trim_end_matches(['\r', '\n']).split('\0');
+        let remote = fields.next().unwrap_or_default();
+        let remote_ref = fields.next().unwrap_or_default();
+        let tracking = fields.next().unwrap_or_default();
+        let upstream_remote = fields.next().unwrap_or_default();
+        if !tracking.is_empty() {
+            return Ok((remote.into(), tracking.into(), Some(tracking.into())));
+        }
+        if remote.is_empty() || remote == "." {
+            return Ok((remote.into(), remote_ref.into(), None));
+        }
+
+        // Some Git versions cannot expand @{push} for a triangular workflow
+        // using push.default=simple. Use the same-name target Git pushes there.
+        let config = |flag: &str, key: &str| {
+            self.run(root, &args(&["config", flag, key]), None, false)
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        };
+        let target = if !remote_ref.is_empty() {
+            remote_ref.to_owned()
+        } else {
+            let policy = config("--get", "push.default")?;
+            let configured = config("--get-all", &format!("remote.{remote}.push"))?;
+            if !configured.is_empty()
+                || !(policy == "current"
+                    || (matches!(policy.as_str(), "" | "simple") && remote != upstream_remote))
+            {
+                return Ok((remote.into(), String::new(), None));
+            }
+            branch.reference.clone()
+        };
+        let fetch = config("--get-all", &format!("remote.{remote}.fetch"))?;
+        let tracking = configured_tracking_ref(&fetch, &target);
+        let label = format!(
+            "{remote}/{}",
+            target.strip_prefix("refs/heads/").unwrap_or(&target)
+        );
+        Ok((remote.into(), label, tracking))
+    }
+
     fn operation_in_progress(&self, root: &Path) -> Result<Option<&'static str>> {
         // These operation markers are private to the current worktree,
         // including when its .git file points at a linked worktree directory.
@@ -436,6 +525,7 @@ impl Git {
             }
             let result = Diff {
                 conflict: Some(Conflict {
+                    marker_width: self.conflict_marker_width(root, &selection.path)?,
                     base: sides.remove(0),
                     ours: sides.remove(0),
                     theirs: sides.remove(0),
@@ -454,7 +544,11 @@ impl Git {
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
-            "--no-renames",
+            if selection.original.is_some() {
+                "--find-renames"
+            } else {
+                "--no-renames"
+            },
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--unified=3",
@@ -513,10 +607,28 @@ impl Git {
         validate_relative(&selection.path)?;
         arguments.push("--".into());
         arguments.push(selection.path.as_os_str().into());
+        if let Some(original) = &selection.original {
+            validate_relative(original)?;
+            arguments.push(original.as_os_str().into());
+        }
         let bytes = self.checked(root, &arguments, None, false)?;
         let patch = String::from_utf8_lossy(&bytes).into_owned();
         let applicable = !selection.kind.read_only() && std::str::from_utf8(&bytes).is_ok();
         Ok(Diff::parse(patch, applicable))
+    }
+    fn conflict_marker_width(&self, root: &Path, path: &Path) -> Result<usize> {
+        let arguments = path_args(
+            &["check-attr", "-z", "conflict-marker-size"],
+            &[path.to_owned()],
+        )?;
+        let output = self.checked(root, &arguments, None, false)?;
+        Ok(output
+            .split(|byte| *byte == 0)
+            .nth(2)
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|width| *width > 0)
+            .unwrap_or_else(default_marker_width))
     }
     pub fn commit_files(&self, root: &Path, oid: &str) -> Result<Vec<FileStatus>> {
         if let Some(result) = self.remote(root, crate::backend::GitQuery::CommitFiles(oid.into())) {
@@ -524,46 +636,32 @@ impl Git {
         }
 
         check_oid(oid)?;
-        let arguments = if let Some(parent) = self.first_parent(root, oid)? {
-            args(&[
-                "diff",
-                "--name-status",
-                "--no-renames",
-                "-z",
-                &parent,
-                oid,
-                "--",
-            ])
-        } else {
-            args(&[
-                "diff-tree",
-                "--root",
-                "--no-commit-id",
-                "--name-status",
-                "--no-renames",
-                "-r",
-                "-z",
-                oid,
-                "--",
-            ])
-        };
-        let raw = self.checked(root, &arguments, None, false)?;
-        let mut parts = raw.split(|b| *b == 0);
-        let mut files = Vec::new();
-        while let Some(code) = parts.next() {
-            if code.is_empty() {
-                break;
-            }
-            let path = parts.next().ok_or("Incomplete Git commit file list.")?;
-            files.push(FileStatus {
-                path: PathBuf::from(os_path(path)?),
-                original: None,
-                index: code[0] as char,
-                worktree: ' ',
-                conflict: false,
-            });
+        if let Some(parent) = self.first_parent(root, oid)? {
+            return self.changed_files(root, &parent, oid);
         }
-        Ok(files)
+        let arguments = args(&[
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "--name-status",
+            "-r",
+            "-z",
+            oid,
+            "--",
+        ]);
+        parse_changed_files(&self.checked(root, &arguments, None, false)?)
+    }
+    fn changed_files(&self, root: &Path, base: &str, head: &str) -> Result<Vec<FileStatus>> {
+        let arguments = args(&[
+            "diff",
+            "--name-status",
+            "--find-renames",
+            "-z",
+            base,
+            head,
+            "--",
+        ]);
+        parse_changed_files(&self.checked(root, &arguments, None, false)?)
     }
     fn first_parent(&self, root: &Path, oid: &str) -> Result<Option<String>> {
         let parents = self.command(root, &["rev-list", "--parents", "-n", "1", oid])?;
@@ -578,6 +676,65 @@ impl Git {
         check_oid(oid)?;
         self.command(root, &["show", "-s", "--format=%B", oid])
     }
+    fn head_oid(&self, root: &Path) -> Result<Option<String>> {
+        let head = self.run(root, &args(&["rev-parse", "--verify", "HEAD"]), None, false)?;
+        Ok(head
+            .success
+            .then(|| String::from_utf8_lossy(&head.stdout).trim().to_owned()))
+    }
+
+    fn symbolic_head(&self, root: &Path) -> Result<Option<String>> {
+        let output = self.run(
+            root,
+            &args(&["symbolic-ref", "--quiet", "HEAD"]),
+            None,
+            false,
+        )?;
+        Ok(output
+            .success
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+    }
+
+    pub fn stage_review(&self, root: &Path, paths: &[PathBuf]) -> Result<StageReview> {
+        if let Some(result) =
+            self.remote(root, crate::backend::GitQuery::StageReview(paths.to_vec()))
+        {
+            return result;
+        }
+        self.require_root(root)?;
+        if self.operation_in_progress(root)?.is_some()
+            || self
+                .read_status(root, &[])?
+                .files
+                .iter()
+                .any(|file| file.conflict || file.staged())
+        {
+            return Err("The index changed. Review the staged changes before committing.".into());
+        }
+        let branch = self.symbolic_head(root)?;
+        let head = self.head_oid(root)?;
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let index = directory.path().join("index");
+        let run = |arguments: &[OsString]| {
+            let output = self.run_with_index(root, arguments, None, false, Some(&index))?;
+            if output.success {
+                Ok(output.stdout)
+            } else {
+                Err(output.error())
+            }
+        };
+        run(&args(&["read-tree", head.as_deref().unwrap_or("--empty")]))?;
+        let base = run(&args(&["write-tree"]))?;
+        run(&path_args(&["add", "--all"], paths)?)?;
+        let tree = run(&args(&["write-tree"]))?;
+        Ok(StageReview {
+            branch,
+            head,
+            base: String::from_utf8_lossy(&base).trim().to_owned(),
+            tree: String::from_utf8_lossy(&tree).trim().to_owned(),
+        })
+    }
+
     pub fn execute(&self, root: &Path, operation: &Operation) -> Result<String> {
         if let Some(result) =
             self.remote(root, crate::backend::GitQuery::Execute(operation.clone()))
@@ -674,21 +831,37 @@ impl Git {
                 }
                 a
             }
-            Operation::StageCommit { paths, message } => {
+            Operation::StageCommit {
+                paths,
+                message,
+                review,
+            } => {
                 if message.trim().is_empty() {
                     return Err("Enter a commit message first.".into());
                 }
-                if self.operation_in_progress(root)?.is_some()
-                    || self
-                        .status_files(root)?
-                        .iter()
-                        .any(|file| file.conflict || file.staged())
+                if self.stage_review(root, paths)? != *review {
+                    return Err("The files or checked-out branch changed after review. Review the changes before committing.".into());
+                }
+                if review.base == review.tree {
+                    return Err("There are no reviewed changes to commit.".into());
+                }
+                // Merge the already-reviewed tree into the index without rereading
+                // the worktree or replacing unrelated concurrent index entries.
+                self.checked(
+                    root,
+                    &args(&["read-tree", "-i", "-m", &review.base, &review.tree]),
+                    None,
+                    false,
+                )?;
+                if self.command(root, &["write-tree"])?.trim() != review.tree
+                    || self.head_oid(root)? != review.head
+                    || self.symbolic_head(root)? != review.branch
                 {
                     return Err(
-                        "The index changed. Review the staged changes before committing.".into(),
+                        "The index or HEAD changed. Review the staged changes before committing."
+                            .into(),
                     );
                 }
-                self.path_operation(root, &["add", "--all"], paths)?;
                 return self.execute(
                     root,
                     &Operation::Commit {
@@ -737,6 +910,36 @@ impl Git {
                 // Keep dirty saved files visible instead of silently autostashing them.
                 args(&["rebase", "--no-autostash", &oid])
             }
+            Operation::Reconcile {
+                branch,
+                upstream,
+                head,
+                target,
+                rebase,
+            } => {
+                if self.command(root, &["symbolic-ref", "HEAD"])?.trim()
+                    != format!("refs/heads/{branch}")
+                    || self
+                        .command(root, &["rev-parse", "--symbolic-full-name", "@{upstream}"])?
+                        .trim()
+                        != upstream
+                    || self.resolve_commit(root, "HEAD")? != *head
+                    || self.resolve_commit(root, upstream)? != *target
+                {
+                    return Err(
+                        "The branch or its upstream changed. Review the new comparison first."
+                            .into(),
+                    );
+                }
+                return self.execute(
+                    root,
+                    &if *rebase {
+                        Operation::Rebase(target.clone())
+                    } else {
+                        Operation::Merge(target.clone())
+                    },
+                );
+            }
             Operation::SetUpstream { branch, upstream } => {
                 valid_ref(branch)?;
                 valid_ref(upstream)?;
@@ -763,10 +966,16 @@ impl Git {
                 // Compare-and-delete the reviewed object, including annotated tags.
                 args(&["update-ref", "-d", &reference, expected])
             }
-            Operation::UndoCommit { expected } => {
+            Operation::UndoCommit { expected, branch } => {
                 check_oid(expected)?;
-                if self.command(root, &["rev-parse", "HEAD"])?.trim() != expected {
-                    return Err("HEAD changed. Refresh before undoing the last commit.".into());
+                let reference = (branch != "(detached)").then(|| format!("refs/heads/{branch}"));
+                if self.symbolic_head(root)? != reference
+                    || self.head_oid(root)?.as_ref() != Some(expected)
+                {
+                    return Err(
+                        "The branch or HEAD changed. Refresh before undoing the last commit."
+                            .into(),
+                    );
                 }
                 let snapshot = self.snapshot(root, 1)?;
                 if snapshot.operation.is_some() || snapshot.files.iter().any(|f| f.conflict) {
@@ -778,8 +987,10 @@ impl Git {
                 // Soft-reset semantics, but check HEAD's old value atomically.
                 // Updating ORIG_HEAD in the same transaction preserves Git's
                 // conventional recovery point without touching index/worktree.
-                let transaction =
-                    format!("update HEAD {parent} {expected}\nupdate ORIG_HEAD {expected}\n");
+                let transaction = match reference.as_deref() {
+                    Some(reference) => format!("update {reference} {parent} {expected}\n"),
+                    None => format!("option no-deref\nupdate HEAD {parent} {expected}\n"),
+                } + &format!("update ORIG_HEAD {expected}\n");
                 self.operation_output(
                     root,
                     &args(&["update-ref", "-m", "hedit: undo last commit", "--stdin"]),
@@ -828,12 +1039,10 @@ impl Git {
                 check_oid(oid)?;
                 args(&["stash", "apply", "--index", oid])
             }
-            Operation::DropStash { name, oid } => {
-                if !name.starts_with("stash@{") || !name.ends_with('}') {
-                    return Err("Invalid stash reference.".into());
-                }
-                let current = self.command(root, &["rev-parse", "--verify", name])?;
-                if current.trim() != oid {
+            Operation::DropStash { name, oid, subject } => {
+                if !self.stashes(root)?.iter().any(|entry| {
+                    &entry.name == name && &entry.oid == oid && &entry.subject == subject
+                }) {
                     return Err("The stash list changed. Refresh and try again.".into());
                 }
                 args(&["stash", "drop", name])
@@ -1034,6 +1243,27 @@ impl Git {
     }
 }
 
+fn configured_tracking_ref(config: &str, target: &str) -> Option<String> {
+    let capture = |pattern: &str| -> Option<&str> {
+        match pattern.split_once('*') {
+            Some((start, end)) => target.strip_prefix(start)?.strip_suffix(end),
+            None => (pattern == target).then_some(""),
+        }
+    };
+    if config
+        .lines()
+        .filter_map(|line| line.strip_prefix('^'))
+        .any(|pattern| capture(pattern).is_some())
+    {
+        return None;
+    }
+    config.lines().find_map(|line| {
+        let (source, destination) = line.trim_start_matches('+').split_once(':')?;
+        let matched = capture(source)?;
+        (!destination.is_empty()).then(|| destination.replacen('*', matched, 1))
+    })
+}
+
 fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
 }
@@ -1136,6 +1366,14 @@ pub struct Snapshot {
     pub upstream_missing: bool,
     pub ahead: usize,
     pub behind: usize,
+    #[serde(default)]
+    pub push_remote: String,
+    #[serde(default)]
+    pub push_ref: String,
+    #[serde(default)]
+    pub push_behind: Option<usize>,
+    #[serde(default)]
+    pub can_undo: bool,
     pub unborn: bool,
     pub files: Vec<FileStatus>,
     pub branches: Vec<Branch>,
@@ -1146,6 +1384,32 @@ pub struct Snapshot {
     pub operation: Option<String>,
 }
 impl Snapshot {
+    pub fn can_push(&self) -> bool {
+        !self.unborn
+            && self.operation.is_none()
+            && !self.push_remote.is_empty()
+            && self.push_behind.unwrap_or_default() == 0
+    }
+
+    pub fn push_destination(&self) -> &str {
+        if !self.push_ref.is_empty() {
+            self.push_ref
+                .strip_prefix("refs/remotes/")
+                .unwrap_or(&self.push_ref)
+        } else if !self.push_remote.is_empty() {
+            &self.push_remote
+        } else {
+            "the configured push destination"
+        }
+    }
+
+    pub fn upstream_reference(&self) -> &str {
+        self.branches
+            .iter()
+            .find(|branch| branch.current && !branch.upstream.is_empty())
+            .map_or(&self.upstream, |branch| &branch.upstream)
+    }
+
     pub fn merging(&self) -> bool {
         self.operation.as_deref() == Some("Merge in progress")
     }
@@ -1271,7 +1535,36 @@ pub struct Selection {
     #[serde(with = "crate::wire_path")]
     pub path: PathBuf,
     pub kind: DiffKind,
+    #[serde(default, with = "crate::wire_path::option")]
+    pub original: Option<PathBuf>,
 }
+impl FileStatus {
+    pub fn selection(&self, kind: DiffKind) -> Selection {
+        let code = if kind == DiffKind::Working {
+            self.worktree
+        } else {
+            self.index
+        };
+        Selection {
+            path: self.path.clone(),
+            original: if code == 'R' {
+                self.original.clone()
+            } else {
+                None
+            },
+            kind,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StageReview {
+    branch: Option<String>,
+    head: Option<String>,
+    base: String,
+    tree: String,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Operation {
     Stage(#[serde(with = "crate::wire_path::vec")] Vec<PathBuf>),
@@ -1299,6 +1592,7 @@ pub enum Operation {
         #[serde(with = "crate::wire_path::vec")]
         paths: Vec<PathBuf>,
         message: String,
+        review: StageReview,
     },
     Switch(String),
     CreateBranch(String),
@@ -1320,6 +1614,13 @@ pub enum Operation {
         upstream: String,
     },
     Rebase(String),
+    Reconcile {
+        branch: String,
+        upstream: String,
+        head: String,
+        target: String,
+        rebase: bool,
+    },
     CreateTag {
         name: String,
         oid: String,
@@ -1331,6 +1632,7 @@ pub enum Operation {
     },
     UndoCommit {
         expected: String,
+        branch: String,
     },
     Merge(String),
     CherryPick(String),
@@ -1342,6 +1644,7 @@ pub enum Operation {
     DropStash {
         name: String,
         oid: String,
+        subject: String,
     },
     Fetch,
     AddRemote {
@@ -1380,6 +1683,7 @@ impl Operation {
                 | Self::TrackBranch { .. }
                 | Self::Merge(_)
                 | Self::Rebase(_)
+                | Self::Reconcile { .. }
                 | Self::CherryPick(_)
                 | Self::Revert(_)
                 | Self::Continue(_)
@@ -1392,6 +1696,28 @@ impl Operation {
                 | Self::Resolve { .. }
         )
     }
+}
+
+fn parse_changed_files(raw: &[u8]) -> Result<Vec<FileStatus>> {
+    let mut parts = raw.split(|byte| *byte == 0);
+    let mut files = Vec::new();
+    while let Some(code) = parts.next().and_then(|code| code.first()) {
+        let first = parts.next().ok_or("Incomplete Git file list.")?;
+        let (original, path) = if matches!(code, b'R' | b'C') {
+            let second = parts.next().ok_or("Incomplete Git rename record.")?;
+            (Some(PathBuf::from(os_path(first)?)), second)
+        } else {
+            (None, first)
+        };
+        files.push(FileStatus {
+            path: PathBuf::from(os_path(path)?),
+            original,
+            index: *code as char,
+            worktree: ' ',
+            conflict: false,
+        });
+    }
+    Ok(files)
 }
 
 fn parse_status(raw: &[u8]) -> Result<Snapshot> {
@@ -1492,10 +1818,15 @@ pub struct Diff {
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Conflict {
+    #[serde(default = "default_marker_width")]
+    pub marker_width: usize,
     pub base: Option<String>,
     pub ours: Option<String>,
     pub theirs: Option<String>,
     pub expected: String,
+}
+fn default_marker_width() -> usize {
+    7
 }
 impl Diff {
     fn message(message: &str) -> Self {

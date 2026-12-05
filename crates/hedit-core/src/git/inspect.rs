@@ -17,6 +17,33 @@ pub struct Comparison {
     pub behind: usize,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Reconciliation {
+    pub head: String,
+    pub target: String,
+    pub incoming: Vec<BranchCommit>,
+    pub outgoing: Vec<BranchCommit>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct BranchCommit {
+    pub oid: String,
+    pub subject: String,
+    pub equivalent: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StashPreview {
+    pub sections: Vec<StashSection>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StashSection {
+    pub title: String,
+    pub kind: DiffKind,
+    pub files: Vec<FileStatus>,
+}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Tag {
     pub name: String,
     pub object: String,
@@ -82,7 +109,18 @@ impl Git {
             "--format=%H%x00%P%x00%an%x00%ar%x00%D%x00%s%x00",
         ]);
         if let Some(reference) = &scope.reference {
-            arguments.push(self.resolve_commit(root, reference)?.into());
+            let commit = self.resolve_commit(root, reference)?;
+            if let Some(path) = &scope.path {
+                validate_relative(path)?;
+                let mut object = OsString::from(format!("{commit}:"));
+                object.push(path.as_os_str());
+                let kind =
+                    self.run(root, &["cat-file".into(), "-t".into(), object], None, false)?;
+                if kind.stdout == b"blob\n" || (!kind.success && !root.join(path).is_dir()) {
+                    arguments.push("--follow".into());
+                }
+            }
+            arguments.push(commit.into());
         } else {
             arguments.extend(args(&["--branches", "--remotes", "--tags", "HEAD"]));
         }
@@ -162,32 +200,7 @@ impl Git {
             tip
         };
         check_oid(&base)?;
-        let raw = self.checked(
-            root,
-            &args(&[
-                "diff",
-                "--name-status",
-                "--no-renames",
-                "-z",
-                &base,
-                &head,
-                "--",
-            ]),
-            None,
-            false,
-        )?;
-        let mut parts = raw.split(|b| *b == 0);
-        let mut files = Vec::new();
-        while let Some(code) = parts.next().filter(|c| !c.is_empty()) {
-            let path = parts.next().ok_or("Incomplete comparison file list.")?;
-            files.push(FileStatus {
-                path: PathBuf::from(os_path(path)?),
-                original: None,
-                index: code[0] as char,
-                worktree: ' ',
-                conflict: false,
-            });
-        }
+        let files = self.changed_files(root, &base, &head)?;
         Ok(Comparison {
             base,
             head,
@@ -196,6 +209,98 @@ impl Git {
             behind,
         })
     }
+    pub fn reconcile(&self, root: &Path, upstream: &str, limit: usize) -> Result<Reconciliation> {
+        if let Some(result) = self.remote(
+            root,
+            crate::backend::GitQuery::Reconcile {
+                upstream: upstream.into(),
+                limit,
+            },
+        ) {
+            return result;
+        }
+        self.require_root(root)?;
+        let head = self.resolve_commit(root, "HEAD")?;
+        let target = self.resolve_commit(root, upstream)?;
+        let range = format!("{target}...{head}");
+        let limit = limit.clamp(1, 2000);
+        let read = |side: &str| -> Result<Vec<BranchCommit>> {
+            let output = self.command(
+                root,
+                &[
+                    "log",
+                    side,
+                    "--cherry-mark",
+                    "--topo-order",
+                    "--no-show-signature",
+                    "--format=%m%x00%H%x00%s",
+                    &format!("-{}", limit + 1),
+                    &range,
+                    "--",
+                ],
+            )?;
+            Ok(output
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.splitn(3, '\0');
+                    Some(BranchCommit {
+                        equivalent: parts.next()? == "=",
+                        oid: parts.next()?.into(),
+                        subject: parts.next()?.into(),
+                    })
+                })
+                .collect())
+        };
+        let mut incoming = read("--left-only")?;
+        let mut outgoing = read("--right-only")?;
+        let truncated = incoming.len() > limit || outgoing.len() > limit;
+        incoming.truncate(limit);
+        outgoing.truncate(limit);
+        Ok(Reconciliation {
+            head,
+            target,
+            incoming,
+            outgoing,
+            truncated,
+        })
+    }
+
+    pub fn stash_preview(&self, root: &Path, oid: &str) -> Result<StashPreview> {
+        if let Some(result) = self.remote(root, crate::backend::GitQuery::StashPreview(oid.into()))
+        {
+            return result;
+        }
+        self.require_root(root)?;
+        check_oid(oid)?;
+        let parents = self.command(root, &["rev-list", "--parents", "-n", "1", oid])?;
+        let parents: Vec<_> = parents.split_whitespace().collect();
+        let [_, base, index, remaining @ ..] = parents.as_slice() else {
+            return Err("The saved stash has no base or index to compare.".into());
+        };
+        let section = |title: &str, base: &str, head: &str| -> Result<StashSection> {
+            Ok(StashSection {
+                title: title.into(),
+                files: self.changed_files(root, base, head)?,
+                kind: DiffKind::Compare {
+                    base: base.into(),
+                    head: head.into(),
+                },
+            })
+        };
+        let mut sections = vec![
+            section("Staged changes", base, index)?,
+            section("Unstaged changes", index, oid)?,
+        ];
+        if let [untracked] = remaining {
+            sections.push(StashSection {
+                title: "Untracked files".into(),
+                files: self.commit_files(root, untracked)?,
+                kind: DiffKind::Commit((*untracked).into()),
+            });
+        }
+        Ok(StashPreview { sections })
+    }
+
     pub fn tags(&self, root: &Path) -> Result<Vec<Tag>> {
         if let Some(result) = self.remote(root, crate::backend::GitQuery::Tags) {
             return result;
