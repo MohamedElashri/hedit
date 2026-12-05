@@ -61,6 +61,29 @@ fn run() -> Result<(), String> {
     assert!(doc.is_ephemeral());
     assert!(doc.info().name == "file");
     let original = doc.text(10 * 1024 * 1024)?;
+    if args
+        .get(5)
+        .is_some_and(|mode| mode == "session_file_search")
+    {
+        let listing = hedit::folder::read_directory(remote.root())?;
+        assert!(listing.entries.iter().any(|entry| entry.name == "file"));
+        doc.replace(0, 0, "queued_needle🦀 ".into(), doc.info().revision)?;
+        let results = hedit::search::folders(
+            &[remote.root()],
+            "",
+            "queued_needle",
+            None,
+            &Default::default(),
+            &Default::default(),
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(results.hits.len(), 1);
+        assert_eq!(results.hits[0].path, path);
+        assert!(results.hits[0].text.contains("queued_needle🦀"));
+        remote.disconnect()?;
+        println!("SESSION_FILE_SEARCH_OK");
+        return Ok(());
+    }
     if matches!(
         args.get(5).map(String::as_str),
         Some("recover_saved" | "recover_unsaved")
