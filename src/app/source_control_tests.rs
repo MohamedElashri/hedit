@@ -3137,3 +3137,53 @@ fn sidebar_confirmation_is_visible_without_an_active_git_review() {
     assert!(!app.source_control.open);
     assert_eq!(app.active().view.id, id);
 }
+
+#[test]
+fn closing_the_workspace_folder_removes_scm_even_with_an_open_file_and_a_pending_refresh() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let open = root.join("main.rs");
+    app.open(&ctx, Some(open.clone()));
+    finish_app_job(&mut app, &ctx);
+    app.source_control.draft = "Keep this draft when reopening".into();
+    app.source_control.request(&ctx, None);
+    assert!(app.source_control.pending);
+
+    app.execute(&ctx, Command::CloseFolder);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.root.is_none());
+    assert!(app.source_control.repos.is_empty());
+    assert!(app.source_control.snapshot.is_none());
+    assert_eq!(app.active().page.info.path.as_deref(), open.to_str());
+    assert_eq!(
+        app.source_control.drafts[&root],
+        "Keep this draft when reopening"
+    );
+
+    app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.root.as_deref(), Some(root.as_path()));
+    assert_eq!(app.source_control.draft, "Keep this draft when reopening");
+}
+
+#[test]
+fn removing_one_of_two_folders_in_the_same_repository_keeps_source_control_attached() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    app.set_folder(hedit::folder::read_directory(nested.clone()).unwrap());
+    finish_git(&ctx, &mut app);
+
+    app.workspace
+        .folders
+        .retain(|folder| Path::new(&folder.path) != root);
+    app.git_folders_removed([root.clone()]);
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.root.as_deref(), Some(root.as_path()));
+    assert_eq!(app.source_control.repos, vec![root]);
+
+    app.execute(&ctx, Command::CloseFolder);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.repos.is_empty());
+}

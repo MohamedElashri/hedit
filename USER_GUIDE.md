@@ -613,7 +613,7 @@ helpers, SSH agent, signing, and hooks.
 | History | Open **Source Control Graph** and select a commit to review its files. **More Actions → History** also has Compare Revisions, Tags, Reflog, and Line History. |
 | Stashes | **More Actions → Stash** creates and manages stashes. Applying a stash keeps it available. |
 | Discard and undo | In a diff, **Discard…** backs up the working version before discarding it. **More Actions → Commit → Undo Last Commit…** leaves the changes staged. |
-| Repositories | Use **More Actions** to open or clone a repository. When several repositories are open, switch between them at the top of Source Control. |
+| Repositories | Use **More Actions** to open or clone a repository. When several repositories are open, switch between them at the top of Source Control. Removing an Explorer folder closes its repository view when no other open folder shares the repository. Open editor tabs and commit drafts are kept. |
 
 <!-- docs-screenshot docs/images/git.png | Source Control with a syntax-colored file diff -->
 
