@@ -56,15 +56,12 @@ struct OpenBuffer {
     page: u64,
 }
 
-fn disk_check(record: &Restore, open: &[OpenBuffer], remote: bool) -> Result<(), String> {
+fn check_open_buffer(record: &Restore, open: &[OpenBuffer]) -> Result<(), String> {
     if open
         .iter()
         .any(|buffer| buffer.path == record.path && buffer.dirty)
     {
         return Err("The open buffer has unsaved changes.".into());
-    }
-    if !remote {
-        search::verify_restore(record)?;
     }
     Ok(())
 }
@@ -105,7 +102,6 @@ impl HeditApp {
         let buffers = self.quality.undo_buffers.clone();
         let disk = self.quality.replace_undo.clone();
         let editor = Arc::clone(&self.workspace.editor);
-        let remote = self.workspace.remote.is_some();
         self.job(ctx, move || {
             let buffers = buffers
                 .into_iter()
@@ -121,7 +117,9 @@ impl HeditApp {
             let disk = disk
                 .into_iter()
                 .map(|record| {
-                    let reason = disk_check(&record, &open, remote).err();
+                    let reason = check_open_buffer(&record, &open)
+                        .and_then(|()| search::verify_restore(&record))
+                        .err();
                     (record.path, reason)
                 })
                 .collect();
@@ -181,7 +179,6 @@ impl HeditApp {
         let buffers = std::mem::take(&mut self.quality.undo_buffers);
         let disk = std::mem::take(&mut self.quality.replace_undo);
         let editor = Arc::clone(&self.workspace.editor);
-        let remote = self.workspace.remote.is_some();
         self.job(ctx, move || {
             let mut outcome = Outcome {
                 count: 0,
@@ -223,7 +220,7 @@ impl HeditApp {
                     if let Some(reason) = review.as_ref().and_then(|r| r.disk[index].1.as_ref()) {
                         return Err(reason.clone());
                     }
-                    disk_check(&record, &open, remote)?;
+                    check_open_buffer(&record, &open)?;
                     search::restore(&record)
                 })();
                 match result {
@@ -250,5 +247,77 @@ impl HeditApp {
             }
             Ok(Action::Quality(Box::new(quality::Event::Restored(outcome))))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the disposable SSH fixture from make test-remote-live"]
+    fn remote_undo_review_detects_conflicts_and_rechecks_at_apply() {
+        use crate::app::tests::finish_app_job;
+        use hedit::search::{self, FilePlan};
+        use sha2::{Digest, Sha256};
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = super::super::remote::live_test_workspace(directory.path());
+        let remote = workspace.remote.as_ref().unwrap().clone();
+        let root = PathBuf::from(&remote.config.root);
+        let mut records = Vec::new();
+        for name in ["eligible.txt", "changed-first.txt", "changed-later.txt"] {
+            std::fs::write(root.join(name), "original").unwrap();
+            let record = search::apply_recorded(&FilePlan {
+                path: remote.path(name).unwrap(),
+                open: false,
+                before: "original".into(),
+                after: "replacement".into(),
+                hash: Sha256::digest("original").into(),
+                encoding: "UTF-8".into(),
+                bom: false,
+                selected: true,
+            })
+            .unwrap();
+            records.push(record);
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.record_workspace_edit(vec![], records);
+        std::fs::write(root.join("changed-first.txt"), "external before review").unwrap();
+        app.review_workspace_undo(&ctx);
+        finish_app_job(&mut app, &ctx);
+        let review = app.quality.undo_review.as_ref().unwrap();
+        let statuses: Vec<_> = review
+            .disk
+            .iter()
+            .map(|(_, reason)| reason.as_deref())
+            .collect();
+        assert_eq!(
+            statuses,
+            [None, Some("The file changed after replacement."), None]
+        );
+
+        std::fs::write(root.join("changed-later.txt"), "external after review").unwrap();
+        app.undo_workspace_edit(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.busy {
+            assert!(Instant::now() < deadline, "remote undo did not finish");
+            app.receive(&ctx);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let error = app.error.as_deref().unwrap();
+        assert!(error.contains("changed-first.txt"));
+        assert!(error.contains("changed-later.txt"));
+        for (name, contents) in [
+            ("eligible.txt", "original"),
+            ("changed-first.txt", "external before review"),
+            ("changed-later.txt", "external after review"),
+        ] {
+            assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), contents);
+        }
+        assert_eq!(app.quality.replace_undo.len(), 2);
+        remote.disconnect().unwrap();
     }
 }

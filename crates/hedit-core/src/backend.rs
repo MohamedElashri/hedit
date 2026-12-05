@@ -76,6 +76,10 @@ pub enum Call {
         open: HashMap<PathBuf, String>,
     },
     Replace(search::FilePlan),
+    VerifyRestore {
+        path: PathBuf,
+        written: [u8; 32],
+    },
     Restore(search::Restore),
 }
 impl Call {
@@ -107,6 +111,7 @@ impl Call {
                     .collect::<Result<_, String>>()?;
             }
             Self::Replace(plan) => plan.path = map(&plan.path)?,
+            Self::VerifyRestore { path, .. } => *path = map(path)?,
             Self::Restore(record) => record.path = map(&record.path)?,
         }
         Ok(())
@@ -200,6 +205,9 @@ impl Call {
                 &cancel,
             )?),
             Self::Replace(plan) => value(search::apply_recorded(&plan)?),
+            Self::VerifyRestore { path, written } => {
+                value(search::verify_written(&path, &written)?)
+            }
             Self::Restore(record) => value(search::restore(&record)?),
         }
     }
