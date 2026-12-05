@@ -55,6 +55,8 @@ fn profile_provider_frames() {
     use std::time::{Duration,Instant};
     let editor=std::env::var_os("HEDIT_PLUGIN_PROBE_EDITOR").expect("Set HEDIT_PLUGIN_PROBE_EDITOR to the built editor");
     let output=std::env::var_os("HEDIT_PLUGIN_UI_PROBE_OUT").expect("Set HEDIT_PLUGIN_UI_PROBE_OUT");
+    #[cfg(target_os = "linux")]
+    plugin_runtime::tool::fixture_launcher(std::path::Path::new(&editor)).unwrap();
     let helper=std::env::current_exe().unwrap().parent().unwrap().join("hedit-plugin.app");
     assert!(std::process::Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/scripts/macos_plugin_helper.py")).arg("--editor").arg(editor).arg("--output").arg(helper).status().unwrap().success());
     let text="café / 東京\r\n".repeat(2000);
