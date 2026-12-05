@@ -678,9 +678,19 @@ impl HeditApp {
     pub(super) fn git_folders_removed(&mut self, removed: impl IntoIterator<Item = PathBuf>) {
         let state = &mut self.source_control;
         for folder in removed {
+            // Git reports canonical local roots, while a restored workspace can
+            // still contain an alias (such as /var on macOS or a drive prefix).
+            let canonical = self
+                .workspace
+                .remote
+                .is_none()
+                .then(|| folder.canonicalize().ok())
+                .flatten();
+            let location = canonical.as_deref().unwrap_or(&folder);
             state
                 .explicit_roots
-                .retain(|root| !root.starts_with(&folder) && !folder.starts_with(root));
+                .retain(|root| !root.starts_with(location) && !location.starts_with(root));
+            state.removed_folders.extend(canonical);
             state.removed_folders.insert(folder);
         }
         let folders = &self.workspace.folders;
