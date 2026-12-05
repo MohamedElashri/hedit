@@ -2091,6 +2091,7 @@ dependencies = [
  "hedit-protocol",
  "ignore",
  "memchr",
+ "memmap2",
  "percent-encoding",
  "regex",
  "rustix 1.1.6",

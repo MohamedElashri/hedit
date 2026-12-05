@@ -734,10 +734,25 @@ impl HeditApp {
                     &self.active().page.text,
                     &choice,
                 ) {
-                    Ok((text, cursor)) => self.batch(hedit::advanced::Batch {
-                        text,
-                        selections: vec![hedit::advanced::Selection::caret(cursor)],
-                    }),
+                    Ok((text, cursor)) => {
+                        let base = cursor.saturating_sub(choice.edits[0].new_text.chars().count());
+                        let target = choice
+                            .fields
+                            .as_ref()
+                            .map_or(cursor, |fields| base + fields.last().unwrap()[0].0);
+                        if self.apply_edit(
+                            hedit::editing::Edit {
+                                text,
+                                anchor: target,
+                                head: target,
+                            },
+                            None,
+                        ) {
+                            if let Some(fields) = choice.fields.filter(|fields| fields.len() > 1) {
+                                self.start_snippet(base, fields);
+                            }
+                        }
+                    }
                     Err(e) => self.notice = e,
                 }
             }
@@ -941,7 +956,7 @@ impl HeditApp {
         value: serde_json::Value,
         encoding: hedit::language_server::text::Encoding,
     ) {
-        use hedit::language_server::text::{Range, TextEdit};
+        use hedit::language_server::text::{EditValidator, Range, TextEdit};
         let Some(query) = self.auto.intent.clone() else {
             return;
         };
@@ -965,16 +980,12 @@ impl HeditApp {
             return;
         };
         let mut choices = vec![];
+        let validator = EditValidator::new(source, encoding);
         for item in items.iter().take(2000) {
-            // The client advertises plain-text completions. Never insert
-            // unsupported snippet syntax or execute completion commands.
-            if item["insertTextFormat"] == 2 {
-                continue;
-            }
             let Some(label) = item["label"].as_str().filter(|s| s.len() <= 2048) else {
                 continue;
             };
-            let edit = if let Some(edit) = item.get("textEdit") {
+            let mut edit = if let Some(edit) = item.get("textEdit") {
                 let Ok(edit) = serde_json::from_value::<TextEdit>(edit.clone()) else {
                     continue;
                 };
@@ -984,6 +995,25 @@ impl HeditApp {
                     range: Range { start, end },
                     new_text: item["insertText"].as_str().unwrap_or(label).to_owned(),
                 }
+            };
+            let fields = if item["insertTextFormat"] == 2 {
+                if edit.new_text.len() > 16 * 1024
+                    || edit.new_text.matches("${").take(129).count() > 128
+                {
+                    continue;
+                }
+                if self.active().page.info.eol == "CRLF" {
+                    edit.new_text = edit.new_text.replace("\r\n", "\n").replace('\n', "\r\n");
+                }
+                let Some(expansion) =
+                    hedit::intelligence::expand_fields_bounded(&edit.new_text, "", None, 64 * 1024)
+                else {
+                    continue;
+                };
+                edit.new_text = expansion.text;
+                Some(expansion.fields)
+            } else {
+                None
             };
             let mut edits = vec![edit];
             if let Some(additional) = item.get("additionalTextEdits") {
@@ -996,7 +1026,7 @@ impl HeditApp {
                 }
                 edits.extend(additional);
             }
-            if hedit::language_server::text::apply(source, &edits, encoding).is_err() {
+            if validator.validate(&edits).is_err() {
                 continue;
             }
             choices.push(Choice::Language(language_servers::Completion {
@@ -1009,6 +1039,7 @@ impl HeditApp {
                     .collect(),
                 edits,
                 encoding,
+                fields,
             }));
             if choices.len() == SHOWN {
                 break;

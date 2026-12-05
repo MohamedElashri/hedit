@@ -289,7 +289,7 @@ impl Features {
     }
     pub fn enabled(&self, feature: super::Feature) -> bool {
         match feature {
-            super::Feature::Completion => self.completion,
+            super::Feature::Completion | super::Feature::SignatureHelp => self.completion,
             super::Feature::Hover => self.hover,
             super::Feature::Definition => self.definition,
             super::Feature::References => self.references,

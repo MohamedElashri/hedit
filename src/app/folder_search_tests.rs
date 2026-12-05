@@ -402,7 +402,7 @@ fn regression_folder_undo_can_retry_a_temporarily_missing_file() {
     finish_app_job(&mut app, &ctx);
     let moved = file.with_extension("moved");
     std::fs::rename(&file, &moved).unwrap();
-    app.undo_folder_replacements(&ctx);
+    app.undo_workspace_edit(&ctx);
     let started = Instant::now();
     while app.busy {
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -412,7 +412,7 @@ fn regression_folder_undo_can_retry_a_temporarily_missing_file() {
     assert!(app.error.take().is_some());
     assert_eq!(app.quality.replace_undo.len(), 1);
     std::fs::rename(moved, &file).unwrap();
-    app.undo_folder_replacements(&ctx);
+    app.undo_workspace_edit(&ctx);
     finish_app_job(&mut app, &ctx);
     assert_eq!(
         std::fs::read_to_string(file).unwrap(),

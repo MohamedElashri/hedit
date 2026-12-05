@@ -633,6 +633,39 @@ fn selection_only_skips_a_different_tab() {
 }
 
 #[test]
+fn scoped_replace_keeps_the_adjusted_scope_after_one_replacement() {
+    let (_directory, _ctx, mut app) = app_with("foo foo\nfoo foo");
+    let id = app.active().view.id;
+    app.quality.selection_only = true;
+    app.quality.scope = Some((id, 0, 7));
+    app.query = "foo".into();
+    app.replacement = "wider".into();
+    app.set_selections(vec![hedit::advanced::Selection { anchor: 0, head: 3 }]);
+    app.replace_advanced(false);
+    assert!(app.quality.selection_only);
+    assert_eq!(app.quality.scope, Some((id, 0, 9)));
+    app.replace_advanced(true);
+    assert_eq!(app.active().page.text, "wider wider\nfoo foo");
+}
+
+#[test]
+fn scoped_find_keeps_a_different_paged_tab_out_of_scope() {
+    let (directory, ctx, mut app) = app_with("needle here");
+    app.quality.selection_only = true;
+    app.quality.scope = Some((app.active().view.id, 0, 6));
+    app.query = "needle".into();
+    let path = directory.path().join("paged.txt");
+    std::fs::write(&path, "needle in a different file\n".repeat(90_000)).unwrap();
+    app.open(&ctx, Some(path));
+    finish_app_job(&mut app, &ctx);
+    assert!(app.active().page.info.paged);
+    app.find_advanced(&ctx, false);
+    assert!(!app.busy);
+    assert!(app.quality.match_status.contains("this tab"));
+    assert_eq!(app.active().view.anchor, app.active().view.head);
+}
+
+#[test]
 fn folder_search_includes_named_unsaved_files_from_the_editor() {
     let (directory, ctx, mut app) = app_with("");
     let root = directory.path().join("project");

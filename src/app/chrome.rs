@@ -1340,7 +1340,7 @@ fn command_group(
 }
 impl HeditApp {
     fn edit_menu(&self, ui: &mut egui::Ui, action: &mut Option<Command>) {
-        for command in [Command::Undo, Command::Redo] {
+        for command in [Command::Undo, Command::Redo, Command::WorkspaceUndo] {
             if menu_item(ui, self, command) {
                 *action = Some(command);
                 ui.close();
