@@ -188,7 +188,7 @@ LogLevel {"DEBUG3" if ARGS.debug_server else "ERROR"}
 
 
 class Wire:
-    def __init__(self, state, helper, home):
+    def __init__(self, state, helper, home, version=PROTOCOL_VERSION):
         command = f"exec {shlex.quote(str(helper))} bridge --state {shlex.quote(str(state))}"
         env = dict(os.environ, HOME=str(home))
         self.proc = subprocess.Popen([
@@ -199,6 +199,7 @@ class Wire:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, bufsize=0)
         self.next_id = 0
+        self.version = version
         try:
             self.hello = self.call(op="hello")
         except BaseException as error:
@@ -208,7 +209,7 @@ class Wire:
 
     def send(self, **request):
         self.next_id += 1
-        data = json.dumps(dict(version=PROTOCOL_VERSION, id=self.next_id, request=request),
+        data = json.dumps(dict(version=self.version, id=self.next_id, request=request),
                           ensure_ascii=False, separators=(",", ":")).encode()
         assert 0 < len(data) <= MAX_FRAME
         self.proc.stdin.write(struct.pack(">I", len(data)) + data)
@@ -232,7 +233,7 @@ class Wire:
         length = struct.unpack(">I", self.exact(4))[0]
         assert 0 < length <= MAX_FRAME
         reply = json.loads(self.exact(length))
-        assert reply["version"] == PROTOCOL_VERSION and reply["id"] == self.next_id
+        assert reply["version"] == self.version and reply["id"] == self.next_id
         return reply["result"]
 
     def call(self, **request):
@@ -294,10 +295,10 @@ class LiveTests(unittest.TestCase):
             if process.returncode == 0 and str(self.state) in process.stdout:
                 os.kill(pid, signal.SIGTERM)
 
-    def worker(self, stage=None):
+    def worker(self, stage=None, *, helper=None):
         marker = self.base / "gate"
         env = dict(PATH="/usr/bin:/bin", LC_ALL="C")
-        executable = ARGS.fault_binary if stage else ARGS.binary
+        executable = helper or (ARGS.fault_binary if stage else ARGS.binary)
         if stage:
             self.assertIsNotNone(executable, "--fault-binary required for deterministic crash tests")
             env.update(HEDIT_REMOTE_TEST_STAGE=stage, HEDIT_REMOTE_TEST_GATE=str(marker))
@@ -321,8 +322,8 @@ class LiveTests(unittest.TestCase):
         wait_for(listening)
         return proc, marker
 
-    def wire(self):
-        wire = Wire(self.state, ARGS.binary, self.home)
+    def wire(self, *, helper=None, version=PROTOCOL_VERSION):
+        wire = Wire(self.state, helper or ARGS.binary, self.home, version)
         self.wires.append(wire)
         return wire
 
@@ -332,6 +333,58 @@ class LiveTests(unittest.TestCase):
         epoch = wire.call(op="acquire", takeover=False)["epoch"]
         doc = wire.call(op="open", epoch=epoch, path=list(b"file"))["info"]["document"]
         return epoch, doc
+
+    def test_v079_helper_upgrade_and_rollback_preserve_workspace(self):
+        if ARGS.v079_binary is None:
+            self.skipTest("provide the released 0.7.9 helper with --v079-binary")
+        old_helper = ARGS.v079_binary
+        old_version = 5
+        old_worker, _ = self.worker(helper=old_helper)
+        old = self.wire(helper=old_helper, version=old_version)
+        old_epoch, document = self.document(old, "base")
+        old.call(**self.edit(old, old_epoch, document, text="before upgrade 🦀\n"))
+        scratch = old.call(op="scratch", epoch=old_epoch)["info"]["document"]
+        old.call(**self.edit(old, old_epoch, scratch, text="unsaved scratchpad"))
+        self.root.joinpath("file").unlink()
+
+        # A mismatched bridge must leave the existing worker and writer intact.
+        with self.assertRaises(AssertionError):
+            self.wire()
+        self.assertEqual(self.text(old, document), "before upgrade 🦀\nbase")
+        original_session = old.session
+        old.close()
+        old_worker.terminate()
+        old_worker.wait(timeout=5)
+
+        new_worker, _ = self.worker()
+        new = self.wire()
+        self.assertEqual(new.session, original_session)
+        new.call(op="workspace", path=list(os.fsencode(self.root)))
+        new_epoch = new.call(op="acquire", takeover=False)["epoch"]
+        self.assertGreater(new_epoch, old_epoch)
+        self.assertEqual(self.text(new, document), "before upgrade 🦀\nbase")
+        self.assertEqual(self.text(new, scratch), "unsaved scratchpad")
+        new.call(**self.edit(new, new_epoch, document, sequence=2, text="after upgrade\n"))
+        view = {"active": document, "fixture_cursor": 8}
+        new.call(op="metadata", epoch=new_epoch, value=view)
+        new.call(op="save", session=new.session, epoch=new_epoch, document=scratch,
+                 sequence=1, operation="a" * 64, target=list(b"recovered.txt"))
+        new.close()
+        new_worker.terminate()
+        new_worker.wait(timeout=5)
+
+        self.worker(helper=old_helper)
+        rolled_back = self.wire(helper=old_helper, version=old_version)
+        self.assertEqual(rolled_back.session, original_session)
+        rolled_back.call(op="workspace", path=list(os.fsencode(self.root)))
+        epoch = rolled_back.call(op="acquire", takeover=False)["epoch"]
+        self.assertGreater(epoch, new_epoch)
+        self.assertEqual(self.text(rolled_back, document), "after upgrade\nbefore upgrade 🦀\nbase")
+        self.assertEqual(rolled_back.call(op="metadata", epoch=epoch, value=None)["value"], view)
+        saved = rolled_back.call(op="open", epoch=epoch, path=list(b"recovered.txt"))["info"]
+        self.assertEqual(saved["document"], scratch)
+        self.assertFalse(saved["dirty"])
+        self.assertEqual(self.root.joinpath("recovered.txt").read_text(), "unsaved scratchpad")
 
     def edit(self, wire, epoch, doc, sequence=1, text="pending", session=None):
         return dict(op="apply", session=session or wire.session, epoch=epoch, document=doc,
@@ -876,6 +929,8 @@ def parse_args(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/hedit-remote")
     parser.add_argument("--fault-binary", type=Path, required=True)
+    parser.add_argument("--v079-binary", type=Path,
+                        help="Released 0.7.9 SSH helper for the upgrade and rollback test")
     parser.add_argument("--probe-binary", type=Path,
                         default=ROOT / "target/debug/examples/remote_workspace_probe",
                         help="Production workspace probe executable")
@@ -895,6 +950,8 @@ def main():
     ARGS = parse_args()
     ARGS.binary = ARGS.binary.resolve(strict=True)
     ARGS.fault_binary = ARGS.fault_binary.resolve(strict=True)
+    if ARGS.v079_binary is not None:
+        ARGS.v079_binary = ARGS.v079_binary.resolve(strict=True)
     ARGS.probe_binary = ARGS.probe_binary.resolve()
     LAB = Lab()
     try:
