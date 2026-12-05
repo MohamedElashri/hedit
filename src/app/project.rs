@@ -241,7 +241,8 @@ impl HeditApp {
         self.project.invalidate();
     }
     pub(super) fn close_folder(&mut self) {
-        self.workspace.folders.clear();
+        let removed = std::mem::take(&mut self.workspace.folders);
+        self.git_folders_removed(removed.into_iter().map(|folder| PathBuf::from(folder.path)));
         self.project.invalidate();
         self.project.expanded.clear();
         self.project.create = None;
@@ -249,6 +250,7 @@ impl HeditApp {
     }
     fn remove_folder(&mut self, path: &str) {
         self.workspace.folders.retain(|f| f.path != path);
+        self.git_folders_removed([PathBuf::from(path)]);
         self.project.invalidate();
         self.project.create = None;
         // Preserve expansions shared by nested or overlapping roots.
