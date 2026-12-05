@@ -2,6 +2,7 @@
 use super::*;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
 use tokio_rustls::{
     rustls::{
         self,
@@ -12,7 +13,10 @@ use tokio_rustls::{
 const CERT: &[u8] = include_bytes!("../../tests/fixtures/tls-cert.der");
 const ROOT: &[u8] = include_bytes!("../../tests/fixtures/tls-root.der");
 const KEY: &[u8] = include_bytes!("../../tests/fixtures/tls-key.der");
-async fn server(response: &'static [u8], stall: bool) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+async fn server(
+    response: &'static [u8],
+    stall: Option<oneshot::Sender<()>>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -56,10 +60,9 @@ async fn server(response: &'static [u8], stall: bool) -> (SocketAddr, tokio::tas
             .to_ascii_lowercase()
             .contains("content-type: application/json"));
         assert!(!request.to_ascii_lowercase().contains("authorization:"));
-        if stall {
-            let mut byte = [0];
-            let _ = stream.read(&mut byte).await;
-            let _ = stream.read(&mut byte).await;
+        if let Some(ready) = stall {
+            let _ = ready.send(());
+            while let Ok(1..) = stream.read(&mut bytes).await {}
             return;
         }
         let _ = stream.write_all(response).await;
@@ -86,7 +89,7 @@ fn client(address: SocketAddr, trusted: bool) -> Client {
         .https_only(true)
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
         .resolve_to_addrs("example.test", &[address]);
     if trusted {
         builder = builder.add_root_certificate(reqwest::Certificate::from_der(ROOT).unwrap());
@@ -103,9 +106,9 @@ async fn tls_transport_pins_addresses_checks_trust_and_bounds_encoded_and_stream
         (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n".as_slice(),4,false),
         (b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\xff".as_slice(),64,false),
     ] {
-        let (address,server)=server(reply,false).await;let endpoint=local_endpoint(address,maximum);let result=transfer(&endpoint,"text".into(),&[address],&client(address,true)).await;assert_eq!(result.is_ok(),accepted,"{result:?}");server.await.unwrap();
+        let (address,server)=server(reply,None).await;let endpoint=local_endpoint(address,maximum);let result=transfer(&endpoint,"text".into(),&[address],&client(address,true)).await;assert_eq!(result.is_ok(),accepted,"{result:?}");server.await.unwrap();
     }
-    let (address, server) = server(b"", false).await;
+    let (address, server) = server(b"", None).await;
     let endpoint = local_endpoint(address, 64);
     assert!(transfer(
         &endpoint,
@@ -119,17 +122,19 @@ async fn tls_transport_pins_addresses_checks_trust_and_bounds_encoded_and_stream
 }
 #[tokio::test]
 async fn a_stalled_transport_can_be_dropped_immediately_without_waiting_for_the_server() {
-    let (address, server) = server(b"", true).await;
+    let (received, ready) = oneshot::channel();
+    let (address, server) = server(b"", Some(received)).await;
     let endpoint = local_endpoint(address, 64);
     let cancel = Cancel::default();
     let client = client(address, true);
     let addresses = [address];
     let mut request = Box::pin(transfer(&endpoint, "fixture".into(), &addresses, &client));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut request)
-            .await
-            .is_err()
-    );
+    tokio::select! {
+        ready = tokio::time::timeout(Duration::from_secs(4), ready) => {
+            ready.expect("fixture did not receive the request").unwrap();
+        }
+        response = &mut request => panic!("stalled response unexpectedly finished: {response:?}"),
+    }
     cancel.cancel();
     let start = Instant::now();
     tokio::select! {biased;_=cancel.cancelled()=>{},_=&mut request=>panic!("stalled response unexpectedly finished")};
