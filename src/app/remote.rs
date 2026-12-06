@@ -1498,6 +1498,32 @@ fn wait_for_window(mut child: std::process::Child, timeout: Duration) -> Result<
 }
 
 #[cfg(test)]
+pub(super) fn live_test_workspace(storage: &std::path::Path) -> Workspace {
+    let fixture: serde_json::Value = serde_json::from_str(
+        &std::env::var("HEDIT_REMOTE_TEST_CONFIG").expect("missing disposable SSH fixture"),
+    )
+    .unwrap();
+    let config = hedit::remote::Config {
+        target: hedit_remote::client::SshTarget {
+            routing: Default::default(),
+            host: "lab".into(),
+            user: None,
+            port: fixture["port"].as_u64().unwrap() as u16,
+            config: Some(fixture["config"].as_str().unwrap().into()),
+            helper: fixture["helper"].as_str().unwrap().into(),
+            state: fixture["state"].as_str().unwrap().into(),
+        },
+        root: fixture["root"].as_str().unwrap().into(),
+        managed: false,
+        interactive_auth: false,
+        takeover: false,
+    };
+    let (workspace, errors) = Workspace::connect_remote(storage.join("client"), config).unwrap();
+    assert!(errors.is_empty());
+    workspace
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2272,29 +2298,8 @@ mod tests {
     #[test]
     #[ignore = "requires the disposable SSH fixture from make test-remote-live"]
     fn checkpoint_defers_remote_view_while_a_document_job_is_busy() {
-        let fixture: serde_json::Value = serde_json::from_str(
-            &std::env::var("HEDIT_REMOTE_TEST_CONFIG").expect("missing disposable SSH fixture"),
-        )
-        .unwrap();
-        let config = hedit::remote::Config {
-            target: hedit_remote::client::SshTarget {
-                routing: Default::default(),
-                host: "lab".into(),
-                user: None,
-                port: fixture["port"].as_u64().unwrap() as u16,
-                config: Some(fixture["config"].as_str().unwrap().into()),
-                helper: fixture["helper"].as_str().unwrap().into(),
-                state: fixture["state"].as_str().unwrap().into(),
-            },
-            root: fixture["root"].as_str().unwrap().into(),
-            managed: false,
-            interactive_auth: false,
-            takeover: false,
-        };
         let directory = tempfile::tempdir().unwrap();
-        let (workspace, errors) =
-            Workspace::connect_remote(directory.path().join("client"), config).unwrap();
-        assert!(errors.is_empty());
+        let workspace = live_test_workspace(directory.path());
         let ctx = egui::Context::default();
         let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
         let document = app.workspace.editor.get(app.active().view.id).unwrap();

@@ -25,7 +25,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FRAME = 65536
-PROTOCOL_VERSION = 6
+PROTOCOL_VERSION = 7
 ARGS = None
 LAB = None
 
@@ -705,6 +705,12 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(self.root.joinpath("file").read_text(), "LAST_TAB_ALIVEbase")
 
     def test_busy_document_job_cannot_block_remote_checkpoint_on_ui_thread(self):
+        self.run_editor_test("app::remote::tests::checkpoint_defers_remote_view_while_a_document_job_is_busy")
+
+    def test_remote_undo_review_detects_conflicts_and_rechecks_at_apply(self):
+        self.run_editor_test("app::workspace_undo::tests::remote_undo_review_detects_conflicts_and_rechecks_at_apply")
+
+    def run_editor_test(self, name):
         artifacts = [json.loads(line) for line in ARGS.editor_test_artifacts.read_text().splitlines()]
         binaries = [row["executable"] for row in artifacts
                     if row.get("reason") == "compiler-artifact" and row.get("executable")
@@ -715,7 +721,7 @@ class LiveTests(unittest.TestCase):
         fixture = dict(port=LAB.port, config=str(LAB.client_config), helper=str(ARGS.binary),
                        state=str(self.state), root=str(self.root))
         result = subprocess.run([binaries[0], "--ignored", "--exact",
-            "app::remote::tests::checkpoint_defers_remote_view_while_a_document_job_is_busy",
+            name,
             "--nocapture", "--test-threads=1"],
             env=dict(os.environ, HEDIT_REMOTE_TEST_CONFIG=json.dumps(fixture)),
             capture_output=True, text=True, timeout=40)

@@ -620,18 +620,32 @@ pub fn restore(record: &Restore) -> Result<(), String> {
 }
 
 pub fn verify_restore(record: &Restore) -> Result<(), String> {
+    if let Some(result) = crate::backend::route(
+        &record.path,
+        crate::backend::Call::VerifyRestore {
+            path: record.path.clone(),
+            written: record.written,
+        },
+        &AtomicBool::new(false),
+    ) {
+        return result;
+    }
+    verify_written(&record.path, &record.written)
+}
+
+pub(crate) fn verify_written(path: &Path, written: &[u8; 32]) -> Result<(), String> {
     let changed = || {
         format!(
             "{} changed after the replacement; it was left as it is.",
-            record.path.display()
+            path.display()
         )
     };
-    let metadata = std::fs::symlink_metadata(&record.path).map_err(|e| e.to_string())?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.len() > crate::text_encoding::DECODE_LIMIT {
         return Err(changed());
     }
-    let current = std::fs::read(&record.path).map_err(|e| e.to_string())?;
-    if <[u8; 32]>::from(Sha256::digest(&current)) != record.written {
+    let current = std::fs::read(path).map_err(|e| e.to_string())?;
+    if &<[u8; 32]>::from(Sha256::digest(&current)) != written {
         return Err(changed());
     }
     Ok(())

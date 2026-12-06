@@ -434,6 +434,7 @@ impl Runtime {
                                 )
                         }
                         Call::Replace(plan) => dirty.contains(&Files::relative(&plan.path)?),
+                        Call::VerifyRestore { path, .. } => dirty.contains(&Files::relative(path)?),
                         Call::Restore(record) => dirty.contains(&Files::relative(&record.path)?),
                         _ => false,
                     };
@@ -795,6 +796,19 @@ impl Runtime {
         }
     }
 }
+fn restore_format(
+    files: &Files,
+    path: &[u8],
+    written: &[u8; 32],
+) -> std::result::Result<(String, bool), String> {
+    let (_, encoding, bom, hash) =
+        host::read_encoded(&files.root, path).map_err(|e| e.to_string())?;
+    if hash.as_slice() != written {
+        return Err("The file changed after replacement.".into());
+    }
+    Ok((encoding, bom))
+}
+
 fn execute(
     files: Files,
     mut call: Call,
@@ -847,15 +861,16 @@ fn execute(
             })
             .map_err(|_| "Cannot encode replacement result.".into())
         }
+        Call::VerifyRestore { path, written } => {
+            let path = Files::relative(&path).map_err(|e| e.to_string())?;
+            restore_format(&files, &path, &written)?;
+            Ok(serde_json::Value::Null)
+        }
         Call::Restore(record) => {
             let path = Files::relative(&record.path).map_err(|e| e.to_string())?;
-            let (_, encoding, bom, hash) =
-                host::read_encoded(&files.root, &path).map_err(|e| e.to_string())?;
-            if hash != record.written {
-                return Err("The file changed after replacement.".into());
-            }
+            let (encoding, bom) = restore_format(&files, &path, &record.written)?;
             let bytes = hedit_core::text_encoding::encode(&record.before, &encoding, bom)?;
-            host::atomic_save(&files.root, &path, &bytes, Some(&hash))
+            host::atomic_save(&files.root, &path, &bytes, Some(&record.written))
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::Value::Null)
         }
@@ -920,6 +935,62 @@ mod tests {
         runtime.owner(1, epoch).unwrap();
         (temp, journal, runtime, epoch)
     }
+
+    #[test]
+    fn restore_review_checks_the_current_host_file_and_apply_checks_it_again() {
+        use sha2::{Digest, Sha256};
+        let (_temp, journal, runtime, _) = language_fixture();
+        let files = || Files {
+            root: journal.root_file().unwrap(),
+            path: journal.root_path().unwrap(),
+            state: journal.state_path().to_owned(),
+        };
+        let path = PathBuf::from("main.rs");
+        let written = Sha256::digest(b"fo").into();
+        let verify = || {
+            execute(
+                files(),
+                Call::VerifyRestore {
+                    path: path.clone(),
+                    written,
+                },
+                HashMap::new(),
+                Arc::new(AtomicBool::new(false)),
+                runtime.git_lock.clone(),
+            )
+        };
+        assert!(verify().is_ok());
+
+        let source = journal.root_path().unwrap().join(&path);
+        std::fs::write(&source, "external").unwrap();
+        let record = hedit_core::search::Restore {
+            path: path.clone(),
+            written,
+            before: "original".into(),
+        };
+        assert_eq!(verify().unwrap_err(), "The file changed after replacement.");
+        assert!(execute(
+            files(),
+            Call::Restore(record.clone()),
+            HashMap::new(),
+            Arc::new(AtomicBool::new(false)),
+            runtime.git_lock.clone()
+        )
+        .is_err());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "external");
+
+        std::fs::write(&source, "fo").unwrap();
+        assert!(execute(
+            files(),
+            Call::Restore(record),
+            HashMap::new(),
+            Arc::new(AtomicBool::new(false)),
+            runtime.git_lock.clone()
+        )
+        .is_ok());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "original");
+    }
+
     #[test]
     fn language_workers_require_trust_session_and_epoch_and_are_revoked_on_disconnect() {
         use hedit_core::language_server::Operation;
