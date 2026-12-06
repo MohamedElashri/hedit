@@ -180,6 +180,16 @@ pub fn read_encoded(root: &File, bytes: &[u8]) -> Result<(String, String, bool, 
     Ok((text, encoding, bom, Sha256::digest(&raw).to_vec()))
 }
 pub fn atomic_save(root: &File, path: &[u8], bytes: &[u8], expected: Option<&[u8]>) -> Result<()> {
+    atomic_save_with(root, path, bytes, expected, |_, _| Ok(()))
+}
+
+pub(crate) fn atomic_save_with(
+    root: &File,
+    path: &[u8],
+    bytes: &[u8],
+    expected: Option<&[u8]>,
+    before_publish: impl FnOnce(&Metadata, &OsStr) -> Result<()>,
+) -> Result<()> {
     use sha2::{Digest, Sha256};
     use std::io::Write;
     let (directory, name) = parent(root, path)?;
@@ -244,6 +254,9 @@ pub fn atomic_save(root: &File, path: &[u8], bytes: &[u8], expected: Option<&[u8
             hedit_core::document::copy_permissions(source, &staged)
                 .map_err(|_| Error::Permission)?;
             staged.sync_all().map_err(|_| Error::Storage)?;
+        }
+        before_publish(&staged.metadata().map_err(|_| Error::Storage)?, &temporary)?;
+        if old.is_some() {
             sys::renameat(&directory, &temporary, &directory, &name).map_err(|_| Error::Storage)?;
         } else {
             rename_noreplace(&directory, &temporary, &directory, &name)?;
@@ -283,6 +296,72 @@ pub fn rename_noreplace(from: &File, name: &OsStr, to: &File, target: &OsStr) ->
             Err(Error::Conflict)
         }
     }
+}
+
+pub(crate) fn confirm_save(root: &File, path: &[u8], proof: &[u8]) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    let evidence = publication_evidence(proof)?;
+    let (Ok(source), Ok((directory, _))) = (open_source(root, path), parent(root, path)) else {
+        return Ok(false);
+    };
+    let before = source.metadata().map_err(|_| Error::Storage)?;
+    if evidence.is_some_and(|(identity, _)| !matches_save_identity(identity, &before)) {
+        return Ok(false);
+    }
+    let bytes =
+        hedit_core::file_io::read_bounded(source, (crate::protocol::MAX_DOCUMENT * 4) as u64)
+            .map_err(|_| Error::Storage)?;
+    let Ok(current) =
+        open_source(root, path).and_then(|f| f.metadata().map_err(|_| Error::Storage))
+    else {
+        return Ok(false);
+    };
+    if stamp(&before) != stamp(&current) || Sha256::digest(&bytes).as_slice() != &proof[..32] {
+        return Ok(false);
+    }
+    directory.sync_all().map_err(|_| Error::Storage)?;
+    Ok(true)
+}
+
+fn publication_evidence(proof: &[u8]) -> Result<Option<(&[u8], &OsStr)>> {
+    if proof.len() == 32 {
+        return Ok(None); // A 0.7.x intent only recorded the content digest.
+    }
+    let temporary = proof.get(48..).ok_or(Error::Corrupt)?;
+    let id = temporary.strip_prefix(b".hedit-").ok_or(Error::Corrupt)?;
+    if id.len() != 64 || !id.iter().all(u8::is_ascii_hexdigit) {
+        return Err(Error::Corrupt);
+    }
+    Ok(Some((&proof[32..48], OsStr::from_bytes(temporary))))
+}
+
+fn matches_save_identity(identity: &[u8], metadata: &Metadata) -> bool {
+    identity[..8] == metadata.dev().to_be_bytes() && identity[8..] == metadata.ino().to_be_bytes()
+}
+
+pub(crate) fn discard_unpublished_save(root: &File, path: &[u8], proof: &[u8]) -> Result<bool> {
+    let Some((identity, temporary)) = publication_evidence(proof)? else {
+        return Ok(false);
+    };
+    let Ok((directory, _)) = parent(root, path) else {
+        return Ok(false);
+    };
+    let staged = match sys::openat(
+        &directory,
+        temporary,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => File::from(file),
+        Err(_) => return Ok(false),
+    };
+    let metadata = staged.metadata().map_err(|_| Error::Storage)?;
+    if !metadata.is_file() || !matches_save_identity(identity, &metadata) {
+        return Ok(false);
+    }
+    sys::unlinkat(&directory, temporary, sys::AtFlags::empty()).map_err(|_| Error::Storage)?;
+    directory.sync_all().map_err(|_| Error::Storage)?;
+    Ok(true)
 }
 
 pub fn private_file(dir: &File, name: &str) -> Result<File> {

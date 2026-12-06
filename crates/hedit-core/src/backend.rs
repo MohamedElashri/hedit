@@ -268,7 +268,7 @@ pub trait Backend: Send + Sync {
         path: &Path,
         target: Option<&Path>,
         expected_revision: u64,
-    ) -> Result<(), String>;
+    ) -> Result<PathBuf, String>;
     fn retarget(&self, from: &Path, to: &Path) -> Result<(), String>;
     fn history(
         &self,

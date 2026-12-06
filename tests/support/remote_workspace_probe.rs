@@ -61,6 +61,72 @@ fn run() -> Result<(), String> {
     assert!(doc.is_ephemeral());
     assert!(doc.info().name == "file");
     let original = doc.text(10 * 1024 * 1024)?;
+    if matches!(
+        args.get(5).map(String::as_str),
+        Some("recover_saved" | "recover_unsaved")
+    ) {
+        let target = remote.path("save-result.txt")?;
+        doc.replace(0, 0, "SAVED_ONCE".into(), doc.info().revision)?;
+        let requested = remote.path(&format!("{}%73ave-result.txt", remote.root().display()))?;
+        let result = doc.save(Some(requested));
+        assert_eq!(doc.text(128)?, format!("SAVED_ONCE{original}"));
+        assert!(remote.writable());
+        if args[5] == "recover_saved" {
+            result?;
+            assert!(!doc.info().dirty);
+            assert_eq!(doc.remote_location(), Some(target.as_path()));
+        } else {
+            let error = result.err().ok_or("Save unexpectedly succeeded.")?;
+            assert!(error.contains("did not publish"), "{error}");
+            assert!(doc.info().dirty);
+            assert_eq!(doc.remote_location(), Some(path.as_path()));
+        }
+        remote.disconnect()?;
+        println!("SAVE_RECONCILIATION_OK");
+        return Ok(());
+    }
+    if args
+        .get(5)
+        .is_some_and(|mode| mode == "recover_saved_manually")
+    {
+        use std::io::Read;
+        let target = remote.path("save-result.txt")?;
+        doc.replace(0, 0, "SAVED_ONCE".into(), doc.info().revision)?;
+        let requested = target.clone();
+        let pending = std::thread::spawn(move || {
+            let result = doc.save(Some(requested));
+            (doc, result)
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while remote.status().0 {
+            if Instant::now() >= deadline {
+                return Err("The Save connection did not fail.".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        remote.disconnect()?;
+        let (mut doc, result) = pending.join().unwrap();
+        assert!(result.is_err());
+        assert!(doc.info().dirty);
+        println!("READY_TO_RECONNECT");
+        std::io::stdin()
+            .read_exact(&mut [0])
+            .map_err(|error| error.to_string())?;
+        remote.reconnect()?;
+        let receipt = remote
+            .recovered_save()
+            .ok_or("Missing recovered Save receipt.")?;
+        let info = doc
+            .confirm_remote_save(&receipt.from, &receipt.target, receipt.sequence)
+            .ok_or("Cannot apply recovered Save receipt.")?;
+        remote.acknowledge_recovered_save();
+        assert!(!info.dirty);
+        assert_eq!(doc.remote_location(), Some(target.as_path()));
+        assert!(remote.writable());
+        remote.disconnect()?;
+        println!("SAVE_RECONCILIATION_OK");
+        return Ok(());
+    }
     if managed_timings {
         let first_document = started.elapsed();
         remote.disconnect()?;

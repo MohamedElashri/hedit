@@ -1031,6 +1031,12 @@ impl HeditApp {
             for event in remote.take_diagnostics() {
                 self.remote_ui.diagnostics.record(event);
             }
+            if let Some(error) = remote.take_save_notice() {
+                self.error = Some(error);
+            }
+            if !self.busy {
+                self.apply_recovered_ssh_save(ctx, remote);
+            }
         }
         if let Some(mut picker) = self.remote_ui.workspace_picker.take() {
             match picker.show(ctx) {
@@ -1389,6 +1395,49 @@ impl HeditApp {
                 Diagnostic::ReconnectFailed(DiagnosticFailure::classify(&error)).to_string()
             })
         });
+    }
+
+    fn apply_recovered_ssh_save(
+        &mut self,
+        ctx: &egui::Context,
+        remote: &hedit::remote::Connection,
+    ) {
+        let Some(save) = remote.recovered_save() else {
+            return;
+        };
+        let mut locked = false;
+        for id in self
+            .workspace
+            .open
+            .iter()
+            .map(|b| b.view.id)
+            .chain(self.workspace.closed.iter().map(|view| view.id))
+        {
+            let Ok(shared) = self.workspace.editor.get(id) else {
+                continue;
+            };
+            let Ok(mut document) = shared.try_lock() else {
+                locked = true;
+                continue;
+            };
+            let Some(info) = document.confirm_remote_save(&save.from, &save.target, save.sequence)
+            else {
+                continue;
+            };
+            drop(document);
+            if let Some(view) = self.workspace.closed.iter_mut().find(|view| view.id == id) {
+                view.name.clone_from(&info.name);
+            }
+            remote.acknowledge_recovered_save();
+            let _ = self.tx.send(Ok(Action::Saved(id, info)));
+            return;
+        }
+        if locked {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        } else {
+            remote.acknowledge_recovered_save();
+            self.notice = "The SSH host confirmed the earlier Save.".into();
+        }
     }
 
     fn open_ssh_config(&mut self, ctx: &egui::Context, selected: Option<PathBuf>) {
