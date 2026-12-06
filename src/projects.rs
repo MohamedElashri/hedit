@@ -1,4 +1,6 @@
 //! Portable project definitions, personal workspace snapshots and formatting rules.
+pub use hedit_core::project_tasks::Task;
+use hedit_core::project_tasks::{validate_tasks, DEFINITION_LIMIT as PROJECT_LIMIT};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -71,49 +73,6 @@ pub struct Project {
     pub tasks: Vec<Task>,
 }
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Task {
-    pub name: String,
-    pub shell_cmd: String,
-    #[serde(default, skip_serializing_if = "empty_working_directory")]
-    pub working_dir: PathBuf,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub file_regex: String,
-}
-
-fn empty_working_directory(path: &Path) -> bool {
-    path.as_os_str().is_empty()
-}
-
-fn validate_tasks(tasks: &[Task]) -> Result<(), String> {
-    let mut names = std::collections::HashSet::new();
-    if tasks.len() > 64 {
-        return Err("Declare at most 64 project tasks.".into());
-    }
-    for task in tasks {
-        if task.name.is_empty()
-            || task.name.len() > 80
-            || task.name.trim() != task.name
-            || task.name.chars().any(char::is_control)
-            || !names.insert(&task.name)
-            || task.shell_cmd.trim().is_empty()
-            || task.shell_cmd.len() > 8192
-            || task.shell_cmd.contains('\0')
-            || task.working_dir.components().any(|part| {
-                !matches!(
-                    part,
-                    std::path::Component::Normal(_) | std::path::Component::CurDir
-                )
-            })
-            || task.file_regex.len() > 4096
-            || (!task.file_regex.is_empty() && regex::Regex::new(&task.file_regex).is_err())
-        {
-            return Err(format!("Invalid project task {:?}. Use a unique name, shell command, project-relative folder and optional diagnostic regex.", task.name));
-        }
-    }
-    Ok(())
-}
-#[derive(Clone, Serialize, Deserialize)]
 pub struct Tab {
     pub path: Option<PathBuf>,
     pub text: Option<String>,
@@ -134,7 +93,6 @@ pub struct State {
     pub pane_views: Option<serde_json::Value>,
 }
 
-const PROJECT_LIMIT: u64 = 1024 * 1024;
 // A 32 MiB workspace can grow to 192 MiB when JSON escapes control
 // characters. Reserve additional space for tab and pane metadata.
 const WORKSPACE_LIMIT: u64 = 256 * 1024 * 1024;

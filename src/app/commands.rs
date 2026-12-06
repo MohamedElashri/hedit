@@ -1139,6 +1139,7 @@ pub(super) enum Pick {
     /// A saved macro, by name.
     Macro(String),
     ProjectTask(String),
+    RemoteTask(Box<super::build_panel::RemoteTaskReview>),
     /// An extension command's stable ID.
     Extension(String),
     Location(definitions::Location),
@@ -1242,14 +1243,14 @@ impl HeditApp {
             Command::WorkspaceSymbols => {
                 self.workspace.remote.is_none() && !self.workspace.folders.is_empty()
             }
-            Command::RunProjectTask => {
-                self.workspace.remote.is_none()
-                    && self.quality.project_path.is_some()
-                    && !self.quality.project_tasks.is_empty()
-            }
-            Command::RerunProjectTask => {
-                self.workspace.remote.is_none() && self.quality.last_project_task.is_some()
-            }
+            Command::RunProjectTask => self.workspace.remote.as_ref().map_or_else(
+                || self.quality.project_path.is_some() && !self.quality.project_tasks.is_empty(),
+                |remote| remote.status().0,
+            ),
+            Command::RerunProjectTask => self.workspace.remote.as_ref().map_or_else(
+                || self.quality.last_project_task.is_some(),
+                |remote| remote.status().0 && self.quality.last_remote_project_task.is_some(),
+            ),
             Command::TestAtCursor | Command::TestFile => self.rust_tests_available(),
             Command::TablePreview => self.table_delimiter().is_some(),
             Command::PinSearchResults => self.can_pin_search(),
@@ -1750,7 +1751,11 @@ impl HeditApp {
             Command::Build => self.build(ctx),
             Command::RunProjectTask => self.pick_project_task(ctx),
             Command::RerunProjectTask => {
-                if let Some(task) = self.quality.last_project_task.clone() {
+                if self.workspace.remote.is_some() {
+                    if let Some((project, task)) = self.quality.last_remote_project_task.clone() {
+                        self.load_remote_project_tasks(ctx, project, Some(task));
+                    }
+                } else if let Some(task) = self.quality.last_project_task.clone() {
                     self.run_project_task(ctx, &task);
                 }
             }
@@ -2634,6 +2639,7 @@ impl HeditApp {
                 }
                 Item::Pick(Pick::Location(location)) => self.open_location(ctx, location),
                 Item::Pick(Pick::ProjectTask(name)) => self.run_project_task(ctx, &name),
+                Item::Pick(Pick::RemoteTask(review)) => self.remote_ui.task_review = Some(*review),
                 Item::Syntax(language) => self.set_syntax(Some(language)),
                 Item::BuildWith(name) => {
                     self.settings.build_system = if name == "Automatic" {

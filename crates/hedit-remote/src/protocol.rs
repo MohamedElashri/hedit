@@ -2,7 +2,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
@@ -170,6 +170,14 @@ pub enum Request {
         cols: u16,
         rows: u16,
     },
+    ProjectTaskStart {
+        session: String,
+        epoch: u64,
+        project: Vec<u8>,
+        name: String,
+        digest: [u8; 32],
+        file: Option<Vec<u8>>,
+    },
     ProcessPoll {
         id: u64,
     },
@@ -327,6 +335,15 @@ pub struct WatchStatus {
 pub struct SourceIdentity {
     pub path: Vec<u8>,
     pub digest: [u8; 32],
+}
+
+impl Request {
+    pub fn starts_process(&self) -> bool {
+        matches!(
+            self,
+            Self::ProcessStart { .. } | Self::ProjectTaskStart { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

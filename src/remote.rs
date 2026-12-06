@@ -309,7 +309,11 @@ fn barrier_result(state: &State, through: &[(u64, u64)]) -> Result<(), String> {
     }
 }
 fn rpc(client: &mut Client, request: Request) -> Result<Response, String> {
+    let task = matches!(&request, Request::ProjectTaskStart { .. });
     client.call(request).map_err(|e| {
+        if task && e == hedit_remote::protocol::Error::Conflict {
+            return "The SSH project definition changed. Review the current task before running it.".into();
+        }
         format!(
             "SSH workspace: {e}. {} Remote recovery remains on the host.",
             client.diagnostics().trim()
@@ -646,7 +650,7 @@ impl Connection {
     fn call_in_epoch(&self, epoch: u64, request: Request) -> Result<Response, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         let deadline = Instant::now() + Duration::from_secs(30);
-        let starts_process = matches!(&request, Request::ProcessStart { .. });
+        let starts_process = request.starts_process();
         self.tx
             .try_send(Work::Call {
                 request,
@@ -1100,6 +1104,10 @@ impl Connection {
     ) -> Result<SessionProcess, String> {
         self.flush()?;
         let (epoch, request) = self.process_request(dir, command, file)?;
+        self.open_session_process(epoch, request)
+    }
+
+    fn open_session_process(&self, epoch: u64, request: Request) -> Result<SessionProcess, String> {
         let Response::Started { id } = self.call_in_epoch(epoch, request)? else {
             return Err("Cannot start remote process.".into());
         };
@@ -1109,6 +1117,43 @@ impl Connection {
             id,
             done: false,
         })
+    }
+
+    pub fn run_project_task(
+        &self,
+        project: &Path,
+        name: String,
+        digest: [u8; 32],
+        active_file: Option<&Path>,
+        wake: Box<dyn Fn() + Send>,
+    ) -> Result<RemoteBuild, String> {
+        let project = self.relative(project)?;
+        let file = active_file
+            .map(|file| self.relative(file))
+            .transpose()?
+            .filter(|file| file.first() != Some(&0));
+        let state = self.state.lock().unwrap();
+        if !state.connected || !state.trusted {
+            return Err("Trust the connected SSH workspace before running a project task.".into());
+        }
+        let epoch = state.epoch;
+        let request = Request::ProjectTaskStart {
+            session: state.session.clone(),
+            epoch,
+            project,
+            name,
+            digest,
+            file,
+        };
+        drop(state);
+        let connection = self.clone();
+        Ok(stream_build(
+            move || {
+                connection.flush()?;
+                connection.open_session_process(epoch, request)
+            },
+            wake,
+        ))
     }
 }
 fn edit_cost(request: &Request) -> usize {
@@ -1120,6 +1165,73 @@ fn edit_cost(request: &Request) -> usize {
         _ => 128,
     }
 }
+fn stream_build(
+    start_process: impl FnOnce() -> Result<SessionProcess, String> + Send + 'static,
+    wake: Box<dyn Fn() + Send>,
+) -> RemoteBuild {
+    let (tx, events) = mpsc::sync_channel(32);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = cancelled.clone();
+    std::thread::spawn(move || {
+        if stop.load(Ordering::Relaxed) {
+            let _ = tx.send(hedit_core::build::Event::Finished(None, Duration::ZERO));
+            wake();
+            return;
+        }
+        let start = Instant::now();
+        let mut process = match start_process() {
+            Ok(value) => value,
+            Err(e) => {
+                let _ = tx.send(hedit_core::build::Event::Output(e));
+                let _ = tx.send(hedit_core::build::Event::Finished(None, start.elapsed()));
+                wake();
+                return;
+            }
+        };
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                drop(process);
+                let _ = tx.send(hedit_core::build::Event::Finished(None, start.elapsed()));
+                wake();
+                break;
+            }
+            match process.poll() {
+                Ok(Response::Process { bytes, done, exit }) => {
+                    if !bytes.is_empty()
+                        && tx
+                            .send(hedit_core::build::Event::Output(
+                                String::from_utf8_lossy(&bytes).into_owned(),
+                            ))
+                            .is_err()
+                    {
+                        break;
+                    }
+                    wake();
+                    if done {
+                        let _ = tx.send(hedit_core::build::Event::Finished(exit, start.elapsed()));
+                        wake();
+                        break;
+                    }
+                }
+                other => {
+                    let _ = tx.send(hedit_core::build::Event::Output(format!(
+                        "Remote stream interrupted: {:?}",
+                        other.err()
+                    )));
+                    let _ = tx.send(hedit_core::build::Event::Finished(None, start.elapsed()));
+                    wake();
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    });
+    RemoteBuild {
+        events,
+        cancel: Arc::new(move || cancelled.store(true, Ordering::Relaxed)),
+    }
+}
+
 impl Backend for Connection {
     fn request(&self, mut call: Call, cancel: &AtomicBool) -> Result<Value, String> {
         if call.needs_execution() && !self.state.lock().unwrap().trusted {
@@ -1339,63 +1451,10 @@ impl Backend for Connection {
         let connection = self.clone();
         let dir = dir.to_owned();
         let command = command.to_owned();
-        let (tx, events) = mpsc::sync_channel(32);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let stop = cancelled.clone();
-        std::thread::spawn(move || {
-            let start = Instant::now();
-            let mut process = match connection.start_session_process(&dir, Some(command), file) {
-                Ok(value) => value,
-                Err(e) => {
-                    let _ = tx.send(hedit_core::build::Event::Output(e));
-                    let _ = tx.send(hedit_core::build::Event::Finished(None, start.elapsed()));
-                    wake();
-                    return;
-                }
-            };
-            loop {
-                if stop.load(Ordering::Relaxed) {
-                    drop(process);
-                    let _ = tx.send(hedit_core::build::Event::Finished(None, start.elapsed()));
-                    wake();
-                    break;
-                }
-                match process.poll() {
-                    Ok(Response::Process { bytes, done, exit }) => {
-                        if !bytes.is_empty()
-                            && tx
-                                .send(hedit_core::build::Event::Output(
-                                    String::from_utf8_lossy(&bytes).into_owned(),
-                                ))
-                                .is_err()
-                        {
-                            break;
-                        }
-                        wake();
-                        if done {
-                            let _ =
-                                tx.send(hedit_core::build::Event::Finished(exit, start.elapsed()));
-                            wake();
-                            break;
-                        }
-                    }
-                    other => {
-                        let _ = tx.send(hedit_core::build::Event::Output(format!(
-                            "Remote stream interrupted: {:?}",
-                            other.err()
-                        )));
-                        let _ = tx.send(hedit_core::build::Event::Finished(None, start.elapsed()));
-                        wake();
-                        break;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-        });
-        Ok(RemoteBuild {
-            events,
-            cancel: Arc::new(move || cancelled.store(true, Ordering::Relaxed)),
-        })
+        Ok(stream_build(
+            move || connection.start_session_process(&dir, Some(command), file),
+            wake,
+        ))
     }
     fn terminal(&self, dir: &Path) -> Result<RemotePty, String> {
         let connection = self.clone();

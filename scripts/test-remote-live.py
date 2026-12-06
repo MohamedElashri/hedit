@@ -7,6 +7,7 @@ Creates a server bound ONLY to 127.0.0.1 with temporary keys, config, and homes.
 """
 import argparse
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FRAME = 65536
-PROTOCOL_VERSION = 12
+PROTOCOL_VERSION = 13
 ARGS = None
 LAB = None
 
@@ -812,6 +813,21 @@ class LiveTests(unittest.TestCase):
     def test_compare_with_host_disk_rechecks_actions_and_preserves_drafts(self):
         self.root.joinpath("file").write_text("original\n")
         self.run_editor_test("app::filesystem_operation_tests::compare_with_host_disk_rechecks_actions_and_preserves_drafts")
+
+    def test_remote_project_tasks_review_rerun_cancel_and_publish_problems(self):
+        self.root.joinpath("nested/src").mkdir(parents=True)
+        self.root.joinpath("nested/src/main.rs").write_text("fn main() {}\n")
+        self.run_editor_test("app::build_panel::nested_root_tests::remote_project_tasks_review_rerun_cancel_and_publish_problems")
+
+    def test_remote_project_task_cannot_start_without_execution_trust(self):
+        wire = self.wire()
+        epoch, _ = self.document(wire)
+        raw = b'{"tasks":[{"name":"Check","shell_cmd":"printf ready"}]}'
+        self.root.joinpath("demo.hedit-project").write_bytes(raw)
+        wire.send(op="project_task_start", epoch=epoch, session=wire.session,
+                  project=list(b"demo.hedit-project"), name="Check",
+                  digest=list(hashlib.sha256(raw).digest()), file=None)
+        self.assertEqual(wire.receive(), {"Err": "permission"})
 
     def test_remote_watch_refreshes_explorer_and_go_to_file_after_reconnect(self):
         self.root.joinpath("nested").mkdir()
