@@ -1090,6 +1090,51 @@ fn line_selection_clears_after_a_changed_diff_and_unsaved_text_blocks_staging() 
 }
 
 #[test]
+fn change_status_labels_distinguish_staged_and_working_rows_in_both_layouts() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    std::fs::write(root.join("old.txt"), "Old notes\n").unwrap();
+    git.command(&root, &["add", "old.txt"]).unwrap();
+    git.command(&root, &["commit", "-m", "Add old notes"])
+        .unwrap();
+    std::fs::remove_file(root.join("old.txt")).unwrap();
+    std::fs::create_dir_all(root.join("src/nested")).unwrap();
+    let added = "src/nested/new.rs";
+    std::fs::write(root.join(added), "// Added to the index\n").unwrap();
+    git.command(&root, &["add", added]).unwrap();
+    std::fs::write(root.join(added), "// Edited after staging\n").unwrap();
+    std::fs::write(root.join("notes.md"), "# Untracked notes\n").unwrap();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+
+    // At this window width the sidebar is clamped to its minimum width.
+    let size = egui::vec2(640.0, 620.0);
+    for tree_view in [false, true] {
+        app.source_control.tree_view = tree_view;
+        let output = frame_size(&ctx, &mut app, vec![], size);
+        let text_bounds = |label| {
+            output.shapes.iter().filter_map(move |shape| {
+                text_rect(&shape.shape, label).filter(|rect| shape.clip_rect.contains_rect(*rect))
+            })
+        };
+        for (file, status) in [
+            ("new.rs", "Added"),
+            ("new.rs", "Modified"),
+            ("main.rs", "Modified"),
+            ("old.txt", "Deleted"),
+            ("notes.md", "Untracked"),
+        ] {
+            assert!(
+                text_bounds(file).any(|name| text_bounds(status).any(|badge| {
+                    name.right() < badge.left() && (name.center().y - badge.center().y).abs() < 3.0
+                })),
+                "Missing {status} beside {file} (tree view: {tree_view})"
+            );
+        }
+    }
+}
+
+#[test]
 fn file_tree_collapses_filters_and_keeps_duplicate_names_distinct() {
     let (_directory, ctx, mut app, _git) = fixture();
     app.source_control.tree_view = true;
@@ -1693,7 +1738,7 @@ fn source_control_history_and_compact_layout_keep_actions_visible() {
     assert!(app.source_control.body.contains("Read project notes"));
     let output = frame(&ctx, &mut app, vec![]);
     assert!(
-        visible(&output, "A"),
+        visible(&output, "Added"),
         "Commit review must show the file's added status"
     );
     click_label(&ctx, &mut app, "main.rs");

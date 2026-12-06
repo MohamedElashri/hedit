@@ -1332,17 +1332,36 @@ impl HeditApp {
         } else {
             file.worktree
         };
+        let status = match code {
+            '!' | 'U' => "Conflict",
+            'A' => "Added",
+            'D' => "Deleted",
+            'R' => "Renamed",
+            'C' => "Copied",
+            '?' => "Untracked",
+            'T' => "Type changed",
+            _ => "Modified",
+        };
         let color = status_color(code, &self.theme);
         ui.push_id((&file.path, format!("{kind:?}")), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                let indent = (depth as f32 * 12.0).min((ui.available_width() - 122.0).max(0.0));
-                ui.add_space(indent);
+                let metrics = hedit::ui_style::Metrics::for_ui(ui);
                 let action_width = if kind.read_only() {
-                    24.0
+                    0.0
                 } else {
-                    hedit::ui_style::Metrics::for_ui(ui).control * 2.0 + 24.0
+                    metrics.control + metrics.font + ui.spacing().item_spacing.x * 2.0
                 };
+                let status_text = ui.painter().layout_no_wrap(
+                    status.to_owned(),
+                    FontId::proportional(metrics.small),
+                    self.theme.text.color(),
+                );
+                let badge_width = status_text.size().x + 20.0;
+                let min_row_width = badge_width + 78.0;
+                let indent = (depth as f32 * 12.0)
+                    .min((ui.available_width() - action_width - min_row_width).max(0.0));
+                ui.add_space(indent);
                 let width = (ui.available_width() - action_width).max(0.0);
                 let name = file.path.file_name().unwrap_or(file.path.as_os_str());
                 let label = name.to_string_lossy();
@@ -1351,9 +1370,8 @@ impl HeditApp {
                 } else {
                     label.clone()
                 };
-                let height = hedit::ui_style::Metrics::for_ui(ui).row;
                 let (rect, row) =
-                    ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+                    ui.allocate_exact_size(egui::vec2(width, metrics.row), egui::Sense::click());
                 if selected || row.hovered() {
                     ui.painter().rect_filled(
                         rect,
@@ -1374,14 +1392,36 @@ impl HeditApp {
                     icon_rect,
                     self.theme.muted.color(),
                 );
-                let galley = ui.painter().layout(
-                    label.to_string(),
-                    FontId::proportional(13.0),
-                    ui.visuals().text_color(),
-                    f32::INFINITY,
+                let badge_right = rect.right() - 4.0;
+                let badge = egui::Rect::from_center_size(
+                    egui::pos2(badge_right - badge_width / 2.0, rect.center().y),
+                    egui::vec2(badge_width, status_text.size().y + 3.0),
                 );
                 let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                painter.rect_filled(badge, 4.0, color.gamma_multiply(0.16));
+                painter.circle_filled(egui::pos2(badge.left() + 7.0, badge.center().y), 2.5, color);
+                painter.galley(
+                    egui::pos2(
+                        badge.left() + 14.0,
+                        badge.center().y - status_text.size().y / 2.0,
+                    ),
+                    status_text,
+                    self.theme.text.color(),
+                );
                 let name_x = icon_rect.right() + 5.0;
+                let name_right = (badge.left() - 6.0).max(name_x);
+                let name_area = egui::Rect::from_min_max(
+                    egui::pos2(name_x, rect.top()),
+                    egui::pos2(name_right, rect.bottom()),
+                );
+                let painter = painter.with_clip_rect(name_area.intersect(painter.clip_rect()));
+                let galley = egui::WidgetText::from(RichText::new(label.as_ref()).size(13.0))
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        name_area.width(),
+                        egui::TextStyle::Body,
+                    );
                 let directory_x = name_x + galley.size().x + 7.0;
                 painter.galley(
                     egui::pos2(name_x, rect.center().y - galley.size().y / 2.0),
@@ -1391,7 +1431,7 @@ impl HeditApp {
                 if let Some(dir) = file
                     .path
                     .parent()
-                    .filter(|dir| list && !dir.as_os_str().is_empty() && directory_x < rect.right())
+                    .filter(|dir| list && !dir.as_os_str().is_empty() && directory_x < name_right)
                 {
                     painter.text(
                         egui::pos2(directory_x, rect.center().y),
@@ -1406,12 +1446,12 @@ impl HeditApp {
                         egui::Role::ListItem,
                         ui.is_enabled(),
                         selected,
-                        &*accessible_name,
+                        format!("{accessible_name} · {status}"),
                     )
                 });
                 let row = row.on_hover_text(file.original.as_ref().map_or_else(
-                    || file.path.display().to_string(),
-                    |old| format!("{} → {}", old.display(), file.path.display()),
+                    || format!("{}\n{status}", file.path.display()),
+                    |old| format!("{} → {}\n{status}", old.display(), file.path.display()),
                 ));
                 if row.clicked() {
                     self.source_control.select(ctx, selection);
@@ -1467,22 +1507,6 @@ impl HeditApp {
                         stage |= ux::git_icon_button(ui, glyph, action, can_stage).clicked();
                     });
                 }
-                let indicator = if code == '?' { 'U' } else { code };
-                ui.label(
-                    RichText::new(indicator.to_string())
-                        .monospace()
-                        .color(color),
-                )
-                .on_hover_text(match code {
-                    '!' | 'U' => "Conflict",
-                    'A' => "Added",
-                    'D' => "Deleted",
-                    'R' => "Renamed",
-                    'C' => "Copied",
-                    '?' => "Untracked",
-                    'T' => "File type changed",
-                    _ => "Modified",
-                });
                 if stage {
                     let paths = staging_paths(file, &kind);
                     self.git_action(
@@ -2830,9 +2854,10 @@ fn matches_filter(value: &str, filter: &str) -> bool {
 }
 fn status_color(code: char, theme: &Theme) -> egui::Color32 {
     match code {
-        'A' | '?' => theme.success.color(),
+        'A' => theme.success.color(),
         'D' | '!' | 'U' => theme.error.color(),
         'M' | 'R' | 'C' => theme.warning.color(),
+        '?' => theme.muted.color(),
         _ => theme.accent.color(),
     }
 }
