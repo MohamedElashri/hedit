@@ -49,7 +49,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: make release-check
+        run: python3 scripts/check-release.py --version-only
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
@@ -153,10 +153,6 @@ jobs:
           pattern: hedit-*
           merge-multiple: true
           path: dist
-      - name: Prepare release notes from the changelog
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: python3 scripts/check-release.py --notes-file release-notes.md
       - name: Upload complete release before publishing
         env:
           GH_TOKEN: ${{ github.token }}
@@ -165,14 +161,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft > release-state; then
-            if [ "$(cat release-state)" != true ]; then
+          python3 scripts/check-release.py --version-only
+          if gh release view "$RELEASE_TAG" --json isDraft,body > release-state.json; then
+            if ! jq -e '.isDraft' release-state.json > /dev/null; then
               echo 'This release is already published. Use a new version tag for changes.' >&2
               exit 1
             fi
+            if ! jq -e '(.body // "") | test("\\S")' release-state.json > /dev/null; then
+              python3 scripts/check-release.py --notes-file release-notes.md
+              gh release edit "$RELEASE_TAG" --notes-file release-notes.md
+            fi
             gh release upload "$RELEASE_TAG" dist/* --clobber
-            gh release edit "$RELEASE_TAG" --notes-file release-notes.md --title "hedit $RELEASE_TAG"
+            gh release edit "$RELEASE_TAG" --title "hedit $RELEASE_TAG"
           else
+            python3 scripts/check-release.py --notes-file release-notes.md
             gh release create "$RELEASE_TAG" dist/* \
               --verify-tag --draft --notes-file release-notes.md --title "hedit $RELEASE_TAG"
           fi

@@ -48,8 +48,11 @@ def release_version():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--notes-file', type=Path,
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument('--notes-file', type=Path,
                         help='Write this release\'s changelog entry to a UTF-8 file.')
+    output.add_argument('--version-only', action='store_true',
+                        help='Check the tag and workspace versions without reading the changelog.')
     args = parser.parse_args(argv)
     try:
         version = release_version()
@@ -61,6 +64,9 @@ def main(argv=None):
         sys.exit('Set RELEASE_TAG, for example: make release-check RELEASE_TAG=' + expected)
     if tag != expected:
         sys.exit(f'Release tag {tag!r} must match Cargo.toml: {expected}')
+    if args.version_only:
+        print(f'Release tag matches workspace package versions: {tag}')
+        return
     try:
         notes = release_notes((ROOT / 'CHANGELOG.md').read_text(encoding='utf-8'), version)
     except ValueError as error:

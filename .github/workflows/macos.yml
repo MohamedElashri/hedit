@@ -42,7 +42,7 @@ jobs:
         if: inputs.release_tag
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-        run: make release-check
+        run: python3 scripts/check-release.py --version-only
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
