@@ -50,7 +50,7 @@ fn catalog() -> &'static [Setting] {
                 });
             };
         }
-        setting!(General, Bool, "auto_refresh_workspace", "Automatically refresh workspace", "Use bounded native filesystem watches for local folders and open files. Refocusing also refreshes folders.");
+        setting!(General, Bool, "auto_refresh_workspace", "Automatically refresh workspace", "Refresh local and SSH folders when files are added, moved, or removed. Use Refresh folders to rescan on demand.");
         setting!(
             General,
             Bool,

@@ -130,6 +130,8 @@ pub(super) struct State {
     pending: Option<(Instant, Instant)>,
     pub status: String,
     catalogue_changed: bool,
+    remote_namespace: Option<(u64, u64)>,
+    remote_sources: u64,
 }
 impl State {
     pub(super) fn retry(&mut self) {
@@ -436,7 +438,11 @@ fn run(
 }
 impl HeditApp {
     pub(super) fn poll_workspace_watch(&mut self, ctx: &egui::Context) {
-        if self.workspace.remote.is_some() || !self.settings.auto_refresh_workspace {
+        if let Some(remote) = self.workspace.remote.clone() {
+            self.poll_remote_workspace_watch(&remote);
+            return;
+        }
+        if !self.settings.auto_refresh_workspace {
             self.workspace_watch = State::default();
             return;
         }
@@ -460,6 +466,49 @@ impl HeditApp {
         }
         if changed || refocused {
             self.explorer.badges.invalidate();
+            self.poll_at = Instant::now() - Duration::from_secs(1);
+        }
+    }
+
+    fn poll_remote_workspace_watch(&mut self, remote: &hedit::remote::Connection) {
+        use hedit_remote::protocol::WatchMode;
+
+        let enabled = self.settings.auto_refresh_workspace && !self.workspace.folders.is_empty();
+        let status = remote.watch_workspace(enabled);
+        let seen = &mut self.workspace_watch.remote_namespace;
+        if !enabled {
+            *seen = None;
+            self.workspace_watch.status = "Automatic folder refresh is off.".into();
+        } else if let Some((epoch, status)) = status {
+            let current = (epoch, status.generation);
+            if status.mode != WatchMode::Starting && *seen != Some(current) {
+                *seen = Some(current);
+                self.project.invalidate();
+                self.explorer.badges.invalidate();
+            }
+            self.workspace_watch.status = match status.mode {
+                WatchMode::Starting => "Starting automatic SSH refresh…",
+                WatchMode::Native => "Automatic refresh from the SSH host",
+                WatchMode::Polling => "Automatic refresh checks the SSH host every five seconds",
+                WatchMode::Limited => {
+                    "Automatic SSH refresh has limited coverage. Use Refresh folders to rescan."
+                }
+                WatchMode::Unavailable => {
+                    "Automatic SSH refresh is unavailable. Use Refresh folders to rescan."
+                }
+            }
+            .into();
+        } else {
+            self.workspace_watch.status = if remote.status().0 {
+                "Starting automatic SSH refresh…"
+            } else {
+                "Automatic SSH refresh resumes after reconnecting"
+            }
+            .into();
+        }
+        let sources = remote.source_change_generation();
+        if sources != self.workspace_watch.remote_sources {
+            self.workspace_watch.remote_sources = sources;
             self.poll_at = Instant::now() - Duration::from_secs(1);
         }
     }

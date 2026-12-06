@@ -840,6 +840,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the disposable SSH fixture from make test-remote-live"]
+    fn remote_watch_refreshes_explorer_and_go_to_file_after_reconnect() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = super::super::remote::live_test_workspace(directory.path());
+        let remote = workspace.remote.clone().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.settings.auto_refresh_workspace = true;
+        let host_root = PathBuf::from(&remote.config.root);
+        let root = remote.root();
+        let child = remote.path("nested").unwrap();
+        let child_key = child.to_str().unwrap();
+        app.set_folder(folder::read_directory(root.clone()).unwrap());
+        app.project.expanded.insert(child_key.into());
+        let check = |app: &mut HeditApp, name: &str, present: bool| {
+            let started = Instant::now();
+            loop {
+                app.poll_workspace_watch(&ctx);
+                app.project.request_listing(&ctx, child_key);
+                app.project.search(&ctx, std::slice::from_ref(&root), name);
+                let listing = app
+                    .project
+                    .listings
+                    .get(child_key)
+                    .and_then(|listing| listing.as_ref().as_ref().ok());
+                let names = app.project.search.as_ref().and_then(|s| s.as_ref().ok());
+                let listed = listing.is_some_and(|l| l.entries.iter().any(|e| e.name == name));
+                let found = names.is_some_and(|s| s.entries.iter().any(|entry| entry.name == name));
+                if app.workspace_watch.status.starts_with("Automatic refresh")
+                    && listing.is_some()
+                    && names.is_some()
+                    && !app.project.indexing()
+                    && listed == present
+                    && found == present
+                {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(12),
+                    "{name}: {present}; {}",
+                    app.workspace_watch.status
+                );
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+        check(&mut app, "before.rs", false);
+        std::fs::write(host_root.join("nested/before.rs"), "fresh\n").unwrap();
+        check(&mut app, "before.rs", true);
+        remote.disconnect().unwrap();
+        std::fs::rename(
+            host_root.join("nested/before.rs"),
+            host_root.join("nested/after.rs"),
+        )
+        .unwrap();
+        remote.reconnect().unwrap();
+        check(&mut app, "after.rs", true);
+        check(&mut app, "before.rs", false);
+        assert!(app.project.expanded.contains(child_key));
+        remote.disconnect().unwrap();
+    }
+
+    #[test]
     // The native AccessKit bridge is enabled only in the macOS build.
     #[cfg(target_os = "macos")]
     fn sidebar_only_registers_visible_rows_and_can_reveal_the_last_file() {

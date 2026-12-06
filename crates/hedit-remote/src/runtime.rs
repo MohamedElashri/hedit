@@ -87,6 +87,7 @@ pub struct Runtime {
     uploads: HashMap<(u64, u64), (usize, Vec<u8>)>,
     downloads: HashMap<(u64, u64), Vec<u8>>,
     git_lock: Arc<Mutex<()>>,
+    watch: Option<crate::watch::Watch>,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -103,6 +104,7 @@ impl Default for Runtime {
             uploads: HashMap::new(),
             downloads: HashMap::new(),
             git_lock: Arc::new(Mutex::new(())),
+            watch: None,
         }
     }
 }
@@ -144,6 +146,7 @@ impl Runtime {
         }
     }
     fn detach(&mut self) {
+        self.watch = None;
         self.languages.clear();
         for job in self.jobs.values() {
             job.cancel.store(true, Ordering::Relaxed);
@@ -255,16 +258,34 @@ impl Runtime {
         request: &Request,
     ) -> Option<Result<Response>> {
         match request {
-            Request::Changes { documents } => Some((|| {
+            Request::Changes {
+                epoch,
+                documents,
+                watch,
+            } => Some((|| {
+                self.authorized(connection, *epoch)?;
+                if self.primary != connection {
+                    return Err(Error::Fenced);
+                }
                 if documents.len() > 8 {
                     return Err(Error::Limit);
                 }
-                let values = documents
+                if *watch && self.watch.is_none() {
+                    self.watch = Some(crate::watch::Watch::start(Files {
+                        root: journal.root_file()?,
+                        path: journal.root_path()?,
+                        state: journal.state_path().to_owned(),
+                    }));
+                } else if !watch {
+                    self.watch = None;
+                }
+                let documents = documents
                     .iter()
                     .map(|id| journal.changed(*id).map(|changed| (*id, changed)))
                     .collect::<Result<Vec<_>>>()?;
-                Ok(Response::Value {
-                    value: serde_json::to_value(values).map_err(|_| Error::Protocol)?,
+                Ok(Response::Changes {
+                    documents,
+                    watch: self.watch.as_ref().map(crate::watch::Watch::status),
                 })
             })()),
             Request::Content { document } => Some((|| {
