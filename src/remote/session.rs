@@ -1,5 +1,7 @@
 //! Owns the primary SSH connection and orders document operations across reconnects.
 use super::*;
+use hedit_core::backend::FsQuery;
+use hedit_remote::client::DownloadSchedule;
 use hedit_remote::protocol::{Error, SaveOutcome};
 
 type SaveReply = mpsc::SyncSender<Result<PathBuf, String>>;
@@ -20,6 +22,7 @@ pub(super) struct TaskRequest {
 
 struct RunningTask {
     id: u64,
+    read_only: bool,
     stop: Arc<AtomicBool>,
     reply: mpsc::SyncSender<Result<Value, String>>,
 }
@@ -36,6 +39,7 @@ impl Tasks {
         task: TaskRequest,
         client: &mut Client,
         current_epoch: Option<u64>,
+        schedule: &mut dyn DownloadSchedule,
     ) -> Result<(), String> {
         let TaskRequest {
             session,
@@ -54,16 +58,35 @@ impl Tasks {
             ));
             return Ok(());
         }
-        match rpc(
+        let read_only = matches!(
+            &call,
+            Call::Search { .. }
+                | Call::File {
+                    query: FsQuery::List
+                        | FsQuery::QuickOpen { .. }
+                        | FsQuery::Entry
+                        | FsQuery::Read { .. }
+                        | FsQuery::SourceSnapshot
+                        | FsQuery::ProjectTasks,
+                    ..
+                }
+        );
+        match rpc_scheduled(
             client,
             Request::TaskStart {
                 session,
                 epoch,
                 call,
             },
+            read_only.then_some(schedule),
         ) {
             Ok(Response::Started { id }) => {
-                self.running.push_back(RunningTask { id, stop, reply });
+                self.running.push_back(RunningTask {
+                    id,
+                    read_only,
+                    stop,
+                    reply,
+                });
                 self.next.get_or_insert_with(Instant::now);
                 Ok(())
             }
@@ -77,7 +100,11 @@ impl Tasks {
         }
     }
 
-    fn poll(&mut self, client: &mut Client) -> Result<(), String> {
+    fn poll(
+        &mut self,
+        client: &mut Client,
+        schedule: &mut dyn DownloadSchedule,
+    ) -> Result<(), String> {
         let Some(task) = self.running.pop_front() else {
             self.next = None;
             return Ok(());
@@ -85,7 +112,11 @@ impl Tasks {
         let result = if task.stop.load(Ordering::Acquire) {
             rpc(client, Request::TaskCancel { id: task.id }).map(|_| ())
         } else {
-            match rpc(client, Request::TaskPoll { id: task.id }) {
+            match rpc_scheduled(
+                client,
+                Request::TaskPoll { id: task.id },
+                task.read_only.then_some(schedule),
+            ) {
                 Ok(Response::Pending {}) => {
                     self.running.push_back(task);
                     Ok(())
@@ -296,6 +327,168 @@ fn resume(
     result
 }
 
+fn apply_edit(client: &mut Client, shared: &Mutex<State>, request: Request, path: &str) {
+    {
+        let state = shared.lock().unwrap();
+        // Reconnect may already have replayed this queued edit.
+        if !state.connected || !queued_edit_pending(&state, &request) {
+            return;
+        }
+    }
+    let result = rpc(client, request.clone());
+    finish_edit(shared, &request, path, result);
+}
+
+fn finish_edit(
+    shared: &Mutex<State>,
+    request: &Request,
+    path: &str,
+    result: Result<Response, String>,
+) {
+    let result = result.and_then(|response| durable_info(request, response));
+    let mut state = shared.lock().unwrap();
+    match result {
+        Ok(info) => state.acknowledge_edit(path, info),
+        Err(error) => state.record_connection_loss(Some(error)),
+    }
+}
+
+fn control_call(
+    client: &mut Client,
+    shared: &Mutex<State>,
+    request: Request,
+    epoch: u64,
+    deadline: Instant,
+    reply: Reply,
+    schedule: &mut dyn DownloadSchedule,
+) {
+    let starts_process = request.starts_process();
+    let current = {
+        let state = shared.lock().unwrap();
+        state.connected && state.epoch == epoch
+    };
+    let result = if !current {
+        Err("The SSH session changed before sending this request.".into())
+    } else if Instant::now() >= deadline {
+        Err("The SSH request expired before it was sent.".into())
+    } else {
+        let trust = match &request {
+            Request::Trust { allow, .. } => Some(*allow),
+            _ => None,
+        };
+        let schedule = process_control(&request).then_some(schedule);
+        let result = rpc_scheduled(client, request, schedule);
+        if client.is_failed() {
+            shared
+                .lock()
+                .unwrap()
+                .record_connection_loss(result.as_ref().err().cloned());
+        } else if let (Some(allow), Ok(Response::Pong {})) = (trust, &result) {
+            shared.lock().unwrap().trusted = allow;
+        }
+        result
+    };
+    if let Err(mpsc::SendError(Ok(Response::Started { id }))) = reply.send(result) {
+        if starts_process {
+            release(client, shared, Request::ProcessStop { id });
+        }
+    }
+}
+
+fn process_control(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::ProcessPoll { .. } | Request::ProcessInput { .. } | Request::ProcessResize { .. }
+    )
+}
+
+struct TransferTurn<'a> {
+    shared: &'a Mutex<State>,
+    rx: &'a mpsc::Receiver<Work>,
+    deferred: &'a mut Option<Work>,
+    sent: Vec<Work>,
+}
+
+impl DownloadSchedule for TransferTurn<'_> {
+    fn take_controls(&mut self) -> Vec<Request> {
+        let mut requests = Vec::new();
+        let state = self.shared.lock().unwrap();
+        if !state.connected {
+            return requests;
+        }
+        // Keep FIFO ordering. Once an edit enters the window, wait for its
+        // receipt before pulling more work that might depend on that edit.
+        for _ in 0..8 {
+            let Some(work) = self.deferred.take().or_else(|| self.rx.try_recv().ok()) else {
+                break;
+            };
+            match &work {
+                Work::Barrier(through, reply) if requests.is_empty() => {
+                    let _ = reply.send(barrier_result(&state, through));
+                }
+                Work::Edit(request, _) if edit_cost(request) <= 8192 => {
+                    if queued_edit_pending(&state, request) {
+                        requests.push(request.clone());
+                        self.sent.push(work);
+                        break;
+                    }
+                }
+                Work::Call {
+                    request,
+                    epoch,
+                    deadline,
+                    reply,
+                } if process_control(request) => {
+                    if *epoch != state.epoch || Instant::now() >= *deadline {
+                        let _ = reply.send(Err(
+                            "The SSH process request expired or belongs to an earlier session."
+                                .into(),
+                        ));
+                    } else {
+                        requests.push(request.clone());
+                        self.sent.push(work);
+                    }
+                    if requests.len() == 2 {
+                        break;
+                    }
+                }
+                _ => {
+                    *self.deferred = Some(work);
+                    break;
+                }
+            }
+        }
+        requests
+    }
+
+    fn complete_controls(&mut self, replies: Vec<hedit_remote::protocol::Result<Response>>) {
+        for (work, reply) in self.sent.drain(..).zip(replies) {
+            let result = reply.map_err(|error| format!("SSH workspace: {error}."));
+            match work {
+                Work::Edit(request, path) => finish_edit(self.shared, &request, &path, result),
+                Work::Call { reply, .. } => {
+                    let _ = reply.send(result);
+                }
+                _ => unreachable!("a bulk window only accepts edits and process traffic"),
+            }
+        }
+        // A caller waiting at the front of the queue can now use the receipt.
+        // Preserve the first other work item for the ordinary FIFO loop.
+        for _ in 0..8 {
+            match self.deferred.take().or_else(|| self.rx.try_recv().ok()) {
+                Some(Work::Barrier(through, reply)) => {
+                    let _ = reply.send(barrier_result(&self.shared.lock().unwrap(), &through));
+                }
+                work => {
+                    *self.deferred = work;
+                    break;
+                }
+            }
+        }
+        notify(self.shared);
+    }
+}
+
 pub(super) fn run(
     settings: Config,
     mut client: Client,
@@ -305,6 +498,8 @@ pub(super) fn run(
 ) {
     let mut pending_save = None;
     let mut tasks = Tasks::default();
+    let mut deferred = None;
+    let mut consecutive_interactive = 0;
     let mut change_cursor = 0usize;
     let mut next_change = Instant::now() + CHANGE_POLL_INTERVAL;
     loop {
@@ -339,36 +534,67 @@ pub(super) fn run(
             next_change = Instant::now() + CHANGE_POLL_INTERVAL;
             continue;
         }
-        // Servicing queued work must not postpone file changes forever.
-        if connected && Instant::now() >= next_change {
-            poll_changes(&mut client, &shared, &mut change_cursor);
-            next_change = Instant::now() + CHANGE_POLL_INTERVAL;
-            continue;
-        }
-        if connected && tasks.next.is_some_and(|next| Instant::now() >= next) {
-            let result = tasks.poll(&mut client);
-            if client.is_failed() {
-                shared.lock().unwrap().record_connection_loss(result.err());
-                notify(&shared);
+        deferred = deferred.or_else(|| rx.try_recv().ok());
+        let prefer_interactive = consecutive_interactive < 4
+            && matches!(&deferred, Some(Work::Edit(..) | Work::Barrier(..)));
+        // Let edits and their receipts through before starting another poll.
+        // The streak limit keeps file changes and task results moving.
+        if connected && !prefer_interactive {
+            let mut schedule = TransferTurn {
+                shared: &shared,
+                rx: &rx,
+                deferred: &mut deferred,
+                sent: Vec::new(),
+            };
+            if Instant::now() >= next_change {
+                poll_changes(&mut client, &shared, &mut change_cursor, &mut schedule);
+                next_change = Instant::now() + CHANGE_POLL_INTERVAL;
+                consecutive_interactive = 0;
                 continue;
             }
-            // Give queued edits and control requests a turn between job polls.
+            if tasks.next.is_some_and(|next| Instant::now() >= next) {
+                let result = tasks.poll(&mut client, &mut schedule);
+                consecutive_interactive = 0;
+                if client.is_failed() {
+                    shared.lock().unwrap().record_connection_loss(result.err());
+                    notify(&shared);
+                    continue;
+                }
+                // Give queued edits and controls a turn between job polls.
+            }
         }
         // A disconnected workspace without a scheduled retry can sleep
         // until the next user action arrives.
-        let next_work = match deadline {
-            Some(deadline) => rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        let next_work = if let Some(work) = deferred.take() {
+            Ok(work)
+        } else {
+            match deadline {
+                Some(deadline) => {
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                }
+                None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            }
         };
         let work = match next_work {
             Ok(w) => w,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
         };
+        consecutive_interactive = if matches!(&work, Work::Edit(..) | Work::Barrier(..)) {
+            (consecutive_interactive + 1).min(4)
+        } else {
+            0
+        };
+        let mut schedule = TransferTurn {
+            shared: &shared,
+            rx: &rx,
+            deferred: &mut deferred,
+            sent: Vec::new(),
+        };
         match work {
             Work::Task(task) => {
                 let epoch = connected.then(|| shared.lock().unwrap().epoch);
-                let result = tasks.start(task, &mut client, epoch);
+                let result = tasks.start(task, &mut client, epoch, &mut schedule);
                 if client.is_failed() {
                     shared.lock().unwrap().record_connection_loss(result.err());
                 }
@@ -396,34 +622,15 @@ pub(super) fn run(
                 deadline,
                 reply,
             } => {
-                let starts_process = request.starts_process();
-                let result = if !connected || epoch != shared.lock().unwrap().epoch {
-                    Err("The SSH session changed before sending this request.".into())
-                } else if Instant::now() >= deadline {
-                    Err("The SSH request expired before it was sent.".into())
-                } else {
-                    let trust = match &request {
-                        Request::Trust { allow, .. } => Some(*allow),
-                        _ => None,
-                    };
-                    let result = rpc(&mut client, request);
-                    if client.is_failed() {
-                        shared
-                            .lock()
-                            .unwrap()
-                            .record_connection_loss(result.as_ref().err().cloned());
-                    } else if let (Some(allow), Ok(Response::Pong {})) = (trust, &result) {
-                        // Publish trust on the serialized transport worker
-                        // before the caller can observe the acknowledgement.
-                        shared.lock().unwrap().trusted = allow;
-                    }
-                    result
-                };
-                if let Err(mpsc::SendError(Ok(Response::Started { id }))) = reply.send(result) {
-                    if starts_process {
-                        release(&mut client, &shared, Request::ProcessStop { id });
-                    }
-                }
+                control_call(
+                    &mut client,
+                    &shared,
+                    request,
+                    epoch,
+                    deadline,
+                    reply,
+                    &mut schedule,
+                );
             }
             Work::Release { epoch, request } => {
                 if connected && epoch == shared.lock().unwrap().epoch {
@@ -431,26 +638,7 @@ pub(super) fn run(
                 }
             }
             Work::Edit(request, path) => {
-                {
-                    let state = shared.lock().unwrap();
-                    // Reconnect may already have replayed this queued edit.
-                    if !state.connected || !queued_edit_pending(&state, &request) {
-                        continue;
-                    }
-                }
-                let result = rpc(&mut client, request.clone())
-                    .and_then(|response| durable_info(&request, response));
-                let mut s = shared.lock().unwrap();
-                match result {
-                    Ok(info) => s.acknowledge_edit(&path, info),
-                    other => {
-                        s.record_connection_loss(Some(
-                            other
-                                .err()
-                                .unwrap_or_else(|| "Invalid durability receipt.".into()),
-                        ));
-                    }
-                }
+                apply_edit(&mut client, &shared, request, &path);
             }
             Work::Barrier(through, reply) => {
                 let result = barrier_result(&shared.lock().unwrap(), &through);
@@ -502,6 +690,79 @@ fn release(client: &mut Client, shared: &Mutex<State>, request: Request) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_confirms_an_edit_before_its_barrier_and_stops_at_disconnect() {
+        let connection = super::super::tests::disconnected();
+        let edit = Request::Apply {
+            session: "fixture".into(),
+            epoch: 0,
+            document: 1,
+            sequence: 1,
+            base_revision: 0,
+            action: Action::Undo {},
+        };
+        {
+            let mut state = connection.state.lock().unwrap();
+            state.connected = true;
+            state.pending_bytes = edit_cost(&edit);
+            state.pending.push_back(PendingEdit {
+                request: edit.clone(),
+                path: "file".into(),
+                queued_at: Instant::now(),
+            });
+        }
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (poll_reply, poll) = mpsc::sync_channel(1);
+        let (barrier_reply, barrier) = mpsc::sync_channel(1);
+        let (disconnect, _) = mpsc::sync_channel(1);
+        assert!(tx
+            .send(Work::Call {
+                request: Request::ProcessPoll { id: 2 },
+                epoch: 0,
+                deadline: Instant::now() + Duration::from_secs(10),
+                reply: poll_reply,
+            })
+            .is_ok());
+        assert!(tx.send(Work::Edit(edit, "file".into())).is_ok());
+        assert!(tx.send(Work::Barrier(vec![(1, 1)], barrier_reply)).is_ok());
+        assert!(tx.send(Work::Disconnect(disconnect)).is_ok());
+        let mut deferred = None;
+        let mut schedule = TransferTurn {
+            shared: &connection.state,
+            rx: &rx,
+            deferred: &mut deferred,
+            sent: Vec::new(),
+        };
+        assert!(matches!(
+            schedule.take_controls().as_slice(),
+            [
+                Request::ProcessPoll { id: 2 },
+                Request::Apply { sequence: 1, .. }
+            ]
+        ));
+        assert!(barrier.try_recv().is_err());
+        schedule.complete_controls(vec![
+            Err(Error::Missing),
+            Ok(Response::Durable {
+                info: DocumentInfo {
+                    document: 1,
+                    revision: 1,
+                    bytes: 42,
+                    path: b"file".to_vec(),
+                    saved_revision: 0,
+                    encoding: "UTF-8".into(),
+                    bom: false,
+                    dirty: true,
+                },
+                sequence: 1,
+            }),
+        ]);
+        assert!(poll.try_recv().unwrap().is_err());
+        assert!(barrier.try_recv().unwrap().is_ok());
+        assert!(schedule.take_controls().is_empty());
+        assert!(matches!(deferred, Some(Work::Disconnect(_))));
+    }
 
     #[test]
     fn reconnect_resolves_the_original_save_without_sending_it_again() {
