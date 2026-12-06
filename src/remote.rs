@@ -29,6 +29,30 @@ const URI_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
     .remove(b'~');
+
+fn escape_remote_path(path: &[u8]) -> String {
+    path.split(|&byte| byte == b'/')
+        .map(|part| {
+            if part == b"~scratch" {
+                // Reserve the literal component for host scratchpad identities.
+                "%7Escratch".into()
+            } else {
+                percent_encoding::percent_encode(part, URI_SET).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+fn remote_uri(prefix: &str, relative: &[u8]) -> PathBuf {
+    if relative.first() == Some(&0) {
+        return PathBuf::from(format!(
+            "{prefix}~scratch/{}",
+            String::from_utf8_lossy(&relative[1..])
+        ));
+    }
+    PathBuf::from(format!("{prefix}{}", escape_remote_path(relative)))
+}
+
 const CHANGE_POLL_INTERVAL: Duration = Duration::from_millis(750);
 const EDIT_AGE_LIMIT: Duration = Duration::from_secs(2);
 const MAX_PENDING_EDITS: usize = 64;
@@ -585,19 +609,7 @@ impl Connection {
         PathBuf::from(&self.prefix)
     }
     pub fn uri(&self, relative: &[u8]) -> PathBuf {
-        if relative.first() == Some(&0) {
-            return PathBuf::from(format!(
-                "{}~scratch/{}",
-                self.prefix,
-                String::from_utf8_lossy(&relative[1..])
-            ));
-        }
-        let escaped = relative
-            .split(|b| *b == b'/')
-            .map(|part| percent_encoding::percent_encode(part, URI_SET).to_string())
-            .collect::<Vec<_>>()
-            .join("/");
-        PathBuf::from(format!("{}{escaped}", self.prefix))
+        remote_uri(&self.prefix, relative)
     }
     pub fn relative(&self, path: &Path) -> Result<Vec<u8>, String> {
         let value = path.to_string_lossy().replace('\\', "/");
@@ -628,23 +640,24 @@ impl Connection {
         if text.starts_with("hedit-ssh:") {
             let path = PathBuf::from(text);
             self.relative(&path)?;
-            Ok(path)
-        } else {
-            if text.starts_with('/')
-                && text != self.config.root
-                && !text.starts_with(&format!("{}/", self.config.root.trim_end_matches('/')))
-            {
-                return Err("The path is outside this SSH workspace.".into());
-            }
-            let bytes = text
-                .strip_prefix(&format!("{}/", self.config.root.trim_end_matches('/')))
-                .unwrap_or(text)
-                .trim_start_matches('/')
-                .as_bytes();
-            let p = self.uri(bytes);
-            self.relative(&p)?;
-            Ok(p)
+            return Ok(path);
         }
+        let relative = if text.starts_with('/') {
+            let root = self.config.root.trim_end_matches('/');
+            if text.trim_end_matches('/') == root {
+                ""
+            } else {
+                text.strip_prefix(root)
+                    .filter(|tail| tail.starts_with('/'))
+                    .ok_or("The path is outside this SSH workspace.")?
+                    .trim_start_matches('/')
+            }
+        } else {
+            text
+        };
+        let path = self.uri(relative.as_bytes());
+        self.relative(&path)?;
+        Ok(path)
     }
     fn call(&self, request: Request) -> Result<Response, String> {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -1383,13 +1396,7 @@ pub fn join(root: &Path, path: &Path) -> PathBuf {
     if !backend::is_remote(root) {
         return root.join(path);
     }
-    let bytes = wire_path::bytes(path);
-    let escaped = bytes
-        .split(|b| *b == b'/')
-        .map(|p| percent_encoding::percent_encode(p, URI_SET).to_string())
-        .collect::<Vec<_>>()
-        .join("/");
-    root.join(escaped)
+    root.join(escape_remote_path(&wire_path::bytes(path)))
 }
 
 impl Connection {
@@ -1916,5 +1923,44 @@ pub(crate) mod tests {
             message.as_str(),
             Some("/srv/work is text in a Git commit message")
         );
+    }
+
+    #[test]
+    fn absolute_ssh_root_and_relative_paths_resolve_to_the_same_workspace() {
+        let mut remote = disconnected();
+        for root in ["/srv/work", "/srv/work/", "/"] {
+            remote.config.root = root.into();
+            let absolute = format!("{}/src/main.rs", root.trim_end_matches('/'));
+            assert_eq!(remote.path(root).unwrap(), remote.root());
+            assert_eq!(
+                remote.path(&absolute).unwrap(),
+                remote.path("src/main.rs").unwrap()
+            );
+        }
+        remote.config.root = "/srv/work".into();
+        assert!(remote.path("/srv/work-other/file").is_err());
+        assert!(remote.path("/srv/work/../file").is_err());
+        assert!(remote.path("hedit-ssh://other/src/main.rs").is_err());
+    }
+
+    #[test]
+    fn ssh_file_paths_round_trip_without_aliasing_scratchpads() {
+        let remote = disconnected();
+        let id = "a".repeat(64);
+        let scratch = format!("\0{id}");
+        let saved = format!("~scratch/{id}");
+        let scratch_uri = remote.uri(scratch.as_bytes());
+        let saved_uri = remote.path(&saved).unwrap();
+        assert_ne!(saved_uri, scratch_uri);
+        assert_eq!(remote.relative(&scratch_uri).unwrap(), scratch.as_bytes());
+        assert_eq!(remote.relative(&saved_uri).unwrap(), saved.as_bytes());
+        assert_eq!(join(&remote.root(), Path::new(&saved)), saved_uri);
+        assert_eq!(
+            join(&remote.path("src").unwrap(), Path::new("~scratch/main.rs")),
+            remote.path("src/~scratch/main.rs").unwrap()
+        );
+        for file in ["🦀/a %41\\.rs".as_bytes(), b"src/file-\xff.txt"] {
+            assert_eq!(remote.relative(&remote.uri(file)).unwrap(), file);
+        }
     }
 }
