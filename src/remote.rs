@@ -59,6 +59,7 @@ const CHANGE_POLL_INTERVAL: Duration = Duration::from_millis(750);
 const EDIT_AGE_LIMIT: Duration = Duration::from_secs(2);
 const MAX_PENDING_EDITS: usize = 64;
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
+const TASK_CANCELLED_BEFORE_DISPATCH: &str = "Remote operation cancelled before it was sent.";
 type Reply = mpsc::SyncSender<Result<Response, String>>;
 enum Work {
     Call {
@@ -692,7 +693,10 @@ impl Connection {
     }
 
     fn workspace_task(&self, call: Call, cancel: &AtomicBool) -> Result<Value, String> {
-        self.flush()?;
+        self.wait_for_flush(Some(cancel))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(TASK_CANCELLED_BEFORE_DISPATCH.into());
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let (reply, result) = mpsc::sync_channel(1);
         let state = self.state.lock().unwrap();
@@ -724,6 +728,14 @@ impl Connection {
     /// Confirm edits submitted before this call. New edits can remain queued
     /// behind the barrier without turning a successful earlier flush into an error.
     pub fn flush(&self) -> Result<(), String> {
+        self.wait_for_flush(None)
+    }
+
+    fn wait_for_flush(&self, cancel: Option<&AtomicBool>) -> Result<(), String> {
+        let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+        if cancelled() {
+            return Err(TASK_CANCELLED_BEFORE_DISPATCH.into());
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         {
             // action() queues its work while holding this same lock, making
@@ -738,8 +750,23 @@ impl Connection {
                 .try_send(Work::Barrier(through, tx))
                 .map_err(|_| "Remote request queue is full.")?;
         }
-        rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| "Host durability confirmation timed out.")?
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if cancelled() {
+                return Err(TASK_CANCELLED_BEFORE_DISPATCH.into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = if cancel.is_some() {
+                remaining.min(Duration::from_millis(20))
+            } else {
+                remaining
+            };
+            match rx.recv_timeout(wait) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+                Err(_) => return Err("Host durability confirmation timed out.".into()),
+            }
+        }
     }
     /// Stop the transport without discarding documents or pending receipts.
     pub fn disconnect(&self) -> Result<(), String> {
@@ -1983,6 +2010,44 @@ pub(crate) mod tests {
             }))
             .unwrap();
         assert!(read.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_cancelled_workspace_task_never_leaves_the_durability_barrier() {
+        let mut connection = disconnected();
+        connection.state.lock().unwrap().connected = true;
+        let (tx, rx) = mpsc::sync_channel(4);
+        connection.tx = tx;
+        let cancellation = AtomicBool::new(true);
+        let call = || Call::File {
+            path: connection.root(),
+            query: hedit_core::backend::FsQuery::List,
+        };
+        assert_eq!(
+            connection
+                .workspace_task(call(), &cancellation)
+                .unwrap_err(),
+            TASK_CANCELLED_BEFORE_DISPATCH
+        );
+        assert!(rx.try_recv().is_err());
+
+        cancellation.store(false, Ordering::Release);
+        std::thread::scope(|scope| {
+            let (done, result) = mpsc::channel();
+            let cancel = &cancellation;
+            let connection = &connection;
+            scope.spawn(move || {
+                let _ = done.send(connection.workspace_task(call(), cancel));
+            });
+            let Work::Barrier(_, receipt) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("expected a durability barrier before dispatch");
+            };
+            cancellation.store(true, Ordering::Release);
+            let result = result.recv_timeout(Duration::from_secs(2));
+            drop(receipt);
+            assert_eq!(result.unwrap().unwrap_err(), TASK_CANCELLED_BEFORE_DISPATCH);
+            assert!(rx.try_recv().is_err());
+        });
     }
 
     #[test]
