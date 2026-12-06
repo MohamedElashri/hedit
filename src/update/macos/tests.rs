@@ -202,6 +202,9 @@ fn signature_and_bundle_version_are_verified_before_execution() {
     assert!(verify_bundle(&fixture.package, "1.0.0")
         .unwrap_err()
         .contains("version"));
+    assert!(verify_bundle(&fixture.package, &format!("{VERSION}-rc.1"))
+        .unwrap_err()
+        .contains("version"));
     fs::write(
         fixture.package.join("Contents/Resources/resource"),
         "tampered",
@@ -438,6 +441,12 @@ fn production_macos_package_is_accepted_by_updater() {
     unpack(&archive, &destination).unwrap();
     let app = destination.join("hedit.app");
     verify_bundle(&app, env!("CARGO_PKG_VERSION")).unwrap();
+    let version = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let other = format!(
+        "{}.{}.{}-different-release",
+        version.major, version.minor, version.patch
+    );
+    assert!(verify_bundle(&app, &other).unwrap_err().contains("version"));
     install::verify_binary(&app.join("Contents/MacOS/hedit"), env!("CARGO_PKG_VERSION")).unwrap();
     let tool = app.join("Contents/MacOS/hedit-json-tools");
     for arch in ["arm64", "x86_64"] {

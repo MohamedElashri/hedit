@@ -46,8 +46,18 @@ fn bundle_info(bundle: &Path, version: Option<&str>) -> Result<(), String> {
         }
     }
     if let Some(version) = version {
+        let selected = Version::parse(version).map_err(error)?;
+        let bundle_version = format!("{}.{}.{}", selected.major, selected.minor, selected.patch);
+        // Older stable bundles recorded the entire release in the numeric fields.
+        let release_matches = match info.get("HeditReleaseVersion") {
+            Some(value) => value.as_string() == Some(version),
+            None => bundle_version == version,
+        };
+        if !release_matches {
+            return Err("App bundle version does not match the selected release.".into());
+        }
         for key in ["CFBundleVersion", "CFBundleShortVersionString"] {
-            if info.get(key).and_then(plist::Value::as_string) != Some(version) {
+            if info.get(key).and_then(plist::Value::as_string) != Some(bundle_version.as_str()) {
                 return Err("App bundle version does not match the selected release.".into());
             }
         }
