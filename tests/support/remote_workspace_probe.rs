@@ -43,6 +43,12 @@ fn run() -> Result<(), String> {
     if args.get(5).is_some_and(|mode| mode == "reopen_workspace") {
         return reopen_workspace(settings);
     }
+    if args
+        .get(5)
+        .is_some_and(|mode| mode == "warm_workspace_timings")
+    {
+        return warm_workspace_timings(settings);
+    }
     let remote = Connection::connect(settings)?;
     let connected = started.elapsed();
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -710,6 +716,83 @@ fn run() -> Result<(), String> {
     let reloaded = remote.reload(&big, false, Some(&expected), 0)?;
     assert_eq!(reloaded.text, expected);
     println!("EDITOR_REMOTE_OK: edit/save/undo/redo/privacy/files/search/Git/build/PTY/scratch/reconnect");
+    Ok(())
+}
+
+fn warm_workspace_timings(config: Config) -> Result<(), String> {
+    use hedit::workspace::Workspace;
+    let client = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let state = client.path().join("client");
+
+    // Seed a named file before opening a workspace so its initial view has
+    // one active document and no implicit scratchpad.
+    let remote = Connection::connect(config.clone())?;
+    remote.open(1, &remote.path("file")?)?;
+    remote.disconnect()?;
+    drop(remote);
+
+    let (mut workspace, _) = Workspace::connect_remote(state.clone(), config.clone())?;
+    let remote = workspace.remote.as_ref().unwrap().clone();
+    for index in 0..50 {
+        let path = remote.path(&format!("shelf-{index}.txt"))?;
+        let mut document = remote.open(workspace.editor.id(), &path)?;
+        let page = document.page(0)?;
+        workspace.add(document, page)?;
+        workspace.close(workspace.active)?;
+    }
+    workspace.checkpoint()?;
+    remote.disconnect()?;
+    drop(workspace);
+    drop(remote);
+
+    let mut restore = Vec::new();
+    let mut durable = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        let (mut workspace, _) = Workspace::connect_remote(state.clone(), config.clone())?;
+        restore.push(start.elapsed());
+        assert_eq!(workspace.closed.len(), 50);
+        assert_eq!(workspace.open.len(), 1);
+        for view in &workspace.closed {
+            let shared = workspace.editor.get(view.id)?;
+            let document = shared.lock().map_err(|error| error.to_string())?;
+            assert!(
+                document.text(1024 * 1024).is_err(),
+                "shelved text was transferred"
+            );
+        }
+        let active = workspace.active;
+        assert_eq!(workspace.open[active].page.info.name, "file");
+        let remote = workspace.remote.as_ref().unwrap().clone();
+        for _ in 0..20 {
+            let old = workspace.open[active].page.text.clone();
+            workspace.open[active].page.text.push('🦀');
+            let start = Instant::now();
+            workspace.edit(active, &old)?;
+            remote.flush()?;
+            durable.push(start.elapsed());
+        }
+        workspace.reopen_at(0)?;
+        let reopened = &workspace.open[workspace.active];
+        assert_eq!(reopened.page.info.name, "shelf-0.txt");
+        assert!(reopened
+            .page
+            .text
+            .starts_with("line in a closed document\n"));
+        workspace.close(workspace.active)?;
+        remote.disconnect()?;
+    }
+
+    restore.sort_unstable();
+    durable.sort_unstable();
+    let milliseconds = |duration: Duration| duration.as_secs_f64() * 1_000.0;
+    println!(
+        "Warm SSH workspace ms: restore_median={:.2} restore_max={:.2} durable_p50={:.2} durable_p95={:.2}",
+        milliseconds(restore[2]),
+        milliseconds(restore[4]),
+        milliseconds(durable[49]),
+        milliseconds(durable[94]),
+    );
     Ok(())
 }
 

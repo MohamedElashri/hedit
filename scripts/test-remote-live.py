@@ -25,7 +25,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FRAME = 65536
-PROTOCOL_VERSION = 7
+PROTOCOL_VERSION = 8
 ARGS = None
 LAB = None
 
@@ -168,7 +168,11 @@ LogLevel {"DEBUG3" if ARGS.debug_server else "ERROR"}
                     return True
             except OSError:
                 return False
-        wait_for(ready)
+        try:
+            wait_for(ready)
+        except AssertionError as error:
+            diagnostics = (self.base / "sshd.log").read_text()[-4096:]
+            raise RuntimeError(f"Isolated sshd failed to accept a connection: {diagnostics}") from error
 
     def close(self):
         if self.sshd is not None:
@@ -574,7 +578,7 @@ class LiveTests(unittest.TestCase):
     def test_editor_automatic_reconnect_replays_lost_receipt_once(self):
         _, marker = self.worker("after_commit")
         self.root.joinpath("file").write_text("base")
-        probe = ROOT / "target/debug/examples/remote_workspace_probe"
+        probe = ARGS.probe_binary
         process = subprocess.Popen([str(probe), str(LAB.client_config), str(ARGS.binary),
                                     str(self.state), str(self.root), str(LAB.port), "recover_pending_auto"],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -598,7 +602,7 @@ class LiveTests(unittest.TestCase):
     def test_editor_detects_external_changes_during_continuous_work(self):
         source = self.root / "file"
         source.write_text("base")
-        probe = ROOT / "target/debug/examples/remote_workspace_probe"
+        probe = ARGS.probe_binary
         process = subprocess.Popen(
             [str(probe), str(LAB.client_config), str(ARGS.binary), str(self.state),
              str(self.root), str(LAB.port), "continuous_work"],
@@ -617,7 +621,7 @@ class LiveTests(unittest.TestCase):
     def test_editor_flush_frontier_allows_later_edits_behind_a_delayed_read(self):
         worker, _ = self.worker()
         self.root.joinpath("file").write_text("base")
-        probe = ROOT / "target/debug/examples/remote_workspace_probe"
+        probe = ARGS.probe_binary
         process = subprocess.Popen([str(probe), str(LAB.client_config), str(ARGS.binary),
                                     str(self.state), str(self.root), str(LAB.port), "barrier_frontier"],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -640,7 +644,7 @@ class LiveTests(unittest.TestCase):
 
     def test_unlisted_clean_baselines_stay_closed_and_unsaved_drafts_reopen(self):
         self.root.joinpath("file").write_text("baseline")
-        probe = ROOT / "target/debug/examples/remote_workspace_probe"
+        probe = ARGS.probe_binary
         result = subprocess.run([str(probe), str(LAB.client_config), str(ARGS.binary),
                                  str(self.state), str(self.root), str(LAB.port), "unlisted_recovery"],
                                 capture_output=True, text=True, timeout=40)
@@ -653,7 +657,7 @@ class LiveTests(unittest.TestCase):
         run("git", "init", "-q", str(self.root))
         run("git", "-C", str(self.root), "config", "user.email", "lab@example.invalid")
         run("git", "-C", str(self.root), "config", "user.name", "SSH Test")
-        probe = ROOT / "target/debug/examples/remote_workspace_probe"
+        probe = ARGS.probe_binary
         result = subprocess.run([str(probe), str(LAB.client_config), str(ARGS.binary), str(self.state), str(self.root), str(LAB.port)], capture_output=True, text=True, timeout=90)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("EDITOR_REMOTE_OK", result.stdout)
@@ -666,7 +670,7 @@ class LiveTests(unittest.TestCase):
         self.root.joinpath("second.txt").write_text("second")
         self.root.joinpath("subfolder").mkdir()
         self.root.joinpath("link").symlink_to(self.root / "subfolder")
-        probe = ROOT / "target/debug/examples/remote_workspace_probe"
+        probe = ARGS.probe_binary
         result = subprocess.run(
             [str(probe), str(LAB.client_config), str(ARGS.binary), str(self.state),
              str(self.root.resolve()), str(LAB.port), "reopen_workspace"],
@@ -683,7 +687,7 @@ class LiveTests(unittest.TestCase):
         self.root.joinpath("target.rs").write_text("😀 target\n")
         shutil.copyfile(ROOT / "crates/hedit-core/tests/support/fake_language_server.py",
                         self.root / "fake-language-server.py")
-        probe = ROOT / "target/debug/examples/remote_workspace_probe"
+        probe = ARGS.probe_binary
         result = subprocess.run([str(probe), str(LAB.client_config), str(ARGS.binary),
                                  str(self.state), str(self.root), str(LAB.port), "language_servers"],
                                 capture_output=True, text=True, timeout=90)
@@ -696,7 +700,7 @@ class LiveTests(unittest.TestCase):
         self.root.joinpath("file").write_text("base")
         for n in range(50):
             self.root.joinpath(f"shelf-{n}.txt").write_text("saved")
-        probe = ROOT / "target/debug/examples/remote_workspace_probe"
+        probe = ARGS.probe_binary
         result = subprocess.run([str(probe), str(LAB.client_config), str(ARGS.binary),
                                  str(self.state), str(self.root), str(LAB.port), "last_tab_refusal"],
                                 capture_output=True, text=True, timeout=90)
@@ -747,7 +751,7 @@ class LiveTests(unittest.TestCase):
         if os.geteuid() == 0:
             self.skipTest("managed SSH setup requires a non-root account")
         self.root.joinpath("file").write_text("base")
-        probe = ROOT / "target/debug/examples/remote_workspace_probe"
+        probe = ARGS.probe_binary
         for condition in ("cold", "warm"):
             result = subprocess.run(
                 [str(probe), str(LAB.client_config), "", str(self.state),
@@ -758,11 +762,28 @@ class LiveTests(unittest.TestCase):
             self.assertIn("Managed SSH ms:", result.stdout)
             print(f"\n{condition.capitalize()} {result.stdout.strip()}", flush=True)
 
+    def test_warm_workspace_restore_and_durability_timings(self):
+        self.root.joinpath("file").write_text("active document\n")
+        shelf = b"line in a closed document\n"
+        for index in range(50):
+            self.root.joinpath(f"shelf-{index}.txt").write_bytes(shelf * 4096)
+        result = subprocess.run(
+            [str(ARGS.probe_binary), str(LAB.client_config), str(ARGS.binary), str(self.state),
+             str(self.root), str(LAB.port), "warm_workspace_timings"],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Warm SSH workspace ms:", result.stdout)
+        print(f"\n{result.stdout.strip()}", flush=True)
+
 
 def parse_args(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/hedit-remote")
     parser.add_argument("--fault-binary", type=Path, required=True)
+    parser.add_argument("--probe-binary", type=Path,
+                        default=ROOT / "target/debug/examples/remote_workspace_probe",
+                        help="Production workspace probe executable")
     parser.add_argument("--editor-test-artifacts", type=Path,
                         default=ROOT / "target/remote-editor-tests.jsonl",
                         help="Cargo JSON artifacts for the editor test binary (built by make test-remote-live)")
@@ -779,6 +800,7 @@ def main():
     ARGS = parse_args()
     ARGS.binary = ARGS.binary.resolve(strict=True)
     ARGS.fault_binary = ARGS.fault_binary.resolve(strict=True)
+    ARGS.probe_binary = ARGS.probe_binary.resolve()
     LAB = Lab()
     try:
         LAB.start()

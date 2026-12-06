@@ -230,7 +230,12 @@ impl HeditApp {
         }
         let editor = self.workspace.editor.clone();
         self.read_open(ctx, label, move || {
-            let mut doc = editor.get(id)?.lock().map_err(|e| e.to_string())?.clone();
+            let mut doc = {
+                let shared = editor.get(id)?;
+                let mut doc = shared.lock().map_err(|e| e.to_string())?;
+                doc.load_remote_content()?;
+                doc.clone()
+            };
             Ok(Action::ReopenRead(id, doc.page(start)?, None))
         });
         self.opens.reopening.insert(self.opens.latest, id);
