@@ -308,8 +308,16 @@ impl HeditApp {
             "Appearance changes apply to local and SSH terminals without restarting their shells.",
         );
     }
+    fn terminal_shell_location(&self) -> &'static str {
+        if self.workspace.remote.is_some() {
+            "The shell runs on the SSH host and requires workspace trust."
+        } else {
+            "The shell runs locally, starting in the current project folder."
+        }
+    }
+
     pub(super) fn terminal_preferences(&mut self, ui: &mut egui::Ui) {
-        ui.label("Run your local shell inside hedit, starting in the current project folder.");
+        ui.label(self.terminal_shell_location());
         ui.add_space(8.0);
         let before = self.settings.terminal_enabled;
         ui.add_enabled_ui(cfg!(feature = "terminal"), |ui| {
@@ -368,7 +376,8 @@ impl HeditApp {
         let modal = egui::Modal::new(egui::Id::unique("terminal-onboarding")).show(ctx, |ui| {
             ui.set_max_width(440.0);
             ui.heading("An optional terminal for your projects");
-            ui.label("Open a local shell in a resizable panel while you edit. The integrated terminal is powered by Ghostty.");
+            ui.label(self.terminal_shell_location());
+            ui.weak("The integrated terminal is powered by Ghostty.");
             ui.add_space(8.0);
             ui.label("It starts disabled. If you enable it, a shell starts only when you open the panel from Tools → Toggle terminal.");
             ui.weak("You can change this anytime in Settings → Terminal.");
