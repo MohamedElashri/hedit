@@ -611,7 +611,7 @@ impl Document {
         &mut self,
         offset: u64,
         discard: bool,
-        expected: Option<&str>,
+        expected: Option<crate::backend::DiskCheck<'_>>,
     ) -> Result<Page, String> {
         let path = self.path.clone().ok_or("Remote location missing.")?;
         let backend = crate::backend::lookup(&path)?.ok_or("Remote workspace unavailable.")?;
@@ -902,7 +902,7 @@ impl Document {
     pub fn accept_disk_version(&mut self, expected: &str) -> Result<(), String> {
         self.ensure_workspace_writable()?;
         if self.ephemeral {
-            self.remote_reload(0, true, Some(expected))?;
+            self.remote_reload(0, true, Some(crate::backend::DiskCheck::Text(expected)))?;
             return Ok(());
         }
 
@@ -920,7 +920,7 @@ impl Document {
     pub fn take_disk_version(&mut self, expected: &str, revision: u64) -> Result<Page, String> {
         self.ensure_workspace_writable()?;
         if self.ephemeral {
-            return self.remote_reload(0, true, Some(expected));
+            return self.remote_reload(0, true, Some(crate::backend::DiskCheck::Text(expected)));
         }
 
         if self.revision != revision {
@@ -941,6 +941,16 @@ impl Document {
         self.saved_version = Some(self.version);
         self.dirty = false;
         self.page(0)
+    }
+
+    pub fn take_host_disk_version(&mut self, digest: [u8; 32]) -> Result<Page, String> {
+        self.ensure_workspace_writable()?;
+        self.remote_reload(0, true, Some(crate::backend::DiskCheck::Digest(digest)))
+    }
+
+    pub fn save_over_host_disk_version(&mut self, digest: [u8; 32]) -> Result<Info, String> {
+        self.ensure_workspace_writable()?;
+        self.save_remote(None, Some(digest))
     }
     /// Drop edits and undo history without writing to disk. Keep revisions
     /// increasing so recovery checkpoints cannot reuse an older buffer/history.
@@ -2108,15 +2118,22 @@ impl Document {
             saved_version: if saved.dirty { None } else { Some(0) },
         })
     }
+    fn save_remote(
+        &mut self,
+        target: Option<&Path>,
+        expected_digest: Option<[u8; 32]>,
+    ) -> Result<Info, String> {
+        let path = self.path.clone().ok_or("Remote location missing.")?;
+        let backend = crate::backend::lookup(&path)?.ok_or("Remote workspace unavailable.")?;
+        let saved = backend.save(&path, target, self.remote_sequence, expected_digest)?;
+        self.confirm_remote_save(&path, &saved, self.remote_sequence)
+            .ok_or("The SSH document changed before applying the save receipt.".into())
+    }
+
     pub fn save(&mut self, target: Option<PathBuf>) -> Result<Info, String> {
         self.ensure_workspace_writable()?;
         if self.ephemeral {
-            let path = self.path.clone().ok_or("Remote location missing.")?;
-            let backend = crate::backend::lookup(&path)?.ok_or("Remote workspace unavailable.")?;
-            let saved = backend.save(&path, target.as_deref(), self.remote_sequence)?;
-            return self
-                .confirm_remote_save(&path, &saved, self.remote_sequence)
-                .ok_or("The SSH document changed before applying the save receipt.".into());
+            return self.save_remote(target.as_deref(), None);
         }
 
         self.check_source()?;

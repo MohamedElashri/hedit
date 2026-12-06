@@ -2,7 +2,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
@@ -105,6 +105,7 @@ pub enum Request {
         sequence: u64,
         operation: String,
         target: Option<Vec<u8>>,
+        expected_source: Option<SourceIdentity>,
     },
     SaveStatus {
         session: String,
@@ -121,6 +122,7 @@ pub enum Request {
         discard: bool,
         expected_revision: u64,
         expected: Option<String>,
+        expected_source: Option<SourceIdentity>,
     },
     New {
         epoch: u64,
@@ -319,6 +321,12 @@ pub enum WatchMode {
 pub struct WatchStatus {
     pub generation: u64,
     pub mode: WatchMode,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SourceIdentity {
+    pub path: Vec<u8>,
+    pub digest: [u8; 32],
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

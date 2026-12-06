@@ -187,6 +187,7 @@ fn submit_save(
         sequence: attempt.sequence,
         operation: attempt.operation.clone(),
         target: attempt.target.clone(),
+        expected_source: attempt.expected_source.clone(),
     });
     let epoch = attempt.epoch;
     let waiting = WaitingSave {
@@ -202,7 +203,12 @@ fn submit_save(
             }
         }
         Err(error) if !client.is_failed() && error != Error::Storage => {
-            finish_save(waiting, Err(format!("SSH Save: {error}.")), shared, prefix);
+            let message = if error == Error::Conflict && waiting.attempt.expected_source.is_some() {
+                "The file on the SSH host changed. Compare it again before saving.".into()
+            } else {
+                format!("SSH Save: {error}.")
+            };
+            finish_save(waiting, Err(message), shared, prefix);
             return;
         }
         _ => (),
@@ -508,6 +514,7 @@ mod tests {
             from: PathBuf::from("hedit-ssh://fixture/old"),
             path: b"expected".to_vec(),
             target: Some(b"expected".to_vec()),
+            expected_source: None,
         };
         let mut info = DocumentInfo {
             document: 4,

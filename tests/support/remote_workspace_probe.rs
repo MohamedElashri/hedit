@@ -905,7 +905,12 @@ fn run() -> Result<(), String> {
     let metadata = serde_json::json!({"bulk_view_state":"x".repeat(100_000)});
     assert_eq!(remote.metadata(Some(metadata.clone()))?, metadata);
     let expected = "x".repeat(2 * 1024 * 1024);
-    let reloaded = remote.reload(&big, false, Some(&expected), 0)?;
+    let reloaded = remote.reload(
+        &big,
+        false,
+        Some(hedit_core::backend::DiskCheck::Text(&expected)),
+        0,
+    )?;
     assert_eq!(reloaded.text, expected);
     println!("EDITOR_REMOTE_OK: edit/save/undo/redo/privacy/files/search/Git/build/PTY/scratch/reconnect");
     Ok(())

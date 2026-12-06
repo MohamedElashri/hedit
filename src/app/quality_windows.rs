@@ -342,6 +342,13 @@ impl HeditApp {
             "Compare files"
         } else if self.quality.git_diff {
             "Git changes compared with HEAD"
+        } else if self
+            .quality
+            .diff_target
+            .as_ref()
+            .is_some_and(|(_, _, disk)| matches!(disk, quality::DiskVersion::Host { .. }))
+        {
+            "Compare with Host Disk"
         } else {
             "Disk and editor comparison"
         };
@@ -359,28 +366,7 @@ impl HeditApp {
         });
         self.quality.diff_open = open;
         if disk || mine {
-            if let Some((id, revision, expected)) = self.quality.diff_target.clone() {
-                let editor = Arc::clone(&self.workspace.editor);
-                let history = self.file_history_root();
-                self.quality.diff_open = false;
-                self.job(ctx, move || {
-                    let shared = editor.get(id)?;
-                    let mut doc = shared.lock().map_err(|e| e.to_string())?;
-                    if doc.info().revision != revision {
-                        return Err("The buffer changed; compare it again.".into());
-                    }
-                    if disk {
-                        let page = doc.take_disk_version(&expected, revision)?;
-                        Ok(Action::Page(id, page, None))
-                    } else {
-                        doc.accept_disk_version(&expected)?;
-                        Ok(Action::Saved(
-                            id,
-                            file_history::save(&mut doc, None, history)?,
-                        ))
-                    }
-                });
-            }
+            self.resolve_disk_comparison(ctx, disk);
         }
     }
     fn file_action_window(&mut self, ctx: &egui::Context) {
