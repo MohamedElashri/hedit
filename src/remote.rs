@@ -14,6 +14,7 @@ pub mod askpass;
 pub mod bootstrap;
 pub mod diagnostics;
 pub mod explorer;
+mod session;
 use diagnostics::{Event as Diagnostic, Failure as DiagnosticFailure};
 use std::{
     collections::{HashMap, VecDeque},
@@ -59,7 +60,12 @@ const MAX_PENDING_EDITS: usize = 64;
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 type Reply = mpsc::SyncSender<Result<Response, String>>;
 enum Work {
-    Call(Request, Reply),
+    Call {
+        request: Request,
+        epoch: u64,
+        deadline: Instant,
+        reply: Reply,
+    },
     Edit(Request, String),
     Barrier(Vec<(u64, u64)>, mpsc::SyncSender<Result<(), String>>),
     Reconnect(Reply),
@@ -454,8 +460,7 @@ impl Connection {
         } else {
             config
         };
-        let (mut client, session, epoch, token) =
-            establish(&config, None, config.interactive_auth)?;
+        let (client, session, epoch, token) = establish(&config, None, config.interactive_auth)?;
         let mut diagnostics = diagnostics::Log::default();
         diagnostics.record(Diagnostic::Connected);
         let state = Arc::new(Mutex::new(State {
@@ -476,125 +481,16 @@ impl Connection {
             wake: None,
         }));
         let (tx, rx) = mpsc::sync_channel(128);
-        let shared = state.clone();
+        let prefix = format!("hedit-ssh://{session}/");
         let settings = config.clone();
-        std::thread::spawn(move || {
-            let mut change_cursor = 0usize;
-            let mut next_change = Instant::now() + CHANGE_POLL_INTERVAL;
-            loop {
-                let (connected, retry, deadline) = {
-                    let mut state = shared.lock().unwrap();
-                    let now = Instant::now();
-                    if state.connected {
-                        (true, false, Some(next_change))
-                    } else if !state.reconnecting && client.is_failed() {
-                        let deadline = state.retry.schedule(now);
-                        (false, state.retry.due(now), deadline)
-                    } else {
-                        (false, false, None)
-                    }
-                };
-                if retry {
-                    let _ = reconnect(&settings, &mut client, &shared, true);
-                    next_change = Instant::now() + CHANGE_POLL_INTERVAL;
-                    continue;
-                }
-                // Servicing queued work must not postpone file changes forever.
-                if connected && Instant::now() >= next_change {
-                    poll_changes(&mut client, &shared, &mut change_cursor);
-                    next_change = Instant::now() + CHANGE_POLL_INTERVAL;
-                    continue;
-                }
-                // A disconnected workspace without a scheduled retry can sleep
-                // until the next user action arrives.
-                let next_work = match deadline {
-                    Some(deadline) => {
-                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    }
-                    None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-                };
-                let work = match next_work {
-                    Ok(w) => w,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                };
-                match work {
-                    Work::Call(request, reply) => {
-                        let result = if connected {
-                            let trust = match &request {
-                                Request::Trust { allow, .. } => Some(*allow),
-                                _ => None,
-                            };
-                            let result = rpc(&mut client, request);
-                            if client.is_failed() {
-                                shared
-                                    .lock()
-                                    .unwrap()
-                                    .record_connection_loss(result.as_ref().err().cloned());
-                            } else if let (Some(allow), Ok(Response::Pong {})) = (trust, &result) {
-                                // Publish trust on the serialized transport worker
-                                // before the caller can observe the acknowledgement.
-                                shared.lock().unwrap().trusted = allow;
-                            }
-                            result
-                        } else {
-                            Err(
-                            "The remote workspace is disconnected. Reconnect before continuing."
-                                .into(),
-                        )
-                        };
-                        let _ = reply.send(result);
-                    }
-                    Work::Edit(request, path) => {
-                        {
-                            let state = shared.lock().unwrap();
-                            // Reconnect may already have replayed this queued edit.
-                            if !state.connected || !queued_edit_pending(&state, &request) {
-                                continue;
-                            }
-                        }
-                        let result = rpc(&mut client, request.clone())
-                            .and_then(|response| durable_info(&request, response));
-                        let mut s = shared.lock().unwrap();
-                        match result {
-                            Ok(info) => s.acknowledge_edit(&path, info),
-                            other => {
-                                s.record_connection_loss(Some(
-                                    other
-                                        .err()
-                                        .unwrap_or_else(|| "Invalid durability receipt.".into()),
-                                ));
-                            }
-                        }
-                    }
-                    Work::Barrier(through, reply) => {
-                        let result = barrier_result(&shared.lock().unwrap(), &through);
-                        let _ = reply.send(result);
-                    }
-                    Work::Disconnect(reply) => {
-                        client.disconnect();
-                        let mut state = shared.lock().unwrap();
-                        state.connected = false;
-                        state.trusted = false;
-                        state.retry.enabled = false;
-                        state.retry.next = None;
-                        state.error = Some("Disconnected. Pending edits remain in this window; reconnect to resume.".into());
-                        state.diagnostics.record(Diagnostic::Disconnected);
-                        let _ = reply.send(Ok(Response::Pong {}));
-                    }
-                    Work::Reconnect(reply) => {
-                        shared.lock().unwrap().retry = Retry::default();
-                        let result = reconnect(&settings, &mut client, &shared, false);
-                        next_change = Instant::now() + CHANGE_POLL_INTERVAL;
-                        let _ = reply.send(result);
-                    }
-                }
-                notify(&shared);
-            }
-        });
+        let shared = state.clone();
+        std::thread::Builder::new()
+            .name("hedit-ssh-session".into())
+            .spawn(move || session::run(settings, client, shared, rx))
+            .map_err(|error| format!("Cannot start the SSH session supervisor: {error}"))?;
         let connection = Arc::new(Self {
             config,
-            prefix: format!("hedit-ssh://{session}/"),
+            prefix,
             state,
             tx,
         });
@@ -661,10 +557,17 @@ impl Connection {
     }
     fn call(&self, request: Request) -> Result<Response, String> {
         let (tx, rx) = mpsc::sync_channel(1);
+        let epoch = self.state.lock().unwrap().epoch;
+        let deadline = Instant::now() + Duration::from_secs(30);
         self.tx
-            .try_send(Work::Call(request, tx))
+            .try_send(Work::Call {
+                request,
+                epoch,
+                deadline,
+                reply: tx,
+            })
             .map_err(|_| "Remote request queue is full.")?;
-        rx.recv_timeout(Duration::from_secs(30))
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| "Remote request timed out; its outcome may be uncertain.")?
     }
     /// Confirm edits submitted before this call. New edits can remain queued
@@ -1763,8 +1666,11 @@ pub(crate) mod tests {
         let mut moved = info.clone();
         moved.path = b"moved".to_vec();
         let read = std::thread::spawn(move || remote.read(info));
-        let Work::Call(Request::Content { document: 1 }, reply) =
-            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        let Work::Call {
+            request: Request::Content { document: 1 },
+            reply,
+            ..
+        } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
         else {
             panic!("expected content read")
         };
@@ -1893,8 +1799,11 @@ pub(crate) mod tests {
             panic!("expected durability check before trust");
         };
         reply.send(Ok(())).unwrap();
-        let Work::Call(Request::Trust { allow: true, .. }, reply) =
-            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        let Work::Call {
+            request: Request::Trust { allow: true, .. },
+            reply,
+            ..
+        } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
         else {
             panic!("expected trust request");
         };
