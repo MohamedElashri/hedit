@@ -138,6 +138,9 @@ fn compare_with_host_disk_rechecks_actions_and_preserves_drafts() {
     drain(&mut app, &ctx);
     assert!(app.error.is_none(), "{:?}", app.error);
     assert_eq!(app.active().page.text, "host text\n");
+    // The host journals the change in encoding separately from the text.
+    app.execute(&ctx, Command::Undo);
+    drain(&mut app, &ctx);
     app.execute(&ctx, Command::Undo);
     drain(&mut app, &ctx);
     assert_eq!(app.active().page.text, "draft original\n");
