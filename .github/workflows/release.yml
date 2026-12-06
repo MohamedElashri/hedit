@@ -70,7 +70,7 @@ jobs:
       - name: Install Linux packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools rpm dpkg-dev desktop-file-utils cpio file xvfb xauth xdotool libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 libwayland-client0 libwayland-cursor0 libwayland-egl1 libegl1 libgl1
+          sudo apt-get install -y musl-tools rpm dpkg-dev desktop-file-utils cpio file openssh-server xvfb xauth xdotool libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 libwayland-client0 libwayland-cursor0 libwayland-egl1 libegl1 libgl1
           python3 scripts/setup-appimage.py
       - name: Build portable SSH helper
         run: |
@@ -87,6 +87,24 @@ jobs:
         run: make linux-packages smoke smoke-linux-packages REMOTE_HELPER=target/${{ matrix.arch }}-unknown-linux-musl/release/hedit-remote
       - name: Verify AppImage detached windows without FUSE
         run: xvfb-run -a python3 scripts/test-appimage.py dist/hedit-*-linux-${{ matrix.arch }}.AppImage
+      - name: Verify packaged SSH install, upgrade, and rollback
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo install -d -m 755 /run/sshd
+          work=$(mktemp -d "$RUNNER_TEMP/hedit-ssh.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          legacy="hedit-remote-0.7.9-linux-$PACKAGE_ARCH"
+          gh release download v0.7.9 --repo "$GITHUB_REPOSITORY" --dir "$work" --pattern "$legacy" --pattern "$legacy.sha256"
+          chmod u+x "$work/$legacy"
+          tar -xf dist/hedit-*-linux-"$PACKAGE_ARCH".tar.gz -C "$work"
+          xvfb-run -a python3 scripts/test-remote-packaged.py \
+            --editor "$work"/hedit-*-linux-"$PACKAGE_ARCH"/hedit \
+            --helper-asset dist/hedit-remote-*-linux-"$PACKAGE_ARCH" \
+            --legacy-helper "$work/$legacy" --work-dir "$work"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: hedit-linux-${{ matrix.arch }}
