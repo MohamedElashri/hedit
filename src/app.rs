@@ -4186,6 +4186,7 @@ impl HeditApp {
             self.note_open_input(ctx);
         }
         self.remote_controls(ctx);
+        self.review_remote_project_task(ctx);
         self.updates.poll();
         self.receive(ctx);
         self.poll_language_servers(ctx);

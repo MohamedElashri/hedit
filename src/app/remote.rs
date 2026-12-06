@@ -885,6 +885,64 @@ impl HeditApp {
             });
         }
     }
+    pub(super) fn review_remote_project_task(&mut self, ctx: &egui::Context) {
+        if self.remote_ui.dialog {
+            return;
+        }
+        let Some(remote) = &self.workspace.remote else {
+            return;
+        };
+        let Some(review) = self.remote_ui.task_review.take() else {
+            return;
+        };
+        let (connected, trusted, _, _) = remote.status();
+        let project = remote.relative(&review.project).ok();
+        let location = project.as_ref().map(|path| {
+            let path = hedit_core::wire_path::from_bytes(path.clone());
+            let root = PathBuf::from(&remote.config.root)
+                .join(path.parent().unwrap_or(std::path::Path::new("")));
+            root.join(&review.task.working_dir)
+        });
+        let modal = egui::Modal::new(egui::Id::unique("ssh-project-task-review")).show(ctx, |ui| {
+            ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 550.0));
+            ui.heading(&review.task.name);
+            if let Some(location) = &location {
+                ui.label(format!(
+                    "{} · {}",
+                    remote.config.target.host,
+                    location.display()
+                ));
+            }
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&review.task.shell_cmd).monospace()).wrap(),
+                    );
+                });
+            ui.horizontal(|ui| {
+                let run = ui
+                    .add_enabled(
+                        connected && trusted && location.is_some() && !self.busy,
+                        egui::Button::new("Run task"),
+                    )
+                    .clicked();
+                let trust = connected && !trusted && ui.button("Trust SSH workspace…").clicked();
+                (run, trust, ui.button("Cancel").clicked())
+            })
+            .inner
+        });
+        let (run, trust, cancel) = modal.inner;
+        if run {
+            self.start_remote_project_task(ctx, review);
+        } else if trust {
+            self.remote_ui.dialog = true;
+            self.remote_ui.task_review = Some(review);
+        } else if !cancel && !modal.should_close() {
+            self.remote_ui.task_review = Some(review);
+        }
+    }
+
     pub(super) fn remote_controls(&mut self, ctx: &egui::Context) {
         loop {
             let event = self
@@ -1199,7 +1257,6 @@ impl HeditApp {
                 }
             }
         }
-        self.review_remote_project_task(ctx);
         schedule_backpressure_repaint(
             ctx,
             self.workspace
@@ -1207,64 +1264,6 @@ impl HeditApp {
                 .as_deref()
                 .and_then(hedit::remote::Connection::backpressure_repaint_after),
         );
-    }
-
-    fn review_remote_project_task(&mut self, ctx: &egui::Context) {
-        if self.remote_ui.dialog {
-            return;
-        }
-        let Some(remote) = &self.workspace.remote else {
-            return;
-        };
-        let Some(review) = self.remote_ui.task_review.take() else {
-            return;
-        };
-        let (connected, trusted, _, _) = remote.status();
-        let project = remote.relative(&review.project).ok();
-        let location = project.as_ref().map(|path| {
-            let path = hedit_core::wire_path::from_bytes(path.clone());
-            let root = PathBuf::from(&remote.config.root)
-                .join(path.parent().unwrap_or(std::path::Path::new("")));
-            root.join(&review.task.working_dir)
-        });
-        let modal = egui::Modal::new(egui::Id::unique("ssh-project-task-review")).show(ctx, |ui| {
-            ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 550.0));
-            ui.heading(&review.task.name);
-            if let Some(location) = &location {
-                ui.label(format!(
-                    "{} · {}",
-                    remote.config.target.host,
-                    location.display()
-                ));
-            }
-            egui::ScrollArea::vertical()
-                .max_height(240.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(&review.task.shell_cmd).monospace()).wrap(),
-                    );
-                });
-            ui.horizontal(|ui| {
-                let run = ui
-                    .add_enabled(
-                        connected && trusted && location.is_some() && !self.busy,
-                        egui::Button::new("Run task"),
-                    )
-                    .clicked();
-                let trust = connected && !trusted && ui.button("Trust SSH workspace…").clicked();
-                (run, trust, ui.button("Cancel").clicked())
-            })
-            .inner
-        });
-        let (run, trust, cancel) = modal.inner;
-        if run {
-            self.start_remote_project_task(ctx, review);
-        } else if trust {
-            self.remote_ui.dialog = true;
-            self.remote_ui.task_review = Some(review);
-        } else if !cancel && !modal.should_close() {
-            self.remote_ui.task_review = Some(review);
-        }
     }
     /// Host identity and execution permissions remain visible in the menu bar,
     /// including distraction-free mode and when the status bar is hidden.
