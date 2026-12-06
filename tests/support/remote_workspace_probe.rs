@@ -61,6 +61,64 @@ fn run() -> Result<(), String> {
     assert!(doc.is_ephemeral());
     assert!(doc.info().name == "file");
     let original = doc.text(10 * 1024 * 1024)?;
+    if args.get(5).is_some_and(|mode| mode == "session_build") {
+        remote.trust(true)?;
+        let build = Backend::build(
+            remote.as_ref(),
+            &remote.root(),
+            "printf 'SESSION_BUILD_READY\\n'; sleep 60",
+            None,
+            Box::new(|| {}),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = build
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|error| error.to_string())?;
+            if matches!(event, hedit::build::Event::Output(text) if text.contains("SESSION_BUILD_READY"))
+            {
+                break;
+            }
+        }
+        (build.cancel)();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = build
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|error| error.to_string())?;
+            if matches!(event, hedit::build::Event::Finished(None, _)) {
+                break;
+            }
+        }
+        let build = Backend::build(
+            remote.as_ref(),
+            &remote.root(),
+            "printf 'SESSION_BUILD_RERUN\\n'",
+            None,
+            Box::new(|| {}),
+        )?;
+        let mut output = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match build
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|error| error.to_string())?
+            {
+                hedit::build::Event::Output(text) => output.push_str(&text),
+                hedit::build::Event::Finished(code, _) => {
+                    assert_eq!(code, Some(0), "{output}");
+                    break;
+                }
+            }
+        }
+        assert!(output.contains("SESSION_BUILD_RERUN"));
+        remote.disconnect()?;
+        println!("SESSION_BUILD_OK");
+        return Ok(());
+    }
     if args.get(5).is_some_and(|mode| mode == "session_git") {
         let git = hedit::git::Git::default();
         let root = remote.root();

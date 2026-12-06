@@ -67,6 +67,10 @@ enum Work {
         reply: Reply,
     },
     Task(session::TaskRequest),
+    StopProcess {
+        epoch: u64,
+        id: u64,
+    },
     Save(SaveAttempt, mpsc::SyncSender<Result<PathBuf, String>>),
     Edit(Request, String),
     Barrier(Vec<(u64, u64)>, mpsc::SyncSender<Result<(), String>>),
@@ -213,6 +217,37 @@ pub struct Connection {
     prefix: String,
     state: Arc<Mutex<State>>,
     tx: mpsc::SyncSender<Work>,
+}
+struct SessionProcess {
+    connection: Connection,
+    epoch: u64,
+    id: u64,
+    done: bool,
+}
+
+impl SessionProcess {
+    fn call(&self, request: Request) -> Result<Response, String> {
+        self.connection.call_in_epoch(self.epoch, request)
+    }
+
+    fn poll(&mut self) -> Result<Response, String> {
+        let response = self.call(Request::ProcessPoll { id: self.id })?;
+        self.done = matches!(response, Response::Process { done: true, .. });
+        Ok(response)
+    }
+}
+
+impl Drop for SessionProcess {
+    fn drop(&mut self) {
+        if !self.done {
+            // The background stream owns the handle. A full normal-request
+            // queue must not discard its stop request.
+            let _ = self.connection.tx.send(Work::StopProcess {
+                epoch: self.epoch,
+                id: self.id,
+            });
+        }
+    }
 }
 fn edit_identity(request: &Request) -> Option<(u64, u64)> {
     match request {
@@ -586,9 +621,14 @@ impl Connection {
         Ok(path)
     }
     fn call(&self, request: Request) -> Result<Response, String> {
-        let (tx, rx) = mpsc::sync_channel(1);
         let epoch = self.state.lock().unwrap().epoch;
+        self.call_in_epoch(epoch, request)
+    }
+
+    fn call_in_epoch(&self, epoch: u64, request: Request) -> Result<Response, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
         let deadline = Instant::now() + Duration::from_secs(30);
+        let starts_process = matches!(&request, Request::ProcessStart { .. });
         self.tx
             .try_send(Work::Call {
                 request,
@@ -597,6 +637,13 @@ impl Connection {
                 reply: tx,
             })
             .map_err(|_| "Remote request queue is full.")?;
+        // A background process starter must receive either its process ID
+        // or the supervisor's rejection before it can give up ownership.
+        if starts_process {
+            return rx
+                .recv()
+                .map_err(|_| "The SSH session ended before starting the process.")?;
+        }
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| "Remote request timed out; its outcome may be uncertain.")?
     }
@@ -1016,31 +1063,57 @@ impl Connection {
         }
         Ok(())
     }
-    fn start_process(
+    fn process_request(
         &self,
         dir: &Path,
         command: Option<String>,
         file: Option<Vec<u8>>,
-    ) -> Result<(Client, u64), String> {
-        if !self.state.lock().unwrap().trusted {
+    ) -> Result<(u64, Request), String> {
+        let directory = self.relative(dir)?;
+        let state = self.state.lock().unwrap();
+        if !state.trusted {
             return Err("Trust this SSH workspace before running Git, builds, or a shell.".into());
         }
+        Ok((
+            state.epoch,
+            Request::ProcessStart {
+                session: state.session.clone(),
+                epoch: state.epoch,
+                directory,
+                command,
+                file,
+                cols: 80,
+                rows: 24,
+            },
+        ))
+    }
+
+    fn start_process(&self, dir: &Path) -> Result<(Client, u64), String> {
         let mut client = self.service()?;
-        let s = self.state.lock().unwrap();
-        let request = Request::ProcessStart {
-            session: s.session.clone(),
-            epoch: s.epoch,
-            directory: self.relative(dir)?,
-            command,
-            file,
-            cols: 80,
-            rows: 24,
-        };
-        drop(s);
+        let (_, request) = self.process_request(dir, None, None)?;
         let Response::Started { id } = rpc(&mut client, request)? else {
             return Err("Cannot start remote process.".into());
         };
         Ok((client, id))
+    }
+
+    fn start_session_process(
+        &self,
+        dir: &Path,
+        command: Option<String>,
+        file: Option<Vec<u8>>,
+    ) -> Result<SessionProcess, String> {
+        self.flush()?;
+        let (epoch, request) = self.process_request(dir, command, file)?;
+        let Response::Started { id } = self.call_in_epoch(epoch, request)? else {
+            return Err("Cannot start remote process.".into());
+        };
+        Ok(SessionProcess {
+            connection: self.clone(),
+            epoch,
+            id,
+            done: false,
+        })
     }
 }
 fn edit_cost(request: &Request) -> usize {
@@ -1259,7 +1332,7 @@ impl Backend for Connection {
         let stop = cancelled.clone();
         std::thread::spawn(move || {
             let start = Instant::now();
-            let (mut client, id) = match connection.start_process(&dir, Some(command), file) {
+            let mut process = match connection.start_session_process(&dir, Some(command), file) {
                 Ok(value) => value,
                 Err(e) => {
                     let _ = tx.send(hedit_core::build::Event::Output(e));
@@ -1270,12 +1343,12 @@ impl Backend for Connection {
             };
             loop {
                 if stop.load(Ordering::Relaxed) {
-                    let _ = rpc(&mut client, Request::ProcessStop { id });
+                    drop(process);
                     let _ = tx.send(hedit_core::build::Event::Finished(None, start.elapsed()));
                     wake();
                     break;
                 }
-                match rpc(&mut client, Request::ProcessPoll { id }) {
+                match process.poll() {
                     Ok(Response::Process { bytes, done, exit }) => {
                         if !bytes.is_empty()
                             && tx
@@ -1284,7 +1357,6 @@ impl Backend for Connection {
                                 ))
                                 .is_err()
                         {
-                            let _ = rpc(&mut client, Request::ProcessStop { id });
                             break;
                         }
                         wake();
@@ -1323,7 +1395,7 @@ impl Backend for Connection {
         let dimensions = Arc::new(Mutex::new(None));
         let sizes = dimensions.clone();
         std::thread::spawn(move || {
-            let (mut client, id) = match connection.start_process(&dir, None, None) {
+            let (mut client, id) = match connection.start_process(&dir) {
                 Ok(value) => value,
                 Err(e) => {
                     let _ = tx.send(PtyEvent::Error(e));
