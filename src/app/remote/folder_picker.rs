@@ -289,10 +289,12 @@ impl FolderPicker {
                     ui.weak("Some entries could not be listed.");
                 }
             }
+            let can_add =
+                ready && self.folder.is_some() && self.path.is_empty() && self.error.is_none();
             if enter && action.is_none() {
                 if !self.path.is_empty() {
                     action = Some(Action::BrowsePath);
-                } else if self.folder.is_some() {
+                } else if can_add {
                     action = Some(Action::AddFolder);
                 }
             }
@@ -301,10 +303,7 @@ impl FolderPicker {
             }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(
-                        ready && self.folder.is_some(),
-                        egui::Button::new("Add Folder"),
-                    )
+                    .add_enabled(can_add, egui::Button::new("Add Folder"))
                     .clicked()
                 {
                     action = Some(Action::AddFolder);
@@ -366,8 +365,16 @@ mod tests {
         picker: &mut FolderPicker,
         events: Vec<egui::Event>,
     ) -> Option<Action> {
+        render(ctx, picker, events).1
+    }
+
+    fn render(
+        ctx: &egui::Context,
+        picker: &mut FolderPicker,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<Action>) {
         let mut result = None;
-        let _ = crate::app::tests::run_pass(
+        let output = crate::app::tests::run_pass(
             ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -383,7 +390,73 @@ mod tests {
                 }
             },
         );
-        result
+        (output, result)
+    }
+
+    #[test]
+    fn add_folder_requires_a_preview_for_the_current_input() {
+        let ctx = egui::Context::default();
+        let mut picker = FolderPicker {
+            folder: Some(root_listing()),
+            focus: true,
+            ..Default::default()
+        };
+        let click_add = |picker: &mut FolderPicker| {
+            render(&ctx, picker, vec![]);
+            let (output, _) = render(&ctx, picker, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| crate::app::tests::text_rect(&shape.shape, "Add Folder"))
+                .unwrap()
+                .center();
+            frame(
+                &ctx,
+                picker,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            frame(
+                &ctx,
+                picker,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            )
+        };
+        picker.path = "project/src".into();
+        assert!(click_add(&mut picker).is_none());
+
+        // A failed directory-row request has no typed path to distinguish it
+        // from the previous successful preview.
+        picker.path.clear();
+        let (reply, result) = mpsc::channel();
+        reply.send(Err("Directory was removed".into())).unwrap();
+        picker.pending = Some(Pending {
+            result,
+            cancel: Arc::default(),
+        });
+        picker.poll();
+        assert!(click_add(&mut picker).is_none());
+
+        let (reply, result) = mpsc::channel();
+        reply.send(Ok(root_listing())).unwrap();
+        picker.pending = Some(Pending {
+            result,
+            cancel: Arc::default(),
+        });
+        picker.poll();
+        assert!(matches!(click_add(&mut picker), Some(Action::AddFolder)));
     }
 
     #[test]
