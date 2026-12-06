@@ -1088,15 +1088,6 @@ impl Connection {
         ))
     }
 
-    fn start_process(&self, dir: &Path) -> Result<(Client, u64), String> {
-        let mut client = self.service()?;
-        let (_, request) = self.process_request(dir, None, None)?;
-        let Response::Started { id } = rpc(&mut client, request)? else {
-            return Err("Cannot start remote process.".into());
-        };
-        Ok((client, id))
-    }
-
     fn start_session_process(
         &self,
         dir: &Path,
@@ -1395,7 +1386,7 @@ impl Backend for Connection {
         let dimensions = Arc::new(Mutex::new(None));
         let sizes = dimensions.clone();
         std::thread::spawn(move || {
-            let (mut client, id) = match connection.start_process(&dir) {
+            let mut process = match connection.start_session_process(&dir, None, None) {
                 Ok(value) => value,
                 Err(e) => {
                     let _ = tx.send(PtyEvent::Error(e));
@@ -1404,36 +1395,33 @@ impl Backend for Connection {
             };
             loop {
                 if stop.load(Ordering::Relaxed) {
-                    let _ = rpc(&mut client, Request::ProcessStop { id });
                     break;
                 }
                 let result = (|| {
                     if let Some((cols, rows)) = sizes.lock().unwrap().take() {
-                        rpc(&mut client, Request::ProcessResize { id, cols, rows })?;
+                        process.call(Request::ProcessResize {
+                            id: process.id,
+                            cols,
+                            rows,
+                        })?;
                     }
                     for _ in 0..8 {
                         match rx.try_recv() {
                             Ok(bytes) => {
                                 for chunk in bytes.chunks(8192) {
-                                    rpc(
-                                        &mut client,
-                                        Request::ProcessInput {
-                                            id,
-                                            bytes: chunk.to_vec(),
-                                        },
-                                    )?;
+                                    process.call(Request::ProcessInput {
+                                        id: process.id,
+                                        bytes: chunk.to_vec(),
+                                    })?;
                                 }
                             }
                             Err(mpsc::TryRecvError::Disconnected) => {
-                                rpc(&mut client, Request::ProcessStop { id })?;
                                 return Ok(true);
                             }
                             Err(_) => break,
                         }
                     }
-                    let Response::Process { bytes, done, .. } =
-                        rpc(&mut client, Request::ProcessPoll { id })?
-                    else {
+                    let Response::Process { bytes, done, .. } = process.poll()? else {
                         return Err("Invalid terminal stream.".into());
                     };
                     if !bytes.is_empty() {

@@ -518,6 +518,10 @@ class LiveTests(unittest.TestCase):
         self.root.joinpath("file").write_text("base")
         self.primary_session_probe("session_build", "SESSION_BUILD_OK")
 
+    def test_terminal_uses_primary_session_at_peer_limit(self):
+        self.root.joinpath("file").write_text("base")
+        self.primary_session_probe("session_terminal", "SESSION_TERMINAL_OK")
+
     def primary_session_probe(self, mode, marker):
         self.worker()
         # Leave one peer for the editor. A second bridge would hit the limit.
