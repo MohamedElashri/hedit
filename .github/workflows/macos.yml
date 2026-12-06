@@ -106,6 +106,22 @@ jobs:
           if arch -x86_64 /usr/bin/true 2>/dev/null; then
             test "$(arch -x86_64 "$binary" --version)" = "$expected"
           fi
+      - name: Verify packaged SSH install, upgrade, and rollback
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/hedit-ssh.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          legacy=hedit-remote-0.7.9-macos-universal
+          gh release download v0.7.9 --repo "$GITHUB_REPOSITORY" --dir "$work" --pattern "$legacy" --pattern "$legacy.sha256"
+          chmod u+x "$work/$legacy"
+          ditto -x -k dist/hedit-*-macos-universal.zip "$work"
+          python3 scripts/test-remote-packaged.py \
+            --editor "$work/hedit.app/Contents/MacOS/hedit" \
+            --helper-asset dist/hedit-remote-*-macos-universal \
+            --legacy-helper "$work/$legacy" --work-dir "$work"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: hedit-macos-universal
