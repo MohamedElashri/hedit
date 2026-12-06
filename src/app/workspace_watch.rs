@@ -459,6 +459,7 @@ impl HeditApp {
             self.project.invalidate();
         }
         if changed || refocused {
+            self.workspace_symbols = Default::default();
             self.explorer.badges.invalidate();
             self.poll_at = Instant::now() - Duration::from_secs(1);
         }
