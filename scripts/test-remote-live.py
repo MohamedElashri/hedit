@@ -25,7 +25,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FRAME = 65536
-PROTOCOL_VERSION = 9
+PROTOCOL_VERSION = 10
 ARGS = None
 LAB = None
 
@@ -522,14 +522,14 @@ class LiveTests(unittest.TestCase):
         self.root.joinpath("file").write_text("base")
         self.primary_session_probe("session_terminal", "SESSION_TERMINAL_OK")
 
-    def primary_session_probe(self, mode, marker):
+    def primary_session_probe(self, mode, marker, timeout=15):
         self.worker()
         # Leave one peer for the editor. A second bridge would hit the limit.
         peers = [self.wire() for _ in range(15)]
         result = subprocess.run(
             [str(ARGS.probe_binary), str(LAB.client_config), str(ARGS.binary), str(self.state),
              str(self.root), str(LAB.port), mode],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, timeout=timeout,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(marker, result.stdout)
@@ -781,18 +781,13 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(self.root.joinpath("first.txt").read_text(), "first")
         self.assertFalse(LAB.sentinel.exists())
 
-    def test_language_servers_run_on_host_and_stop_when_trust_is_revoked(self):
+    def test_language_servers_use_primary_session_and_stop_when_trust_is_revoked(self):
         self.root.joinpath("file").write_text("base")
         self.root.joinpath("main.rs").write_text("fo")
         self.root.joinpath("target.rs").write_text("😀 target\n")
         shutil.copyfile(ROOT / "crates/hedit-core/tests/support/fake_language_server.py",
                         self.root / "fake-language-server.py")
-        probe = ARGS.probe_binary
-        result = subprocess.run([str(probe), str(LAB.client_config), str(ARGS.binary),
-                                 str(self.state), str(self.root), str(LAB.port), "language_servers"],
-                                capture_output=True, text=True, timeout=90)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("LANGUAGE_SERVER_REMOTE_OK", result.stdout)
+        self.primary_session_probe("language_servers", "LANGUAGE_SERVER_REMOTE_OK", timeout=90)
         self.assertEqual(self.root.joinpath("main.rs").read_text(), "fo")
         self.assertTrue(self.root.joinpath("fake-language-server.py").is_file())
 

@@ -415,13 +415,13 @@ pub(super) fn run(
                 };
                 if let Err(mpsc::SendError(Ok(Response::Started { id }))) = reply.send(result) {
                     if starts_process {
-                        stop_process(&mut client, &shared, id);
+                        release(&mut client, &shared, Request::ProcessStop { id });
                     }
                 }
             }
-            Work::StopProcess { epoch, id } => {
+            Work::Release { epoch, request } => {
                 if connected && epoch == shared.lock().unwrap().epoch {
-                    stop_process(&mut client, &shared, id);
+                    release(&mut client, &shared, request);
                 }
             }
             Work::Edit(request, path) => {
@@ -485,8 +485,8 @@ pub(super) fn run(
     }
 }
 
-fn stop_process(client: &mut Client, shared: &Mutex<State>, id: u64) {
-    let result = rpc(client, Request::ProcessStop { id });
+fn release(client: &mut Client, shared: &Mutex<State>, request: Request) {
+    let result = rpc(client, request);
     if client.is_failed() {
         shared.lock().unwrap().record_connection_loss(result.err());
     }

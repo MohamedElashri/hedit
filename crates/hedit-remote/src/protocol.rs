@@ -2,7 +2,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
@@ -145,10 +145,18 @@ pub enum Request {
     Language {
         session: String,
         epoch: u64,
+        stream: u64,
         ticket: u64,
         operation: hedit_core::language_server::Operation,
     },
-    LanguagePoll {},
+    LanguagePoll {
+        epoch: u64,
+        stream: u64,
+    },
+    LanguageClose {
+        epoch: u64,
+        stream: u64,
+    },
     ProcessStart {
         session: String,
         epoch: u64,
