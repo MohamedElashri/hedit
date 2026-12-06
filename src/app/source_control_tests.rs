@@ -2487,7 +2487,7 @@ fn background_refresh_keeps_navigation_live_and_repository_actions_disabled() {
     let output = frame(&ctx, &mut app, vec![]);
     assert!(!visible(&output, "Git is working…"));
     assert!(!visible(&output, "Cancel"));
-    assert!(!accessible_node(&output, "main.rs").is_disabled());
+    assert!(!accessible_node(&output, "main.rs · Modified").is_disabled());
     assert!(accessible_node(&output, "Commit").is_disabled());
     open_git_menu(&ctx, &mut app, &["History", "Source Control Graph"]);
     assert_eq!(app.source_control.view, View::History);
