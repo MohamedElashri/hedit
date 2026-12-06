@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.8.0] - 2026-12-06
+
+### Remote development
+
+- Explorer, Search, Source Control, builds, terminals, and language servers now share one authenticated SSH workspace session. The connection window shows setup progress and lets you cancel.
+- Reopen the active SSH document from the workspace manifest and load shelved documents as needed. After an interrupted save, Hedit checks the host’s durable receipt to determine whether the save completed.
+- Remote file watches refresh Explorer and Go to File, with polling as a fallback. Use **Compare with Host Disk** when a file changes outside the editor.
+- Review project tasks before running them on a trusted host. The terminal indicates whether its shell runs on the SSH host or locally.
+
+### Workbench fixes
+
+- Source Control shows labeled Added, Modified, Deleted, and Untracked badges in list and tree views. Staged and unstaged rows show their own status for files with both kinds of changes.
+- Workspace Symbols updates its results while the picker is open. The SSH folder picker requires a preview for the current path before adding it.
+- Editing stays responsive during large SSH downloads. Cancelling an operation that is waiting for an edit receipt stops it before it is sent to the host.
+
+### Upgrading from 0.7.9
+
+- Use a helper that matches the editor version. Close any running 0.7.9 worker for the workspace before opening it in 0.8.0. Keep the existing host recovery directory to preserve workspace state and support rollback.
+
 ## [0.7.9] - 2026-12-05
 
 - Remove repositories from Source Control when their last workspace folder closes, while keeping open tabs and commit drafts.
