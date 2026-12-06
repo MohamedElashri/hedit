@@ -125,6 +125,7 @@ impl Config {
 }
 struct State {
     epoch: u64,
+    hello_at: Instant,
     session: String,
     connected: bool,
     forwarded_ports: Vec<u16>,
@@ -324,7 +325,7 @@ fn establish(
     config: &Config,
     expected: Option<&str>,
     interactive: bool,
-) -> Result<(Client, String, u64), String> {
+) -> Result<(Client, String, u64, Instant), String> {
     let connection = Client::connect_with_session_using(&config.target, interactive, |command| {
         if interactive {
             askpass::configure(command, &config.target.host)?;
@@ -334,6 +335,7 @@ fn establish(
     let (mut client, session) = connection.map_err(|e| {
         format!("Cannot connect securely: {e}. Check the pinned host key, SSH key, and installed helper.")
     })?;
+    let hello_at = Instant::now();
     if expected.is_some_and(|s| s != session) {
         return Err("The host recovery session changed. Pending edits remain in memory; reconnect to the original state directory.".into());
     }
@@ -360,7 +362,7 @@ fn establish(
     let Response::Owner { epoch, .. } = owner else {
         return Err("Cannot acquire workspace writer.".into());
     };
-    Ok((client, session, epoch))
+    Ok((client, session, epoch, hello_at))
 }
 /// Only transport failures are retried. Mutations are never blindly reissued.
 struct Retry {
@@ -434,7 +436,7 @@ fn reconnect(
     notify(shared);
     client.disconnect();
     let result: Result<Response, String> = (|| {
-        let (new, _, epoch) = establish(
+        let (new, _, epoch, hello_at) = establish(
             config,
             Some(&expected),
             !automatic && config.interactive_auth,
@@ -443,6 +445,7 @@ fn reconnect(
         {
             let mut state = shared.lock().unwrap();
             state.epoch = epoch;
+            state.hello_at = hello_at;
             state.watch = None;
         }
         replay_pending(shared, epoch, |request| rpc(client, request))?;
@@ -541,11 +544,12 @@ impl Connection {
         } else {
             config
         };
-        let (client, session, epoch) = establish(&config, None, config.interactive_auth)?;
+        let (client, session, epoch, hello_at) = establish(&config, None, config.interactive_auth)?;
         let mut diagnostics = diagnostics::Log::default();
         diagnostics.record(Diagnostic::Connected);
         let state = Arc::new(Mutex::new(State {
             epoch,
+            hello_at,
             session: session.clone(),
             connected: true,
             forwarded_ports: client.forwarded_ports(),
@@ -830,6 +834,11 @@ impl Connection {
 
     pub fn source_change_generation(&self) -> u64 {
         self.state.lock().unwrap().source_change_generation
+    }
+
+    /// Monotonic time at which the authenticated helper's Hello completed.
+    pub fn hello_at(&self) -> Instant {
+        self.state.lock().unwrap().hello_at
     }
     pub fn recovered_save(&self) -> Option<RecoveredSave> {
         self.state.lock().unwrap().recovered_save.clone()
@@ -1882,6 +1891,7 @@ pub(crate) mod tests {
             tx,
             state: Arc::new(Mutex::new(State {
                 epoch: 0,
+                hello_at: Instant::now(),
                 session: String::new(),
                 connected: false,
                 forwarded_ports: Vec::new(),

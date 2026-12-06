@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 fn main() {
@@ -43,11 +44,10 @@ fn run() -> Result<(), String> {
     if args.get(5).is_some_and(|mode| mode == "reopen_workspace") {
         return reopen_workspace(settings);
     }
-    if args
-        .get(5)
-        .is_some_and(|mode| mode == "warm_workspace_timings")
+    if let Some(mode @ ("warm_workspace_timings" | "mixed_workspace_timings")) =
+        args.get(5).map(String::as_str)
     {
-        return warm_workspace_timings(settings);
+        return warm_workspace_timings(settings, mode == "mixed_workspace_timings");
     }
     let remote = Connection::connect(settings)?;
     let connected = started.elapsed();
@@ -916,7 +916,7 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn warm_workspace_timings(config: Config) -> Result<(), String> {
+fn warm_workspace_timings(config: Config, mixed: bool) -> Result<(), String> {
     use hedit::workspace::Workspace;
     let client = tempfile::tempdir().map_err(|error| error.to_string())?;
     let state = client.path().join("client");
@@ -943,11 +943,13 @@ fn warm_workspace_timings(config: Config) -> Result<(), String> {
     drop(remote);
 
     let mut restore = Vec::new();
+    let mut after_hello = Vec::new();
     let mut durable = Vec::new();
     for _ in 0..5 {
         let start = Instant::now();
         let (mut workspace, _) = Workspace::connect_remote(state.clone(), config.clone())?;
-        restore.push(start.elapsed());
+        let editable = Instant::now();
+        restore.push(editable - start);
         assert_eq!(workspace.closed.len(), 50);
         assert_eq!(workspace.open.len(), 1);
         for view in &workspace.closed {
@@ -961,13 +963,23 @@ fn warm_workspace_timings(config: Config) -> Result<(), String> {
         let active = workspace.active;
         assert_eq!(workspace.open[active].page.info.name, "file");
         let remote = workspace.remote.as_ref().unwrap().clone();
-        for _ in 0..20 {
-            let old = workspace.open[active].page.text.clone();
-            workspace.open[active].page.text.push('🦀');
-            let start = Instant::now();
-            workspace.edit(active, &old)?;
-            remote.flush()?;
-            durable.push(start.elapsed());
+        after_hello.push(editable - remote.hello_at());
+        let samples =
+            |workspace: &mut Workspace, durable: &mut Vec<Duration>| -> Result<(), String> {
+                for _ in 0..20 {
+                    let old = workspace.open[active].page.text.clone();
+                    workspace.open[active].page.text.push('🦀');
+                    let start = Instant::now();
+                    workspace.edit(active, &old)?;
+                    remote.flush()?;
+                    durable.push(start.elapsed());
+                }
+                Ok(())
+            };
+        if mixed {
+            with_search_and_terminal(&remote, || samples(&mut workspace, &mut durable))?;
+        } else {
+            samples(&mut workspace, &mut durable)?;
         }
         workspace.reopen_at(0)?;
         let reopened = &workspace.open[workspace.active];
@@ -981,16 +993,107 @@ fn warm_workspace_timings(config: Config) -> Result<(), String> {
     }
 
     restore.sort_unstable();
+    after_hello.sort_unstable();
     durable.sort_unstable();
     let milliseconds = |duration: Duration| duration.as_secs_f64() * 1_000.0;
     println!(
-        "Warm SSH workspace ms: restore_median={:.2} restore_max={:.2} durable_p50={:.2} durable_p95={:.2}",
+        "Warm SSH workspace ms: restore_median={:.2} restore_max={:.2} after_hello_p95={:.2} durable_p50={:.2} durable_p95={:.2}",
         milliseconds(restore[2]),
         milliseconds(restore[4]),
+        milliseconds(after_hello[4]),
         milliseconds(durable[49]),
         milliseconds(durable[94]),
     );
     Ok(())
+}
+
+fn with_search_and_terminal(
+    remote: &Connection,
+    sample: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    remote.trust(true)?;
+    let terminal = Backend::terminal(remote, &remote.root())?;
+    terminal.input.send(b"i=0; while [ \"$i\" -lt 120 ]; do printf 'BENCH_%s\\n' LIVE; sleep 0.1; i=$((i+1)); done\r".to_vec())
+        .map_err(|error| error.to_string())?;
+    let root = remote.path("mixed")?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let terminal_output = terminal.output;
+        let (ready, terminal_ready) = std::sync::mpsc::sync_channel(1);
+        let terminal_stop = &stop;
+        let output = scope.spawn(move || {
+            let mut chunks = 0;
+            let mut first = Vec::new();
+            while !terminal_stop.load(Ordering::Acquire) {
+                match terminal_output.recv_timeout(Duration::from_millis(100)) {
+                    Ok(PtyEvent::Bytes(bytes)) => {
+                        chunks += 1;
+                        if first.len() < 4096 {
+                            first.extend(bytes);
+                            if first
+                                .windows(b"BENCH_LIVE".len())
+                                .any(|part| part == b"BENCH_LIVE")
+                            {
+                                let _ = ready.try_send(());
+                            }
+                        }
+                    }
+                    Ok(PtyEvent::Error(error)) => return Err(error),
+                    Ok(PtyEvent::Exit) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        break
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
+                }
+            }
+            Ok(chunks)
+        });
+        let ready = terminal_ready.recv_timeout(Duration::from_secs(15));
+        if let Err(error) = ready {
+            stop.store(true, Ordering::Release);
+            (terminal.stop)();
+            return Err(format!("SSH PTY did not produce live output: {error}"));
+        }
+        let search_stop = &stop;
+        let (started, search_started) = std::sync::mpsc::sync_channel(1);
+        let searches = scope.spawn(move || -> Result<usize, String> {
+            let _ = started.send(());
+            let mut total = 0;
+            loop {
+                let result = hedit::search::folders(
+                    std::slice::from_ref(&root),
+                    "",
+                    "remote_benchmark_needle",
+                    Some("replacement"),
+                    &Default::default(),
+                    &Default::default(),
+                    &AtomicBool::new(false),
+                )?;
+                if result.plans.len() != 18 {
+                    return Err(
+                        "The mixed-load search did not return all 18 replacement previews.".into(),
+                    );
+                }
+                total += 1;
+                if search_stop.load(Ordering::Acquire) {
+                    return Ok(total);
+                }
+            }
+        });
+        let sampled = search_started
+            .recv()
+            .map_err(|error| error.to_string())
+            .and_then(|()| sample());
+        stop.store(true, Ordering::Release);
+        (terminal.stop)();
+        let searches = searches
+            .join()
+            .map_err(|_| "SSH search benchmark worker panicked")??;
+        let pty_chunks = output
+            .join()
+            .map_err(|_| "SSH terminal benchmark worker panicked")??;
+        println!("SSH mixed workload: searches={searches} pty_chunks={pty_chunks}");
+        sampled
+    })
 }
 
 fn reopen_workspace(config: Config) -> Result<(), String> {

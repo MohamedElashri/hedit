@@ -289,6 +289,24 @@ make test-remote-live
 HEDIT_REMOTE_LIVE_DIR=/private/disk/hedit-tests make test-remote-live
 ```
 
+After building the live-test artifacts, run the candidate workload with a
+loopback profile before testing a real SSH host.
+
+```sh
+python3 scripts/test-remote-live.py --fault-binary target/remote-fault-tests/debug/hedit-remote \
+  --test test_candidate_mixed_load_timings --rtt-ms 100 --bandwidth-mbps 20 \
+  --require-latency-budget
+```
+
+Omit the bandwidth limit for the unlimited profile. Use 0, 50, 100, or 150 ms
+to compare delays. The proxy binds only to loopback and needs no traffic-control
+privileges. The fixture measures warm restore through the first editable buffer,
+the portion after the helper's authenticated Hello, and edit durability while
+folder Search and a PTY use the workspace session. It also checks that five
+restores use five SSH authentications after the two fixture setup connections.
+Apply the budget switch at 100 ms RTT to check 1,500 ms for the restore after
+Hello and 350 ms from edit enqueue to the durable receipt, both at p95.
+
 Default fixtures use `target/rl`. Choose a short, durable filesystem path:
 ext-family/XFS/btrfs/ZFS on Linux, APFS on macOS; `/tmp` only if disk-backed.
 Mutable ancestors require safe ownership/permissions; writable shared ancestors
