@@ -106,6 +106,16 @@ class ReleaseNotes(unittest.TestCase):
                 release.main(['--notes-file', str(notes)])
                 self.assertEqual(notes.read_text(encoding='utf-8'), '- A fix.\n')
 
+    def test_version_only_checks_the_tag_without_a_changelog(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / 'Cargo.toml').write_text('[package]\nversion = "0.1.11"\n', encoding='utf-8')
+            with patch.object(release, 'ROOT', root), redirect_stdout(io.StringIO()):
+                with patch.dict(release.os.environ, {'RELEASE_TAG': 'v0.1.11'}):
+                    release.main(['--version-only'])
+                with patch.dict(release.os.environ, {'RELEASE_TAG': 'v0.1.10'}), self.assertRaises(SystemExit):
+                    release.main(['--version-only'])
+
     def test_markdown_is_documented_under_its_original_release(self):
         changelog = (release.ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
         notes = release.release_notes(changelog, '0.1.10')

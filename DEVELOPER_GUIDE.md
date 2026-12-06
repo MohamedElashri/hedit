@@ -593,15 +593,17 @@ test drivers/development scripts. `scripts/package_resources.py` defines the
 offline documentation and extension examples shared by all three packagers and
 `make install`. Keep package installers and tests aligned with that list.
 
-1. Keep the editor and workspace crate versions aligned, update the lockfile, and
-   add a concise dated `CHANGELOG.md` entry. Release checks reject a mismatched
-   core, SSH helper, or plugin worker version.
+1. Keep the editor and workspace crate versions aligned and update the lockfile.
+   Release checks reject a mismatched core, SSH helper, or plugin worker version.
    Match README feature availability to the release downloads.
 2. Run `make ci`, no-default-features/live SSH tests, native platform validation,
-   and `make release-check RELEASE_TAG=vX.Y.Z`.
-3. Review notes from
+   and `RELEASE_TAG=vX.Y.Z python3 scripts/check-release.py --version-only`.
+3. Review and save the notes in a GitHub draft for the version tag. The publish
+   job preserves text from that draft. To source notes from a dated entry in
+   `CHANGELOG.md`, preview them with
    `RELEASE_TAG=vX.Y.Z python3 scripts/check-release.py --notes-file /tmp/hedit-notes.md`.
-4. After review, commit/push changes, then create/push the version tag.
+4. After review, commit and push the code, then create and push the version tag.
+   When using draft notes, add the dated changelog entry after publication.
 
 Release validation and packaging run in parallel. Once both succeed, the tag
 workflow publishes Linux x86-64/ARM64 tarballs, DEB/RPM/AppImage packages,
