@@ -28,6 +28,7 @@ class FixtureLocationTests(unittest.TestCase):
         version = int(re.search(r'pub const VERSION: u32 = (\d+);', protocol)[1])
         wire = live.Wire.__new__(live.Wire)
         wire.next_id = 0
+        wire.version = live.PROTOCOL_VERSION
         wire.proc = SimpleNamespace(stdin=io.BytesIO())
         wire.send(op='ping')
         sent = wire.proc.stdin.getvalue()
