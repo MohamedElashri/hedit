@@ -493,7 +493,12 @@ fn reconnect(
     notify(shared);
     result
 }
-fn poll_changes(client: &mut Client, shared: &Mutex<State>, cursor: &mut usize) {
+fn poll_changes(
+    client: &mut Client,
+    shared: &Mutex<State>,
+    cursor: &mut usize,
+    schedule: &mut dyn hedit_remote::client::DownloadSchedule,
+) {
     let (epoch, documents, watch) = {
         let state = shared.lock().unwrap();
         let mut ids = state.infos.values().map(|i| i.document).collect::<Vec<_>>();
@@ -510,16 +515,20 @@ fn poll_changes(client: &mut Client, shared: &Mutex<State>, cursor: &mut usize) 
         (state.epoch, selected, state.watch_enabled)
     };
     let mut changed_state = false;
-    match rpc(
+    match rpc_scheduled(
         client,
         Request::Changes {
             epoch,
             documents,
             watch,
         },
+        Some(schedule),
     ) {
         Ok(Response::Changes { documents, watch }) => {
             let mut state = shared.lock().unwrap();
+            if !state.connected {
+                return;
+            }
             for (id, changed) in documents {
                 changed_state |= state.changed.insert(id, changed).unwrap_or(false) != changed;
             }

@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc::{self, SyncSender},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -230,7 +230,7 @@ impl SshTarget {
 
 struct Job {
     envelopes: Vec<Envelope>,
-    reply: SyncSender<Result<Vec<Result<Response>>>>,
+    reply: SyncSender<Result<Response>>,
 }
 
 /// Up to two small, ordered requests can share a bulk download window.
@@ -337,33 +337,46 @@ impl Client {
             }
         });
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
+        // Consume replies while writing the window. Both pipes can fill if a
+        // process returns output before the next request has been written.
+        let (write, writes) = mpsc::sync_channel::<Vec<Envelope>>(1);
+        thread::spawn(move || {
+            for envelopes in writes {
+                if envelopes
+                    .iter()
+                    .any(|envelope| protocol::write_frame(&mut input, envelope).is_err())
+                {
+                    break;
+                }
+            }
+        });
         let worker = thread::spawn(move || {
             for job in rx {
                 let result = (|| {
-                    for envelope in &job.envelopes {
-                        protocol::write_frame(&mut input, envelope).map_err(|_| Error::Protocol)?;
-                    }
-                    let mut replies = Vec::new();
-                    for envelope in &job.envelopes {
+                    let ids = job
+                        .envelopes
+                        .iter()
+                        .map(|envelope| envelope.id)
+                        .collect::<Vec<_>>();
+                    write.send(job.envelopes).map_err(|_| Error::Unavailable)?;
+                    for id in ids {
                         let reply: Reply = protocol::read_frame(&mut output)
                             .map_err(|_| Error::Protocol)?
                             .ok_or(Error::Unavailable)?;
-                        if reply.id != envelope.id {
+                        if reply.id != id {
                             return Err(Error::Protocol);
                         }
                         if reply.version != VERSION {
                             return Err(Error::IncompatibleVersion(reply.version));
                         }
-                        replies.push(reply.result);
+                        if job.reply.send(reply.result).is_err() {
+                            return Err(Error::Unavailable);
+                        }
                     }
-                    Ok(replies)
+                    Ok(())
                 })();
-                let failed = matches!(
-                    result,
-                    Err(Error::Protocol | Error::Unavailable | Error::IncompatibleVersion(_))
-                );
-                let _ = job.reply.send(result);
-                if failed {
+                if let Err(error) = result {
+                    let _ = job.reply.send(Err(error));
                     break;
                 }
             }
@@ -418,7 +431,7 @@ impl Client {
         self.call_scheduled(request, None)
     }
 
-    /// Share each immutable download window with small control requests.
+    /// Share a read-only request and its download windows with small controls.
     /// Uploads retain their exclusive host slot.
     pub fn call_scheduled(
         &mut self,
@@ -436,7 +449,12 @@ impl Client {
         })
         .is_ok()
         {
-            self.frame(request)?
+            let mut requests = Self::controls(&mut schedule);
+            let controls = requests.len();
+            requests.push(request);
+            self.exchange(requests, controls, &mut schedule)?
+                .pop()
+                .ok_or(Error::Protocol)??
         } else {
             let bytes =
                 protocol::encode_limit(&request, protocol::MAX_VALUE).map_err(|_| Error::Limit)?;
@@ -487,6 +505,12 @@ impl Client {
         }
     }
 
+    fn controls(schedule: &mut Option<&mut dyn DownloadSchedule>) -> Vec<Request> {
+        schedule
+            .as_deref_mut()
+            .map_or_else(Vec::new, DownloadSchedule::take_controls)
+    }
+
     fn download(
         &mut self,
         id: u64,
@@ -498,42 +522,23 @@ impl Client {
         if length == 0 || length > limit {
             return Err(Error::Limit);
         }
+        // Keep the queued bulk data bounded while sharing the connection with
+        // edits. Three slots still leave room for data when two controls run.
+        let window: usize = if schedule.is_some() { 3 } else { 4 };
         let mut bytes = Vec::new();
         while bytes.len() < length {
-            let mut requests = schedule
-                .as_deref_mut()
-                .map_or_else(Vec::new, DownloadSchedule::take_controls);
+            let mut requests = Self::controls(schedule);
             let controls = requests.len();
-            if controls > 2 {
-                return Err(Error::Limit);
-            }
             requests.extend(
                 (bytes.len()..length)
                     .step_by(protocol::CHUNK_BYTES)
-                    .take(4 - controls)
+                    .take(window.saturating_sub(controls))
                     .map(|offset| Request::Download {
                         id,
                         offset: offset as u64,
                     }),
             );
-            let mut replies = match self.exchange(requests) {
-                Ok(replies) => replies,
-                Err(error) => {
-                    if controls > 0 {
-                        schedule
-                            .as_deref_mut()
-                            .unwrap()
-                            .complete_controls(vec![Err(error); controls]);
-                    }
-                    return Err(error);
-                }
-            };
-            if controls > 0 {
-                let downloads = replies.split_off(controls);
-                schedule.as_deref_mut().unwrap().complete_controls(replies);
-                replies = downloads;
-            }
-            for response in replies {
+            for response in self.exchange(requests, controls, schedule)? {
                 let Response::Bytes { bytes: chunk, done } = response? else {
                     return Err(Error::Protocol);
                 };
@@ -552,9 +557,10 @@ impl Client {
         self.frames(vec![request])?.pop().ok_or(Error::Protocol)
     }
     fn frames(&mut self, requests: Vec<Request>) -> Result<Vec<Response>> {
-        self.exchange(requests)?.into_iter().collect()
+        self.exchange(requests, 0, &mut None)?.into_iter().collect()
     }
-    fn exchange(&mut self, requests: Vec<Request>) -> Result<Vec<Result<Response>>> {
+
+    fn queue(&mut self, requests: Vec<Request>) -> Result<mpsc::Receiver<Result<Response>>> {
         if self.failed {
             return Err(Error::Unavailable);
         }
@@ -573,7 +579,7 @@ impl Client {
             protocol::encode(&envelope).map_err(|_| Error::Limit)?;
             envelopes.push(envelope);
         }
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel(envelopes.len());
         self.tx
             .as_ref()
             .ok_or(Error::Unavailable)?
@@ -582,32 +588,62 @@ impl Client {
                 reply: tx,
             })
             .map_err(|_| Error::Busy)?;
-        match rx.recv_timeout(self.deadline) {
-            Ok(result) => {
-                let fatal = |error| {
-                    matches!(
-                        error,
-                        Error::Protocol | Error::Unavailable | Error::IncompatibleVersion(_)
-                    )
-                };
-                let failed = match &result {
-                    Ok(replies) => replies
-                        .iter()
-                        .any(|reply| reply.as_ref().is_err_and(|error| fatal(*error))),
-                    Err(error) => fatal(*error),
-                };
-                if failed {
-                    self.failed = true;
-                    let _ = self.child.kill();
-                }
-                result
+        Ok(rx)
+    }
+
+    fn exchange(
+        &mut self,
+        requests: Vec<Request>,
+        mut controls: usize,
+        schedule: &mut Option<&mut dyn DownloadSchedule>,
+    ) -> Result<Vec<Result<Response>>> {
+        let total = requests.len();
+        let result = (|| {
+            if controls > 2 {
+                return Err(Error::Limit);
             }
-            Err(_) => {
+            let replies = self.queue(requests)?;
+            let start = Instant::now();
+            let mut responses = Vec::new();
+            for index in 0..total {
+                let reply = replies
+                    .recv_timeout(self.deadline.saturating_sub(start.elapsed()))
+                    .map_err(|_| Error::Unavailable)?;
+                if let Err(
+                    error @ (Error::Protocol | Error::Unavailable | Error::IncompatibleVersion(_)),
+                ) = reply
+                {
+                    return Err(error);
+                }
+                responses.push(reply);
+                // Controls precede the download replies on the wire. Publish
+                // receipts immediately, including while bytes are still in flight.
+                if index + 1 == controls {
+                    schedule
+                        .as_deref_mut()
+                        .unwrap()
+                        .complete_controls(std::mem::take(&mut responses));
+                    controls = 0;
+                }
+            }
+            Ok(responses)
+        })();
+        if let Err(error) = result {
+            if matches!(
+                error,
+                Error::Protocol | Error::Unavailable | Error::IncompatibleVersion(_)
+            ) {
                 self.failed = true;
                 let _ = self.child.kill();
-                Err(Error::Unavailable)
+            }
+            if controls > 0 {
+                schedule
+                    .as_deref_mut()
+                    .unwrap()
+                    .complete_controls(vec![Err(error); controls]);
             }
         }
+        result
     }
 }
 impl Drop for Client {
@@ -647,6 +683,18 @@ r=request()
 if mode=='hello_once':
     assert r['id']==1 and r['request']['op']=='ping'
     reply(r['id'],dict(kind='pong'))
+    sys.exit(0)
+if mode=='ordered_replies':
+    from pathlib import Path
+    marker = Path(sys.argv[2])
+    reply(r['id'],dict(kind='process',bytes=[255]*8192,done=False,exit=None))
+    deadline = time.monotonic() + 3
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert marker.exists()
+    second = request()
+    assert second['request']['op'] == 'process_input'
+    reply(second['id'],dict(kind='pong'))
     sys.exit(0)
 if mode=='wrong_id':reply(r['id']+1,dict(kind='pong'))
 time.sleep(10)
@@ -708,6 +756,38 @@ time.sleep(10)
         assert!(matches!(
             client.call(Request::Ping {}),
             Err(Error::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn delivers_control_replies_before_the_rest_of_the_window_arrives() {
+        struct Schedule(PathBuf);
+        impl DownloadSchedule for Schedule {
+            fn take_controls(&mut self) -> Vec<Request> {
+                vec![Request::Ping {}]
+            }
+            fn complete_controls(&mut self, replies: Vec<Result<Response>>) {
+                assert!(
+                    matches!(replies.as_slice(), [Ok(Response::Process { bytes, .. })] if bytes.len() == 8192)
+                );
+                std::fs::write(&self.0, []).unwrap();
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut schedule = Schedule(directory.path().join("received"));
+        let mut command = fake_command("ordered_replies");
+        command.arg(&schedule.0);
+        let mut client = Client::spawn(command).unwrap();
+        assert!(matches!(
+            client.call_scheduled(
+                Request::ProcessInput {
+                    id: 1,
+                    bytes: vec![255; 8192]
+                },
+                Some(&mut schedule)
+            ),
+            Ok(Response::Pong {})
         ));
     }
 }

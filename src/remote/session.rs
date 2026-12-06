@@ -531,28 +531,29 @@ pub(super) fn run(
             && matches!(&deferred, Some(Work::Edit(..) | Work::Barrier(..)));
         // Let edits and their receipts through before starting another poll.
         // The streak limit keeps file changes and task results moving.
-        if connected && !prefer_interactive && Instant::now() >= next_change {
-            poll_changes(&mut client, &shared, &mut change_cursor);
-            next_change = Instant::now() + CHANGE_POLL_INTERVAL;
-            consecutive_interactive = 0;
-            continue;
-        }
-        if connected && !prefer_interactive && tasks.next.is_some_and(|next| Instant::now() >= next)
-        {
+        if connected && !prefer_interactive {
             let mut schedule = TransferTurn {
                 shared: &shared,
                 rx: &rx,
                 deferred: &mut deferred,
                 sent: Vec::new(),
             };
-            let result = tasks.poll(&mut client, &mut schedule);
-            consecutive_interactive = 0;
-            if client.is_failed() {
-                shared.lock().unwrap().record_connection_loss(result.err());
-                notify(&shared);
+            if Instant::now() >= next_change {
+                poll_changes(&mut client, &shared, &mut change_cursor, &mut schedule);
+                next_change = Instant::now() + CHANGE_POLL_INTERVAL;
+                consecutive_interactive = 0;
                 continue;
             }
-            // Give queued edits and control requests a turn between job polls.
+            if tasks.next.is_some_and(|next| Instant::now() >= next) {
+                let result = tasks.poll(&mut client, &mut schedule);
+                consecutive_interactive = 0;
+                if client.is_failed() {
+                    shared.lock().unwrap().record_connection_loss(result.err());
+                    notify(&shared);
+                    continue;
+                }
+                // Give queued edits and controls a turn between job polls.
+            }
         }
         // A disconnected workspace without a scheduled retry can sleep
         // until the next user action arrives.
