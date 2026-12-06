@@ -60,6 +60,8 @@ def package(arm64, intel, output, identity='-', helper_arm64=None, helper_intel=
             raise ValueError(f'Build the {architecture} JSON reference with cargo build --release --locked --workspace: {binary}')
         subprocess.run(['lipo', str(binary), '-verify_arch', architecture], check=True)
     version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
+    # Keep Apple's version fields numeric and record SemVer in the signed plist.
+    bundle_version = version.split('-', 1)[0].split('+', 1)[0]
     output.mkdir(parents=True, exist_ok=True)
     name = f'hedit-{version}-macos-universal.zip'
     with tempfile.TemporaryDirectory(prefix='.hedit-macos-', dir=output) as temporary:
@@ -87,8 +89,9 @@ def package(arm64, intel, output, identity='-', helper_arm64=None, helper_intel=
         with (contents / 'Info.plist').open('wb') as stream:
             plistlib.dump({'CFBundleName': 'hedit', 'CFBundleDisplayName': 'hedit',
                            'CFBundleIdentifier': 'hedit.hedit', 'CFBundleExecutable': 'hedit',
-                           'CFBundlePackageType': 'APPL', 'CFBundleVersion': version,
-                           'CFBundleShortVersionString': version, 'CFBundleIconFile': 'hedit.icns',
+                           'CFBundlePackageType': 'APPL', 'CFBundleVersion': bundle_version,
+                           'CFBundleShortVersionString': bundle_version, 'CFBundleIconFile': 'hedit.icns',
+                           'HeditReleaseVersion': version,
                            'LSMinimumSystemVersion': '11.0', 'NSHighResolutionCapable': True,
                            'NSHumanReadableCopyright': 'MIT licensed'}, stream)
         icon = stage / 'hedit.png'

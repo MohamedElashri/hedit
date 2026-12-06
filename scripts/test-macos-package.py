@@ -43,6 +43,7 @@ class MacPackage(unittest.TestCase):
             project.mkdir()
             for filename in ['Cargo.toml', 'README.md', 'USER_GUIDE.md', 'DEVELOPER_GUIDE.md', 'CHANGELOG.md', 'LICENSE']:
                 shutil.copy2(packager.ROOT / filename, project / filename)
+            (project / 'Cargo.toml').write_text('[package]\nversion = "1.2.3-rc.4"\n')
             for directory in ['assets', 'themes', 'docs/images', 'examples/cuda']:
                 shutil.copytree(packager.ROOT / directory, project / directory)
             from package_resources import DOCUMENTATION_FILES
@@ -76,7 +77,11 @@ class MacPackage(unittest.TestCase):
             with zipfile.ZipFile(archive) as bundle:
                 info = plistlib.loads(bundle.read('hedit.app/Contents/Info.plist'))
                 self.assertEqual(info['CFBundleIdentifier'], 'hedit.hedit')
-                self.assertIn(info['CFBundleShortVersionString'], archive.name)
+                version = tomllib.loads((project / 'Cargo.toml').read_text())['package']['version']
+                self.assertEqual(archive.name, f'hedit-{version}-macos-universal.zip')
+                self.assertEqual(info['CFBundleShortVersionString'], '1.2.3')
+                self.assertEqual(info['CFBundleVersion'], '1.2.3')
+                self.assertEqual(info['HeditReleaseVersion'], '1.2.3-rc.4')
                 self.assertEqual(bundle.read('hedit.app/Contents/MacOS/hedit'), b'universal fixture')
                 self.assertEqual(bundle.read('hedit.app/Contents/MacOS/hedit-remote'), b'universal fixture')
                 self.assertEqual(bundle.read('hedit.app/Contents/MacOS/hedit-json-tools'), b'universal fixture')
