@@ -210,6 +210,17 @@ fn journal_owner_versions_are_strict_and_source_digests_are_not_lua_authority() 
 #[test]
 fn reviewed_plan_commits_and_explicitly_restores_without_losing_unicode_or_permissions() {
     let directory = fixture();
+    #[cfg(unix)]
+    const ORIGINAL_MODE: u32 = 0o640;
+    #[cfg(unix)]
+    {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+        std::fs::set_permissions(
+            directory.path().join("first.txt"),
+            Permissions::from_mode(ORIGINAL_MODE),
+        )
+        .unwrap();
+    }
     let (mut resources, store) = session(directory.path());
     let cancel = AtomicBool::new(false);
     let plan = prepare(&mut resources, &cancel);
@@ -268,7 +279,7 @@ fn reviewed_plan_commits_and_explicitly_restores_without_losing_unicode_or_permi
                 .permissions()
                 .mode()
                 & 0o777,
-            0o644
+            ORIGINAL_MODE
         );
     }
 }
