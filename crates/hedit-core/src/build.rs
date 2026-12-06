@@ -249,6 +249,21 @@ pub struct Running {
 }
 
 impl Running {
+    pub fn from_remote(remote: crate::backend::RemoteBuild) -> Self {
+        Self {
+            #[cfg(not(windows))]
+            child: Arc::new(Mutex::new(None)),
+            #[cfg(not(windows))]
+            group: 0,
+            #[cfg(not(windows))]
+            done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(windows)]
+            job: None,
+            events: remote.events,
+            remote_cancel: Some(remote.cancel),
+        }
+    }
+
     /// Start `command` through the shell in `dir`, merging stdout and stderr.
     pub fn start(
         command: &str,
@@ -275,18 +290,7 @@ impl Running {
     ) -> Result<Self, String> {
         if let Some(backend) = crate::backend::lookup(dir)? {
             let remote = backend.build(dir, command, variables, Box::new(wake))?;
-            return Ok(Self {
-                #[cfg(not(windows))]
-                child: Arc::new(Mutex::new(None)),
-                #[cfg(not(windows))]
-                group: 0,
-                #[cfg(not(windows))]
-                done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                #[cfg(windows)]
-                job: None,
-                events: remote.events,
-                remote_cancel: Some(remote.cancel),
-            });
+            return Ok(Self::from_remote(remote));
         }
         // cmd.exe uses %name% rather than $name for environment variables.
         #[cfg(windows)]

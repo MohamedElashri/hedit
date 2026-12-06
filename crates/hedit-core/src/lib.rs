@@ -5,6 +5,7 @@ pub mod document;
 pub mod file_io;
 pub mod folder;
 pub mod git;
+pub mod project_tasks;
 pub mod search;
 pub mod text_encoding;
 pub mod wire_path;

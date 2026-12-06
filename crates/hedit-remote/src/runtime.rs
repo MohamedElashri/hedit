@@ -172,6 +172,40 @@ impl Runtime {
             Ok(())
         }
     }
+
+    fn allow_process(
+        &self,
+        journal: &Journal,
+        connection: u64,
+        epoch: u64,
+        session: &str,
+    ) -> Result<()> {
+        self.authorized(connection, epoch)?;
+        self.check_session(journal, session)?;
+        if !self.trusted {
+            return Err(Error::Permission);
+        }
+        if self.processes.len() >= 8 {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+
+    fn register_process(&mut self, connection: u64, epoch: u64, kind: Kind) -> Response {
+        let id = self.id();
+        self.processes.insert(
+            id,
+            Process {
+                connection,
+                epoch,
+                kind,
+                pending: Default::default(),
+                done: false,
+                exit: None,
+            },
+        );
+        Response::Started { id }
+    }
     pub fn completed(&mut self, journal: &mut Journal) {
         for job in self.jobs.values_mut() {
             if job.published {
@@ -661,14 +695,7 @@ impl Runtime {
                 cols,
                 rows,
             } => Some((|| {
-                self.authorized(connection, *epoch)?;
-                self.check_session(journal, session)?;
-                if !self.trusted {
-                    return Err(Error::Permission);
-                }
-                if self.processes.len() >= 8 {
-                    return Err(Error::Limit);
-                }
+                self.allow_process(journal, connection, *epoch, session)?;
                 let files = Files {
                     root: journal.root_file()?,
                     path: journal.root_path()?,
@@ -749,19 +776,51 @@ impl Runtime {
                         output,
                     }
                 };
-                let id = self.id();
-                self.processes.insert(
-                    id,
-                    Process {
-                        connection,
-                        epoch: *epoch,
-                        kind,
-                        pending: Default::default(),
-                        done: false,
-                        exit: None,
-                    },
-                );
-                Ok(Response::Started { id })
+                Ok(self.register_process(connection, *epoch, kind))
+            })()),
+            Request::ProjectTaskStart {
+                session,
+                epoch,
+                project,
+                name,
+                digest,
+                file,
+            } => Some((|| {
+                self.allow_process(journal, connection, *epoch, session)?;
+                let files = Files {
+                    root: journal.root_file()?,
+                    path: journal.root_path()?,
+                    state: journal.state_path().to_owned(),
+                };
+                let project = host::path(project)?;
+                let catalog = files.task_catalog(&project)?;
+                if &catalog.digest != digest {
+                    return Err(Error::Conflict);
+                }
+                let task = catalog
+                    .tasks
+                    .into_iter()
+                    .find(|task| task.name == *name)
+                    .ok_or(Error::Conflict)?;
+                let root = project.parent().ok_or(Error::Permission)?;
+                let directory = root.join(task.working_dir);
+                let _ = files.directory(&directory)?;
+                let variables = hedit_core::build::Variables {
+                    file: file
+                        .as_ref()
+                        .map(|path| files.actual(&host::path_or_empty(path)))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    folder: files.actual(root)?,
+                };
+                let running = hedit_core::build::Running::start_with_variables(
+                    &task.shell_cmd,
+                    &files.actual(&directory)?,
+                    &variables,
+                    || {},
+                )
+                .map_err(|_| Error::Unavailable)?;
+                Ok(self.register_process(connection, *epoch, Kind::Build(running)))
             })()),
             Request::ProcessPoll { id } => Some((|| {
                 self.authorized(connection, self.epoch)?;

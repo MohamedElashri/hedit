@@ -154,6 +154,17 @@ impl Files {
         hedit_core::file_io::read_bounded(file, limit.min(32 * 1024 * 1024))
             .map_err(|_| Error::Limit)
     }
+
+    pub fn task_catalog(&self, path: &Path) -> Result<hedit_core::project_tasks::Catalog> {
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("hedit-project"))
+        {
+            return Err(Error::Permission);
+        }
+        let bytes = self.read(path, hedit_core::project_tasks::DEFINITION_LIMIT)?;
+        hedit_core::project_tasks::parse_definition(&bytes).map_err(|_| Error::Unsupported)
+    }
     fn create(&self, path: &Path, name: &str, directory: bool) -> Result<PathBuf> {
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
             return Err(Error::Permission);
@@ -266,6 +277,9 @@ impl Files {
                         digest: digest.try_into().map_err(|_| Error::Protocol)?,
                     })
                     .map_err(|_| Error::Protocol)?
+                }
+                FsQuery::ProjectTasks => {
+                    serde_json::to_value(self.task_catalog(path)?).map_err(|_| Error::Protocol)?
                 }
                 FsQuery::Create { name, directory } => {
                     serde_json::to_value(self.create(path, &name, directory)?)

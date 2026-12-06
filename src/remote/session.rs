@@ -396,7 +396,7 @@ pub(super) fn run(
                 deadline,
                 reply,
             } => {
-                let starts_process = matches!(&request, Request::ProcessStart { .. });
+                let starts_process = request.starts_process();
                 let result = if !connected || epoch != shared.lock().unwrap().epoch {
                     Err("The SSH session changed before sending this request.".into())
                 } else if Instant::now() >= deadline {

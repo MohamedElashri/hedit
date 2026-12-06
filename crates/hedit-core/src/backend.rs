@@ -57,6 +57,7 @@ pub enum FsQuery {
     Delete,
     Read { limit: u64 },
     SourceSnapshot,
+    ProjectTasks,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -173,6 +174,13 @@ impl Call {
                         text,
                         digest: Sha256::digest(&bytes).into(),
                     })
+                }
+                FsQuery::ProjectTasks => {
+                    let file = crate::file_io::open_regular(&path).map_err(|e| e.to_string())?;
+                    let bytes =
+                        crate::file_io::read_bounded(file, crate::project_tasks::DEFINITION_LIMIT)
+                            .map_err(|e| e.to_string())?;
+                    value(crate::project_tasks::parse_definition(&bytes)?)
                 }
             },
             Self::Git { path, query } => {

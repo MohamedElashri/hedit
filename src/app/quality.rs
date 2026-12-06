@@ -117,6 +117,7 @@ pub(super) struct Quality {
     pub project_settings: projects::Defaults,
     pub project_tasks: Vec<projects::Task>,
     pub last_project_task: Option<String>,
+    pub last_remote_project_task: Option<(PathBuf, String)>,
     pub project_editor: project_settings::Editor,
     pub recent: Vec<PathBuf>,
     pub symbols_open: bool,
@@ -235,6 +236,11 @@ pub(super) enum Event {
         Vec<hedit::advanced::Selection>,
     ),
     Diff(u64, u64, Option<DiskVersion>, String, bool),
+    RemoteProjectTasks {
+        project: PathBuf,
+        catalog: hedit_core::project_tasks::Catalog,
+        task: Option<String>,
+    },
     ComparedFiles(PathBuf, PathBuf, String),
     FileHistory(file_history::Review),
     FileHistoryDiff(u64, u64, String, String),
@@ -460,6 +466,13 @@ impl HeditApp {
             Event::FileHistory(review) => self.quality.file_history = Some(review),
             Event::FileHistoryDiff(id, revision, text, diff) => {
                 self.finish_file_history_diff(id, revision, text, diff)
+            }
+            Event::RemoteProjectTasks {
+                project,
+                catalog,
+                task,
+            } => {
+                self.show_remote_project_tasks(ctx, project, catalog, task);
             }
             Event::Diff(id, revision, disk, diff, git) => {
                 self.quality.comparison_paths = None;

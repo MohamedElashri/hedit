@@ -11,6 +11,13 @@ mod literal_path_tests;
 /// exhaust memory.
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
+#[derive(Clone, Debug)]
+pub(super) struct RemoteTaskReview {
+    pub project: PathBuf,
+    pub task: hedit::projects::Task,
+    pub digest: [u8; 32],
+}
+
 #[derive(Default)]
 pub(super) struct BuildState {
     pub open: bool,
@@ -124,6 +131,20 @@ impl HeditApp {
     }
 
     pub(super) fn pick_project_task(&mut self, ctx: &egui::Context) {
+        if self.workspace.remote.is_some() {
+            let active = self.active().page.info.path.as_deref().map(PathBuf::from);
+            if let Some(path) = active.filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("hedit-project"))
+            }) {
+                self.load_remote_project_tasks(ctx, path, None);
+            } else {
+                self.close_transient(ctx);
+                self.remote_ui.path.clear();
+                self.remote_ui.picker = Some(super::remote::Picker::ProjectTasks);
+            }
+            return;
+        }
         let items = self
             .quality
             .project_tasks
@@ -137,6 +158,98 @@ impl HeditApp {
             })
             .collect();
         self.open_pick_list(ctx, "Project Tasks", "Search project tasks…", items);
+    }
+
+    pub(super) fn load_remote_project_tasks(
+        &mut self,
+        ctx: &egui::Context,
+        project: PathBuf,
+        task: Option<String>,
+    ) {
+        self.job(ctx, move || {
+            let catalog = hedit_core::backend::file::<hedit_core::project_tasks::Catalog>(
+                &project,
+                hedit_core::backend::FsQuery::ProjectTasks,
+            )
+            .ok_or("Choose a project definition in the SSH workspace.")??;
+            if catalog.tasks.is_empty() {
+                return Err("The SSH project definition has no tasks.".into());
+            }
+            Ok(Action::Quality(Box::new(
+                quality::Event::RemoteProjectTasks {
+                    project,
+                    catalog,
+                    task,
+                },
+            )))
+        });
+    }
+
+    pub(super) fn show_remote_project_tasks(
+        &mut self,
+        ctx: &egui::Context,
+        project: PathBuf,
+        catalog: hedit_core::project_tasks::Catalog,
+        selected: Option<String>,
+    ) {
+        let reviews = catalog.tasks.into_iter().map(|task| RemoteTaskReview {
+            project: project.clone(),
+            task,
+            digest: catalog.digest,
+        });
+        if let Some(name) = selected {
+            self.remote_ui.task_review =
+                reviews.into_iter().find(|review| review.task.name == name);
+            if self.remote_ui.task_review.is_none() {
+                self.error = Some(format!("The SSH project no longer defines '{name}'."));
+            }
+        } else {
+            let items = reviews
+                .map(|review| {
+                    (
+                        review.task.name.clone(),
+                        review.task.shell_cmd.clone(),
+                        commands::Pick::RemoteTask(Box::new(review)),
+                    )
+                })
+                .collect();
+            self.open_pick_list(ctx, "SSH Project Tasks", "Search project tasks…", items);
+        }
+    }
+
+    pub(super) fn start_remote_project_task(
+        &mut self,
+        ctx: &egui::Context,
+        review: RemoteTaskReview,
+    ) {
+        let Some(remote) = &self.workspace.remote else {
+            return;
+        };
+        let directory = hedit::remote::join(
+            review.project.parent().unwrap_or(&remote.root()),
+            &review.task.working_dir,
+        );
+        let file = self.active().page.info.path.as_deref().map(Path::new);
+        let wake = ctx.clone();
+        match remote.run_project_task(
+            &review.project,
+            review.task.name.clone(),
+            review.digest,
+            file,
+            Box::new(move || wake.request_repaint()),
+        ) {
+            Ok(running) => {
+                self.present_build(
+                    Running::from_remote(running),
+                    &review.task.name,
+                    &review.task.file_regex,
+                    directory,
+                    format!("Running {}…", review.task.name),
+                );
+                self.quality.last_remote_project_task = Some((review.project, review.task.name));
+            }
+            Err(error) => self.error = Some(error),
+        }
     }
 
     pub(super) fn run_project_task(&mut self, ctx: &egui::Context, name: &str) {
@@ -226,18 +339,7 @@ impl HeditApp {
         };
         match Running::start_with_variables(command, &dir, variables, wake) {
             Ok(running) => {
-                self.quality.results_newer = false;
-                self.build = BuildState {
-                    problems_revision: self.build.problems_revision.wrapping_add(1),
-                    open: true,
-                    running: Some(running),
-                    name: name.to_owned(),
-                    regex: regex.to_owned(),
-                    dir,
-                    status,
-                    ..Default::default()
-                };
-                self.show_build_output();
+                self.present_build(running, name, regex, dir, status);
                 true
             }
             Err(error) => {
@@ -245,6 +347,31 @@ impl HeditApp {
                 false
             }
         }
+    }
+
+    fn present_build(
+        &mut self,
+        running: Running,
+        name: &str,
+        regex: &str,
+        dir: PathBuf,
+        status: String,
+    ) {
+        if let Some(previous) = self.build.running.take() {
+            previous.cancel();
+        }
+        self.quality.results_newer = false;
+        self.build = BuildState {
+            problems_revision: self.build.problems_revision.wrapping_add(1),
+            open: true,
+            running: Some(running),
+            name: name.to_owned(),
+            regex: regex.to_owned(),
+            dir,
+            status,
+            ..Default::default()
+        };
+        self.show_build_output();
     }
     /// After a save finishes, run a build that was waiting for it.
     pub(super) fn build_after_save(&mut self, ctx: &egui::Context) {
@@ -456,6 +583,76 @@ impl HeditApp {
 #[cfg(test)]
 mod nested_root_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the disposable SSH fixture from make test-remote-live"]
+    fn remote_project_tasks_review_rerun_cancel_and_publish_problems() {
+        use crate::app::tests::finish_app_job;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = super::super::remote::live_test_workspace(directory.path());
+        let remote = workspace.remote.clone().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let host_definition = PathBuf::from(&remote.config.root).join("nested/demo.hedit-project");
+        let project = remote.path("nested/demo.hedit-project").unwrap();
+        let write_task = |command: &str| {
+            let definition = serde_json::json!({"tasks": [{
+                "name": "Check", "working_dir": "src", "shell_cmd": command,
+                "file_regex": r"^([^:]+):(\d+): (.*)$"
+            }]});
+            std::fs::write(&host_definition, definition.to_string()).unwrap();
+        };
+        let wait = |app: &mut HeditApp, ready: fn(&HeditApp) -> bool| {
+            let started = Instant::now();
+            while !ready(app) {
+                app.poll_build();
+                assert!(
+                    started.elapsed() < Duration::from_secs(8),
+                    "{}",
+                    app.build.output
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        write_task("printf '%s\n' 'main.rs:2: problem'; pwd");
+        assert!(app.command_enabled(Command::RunProjectTask));
+        app.load_remote_project_tasks(&ctx, project.clone(), Some("Check".into()));
+        finish_app_job(&mut app, &ctx);
+        let review = app.remote_ui.task_review.take().unwrap();
+        app.start_remote_project_task(&ctx, review.clone());
+        assert!(!app.build.running());
+        assert!(app.error.take().unwrap().contains("Trust"));
+        remote.trust(true).unwrap();
+        app.start_remote_project_task(&ctx, review.clone());
+        wait(&mut app, |app| !app.build.running());
+        assert!(
+            app.build.output.contains("/nested/src"),
+            "{}",
+            app.build.output
+        );
+        assert_eq!(
+            app.build.locations[0].file,
+            remote.path("nested/src/main.rs").unwrap()
+        );
+
+        write_task("printf '%s\\n' TASK_READY; sleep 40");
+        app.start_remote_project_task(&ctx, review.clone());
+        wait(&mut app, |app| !app.build.running());
+        assert!(app.build.output.contains("changed"), "{}", app.build.output);
+        assert!(!app.build.output.contains("TASK_READY"));
+
+        app.execute(&ctx, Command::RerunProjectTask);
+        finish_app_job(&mut app, &ctx);
+        let updated = app.remote_ui.task_review.take().unwrap();
+        assert_ne!(review.digest, updated.digest);
+        assert!(updated.task.shell_cmd.contains("TASK_READY"));
+        app.start_remote_project_task(&ctx, updated);
+        wait(&mut app, |app| app.build.output.contains("TASK_READY"));
+        app.cancel_build();
+        wait(&mut app, |app| !app.build.running());
+        remote.disconnect().unwrap();
+    }
 
     #[test]
     fn builds_use_the_innermost_project_folder_in_any_root_order() {
