@@ -236,6 +236,7 @@ hedit --ssh devbox --ssh-root /home/me/project src/main.rs
 | Retries stop | Use **Reconnect**. A changed recovery session or reconciliation conflict stops retries. Automatic retries never take over a writer or repeat an uncertain save. |
 | **Disconnect** | Stops retries and keeps pending edits. **Reconnect** resumes the same host recovery session. |
 | Save or storage failure | Text stays in the editor. Outside changes, stale writers, lag, quota, and storage errors can pause edits. Try **Save As** if needed. |
+| **Compare changes…** | Review the file on the SSH host against the editor buffer. **Take disk version** keeps the previous text in Undo. **Keep editor version and save** replaces the version shown in the comparison. If the file changes again, reopen the comparison. |
 | Client crash | Edits without a durable receipt can be lost. Recovery lives on the host. |
 
 Remote drafts, content, undo, searches, patches, and terminal output stay out
@@ -328,7 +329,12 @@ Enable **Settings → General → Automatically refresh workspace** to watch loc
 folders and open-file parents. The watcher covers up to 1,024 directories.
 It skips exclusions and directory symlinks. Its scan stops after two seconds
 or at the path-memory limit. Hover **Refresh folders** for coverage. Refocus
-or refresh to update paths outside coverage. Use explicit refresh over SSH.
+or refresh to update paths outside coverage.
+
+In SSH workspaces, the host refreshes Explorer and Go to File when files are
+added, moved, or removed. Linux uses native watches for up to 256 directories.
+Other hosts and workspaces that exceed watch limits use bounded polling. Hover
+**Refresh folders** for the current mode, or click it to rescan on demand.
 
 External changes reload a clean active file. A conflict banner protects
 unsaved text and guards the next save.
@@ -385,7 +391,7 @@ Commands expand `$file`, `$file_path`, `$file_name`, `$file_base_name`,
 
 ### Project tasks
 
-Add a `tasks` array to a local `.hedit-project` and reopen it.
+Add a `tasks` array to a `.hedit-project` file. Reopen the project if it is local.
 
 ```json
 "tasks": [
@@ -400,6 +406,13 @@ Output and Problems panels. **Ctrl+Alt+Shift+B** (**Cmd+Option+Shift+B** on macO
 last task. The default working directory is the directory containing the project
 file. A `working_dir` must stay inside it. Tasks use the files saved on disk and
 accept the same variables and optional `file_regex` as custom build systems.
+
+In an SSH workspace, open the project definition in the editor or enter its
+host path when prompted. Pick a task and review its command and working directory.
+Trust the SSH workspace for execution, then choose **Run task**. **Rerun Last
+Project Task** reads the current definition and opens the review again. Use
+**Cancel** in Output to stop a running task.
+
 In a saved local Rust file, choose **Tools → Run Test at Cursor** or
 **Run Tests in File**. Hedit runs matching tests from conventional Cargo
 library, binary, or integration-test targets and streams the result to Output.
