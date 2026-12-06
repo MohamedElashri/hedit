@@ -24,6 +24,8 @@ import tempfile
 import time
 import unittest
 
+from remote_test_network import LoopbackShaper
+
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FRAME = 65536
 PROTOCOL_VERSION = 13
@@ -89,7 +91,9 @@ class Lab:
         self.host_key = self.base / "host-key"
         self.client_key = self.base / "client-key"
         self.wrong_key = self.base / "wrong-host-key"
-        self.port = available_port()
+        self.server_port = available_port()
+        self.port = self.server_port
+        self.shaper = None
         self.forward_port = available_port()
         self.sshd = None
         self.log = None
@@ -97,6 +101,11 @@ class Lab:
 
     def start(self):
         validate_fixture_ancestors(self.base)
+        rtt = getattr(ARGS, "rtt_ms", 0)
+        bandwidth = getattr(ARGS, "bandwidth_mbps", 0)
+        if rtt or bandwidth:
+            self.shaper = LoopbackShaper(self.server_port, rtt, bandwidth)
+            self.port = self.shaper.server_address[1]
         for key in [self.host_key, self.client_key, self.wrong_key]:
             run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
         authorized = self.base / "authorized_keys"
@@ -125,7 +134,7 @@ class Lab:
         config = self.base / "sshd.conf"
         remote_home = self.base / "remote-home"
         remote_home.mkdir(mode=0o700)
-        config.write_text(f"""Port {self.port}
+        config.write_text(f"""Port {self.server_port}
 ListenAddress 127.0.0.1
 HostKey {config_value(self.host_key)}
 AuthorizedKeysFile {config_value(authorized)}
@@ -147,7 +156,7 @@ AllowTcpForwarding no
 X11Forwarding no
 PermitTunnel no
 UseDNS no
-LogLevel {"DEBUG3" if ARGS.debug_server else "ERROR"}
+LogLevel {"DEBUG3" if ARGS.debug_server else "VERBOSE" if getattr(ARGS, "test", None) == "test_candidate_mixed_load_timings" else "ERROR"}
 """)
         executable = shutil.which("sshd") or "/usr/sbin/sshd"
         version = subprocess.run([executable, "-V"], capture_output=True, text=True, timeout=5)
@@ -165,7 +174,7 @@ LogLevel {"DEBUG3" if ARGS.debug_server else "ERROR"}
             if self.sshd.poll() is not None:
                 raise RuntimeError("isolated sshd exited: " + (self.base / "sshd.log").read_text())
             try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=0.1):
+                with socket.create_connection(("127.0.0.1", self.server_port), timeout=0.1):
                     return True
             except OSError:
                 return False
@@ -176,6 +185,8 @@ LogLevel {"DEBUG3" if ARGS.debug_server else "ERROR"}
             raise RuntimeError(f"Isolated sshd failed to accept a connection: {diagnostics}") from error
 
     def close(self):
+        if self.shaper:
+            self.shaper.close()
         if self.sshd is not None:
             self.sshd.terminate()
             try:
@@ -929,6 +940,34 @@ class LiveTests(unittest.TestCase):
         self.assertIn("Warm SSH workspace ms:", result.stdout)
         print(f"\n{result.stdout.strip()}", flush=True)
 
+    def test_candidate_mixed_load_timings(self):
+        if ARGS.test != "test_candidate_mixed_load_timings":
+            self.skipTest("run explicitly to measure a candidate network profile")
+        self.root.joinpath("file").write_text("active document\n")
+        shelf = b"line in a closed document\n" * 4096
+        for index in range(50):
+            self.root.joinpath(f"shelf-{index}.txt").write_bytes(shelf)
+        mixed = self.root / "mixed"
+        mixed.mkdir()
+        for index in range(18):
+            mixed.joinpath(f"search-{index}.txt").write_text("remote_benchmark_needle\n" + "payload line\n" * 2450)
+        result = subprocess.run(
+            [str(ARGS.probe_binary), str(LAB.client_config), str(ARGS.binary), str(self.state),
+             str(self.root), str(LAB.port), "mixed_workspace_timings"],
+            capture_output=True, text=True, timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("SSH mixed workload:"), 5)
+        metrics = next(line for line in result.stdout.splitlines() if line.startswith("Warm SSH workspace ms:"))
+        timings = {name: float(value) for name, value in (pair.split("=") for pair in metrics.split(": ")[1].split())}
+        connections = (LAB.base / "sshd.log").read_text().count("Accepted publickey for ")
+        print(f"\nSSH candidate profile: added_rtt_ms={ARGS.rtt_ms} bandwidth_mbps={ARGS.bandwidth_mbps or 'unlimited'} authentications={connections}\n{result.stdout.strip()}", flush=True)
+        # Two connections seed the shelf, then each restore uses one for all tools.
+        self.assertEqual(connections, 7)
+        if ARGS.require_latency_budget:
+            self.assertLessEqual(timings["after_hello_p95"], 1500, "first editable buffer after helper Hello")
+            self.assertLessEqual(timings["durable_p95"], 350, "edit enqueue to host durability receipt")
+
 
 def parse_args(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -941,11 +980,19 @@ def parse_args(arguments=None):
                         default=ROOT / "target/remote-editor-tests.jsonl",
                         help="Cargo JSON artifacts for the editor test binary (built by make test-remote-live)")
     parser.add_argument("--test", help="Run one named LiveTests method")
+    parser.add_argument("--rtt-ms", type=int, default=0, help="Fixed added RTT on loopback SSH")
+    parser.add_argument("--bandwidth-mbps", type=int, default=0,
+                        help="Independent bandwidth limit in each direction")
+    parser.add_argument("--require-latency-budget", action="store_true",
+                        help="Fail the candidate timing test if a release latency target is missed")
     parser.add_argument("--debug-server", action="store_true", help="Bounded diagnostics from the disposable server")
     parser.add_argument("--work-dir", type=Path,
                         default=os.environ.get("HEDIT_REMOTE_LIVE_DIR") or None,
                         help="Fixture parent on a supported local filesystem (env: HEDIT_REMOTE_LIVE_DIR; default: target/rl)")
-    return parser.parse_args(arguments)
+    args = parser.parse_args(arguments)
+    if not 0 <= args.rtt_ms <= 1000 or not 0 <= args.bandwidth_mbps <= 1000:
+        parser.error("choose RTT and bandwidth values from 0 to 1000")
+    return args
 
 
 def main():
