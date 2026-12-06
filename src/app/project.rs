@@ -867,7 +867,12 @@ mod tests {
                     .and_then(|listing| listing.as_ref().as_ref().ok());
                 let names = app.project.search.as_ref().and_then(|s| s.as_ref().ok());
                 let listed = listing.is_some_and(|l| l.entries.iter().any(|e| e.name == name));
-                let found = names.is_some_and(|s| s.entries.iter().any(|entry| entry.name == name));
+                let expected = remote.path(&format!("nested/{name}")).unwrap();
+                let found = names.is_some_and(|s| {
+                    s.entries
+                        .iter()
+                        .any(|entry| std::path::Path::new(&entry.path) == expected)
+                });
                 if app.workspace_watch.status.starts_with("Automatic refresh")
                     && listing.is_some()
                     && names.is_some()
