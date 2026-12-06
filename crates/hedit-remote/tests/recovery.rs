@@ -351,7 +351,7 @@ fn source_saves_preserve_permissions_conflicts_and_undo_across_restart() {
     let (mut j, id) = f.open("base\n");
     fs::set_permissions(f.root.join("file"), fs::Permissions::from_mode(0o640)).unwrap();
     j.apply(id, 1, 0, &insert("edited ")).unwrap();
-    let saved = j.save_document(id, 1, &"a".repeat(64), None).unwrap();
+    let saved = j.save_document(id, 1, &"a".repeat(64), None, None).unwrap();
     assert!(!saved.dirty);
     assert_eq!(
         fs::read_to_string(f.root.join("file")).unwrap(),
@@ -378,7 +378,7 @@ fn source_saves_preserve_permissions_conflicts_and_undo_across_restart() {
     assert!(j.changed(id).unwrap());
     j.apply(id, 4, 3, &insert("pending ")).unwrap();
     assert_eq!(
-        j.save_document(id, 4, &"b".repeat(64), None),
+        j.save_document(id, 4, &"b".repeat(64), None, None),
         Err(Error::Conflict)
     );
     assert_eq!(
@@ -386,7 +386,7 @@ fn source_saves_preserve_permissions_conflicts_and_undo_across_restart() {
         "external writer"
     );
     assert_eq!(
-        j.reload_document(id, true, Some("wrong preview")),
+        j.reload_document(id, true, Some("wrong preview"), None),
         Err(Error::Conflict)
     );
     assert!(contents(&mut j, id).starts_with("pending "));
@@ -426,8 +426,14 @@ fn scratchpads_and_rename_intents_recover_without_original_paths() {
     assert_eq!(contents(&mut j, scratch.document), "HOST ONLY");
     // An already reconciled move is never repeated.
     assert_eq!(j.finish_move(&operation), Err(Error::Missing));
-    j.save_document(scratch.document, 1, &"c".repeat(64), Some(b"scratch.txt"))
-        .unwrap();
+    j.save_document(
+        scratch.document,
+        1,
+        &"c".repeat(64),
+        Some(b"scratch.txt"),
+        None,
+    )
+    .unwrap();
     assert_eq!(
         fs::read_to_string(f.root.join("scratch.txt")).unwrap(),
         "HOST ONLY"
@@ -444,7 +450,9 @@ fn save_as_refuses_existing_files_and_symlink_destinations() {
         (b"other".as_slice(), "d".repeat(64)),
         (b"link".as_slice(), "e".repeat(64)),
     ] {
-        assert!(j.save_document(id, 0, &operation, Some(name)).is_err());
+        assert!(j
+            .save_document(id, 0, &operation, Some(name), None)
+            .is_err());
     }
     assert_eq!(
         fs::read_to_string(f.root.join("other")).unwrap(),

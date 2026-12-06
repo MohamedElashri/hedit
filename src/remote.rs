@@ -1,13 +1,14 @@
 //! Memory-only SSH workspace client. Only the host stores document recovery.
 use hedit_core::{
     backend::{
-        self, Backend, Call, DocumentChange, PtyEvent, RemoteBuffer, RemoteBuild, RemotePty,
+        self, Backend, Call, DiskCheck, DocumentChange, PtyEvent, RemoteBuffer, RemoteBuild,
+        RemotePty,
     },
     wire_path,
 };
 use hedit_remote::{
     client::{Client, SshTarget},
-    protocol::{Action, DocumentInfo, Request, Response, WatchStatus},
+    protocol::{Action, DocumentInfo, Request, Response, SourceIdentity, WatchStatus},
 };
 use serde_json::Value;
 pub mod askpass;
@@ -159,6 +160,7 @@ struct SaveAttempt {
     from: PathBuf,
     path: Vec<u8>,
     target: Option<Vec<u8>>,
+    expected_source: Option<SourceIdentity>,
 }
 
 #[derive(Clone)]
@@ -1176,6 +1178,7 @@ impl Backend for Connection {
         path: &Path,
         target: Option<&Path>,
         expected_revision: u64,
+        expected_digest: Option<[u8; 32]>,
     ) -> Result<PathBuf, String> {
         self.flush()?;
         let mut nonce = [0u8; 32];
@@ -1203,6 +1206,10 @@ impl Backend for Connection {
                 from: path.to_owned(),
                 path: target.clone().unwrap_or_else(|| info.path.clone()),
                 target,
+                expected_source: expected_digest.map(|digest| SourceIdentity {
+                    path: info.path.clone(),
+                    digest,
+                }),
             };
             self.tx
                 .try_send(Work::Save(attempt, reply))
@@ -1252,7 +1259,7 @@ impl Backend for Connection {
         &self,
         path: &Path,
         discard: bool,
-        expected: Option<&str>,
+        expected: Option<DiskCheck<'_>>,
         expected_revision: u64,
     ) -> Result<RemoteBuffer, String> {
         self.flush()?;
@@ -1261,13 +1268,25 @@ impl Backend for Connection {
             return Err("This remote view is stale. Its text is preserved; reopen it before changing host state.".into());
         }
         let s = self.state.lock().unwrap();
+        let (expected, expected_source) = match expected {
+            Some(DiskCheck::Text(text)) => (Some(text.to_owned()), None),
+            Some(DiskCheck::Digest(digest)) => (
+                None,
+                Some(SourceIdentity {
+                    path: info.path,
+                    digest,
+                }),
+            ),
+            None => (None, None),
+        };
         let request = Request::Reload {
             session: s.session.clone(),
             epoch: s.epoch,
             document: info.document,
             discard,
             expected_revision,
-            expected: expected.map(str::to_owned),
+            expected,
+            expected_source,
         };
         drop(s);
         let Response::Document { info } = self.call(request)? else {

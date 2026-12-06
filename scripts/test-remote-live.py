@@ -25,7 +25,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FRAME = 65536
-PROTOCOL_VERSION = 11
+PROTOCOL_VERSION = 12
 ARGS = None
 LAB = None
 
@@ -808,6 +808,10 @@ class LiveTests(unittest.TestCase):
 
     def test_remote_undo_review_detects_conflicts_and_rechecks_at_apply(self):
         self.run_editor_test("app::workspace_undo::tests::remote_undo_review_detects_conflicts_and_rechecks_at_apply")
+
+    def test_compare_with_host_disk_rechecks_actions_and_preserves_drafts(self):
+        self.root.joinpath("file").write_text("original\n")
+        self.run_editor_test("app::filesystem_operation_tests::compare_with_host_disk_rechecks_actions_and_preserves_drafts")
 
     def test_remote_watch_refreshes_explorer_and_go_to_file_after_reconnect(self):
         self.root.joinpath("nested").mkdir()

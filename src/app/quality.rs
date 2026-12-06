@@ -128,7 +128,7 @@ pub(super) struct Quality {
     pub comparison_paths: Option<(PathBuf, PathBuf)>,
     pub file_history: Option<file_history::Review>,
     pub diff: String,
-    pub diff_target: Option<(u64, u64, String)>,
+    pub diff_target: Option<(u64, u64, DiskVersion)>,
     pub git_diff: bool,
     pub git_at: Option<Instant>,
     pub git_cache: std::collections::BTreeMap<u64, String>,
@@ -209,6 +209,11 @@ pub(super) struct FileAction {
     pub operation: FileOperation,
     pub skip_trash_confirmation: bool,
 }
+pub(super) enum DiskVersion {
+    Local(String),
+    Host { path: PathBuf, digest: [u8; 32] },
+}
+
 pub(super) enum Event {
     RunRustTests(super::rust_tests::Run),
     /// Change markers: view, revision, mode, diff, and the text compared against.
@@ -229,7 +234,7 @@ pub(super) enum Event {
         Vec<hedit::advanced::Selection>,
         Vec<hedit::advanced::Selection>,
     ),
-    Diff(u64, u64, String, String, bool),
+    Diff(u64, u64, Option<DiskVersion>, String, bool),
     ComparedFiles(PathBuf, PathBuf, String),
     FileHistory(file_history::Review),
     FileHistoryDiff(u64, u64, String, String),
@@ -459,7 +464,7 @@ impl HeditApp {
             Event::Diff(id, revision, disk, diff, git) => {
                 self.quality.comparison_paths = None;
                 self.quality.diff = diff;
-                self.quality.diff_target = Some((id, revision, disk));
+                self.quality.diff_target = disk.map(|disk| (id, revision, disk));
                 self.quality.diff_open = true;
                 self.quality.git_diff = git;
                 if git && self.settings.mini_diff != "off" {
@@ -1265,22 +1270,78 @@ impl HeditApp {
             if git {
                 let diff = intelligence::git_diff(&path, &text)?;
                 return Ok(Action::Quality(Box::new(Event::Diff(
-                    id,
-                    revision,
-                    String::new(),
-                    diff,
-                    true,
+                    id, revision, None, diff, true,
                 ))));
             }
-            if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 32 * 1024 * 1024 {
-                return Err("Disk comparison supports files up to 32 MiB.".into());
-            }
-            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-            let (disk, _) = hedit::text_encoding::decode(&bytes, &encoding)?;
-            let diff = search::diff(&disk, &text, &path);
+            let (version, diff) = if let Some(snapshot) =
+                hedit_core::backend::file::<hedit_core::backend::SourceSnapshot>(
+                    &path,
+                    hedit_core::backend::FsQuery::SourceSnapshot,
+                ) {
+                let snapshot = snapshot?;
+                let diff = search::diff(&snapshot.text, &text, &path);
+                (
+                    DiskVersion::Host {
+                        path,
+                        digest: snapshot.digest,
+                    },
+                    diff,
+                )
+            } else {
+                let file = hedit_core::file_io::open_regular(&path).map_err(|e| e.to_string())?;
+                let bytes = hedit_core::file_io::read_bounded(file, 32 * 1024 * 1024)
+                    .map_err(|e| e.to_string())?;
+                let (disk, _) = hedit::text_encoding::decode(&bytes, &encoding)?;
+                let diff = search::diff(&disk, &text, &path);
+                (DiskVersion::Local(disk), diff)
+            };
             Ok(Action::Quality(Box::new(Event::Diff(
-                id, revision, disk, diff, false,
+                id,
+                revision,
+                Some(version),
+                diff,
+                false,
             ))))
+        });
+    }
+
+    pub(super) fn resolve_disk_comparison(&mut self, ctx: &egui::Context, take_disk: bool) {
+        let Some((id, revision, expected)) = self.quality.diff_target.take() else {
+            return;
+        };
+        let editor = Arc::clone(&self.workspace.editor);
+        let history = self.file_history_root();
+        self.quality.diff_open = false;
+        self.job(ctx, move || {
+            let shared = editor.get(id)?;
+            let mut doc = shared.lock().map_err(|e| e.to_string())?;
+            if doc.info().revision != revision {
+                return Err("The buffer changed. Compare it again.".into());
+            }
+            match expected {
+                DiskVersion::Local(text) if take_disk => Ok(Action::Page(
+                    id,
+                    doc.take_disk_version(&text, revision)?,
+                    None,
+                )),
+                DiskVersion::Local(text) => {
+                    doc.accept_disk_version(&text)?;
+                    Ok(Action::Saved(
+                        id,
+                        file_history::save(&mut doc, None, history)?,
+                    ))
+                }
+                DiskVersion::Host { path, digest } => {
+                    if doc.remote_location() != Some(&path) {
+                        return Err("The SSH file moved. Compare it again.".into());
+                    }
+                    if take_disk {
+                        Ok(Action::Page(id, doc.take_host_disk_version(digest)?, None))
+                    } else {
+                        Ok(Action::Saved(id, doc.save_over_host_disk_version(digest)?))
+                    }
+                }
+            }
         });
     }
     pub(super) fn project_snapshot(&self) -> Result<projects::State, String> {

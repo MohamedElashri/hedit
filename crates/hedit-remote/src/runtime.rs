@@ -374,6 +374,7 @@ impl Runtime {
                 sequence,
                 operation,
                 target,
+                expected_source,
             } => Some((|| {
                 self.authorized(connection, *epoch)?;
                 self.check_session(journal, session)?;
@@ -383,6 +384,7 @@ impl Runtime {
                         *sequence,
                         operation,
                         target.as_deref(),
+                        expected_source.as_ref(),
                     )?,
                 })
             })()),
@@ -393,6 +395,7 @@ impl Runtime {
                 discard,
                 expected_revision,
                 expected,
+                expected_source,
             } => Some((|| {
                 self.authorized(connection, *epoch)?;
                 self.check_session(journal, session)?;
@@ -400,7 +403,12 @@ impl Runtime {
                     return Err(Error::Conflict);
                 }
                 Ok(Response::Document {
-                    info: journal.reload_document(*document, *discard, expected.as_deref())?,
+                    info: journal.reload_document(
+                        *document,
+                        *discard,
+                        expected.as_deref(),
+                        expected_source.as_ref(),
+                    )?,
                 })
             })()),
             Request::Scratch { epoch } => Some((|| {

@@ -258,6 +258,15 @@ impl Files {
                 FsQuery::Read { limit } => {
                     serde_json::to_value(self.read(path, limit)?).map_err(|_| Error::Protocol)?
                 }
+                FsQuery::SourceSnapshot => {
+                    let (text, _, _, digest) =
+                        host::read_encoded(&self.root, &Self::relative(path)?)?;
+                    serde_json::to_value(hedit_core::backend::SourceSnapshot {
+                        text,
+                        digest: digest.try_into().map_err(|_| Error::Protocol)?,
+                    })
+                    .map_err(|_| Error::Protocol)?
+                }
                 FsQuery::Create { name, directory } => {
                     serde_json::to_value(self.create(path, &name, directory)?)
                         .map_err(|_| Error::Protocol)?

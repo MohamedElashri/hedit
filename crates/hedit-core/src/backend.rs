@@ -56,6 +56,18 @@ pub enum FsQuery {
     Trash,
     Delete,
     Read { limit: u64 },
+    SourceSnapshot,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SourceSnapshot {
+    pub text: String,
+    pub digest: [u8; 32],
+}
+
+pub enum DiskCheck<'a> {
+    Text(&'a str),
+    Digest([u8; 32]),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Call {
@@ -150,6 +162,18 @@ impl Call {
                     )
                     .map_err(|e| e.to_string())?,
                 ),
+                FsQuery::SourceSnapshot => {
+                    use sha2::{Digest, Sha256};
+                    let file = crate::file_io::open_regular(&path).map_err(|e| e.to_string())?;
+                    let bytes = crate::file_io::read_bounded(file, 32 * 1024 * 1024)
+                        .map_err(|e| e.to_string())?;
+                    let encoding = crate::text_encoding::detect(&bytes);
+                    let (text, _) = crate::text_encoding::decode(&bytes, encoding)?;
+                    value(SourceSnapshot {
+                        text,
+                        digest: Sha256::digest(&bytes).into(),
+                    })
+                }
             },
             Self::Git { path, query } => {
                 let git = git::Git { cancel };
@@ -268,6 +292,7 @@ pub trait Backend: Send + Sync {
         path: &Path,
         target: Option<&Path>,
         expected_revision: u64,
+        expected_digest: Option<[u8; 32]>,
     ) -> Result<PathBuf, String>;
     fn retarget(&self, from: &Path, to: &Path) -> Result<(), String>;
     fn history(
@@ -280,7 +305,7 @@ pub trait Backend: Send + Sync {
         &self,
         path: &Path,
         discard: bool,
-        expected: Option<&str>,
+        expected: Option<DiskCheck<'_>>,
         expected_revision: u64,
     ) -> Result<RemoteBuffer, String>;
     fn changed(&self, path: &Path) -> (bool, String);

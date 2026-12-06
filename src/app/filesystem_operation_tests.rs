@@ -91,6 +91,70 @@ fn compare_with_disk_honors_the_open_buffers_encoding() {
 }
 
 #[test]
+#[ignore = "requires the disposable SSH fixture from make test-remote-live"]
+fn compare_with_host_disk_rechecks_actions_and_preserves_drafts() {
+    let d = tempfile::tempdir().unwrap();
+    let workspace = super::remote::live_test_workspace(d.path());
+    let remote = workspace.remote.clone().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    let host_file = PathBuf::from(&remote.config.root).join("file");
+    open(&mut app, &ctx, &remote.path("file").unwrap());
+    let id = app.active().view.id;
+    let shared = app.workspace.editor.get(id).unwrap();
+    {
+        let mut doc = shared.lock().unwrap();
+        let revision = doc.info().revision;
+        doc.replace(0, 0, "draft ".into(), revision).unwrap();
+        app.workspace.open[app.workspace.active].page = doc.page(0).unwrap();
+    }
+    fs::write(&host_file, "host text\n").unwrap();
+    let compare = |app: &mut HeditApp| {
+        app.error = None;
+        app.compare_disk(&ctx, false);
+        drain(app, &ctx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.quality.diff.contains("host text"));
+        assert!(app.quality.diff.contains("draft original"));
+    };
+
+    for take_disk in [true, false] {
+        fs::write(&host_file, "host text\n").unwrap();
+        compare(&mut app);
+        // The text is identical after decoding. The host checks the original bytes.
+        fs::write(&host_file, b"\xef\xbb\xbfhost text\n").unwrap();
+        app.resolve_disk_comparison(&ctx, take_disk);
+        drain(&mut app, &ctx);
+        assert!(app.error.is_some());
+        assert_eq!(fs::read(&host_file).unwrap(), b"\xef\xbb\xbfhost text\n");
+        assert_eq!(
+            shared.lock().unwrap().text(1024).unwrap(),
+            "draft original\n"
+        );
+    }
+
+    compare(&mut app);
+    app.resolve_disk_comparison(&ctx, true);
+    drain(&mut app, &ctx);
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(app.active().page.text, "host text\n");
+    app.execute(&ctx, Command::Undo);
+    drain(&mut app, &ctx);
+    assert_eq!(app.active().page.text, "draft original\n");
+
+    compare(&mut app);
+    app.resolve_disk_comparison(&ctx, false);
+    drain(&mut app, &ctx);
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert!(!app.active().page.info.dirty);
+    assert!(fs::read_to_string(&host_file)
+        .unwrap()
+        .ends_with("draft original\n"));
+    assert!(!remote.status().1);
+    remote.disconnect().unwrap();
+}
+
+#[test]
 fn wait_for_file_survives_renaming_the_open_tab() {
     let d = tempfile::tempdir().unwrap();
     let (ctx, mut app) = app_at(d.path());

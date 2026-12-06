@@ -477,12 +477,16 @@ impl Journal {
         sequence: u64,
         operation: &str,
         target: Option<&[u8]>,
+        compared: Option<&crate::protocol::SourceIdentity>,
     ) -> Result<DocumentInfo> {
         let info = self.info(id)?;
         if info.revision != sequence {
             return Err(Error::Conflict);
         }
         let path = target.unwrap_or(&info.path).to_vec();
+        if compared.is_some_and(|source| source.path != info.path || source.path != path) {
+            return Err(Error::Conflict);
+        }
         match self.save_status(id, sequence, operation, &path)? {
             SaveOutcome::Committed { info } => return Ok(info),
             SaveOutcome::Unresolved {} => return Err(Error::Conflict),
@@ -495,7 +499,9 @@ impl Journal {
         if self.used()?.saturating_add(path.len() as u64 + 256) > MAX_JOURNAL {
             return Err(Error::Limit);
         }
-        let expected: Option<Vec<u8>> = if path == info.path {
+        let expected: Option<Vec<u8>> = if let Some(source) = compared {
+            Some(source.digest.to_vec())
+        } else if path == info.path {
             Some(
                 self.db
                     .query_row(
@@ -667,14 +673,17 @@ impl Journal {
         id: u64,
         discard: bool,
         expected: Option<&str>,
+        compared: Option<&crate::protocol::SourceIdentity>,
     ) -> Result<DocumentInfo> {
         let info = self.info(id)?;
-        if info.dirty && !discard {
+        if (info.dirty && !discard) || compared.is_some_and(|source| source.path != info.path) {
             return Err(Error::Conflict);
         }
         let (text, encoding, bom, digest) =
             host::read_encoded(self.root.as_ref().ok_or(Error::Missing)?, &info.path)?;
-        if expected.is_some_and(|value| value != text) {
+        if expected.is_some_and(|value| value != text)
+            || compared.is_some_and(|source| source.digest.as_slice() != digest)
+        {
             return Err(Error::Conflict);
         }
         let length = self.load(id)?.text.chars().count() as u64;
