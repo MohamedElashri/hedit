@@ -310,8 +310,16 @@ fn barrier_result(state: &State, through: &[(u64, u64)]) -> Result<(), String> {
     }
 }
 fn rpc(client: &mut Client, request: Request) -> Result<Response, String> {
+    rpc_scheduled(client, request, None)
+}
+
+fn rpc_scheduled(
+    client: &mut Client,
+    request: Request,
+    schedule: Option<&mut dyn hedit_remote::client::DownloadSchedule>,
+) -> Result<Response, String> {
     let task = matches!(&request, Request::ProjectTaskStart { .. });
-    client.call(request).map_err(|e| {
+    client.call_scheduled(request, schedule).map_err(|e| {
         if task && e == hedit_remote::protocol::Error::Conflict {
             return "The SSH project definition changed. Review the current task before running it.".into();
         }

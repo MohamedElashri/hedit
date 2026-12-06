@@ -230,7 +230,13 @@ impl SshTarget {
 
 struct Job {
     envelopes: Vec<Envelope>,
-    reply: SyncSender<Result<Vec<Response>>>,
+    reply: SyncSender<Result<Vec<Result<Response>>>>,
+}
+
+/// Up to two small, ordered requests can share a bulk download window.
+pub trait DownloadSchedule {
+    fn take_controls(&mut self) -> Vec<Request>;
+    fn complete_controls(&mut self, replies: Vec<Result<Response>>);
 }
 pub struct Client {
     forwards: Option<routing::Forwards>,
@@ -338,7 +344,6 @@ impl Client {
                         protocol::write_frame(&mut input, envelope).map_err(|_| Error::Protocol)?;
                     }
                     let mut replies = Vec::new();
-                    let mut failure = None;
                     for envelope in &job.envelopes {
                         let reply: Reply = protocol::read_frame(&mut output)
                             .map_err(|_| Error::Protocol)?
@@ -349,16 +354,9 @@ impl Client {
                         if reply.version != VERSION {
                             return Err(Error::IncompatibleVersion(reply.version));
                         }
-                        match reply.result {
-                            Ok(response) => replies.push(response),
-                            Err(e) => failure = Some(e),
-                        }
+                        replies.push(reply.result);
                     }
-                    if let Some(error) = failure {
-                        Err(error)
-                    } else {
-                        Ok(replies)
-                    }
+                    Ok(replies)
                 })();
                 let failed = matches!(
                     result,
@@ -417,6 +415,16 @@ impl Client {
             .collect()
     }
     pub fn call(&mut self, request: Request) -> Result<Response> {
+        self.call_scheduled(request, None)
+    }
+
+    /// Share each immutable download window with small control requests.
+    /// Uploads retain their exclusive host slot.
+    pub fn call_scheduled(
+        &mut self,
+        request: Request,
+        mut schedule: Option<&mut dyn DownloadSchedule>,
+    ) -> Result<Response> {
         let content = match &request {
             Request::Content { document } => Some(*document),
             _ => None,
@@ -460,12 +468,12 @@ impl Client {
                 if Some(info.document) != content {
                     return Err(Error::Protocol);
                 }
-                let bytes = self.download(id, info.bytes, protocol::MAX_DOCUMENT)?;
+                let bytes = self.download(id, info.bytes, protocol::MAX_DOCUMENT, &mut schedule)?;
                 let text = String::from_utf8(bytes).map_err(|_| Error::Protocol)?;
                 Ok(Response::Buffer { info, text })
             }
             Response::Transfer { id, length } => {
-                let bytes = self.download(id, length, protocol::MAX_VALUE)?;
+                let bytes = self.download(id, length, protocol::MAX_VALUE, &mut schedule)?;
                 let result = serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)?;
                 if matches!(
                     result,
@@ -479,23 +487,54 @@ impl Client {
         }
     }
 
-    fn download(&mut self, id: u64, length: u64, limit: usize) -> Result<Vec<u8>> {
+    fn download(
+        &mut self,
+        id: u64,
+        length: u64,
+        limit: usize,
+        schedule: &mut Option<&mut dyn DownloadSchedule>,
+    ) -> Result<Vec<u8>> {
         let length = usize::try_from(length).map_err(|_| Error::Limit)?;
         if length == 0 || length > limit {
             return Err(Error::Limit);
         }
         let mut bytes = Vec::new();
         while bytes.len() < length {
-            let requests = (bytes.len()..length)
-                .step_by(protocol::CHUNK_BYTES)
-                .take(4)
-                .map(|offset| Request::Download {
-                    id,
-                    offset: offset as u64,
-                })
-                .collect();
-            for response in self.frames(requests)? {
-                let Response::Bytes { bytes: chunk, done } = response else {
+            let mut requests = schedule
+                .as_deref_mut()
+                .map_or_else(Vec::new, DownloadSchedule::take_controls);
+            let controls = requests.len();
+            if controls > 2 {
+                return Err(Error::Limit);
+            }
+            requests.extend(
+                (bytes.len()..length)
+                    .step_by(protocol::CHUNK_BYTES)
+                    .take(4 - controls)
+                    .map(|offset| Request::Download {
+                        id,
+                        offset: offset as u64,
+                    }),
+            );
+            let mut replies = match self.exchange(requests) {
+                Ok(replies) => replies,
+                Err(error) => {
+                    if controls > 0 {
+                        schedule
+                            .as_deref_mut()
+                            .unwrap()
+                            .complete_controls(vec![Err(error); controls]);
+                    }
+                    return Err(error);
+                }
+            };
+            if controls > 0 {
+                let downloads = replies.split_off(controls);
+                schedule.as_deref_mut().unwrap().complete_controls(replies);
+                replies = downloads;
+            }
+            for response in replies {
+                let Response::Bytes { bytes: chunk, done } = response? else {
                     return Err(Error::Protocol);
                 };
                 let remaining = length - bytes.len();
@@ -513,6 +552,9 @@ impl Client {
         self.frames(vec![request])?.pop().ok_or(Error::Protocol)
     }
     fn frames(&mut self, requests: Vec<Request>) -> Result<Vec<Response>> {
+        self.exchange(requests)?.into_iter().collect()
+    }
+    fn exchange(&mut self, requests: Vec<Request>) -> Result<Vec<Result<Response>>> {
         if self.failed {
             return Err(Error::Unavailable);
         }
@@ -542,10 +584,19 @@ impl Client {
             .map_err(|_| Error::Busy)?;
         match rx.recv_timeout(self.deadline) {
             Ok(result) => {
-                if matches!(
-                    result,
-                    Err(Error::Protocol | Error::Unavailable | Error::IncompatibleVersion(_))
-                ) {
+                let fatal = |error| {
+                    matches!(
+                        error,
+                        Error::Protocol | Error::Unavailable | Error::IncompatibleVersion(_)
+                    )
+                };
+                let failed = match &result {
+                    Ok(replies) => replies
+                        .iter()
+                        .any(|reply| reply.as_ref().is_err_and(|error| fatal(*error))),
+                    Err(error) => fatal(*error),
+                };
+                if failed {
                     self.failed = true;
                     let _ = self.child.kill();
                 }
