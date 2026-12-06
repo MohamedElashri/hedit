@@ -25,7 +25,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FRAME = 65536
-PROTOCOL_VERSION = 10
+PROTOCOL_VERSION = 11
 ARGS = None
 LAB = None
 
@@ -808,6 +808,44 @@ class LiveTests(unittest.TestCase):
 
     def test_remote_undo_review_detects_conflicts_and_rechecks_at_apply(self):
         self.run_editor_test("app::workspace_undo::tests::remote_undo_review_detects_conflicts_and_rechecks_at_apply")
+
+    def test_remote_watch_refreshes_explorer_and_go_to_file_after_reconnect(self):
+        self.root.joinpath("nested").mkdir()
+        self.run_editor_test("app::project::tests::remote_watch_refreshes_explorer_and_go_to_file_after_reconnect")
+
+    def test_remote_watch_is_fenced_and_reconciles_directories_created_after_subscription(self):
+        wire = self.wire()
+        epoch, _ = self.document(wire)
+
+        def watch():
+            return wire.call(op="changes", epoch=epoch, documents=[], watch=True)["watch"]
+
+        wait_for(lambda: watch()["generation"] > 0)
+        initial = watch()
+        self.assertIn(initial["mode"], ("native", "polling"))
+        other = self.wire()
+        other.send(op="changes", epoch=epoch, documents=[], watch=True)
+        self.assertEqual(other.receive(), {"Err": "fenced"})
+        self.root.joinpath("later").mkdir()
+        wait_for(lambda: watch()["generation"] > initial["generation"])
+        added = watch()
+        self.root.joinpath("later/nested.rs").write_text("hello")
+        wait_for(lambda: watch()["generation"] > added["generation"])
+        self.assertIsNone(wire.call(op="changes", epoch=epoch, documents=[], watch=False)["watch"])
+
+    def test_remote_watch_falls_back_when_the_directory_budget_is_exceeded(self):
+        for index in range(260):
+            self.root.joinpath(f"dir-{index:03}").mkdir()
+        wire = self.wire()
+        epoch, _ = self.document(wire)
+
+        def watch():
+            return wire.call(op="changes", epoch=epoch, documents=[], watch=True)["watch"]
+
+        wait_for(lambda: watch()["mode"] == "limited")
+        generation = watch()["generation"]
+        self.root.joinpath("dir-259/later.rs").write_text("hello")
+        wait_for(lambda: watch()["generation"] > generation)
 
     def run_editor_test(self, name):
         artifacts = [json.loads(line) for line in ARGS.editor_test_artifacts.read_text().splitlines()]

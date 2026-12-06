@@ -7,7 +7,7 @@ use hedit_core::{
 };
 use hedit_remote::{
     client::{Client, SshTarget},
-    protocol::{Action, DocumentInfo, Request, Response},
+    protocol::{Action, DocumentInfo, Request, Response, WatchStatus},
 };
 use serde_json::Value;
 pub mod askpass;
@@ -138,6 +138,9 @@ struct State {
     save_notice: Option<String>,
     infos: HashMap<String, DocumentInfo>,
     changed: HashMap<u64, bool>,
+    source_change_generation: u64,
+    watch_enabled: bool,
+    watch: Option<WatchStatus>,
     trusted: bool,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -176,6 +179,7 @@ impl State {
         }
         self.connected = false;
         self.trusted = false;
+        self.watch = None;
         self.error = error;
     }
 
@@ -430,7 +434,11 @@ fn reconnect(
             !automatic && config.interactive_auth,
         )?;
         *client = new;
-        shared.lock().unwrap().epoch = epoch;
+        {
+            let mut state = shared.lock().unwrap();
+            state.epoch = epoch;
+            state.watch = None;
+        }
         replay_pending(shared, epoch, |request| rpc(client, request))?;
         before_ready(client, epoch)?;
         Ok(Response::Pong {})
@@ -469,7 +477,7 @@ fn reconnect(
     result
 }
 fn poll_changes(client: &mut Client, shared: &Mutex<State>, cursor: &mut usize) {
-    let documents = {
+    let (epoch, documents, watch) = {
         let state = shared.lock().unwrap();
         let mut ids = state.infos.values().map(|i| i.document).collect::<Vec<_>>();
         ids.sort_unstable();
@@ -482,17 +490,28 @@ fn poll_changes(client: &mut Client, shared: &Mutex<State>, cursor: &mut usize) 
             .take(total.min(8))
             .collect();
         *cursor = cursor.wrapping_add(8);
-        selected
+        (state.epoch, selected, state.watch_enabled)
     };
     let mut changed_state = false;
-    match rpc(client, Request::Changes { documents }) {
-        Ok(Response::Value { value }) => {
-            if let Ok(values) = serde_json::from_value::<Vec<(u64, bool)>>(value) {
-                let mut state = shared.lock().unwrap();
-                for (id, changed) in values {
-                    changed_state |= state.changed.insert(id, changed).unwrap_or(false) != changed;
-                }
+    match rpc(
+        client,
+        Request::Changes {
+            epoch,
+            documents,
+            watch,
+        },
+    ) {
+        Ok(Response::Changes { documents, watch }) => {
+            let mut state = shared.lock().unwrap();
+            for (id, changed) in documents {
+                changed_state |= state.changed.insert(id, changed).unwrap_or(false) != changed;
             }
+            if changed_state {
+                state.source_change_generation = state.source_change_generation.wrapping_add(1);
+            }
+            let watch = watch.filter(|_| state.watch_enabled);
+            changed_state |= state.watch != watch;
+            state.watch = watch;
         }
         other => {
             let mut state = shared.lock().unwrap();
@@ -535,6 +554,9 @@ impl Connection {
             save_notice: None,
             infos: HashMap::new(),
             changed: HashMap::new(),
+            source_change_generation: 0,
+            watch_enabled: false,
+            watch: None,
             trusted: false,
             wake: None,
         }));
@@ -789,6 +811,19 @@ impl Connection {
     }
     pub fn take_diagnostics(&self) -> Vec<Diagnostic> {
         self.state.lock().unwrap().diagnostics.drain()
+    }
+
+    pub fn watch_workspace(&self, enabled: bool) -> Option<(u64, WatchStatus)> {
+        let mut state = self.state.lock().unwrap();
+        state.watch_enabled = enabled;
+        if !enabled {
+            state.watch = None;
+        }
+        state.watch.map(|watch| (state.epoch, watch))
+    }
+
+    pub fn source_change_generation(&self) -> u64 {
+        self.state.lock().unwrap().source_change_generation
     }
     pub fn recovered_save(&self) -> Option<RecoveredSave> {
         self.state.lock().unwrap().recovered_save.clone()
@@ -1783,6 +1818,9 @@ pub(crate) mod tests {
                 save_notice: None,
                 infos: HashMap::new(),
                 changed: HashMap::new(),
+                source_change_generation: 0,
+                watch_enabled: false,
+                watch: None,
                 trusted: false,
                 wake: None,
             })),

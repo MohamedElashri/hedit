@@ -2,7 +2,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
@@ -70,7 +70,9 @@ pub enum Request {
         epoch: u64,
     },
     Changes {
+        epoch: u64,
         documents: Vec<u64>,
+        watch: bool,
     },
     Content {
         document: u64,
@@ -249,6 +251,10 @@ pub enum Response {
         items: Vec<DocumentInfo>,
         view: serde_json::Value,
     },
+    Changes {
+        documents: Vec<(u64, bool)>,
+        watch: Option<WatchStatus>,
+    },
     SaveStatus {
         outcome: SaveOutcome,
     },
@@ -298,6 +304,23 @@ pub enum Response {
         done: bool,
     },
 }
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchMode {
+    Starting,
+    Native,
+    Polling,
+    Limited,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WatchStatus {
+    pub generation: u64,
+    pub mode: WatchMode,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reply {

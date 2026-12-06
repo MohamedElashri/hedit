@@ -455,6 +455,7 @@ pub(super) fn run(
                 let mut state = shared.lock().unwrap();
                 state.connected = false;
                 state.trusted = false;
+                state.watch = None;
                 state.retry.enabled = false;
                 state.retry.next = None;
                 state.error = Some(

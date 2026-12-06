@@ -16,3 +16,5 @@ mod runtime;
 #[cfg(unix)]
 pub mod server;
 pub mod ssh_config;
+#[cfg(unix)]
+mod watch;
