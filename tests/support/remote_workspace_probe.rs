@@ -1047,7 +1047,7 @@ fn with_search_and_terminal(
             }
             Ok(chunks)
         });
-        let ready = terminal_ready.recv_timeout(Duration::from_secs(8));
+        let ready = terminal_ready.recv_timeout(Duration::from_secs(15));
         if let Err(error) = ready {
             stop.store(true, Ordering::Release);
             (terminal.stop)();

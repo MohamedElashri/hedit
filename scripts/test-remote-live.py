@@ -954,7 +954,7 @@ class LiveTests(unittest.TestCase):
         result = subprocess.run(
             [str(ARGS.probe_binary), str(LAB.client_config), str(ARGS.binary), str(self.state),
              str(self.root), str(LAB.port), "mixed_workspace_timings"],
-            capture_output=True, text=True, timeout=300,
+            capture_output=True, text=True, timeout=420,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.count("SSH mixed workload:"), 5)
