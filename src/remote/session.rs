@@ -10,6 +10,114 @@ struct WaitingSave {
     reply: Option<SaveReply>,
 }
 
+pub(super) struct TaskRequest {
+    pub(super) session: String,
+    pub(super) epoch: u64,
+    pub(super) call: Call,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) reply: mpsc::SyncSender<Result<Value, String>>,
+}
+
+struct RunningTask {
+    id: u64,
+    stop: Arc<AtomicBool>,
+    reply: mpsc::SyncSender<Result<Value, String>>,
+}
+
+#[derive(Default)]
+struct Tasks {
+    running: VecDeque<RunningTask>,
+    next: Option<Instant>,
+}
+
+impl Tasks {
+    fn start(
+        &mut self,
+        task: TaskRequest,
+        client: &mut Client,
+        current_epoch: Option<u64>,
+    ) -> Result<(), String> {
+        let TaskRequest {
+            session,
+            epoch,
+            call,
+            stop,
+            reply,
+        } = task;
+        if stop.load(Ordering::Acquire) {
+            let _ = reply.send(Err("Remote operation cancelled.".into()));
+            return Ok(());
+        }
+        if current_epoch != Some(epoch) {
+            let _ = reply.send(Err(
+                "The SSH session changed before sending this operation.".into(),
+            ));
+            return Ok(());
+        }
+        match rpc(
+            client,
+            Request::TaskStart {
+                session,
+                epoch,
+                call,
+            },
+        ) {
+            Ok(Response::Started { id }) => {
+                self.running.push_back(RunningTask { id, stop, reply });
+                self.next.get_or_insert_with(Instant::now);
+                Ok(())
+            }
+            other => {
+                let error = other
+                    .err()
+                    .unwrap_or_else(|| "Invalid remote task start reply.".into());
+                let _ = reply.send(Err(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    fn poll(&mut self, client: &mut Client) -> Result<(), String> {
+        let Some(task) = self.running.pop_front() else {
+            self.next = None;
+            return Ok(());
+        };
+        let result = if task.stop.load(Ordering::Acquire) {
+            rpc(client, Request::TaskCancel { id: task.id }).map(|_| ())
+        } else {
+            match rpc(client, Request::TaskPoll { id: task.id }) {
+                Ok(Response::Pending {}) => {
+                    self.running.push_back(task);
+                    Ok(())
+                }
+                Ok(Response::TaskResult { result }) => {
+                    let _ = task.reply.send(result);
+                    Ok(())
+                }
+                other => {
+                    let error = other
+                        .err()
+                        .unwrap_or_else(|| "Invalid remote task reply.".into());
+                    let _ = task.reply.send(Err(error.clone()));
+                    Err(error)
+                }
+            }
+        };
+        self.next = (!self.running.is_empty()).then(|| Instant::now() + Duration::from_millis(20));
+        result
+    }
+
+    fn disconnected(&mut self) {
+        self.next = None;
+        for task in self.running.drain(..) {
+            let _ = task.reply.send(Err(
+                "The SSH connection ended during the operation. Refresh to inspect its outcome."
+                    .into(),
+            ));
+        }
+    }
+}
+
 impl SaveAttempt {
     fn status_request(&self, epoch: u64) -> Request {
         Request::SaveStatus {
@@ -190,6 +298,7 @@ pub(super) fn run(
     rx: mpsc::Receiver<Work>,
 ) {
     let mut pending_save = None;
+    let mut tasks = Tasks::default();
     let mut change_cursor = 0usize;
     let mut next_change = Instant::now() + CHANGE_POLL_INTERVAL;
     loop {
@@ -197,7 +306,11 @@ pub(super) fn run(
             let mut state = shared.lock().unwrap();
             let now = Instant::now();
             if state.connected {
-                (true, false, Some(next_change))
+                (
+                    true,
+                    false,
+                    Some(tasks.next.map_or(next_change, |next| next.min(next_change))),
+                )
             } else if !state.reconnecting && client.is_failed() {
                 let deadline = state.retry.schedule(now);
                 (false, state.retry.due(now), deadline)
@@ -205,6 +318,9 @@ pub(super) fn run(
                 (false, false, None)
             }
         };
+        if !connected {
+            tasks.disconnected();
+        }
         if retry {
             let _ = resume(
                 &settings,
@@ -223,6 +339,15 @@ pub(super) fn run(
             next_change = Instant::now() + CHANGE_POLL_INTERVAL;
             continue;
         }
+        if connected && tasks.next.is_some_and(|next| Instant::now() >= next) {
+            let result = tasks.poll(&mut client);
+            if client.is_failed() {
+                shared.lock().unwrap().record_connection_loss(result.err());
+                notify(&shared);
+                continue;
+            }
+            // Give queued edits and control requests a turn between job polls.
+        }
         // A disconnected workspace without a scheduled retry can sleep
         // until the next user action arrives.
         let next_work = match deadline {
@@ -235,6 +360,13 @@ pub(super) fn run(
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
         };
         match work {
+            Work::Task(task) => {
+                let epoch = connected.then(|| shared.lock().unwrap().epoch);
+                let result = tasks.start(task, &mut client, epoch);
+                if client.is_failed() {
+                    shared.lock().unwrap().record_connection_loss(result.err());
+                }
+            }
             Work::Save(save, reply) => {
                 if pending_save.is_some() {
                     let _ = reply.send(Err("An earlier save is awaiting reconciliation.".into()));
@@ -325,6 +457,7 @@ pub(super) fn run(
                 let _ = reply.send(Ok(Response::Pong {}));
             }
             Work::Reconnect(reply) => {
+                tasks.disconnected();
                 shared.lock().unwrap().retry = Retry::default();
                 let result = resume(
                     &settings,

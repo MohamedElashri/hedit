@@ -24,6 +24,7 @@ struct Job {
     result: Arc<Mutex<Option<std::result::Result<serde_json::Value, String>>>>,
     retarget: Option<String>,
     published: bool,
+    abandoned: bool,
 }
 enum Kind {
     Build(hedit_core::build::Running),
@@ -189,9 +190,10 @@ impl Runtime {
         let primary = self.primary;
         let bound = &self.bound;
         self.jobs.retain(|_, job| {
-            job.connection == primary
-                || bound.contains_key(&job.connection)
-                || job.result.lock().is_ok_and(|result| result.is_none())
+            !(job.abandoned && job.published)
+                && (job.connection == primary
+                    || bound.contains_key(&job.connection)
+                    || job.result.lock().is_ok_and(|result| result.is_none()))
         });
     }
     pub fn reply(&mut self, connection: u64, response: Result<Response>) -> Result<Response> {
@@ -426,12 +428,11 @@ impl Runtime {
             } => Some((|| {
                 self.authorized(connection, *epoch)?;
                 self.check_session(journal, session)?;
-                if self.jobs.len() >= 8 || (call.needs_execution() && !self.trusted) {
-                    return Err(if !self.trusted {
-                        Error::Permission
-                    } else {
-                        Error::Busy
-                    });
+                if call.needs_execution() && !self.trusted {
+                    return Err(Error::Permission);
+                }
+                if self.jobs.len() >= 8 {
+                    return Err(Error::Busy);
                 }
                 let files = Files {
                     root: journal.root_file()?,
@@ -516,6 +517,7 @@ impl Runtime {
                         result,
                         retarget,
                         published: false,
+                        abandoned: false,
                     },
                 );
                 Ok(Response::Started { id })
@@ -537,8 +539,9 @@ impl Runtime {
             })()),
             Request::TaskCancel { id } => Some((|| {
                 self.authorized(connection, self.epoch)?;
-                let job = self.jobs.get(id).ok_or(Error::Missing)?;
+                let job = self.jobs.get_mut(id).ok_or(Error::Missing)?;
                 job.cancel.store(true, Ordering::Relaxed);
+                job.abandoned = true;
                 Ok(Response::Pong {})
             })()),
             Request::Language {
@@ -847,11 +850,10 @@ fn execute(
             options,
             open: client_open,
         } => {
-            let mut merged = HashMap::new();
+            let mut merged = open;
             for (path, text) in client_open {
                 let actual = files.actual(&path).map_err(|e| e.to_string())?;
-                let text = open.get(&actual).cloned().unwrap_or(text);
-                merged.insert(actual, text);
+                merged.entry(actual).or_insert(text);
             }
             serde_json::to_value(files.search(
                 &roots,

@@ -503,6 +503,36 @@ class LiveTests(unittest.TestCase):
             self.wire()
         self.assertEqual(peers[0].call(op="ping"), {"kind": "pong"})
 
+    def test_explorer_and_search_use_primary_session_at_peer_limit(self):
+        self.worker()
+        self.root.joinpath("file").write_text("base")
+        # Leave one peer for the editor. Another bridge for a listing or a
+        # search would hit the helper's peer limit.
+        peers = [self.wire() for _ in range(15)]
+        result = subprocess.run(
+            [str(ARGS.probe_binary), str(LAB.client_config), str(ARGS.binary), str(self.state),
+             str(self.root), str(LAB.port), "session_file_search"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SESSION_FILE_SEARCH_OK", result.stdout)
+        self.assertEqual(peers[0].call(op="ping"), {"kind": "pong"})
+
+    def test_abandoned_primary_tasks_release_slots_without_disconnect(self):
+        wire = self.wire()
+        epoch, _ = self.document(wire)
+        for _ in range(10):
+            task = wire.call(op="task_start", session=wire.session, epoch=epoch,
+                             call={"File": {"path": "", "query": "List"}})["id"]
+            wire.call(op="task_cancel", id=task)
+
+            def released():
+                wire.send(op="task_poll", id=task)
+                return wire.receive() == {"Err": "missing"}
+
+            wait_for(released)
+        self.assertEqual(wire.call(op="ping"), {"kind": "pong"})
+
     def test_worker_crash_after_source_publication_reconciles_save(self):
         worker, marker = self.worker("save_after_publish")
         wire = self.wire()

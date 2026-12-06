@@ -66,6 +66,7 @@ enum Work {
         deadline: Instant,
         reply: Reply,
     },
+    Task(session::TaskRequest),
     Save(SaveAttempt, mpsc::SyncSender<Result<PathBuf, String>>),
     Edit(Request, String),
     Barrier(Vec<(u64, u64)>, mpsc::SyncSender<Result<(), String>>),
@@ -599,6 +600,37 @@ impl Connection {
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| "Remote request timed out; its outcome may be uncertain.")?
     }
+
+    fn workspace_task(&self, call: Call, cancel: &AtomicBool) -> Result<Value, String> {
+        self.flush()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (reply, result) = mpsc::sync_channel(1);
+        let state = self.state.lock().unwrap();
+        let task = session::TaskRequest {
+            session: state.session.clone(),
+            epoch: state.epoch,
+            call,
+            stop: stop.clone(),
+            reply,
+        };
+        drop(state);
+        self.tx
+            .try_send(Work::Task(task))
+            .map_err(|_| "Remote request queue is full.")?;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                stop.store(true, Ordering::Release);
+                return Err("Remote operation cancelled; refresh to inspect its outcome.".into());
+            }
+            match result.recv_timeout(Duration::from_millis(20)) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("The SSH session ended before the operation returned.".into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+            }
+        }
+    }
     /// Confirm edits submitted before this call. New edits can remain queued
     /// behind the barrier without turning a successful earlier flush into an error.
     pub fn flush(&self) -> Result<(), String> {
@@ -1041,6 +1073,15 @@ impl Backend for Connection {
             }
         );
         call.map_paths(|path| self.relative(path).map(wire_path::from_bytes))?;
+        if !matches!(call, Call::Git { .. }) {
+            let mut value = self.workspace_task(call, cancel)?;
+            if path_result {
+                self.map_host_path(&mut value)?;
+            } else {
+                self.map_result(&mut value)?;
+            }
+            return Ok(value);
+        }
         let mut client = self.service()?;
         let s = self.state.lock().unwrap();
         let request = Request::TaskStart {
