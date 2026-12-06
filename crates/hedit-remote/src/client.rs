@@ -3,6 +3,7 @@ use crate::protocol::{self, Envelope, Error, Reply, Request, Response, Result, V
 mod routing;
 pub use routing::Routing;
 use std::{
+    ops::Range,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, SyncSender},
@@ -449,9 +450,9 @@ impl Client {
         })
         .is_ok()
         {
-            let mut requests = Self::controls(&mut schedule);
-            let controls = requests.len();
-            requests.push(request);
+            let mut requests = vec![request];
+            requests.extend(Self::controls(&mut schedule));
+            let controls = 1..requests.len();
             self.exchange(requests, controls, &mut schedule)?
                 .pop()
                 .ok_or(Error::Protocol)??
@@ -538,7 +539,7 @@ impl Client {
                         offset: offset as u64,
                     }),
             );
-            for response in self.exchange(requests, controls, schedule)? {
+            for response in self.exchange(requests, 0..controls, schedule)? {
                 let Response::Bytes { bytes: chunk, done } = response? else {
                     return Err(Error::Protocol);
                 };
@@ -557,7 +558,9 @@ impl Client {
         self.frames(vec![request])?.pop().ok_or(Error::Protocol)
     }
     fn frames(&mut self, requests: Vec<Request>) -> Result<Vec<Response>> {
-        self.exchange(requests, 0, &mut None)?.into_iter().collect()
+        self.exchange(requests, 0..0, &mut None)?
+            .into_iter()
+            .collect()
     }
 
     fn queue(&mut self, requests: Vec<Request>) -> Result<mpsc::Receiver<Result<Response>>> {
@@ -594,10 +597,11 @@ impl Client {
     fn exchange(
         &mut self,
         requests: Vec<Request>,
-        mut controls: usize,
+        control_range: Range<usize>,
         schedule: &mut Option<&mut dyn DownloadSchedule>,
     ) -> Result<Vec<Result<Response>>> {
         let total = requests.len();
+        let mut controls = control_range.len();
         let result = (|| {
             if controls > 2 {
                 return Err(Error::Limit);
@@ -605,6 +609,7 @@ impl Client {
             let replies = self.queue(requests)?;
             let start = Instant::now();
             let mut responses = Vec::new();
+            let mut control_replies = Vec::new();
             for index in 0..total {
                 let reply = replies
                     .recv_timeout(self.deadline.saturating_sub(start.elapsed()))
@@ -615,15 +620,18 @@ impl Client {
                 {
                     return Err(error);
                 }
-                responses.push(reply);
-                // Controls precede the download replies on the wire. Publish
-                // receipts immediately, including while bytes are still in flight.
-                if index + 1 == controls {
-                    schedule
-                        .as_deref_mut()
-                        .unwrap()
-                        .complete_controls(std::mem::take(&mut responses));
-                    controls = 0;
+                if control_range.contains(&index) {
+                    control_replies.push(reply);
+                    // Report receipts before the rest of the window arrives.
+                    if control_replies.len() == controls {
+                        schedule
+                            .as_deref_mut()
+                            .unwrap()
+                            .complete_controls(std::mem::take(&mut control_replies));
+                        controls = 0;
+                    }
+                } else {
+                    responses.push(reply);
                 }
             }
             Ok(responses)
@@ -780,14 +788,15 @@ time.sleep(10)
         command.arg(&schedule.0);
         let mut client = Client::spawn(command).unwrap();
         assert!(matches!(
-            client.call_scheduled(
-                Request::ProcessInput {
+            client.exchange(
+                vec![Request::Ping {}, Request::ProcessInput {
                     id: 1,
                     bytes: vec![255; 8192]
-                },
-                Some(&mut schedule)
+                }],
+                0..1,
+                &mut Some(&mut schedule)
             ),
-            Ok(Response::Pong {})
+            Ok(replies) if matches!(replies.as_slice(), [Ok(Response::Pong {})])
         ));
     }
 }

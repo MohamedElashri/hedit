@@ -39,6 +39,7 @@ impl Tasks {
         task: TaskRequest,
         client: &mut Client,
         current_epoch: Option<u64>,
+        schedule: &mut dyn DownloadSchedule,
     ) -> Result<(), String> {
         let TaskRequest {
             session,
@@ -70,13 +71,14 @@ impl Tasks {
                     ..
                 }
         );
-        match rpc(
+        match rpc_scheduled(
             client,
             Request::TaskStart {
                 session,
                 epoch,
                 call,
             },
+            read_only.then_some(schedule),
         ) {
             Ok(Response::Started { id }) => {
                 self.running.push_back(RunningTask {
@@ -358,6 +360,7 @@ fn control_call(
     epoch: u64,
     deadline: Instant,
     reply: Reply,
+    schedule: &mut dyn DownloadSchedule,
 ) {
     let starts_process = request.starts_process();
     let current = {
@@ -373,7 +376,8 @@ fn control_call(
             Request::Trust { allow, .. } => Some(*allow),
             _ => None,
         };
-        let result = rpc(client, request);
+        let schedule = process_control(&request).then_some(schedule);
+        let result = rpc_scheduled(client, request, schedule);
         if client.is_failed() {
             shared
                 .lock()
@@ -389,6 +393,13 @@ fn control_call(
             release(client, shared, Request::ProcessStop { id });
         }
     }
+}
+
+fn process_control(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::ProcessPoll { .. } | Request::ProcessInput { .. } | Request::ProcessResize { .. }
+    )
 }
 
 struct TransferTurn<'a> {
@@ -423,14 +434,11 @@ impl DownloadSchedule for TransferTurn<'_> {
                     }
                 }
                 Work::Call {
-                    request:
-                        request @ (Request::ProcessPoll { .. }
-                        | Request::ProcessInput { .. }
-                        | Request::ProcessResize { .. }),
+                    request,
                     epoch,
                     deadline,
                     reply,
-                } => {
+                } if process_control(request) => {
                     if *epoch != state.epoch || Instant::now() >= *deadline {
                         let _ = reply.send(Err(
                             "The SSH process request expired or belongs to an earlier session."
@@ -577,10 +585,16 @@ pub(super) fn run(
         } else {
             0
         };
+        let mut schedule = TransferTurn {
+            shared: &shared,
+            rx: &rx,
+            deferred: &mut deferred,
+            sent: Vec::new(),
+        };
         match work {
             Work::Task(task) => {
                 let epoch = connected.then(|| shared.lock().unwrap().epoch);
-                let result = tasks.start(task, &mut client, epoch);
+                let result = tasks.start(task, &mut client, epoch, &mut schedule);
                 if client.is_failed() {
                     shared.lock().unwrap().record_connection_loss(result.err());
                 }
@@ -608,7 +622,15 @@ pub(super) fn run(
                 deadline,
                 reply,
             } => {
-                control_call(&mut client, &shared, request, epoch, deadline, reply);
+                control_call(
+                    &mut client,
+                    &shared,
+                    request,
+                    epoch,
+                    deadline,
+                    reply,
+                    &mut schedule,
+                );
             }
             Work::Release { epoch, request } => {
                 if connected && epoch == shared.lock().unwrap().epoch {
