@@ -840,6 +840,10 @@ impl Connection {
             || current.revision != info.revision
             || current.encoding != info.encoding
             || current.bom != info.bom
+            || current.dirty != info.dirty
+            || current.saved_revision != info.saved_revision
+            || current.bytes != info.bytes
+            || text.len() as u64 != info.bytes
             || text.len() > hedit_remote::protocol::MAX_DOCUMENT
         {
             return Err("Remote document changed during read.".into());

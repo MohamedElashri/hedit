@@ -2,12 +2,13 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
 pub const MAX_VALUE: usize = 32 * 1024 * 1024;
 pub const PAGE_BYTES: usize = 16 * 1024;
+pub(crate) const CHUNK_BYTES: usize = 40 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -214,6 +215,10 @@ pub enum Response {
     Buffer {
         info: DocumentInfo,
         text: String,
+    },
+    ContentTransfer {
+        info: DocumentInfo,
+        id: u64,
     },
     Page {
         info: DocumentInfo,
