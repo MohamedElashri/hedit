@@ -61,6 +61,23 @@ fn run() -> Result<(), String> {
     assert!(doc.is_ephemeral());
     assert!(doc.info().name == "file");
     let original = doc.text(10 * 1024 * 1024)?;
+    if args.get(5).is_some_and(|mode| mode == "session_git") {
+        let git = hedit::git::Git::default();
+        let root = remote.root();
+        assert!(git
+            .discover(&root)
+            .unwrap_err()
+            .contains("Trust this SSH workspace"));
+        remote.trust(true)?;
+        assert_eq!(git.discover(&root)?, root);
+        let status = git.status_files(&root)?;
+        assert!(status
+            .iter()
+            .any(|entry| entry.path == Path::new("file") && entry.working()));
+        remote.disconnect()?;
+        println!("SESSION_GIT_OK");
+        return Ok(());
+    }
     if args
         .get(5)
         .is_some_and(|mode| mode == "session_file_search")

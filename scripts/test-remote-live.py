@@ -504,18 +504,27 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(peers[0].call(op="ping"), {"kind": "pong"})
 
     def test_explorer_and_search_use_primary_session_at_peer_limit(self):
-        self.worker()
         self.root.joinpath("file").write_text("base")
-        # Leave one peer for the editor. Another bridge for a listing or a
-        # search would hit the helper's peer limit.
+        self.primary_session_probe("session_file_search", "SESSION_FILE_SEARCH_OK")
+
+    def test_trusted_git_uses_primary_session_at_peer_limit(self):
+        run("git", "-C", str(self.root), "init", "-b", "main")
+        self.root.joinpath("file").write_text("base")
+        run("git", "-C", str(self.root), "add", "file")
+        self.root.joinpath("file").write_text("changed")
+        self.primary_session_probe("session_git", "SESSION_GIT_OK")
+
+    def primary_session_probe(self, mode, marker):
+        self.worker()
+        # Leave one peer for the editor. A second bridge would hit the limit.
         peers = [self.wire() for _ in range(15)]
         result = subprocess.run(
             [str(ARGS.probe_binary), str(LAB.client_config), str(ARGS.binary), str(self.state),
-             str(self.root), str(LAB.port), "session_file_search"],
+             str(self.root), str(LAB.port), mode],
             capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("SESSION_FILE_SEARCH_OK", result.stdout)
+        self.assertIn(marker, result.stdout)
         self.assertEqual(peers[0].call(op="ping"), {"kind": "pong"})
 
     def test_abandoned_primary_tasks_release_slots_without_disconnect(self):
