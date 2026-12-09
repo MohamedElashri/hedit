@@ -303,7 +303,7 @@ impl HeditApp {
                             let (text, pages) = plan.files()[*file].after_page(*after);
                             ui.separator(); ui.label("After"); presentation::indexed_page(ui, text, after, pages);
                             ui.horizontal(|ui| {
-                                if ui.add_enabled(plan.live() && !self.busy, egui::Button::new("Apply workspace edit")).clicked() { decision = Some(true); }
+                                if ui.add_enabled(plan.live() && !self.jobs.is_running(), egui::Button::new("Apply workspace edit")).clicked() { decision = Some(true); }
                                 if ui.button("Discard").clicked() { decision = Some(false); }
                             });
                         } else { ui.horizontal(|ui| { ui.spinner(); ui.label("Running in the scoped extension host…"); }); }

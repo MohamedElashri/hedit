@@ -441,7 +441,7 @@ mod tests {
             rx.recv().unwrap();
             Ok(added(id))
         });
-        assert!(!app.busy);
+        assert!(!app.jobs.is_running());
         frame(
             &ctx,
             &mut app,
@@ -528,16 +528,16 @@ mod tests {
         let (_dir, ctx, mut app) = app();
         let id = app.workspace.editor.id();
         app.read_open(&ctx, "read.txt".into(), move || Ok(added(id)));
-        app.busy = true;
+        app.start_test_job(None);
         let until = Instant::now() + Duration::from_secs(5);
         while app.opens.ready.is_empty() {
             app.receive(&ctx);
             assert!(Instant::now() < until);
             thread::yield_now();
         }
-        assert!(app.busy);
+        assert!(app.jobs.is_running());
         assert!(!app.workspace.open.iter().any(|b| b.view.id == id));
-        app.tx.send(Ok(Action::Nothing)).unwrap();
+        app.send_test_job_result(Ok(Action::Nothing));
         finish_app_job(&mut app, &ctx);
         assert!(app.workspace.open.iter().any(|b| b.view.id == id));
     }

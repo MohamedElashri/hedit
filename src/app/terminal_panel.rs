@@ -614,7 +614,7 @@ impl HeditApp {
         }
         if !self.preferences_open
             && !self.palette
-            && !self.busy
+            && !self.jobs.is_running()
             && !self.closing
             && !self.overridden(Command::Terminal)
             && ctx.input_mut(|i| {

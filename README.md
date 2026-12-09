@@ -47,7 +47,9 @@ matching `.sha256` checksum. No compiler is needed for a stable download.
 
 For DEB/RPM/AppImage instructions, see [Linux packages](USER_GUIDE.md#linux-packages).
 
-On Linux and macOS, you can also let the installer choose and verify the package:
+On Linux and macOS, the installer can choose and authenticate a package.
+It pins the final release from before provenance was published. Signed releases
+need a GitHub CLI that supports `gh attestation verify`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MohamedElashri/hedit/main/install.sh | sh

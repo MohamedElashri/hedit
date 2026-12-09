@@ -627,12 +627,12 @@ fn native_accessibility_consumer_accepts_successive_split_undo_trees() {
         app.history(&ctx, false);
         for _ in 0..100 {
             update(&mut app, vec![]);
-            if !app.busy {
+            if !app.jobs.is_running() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(!app.busy);
+        assert!(!app.jobs.is_running());
         update(&mut app, vec![]);
     }
 }

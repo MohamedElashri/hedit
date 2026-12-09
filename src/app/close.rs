@@ -54,7 +54,7 @@ impl HeditApp {
     /// IDs survive index changes as earlier tabs close. Unsaved tabs stay at
     /// the front until the user saves, closes without saving, or cancels.
     pub(super) fn advance_close(&mut self) {
-        if self.busy {
+        if self.jobs.is_running() {
             return;
         }
         while let Some(flow) = self.close_flow.as_mut() {
@@ -89,7 +89,7 @@ impl HeditApp {
     }
 
     pub(super) fn choose_close(&mut self, ctx: &egui::Context, choice: Choice) {
-        if self.busy {
+        if self.jobs.is_running() {
             return;
         }
         let Some(id) = self
@@ -109,7 +109,7 @@ impl HeditApp {
                 self.workspace.active = index;
                 self.save_file(ctx, false);
                 // Save-time formatting can fail before a worker starts.
-                if !self.busy {
+                if !self.jobs.is_running() {
                     self.cancel_close();
                 }
             }
@@ -186,7 +186,7 @@ impl HeditApp {
                 "Your note will remain in Closed Files if you don't save it."
             });
             ui.add_space(12.0);
-            ui.add_enabled_ui(!self.busy, |ui| {
+            ui.add_enabled_ui(!self.jobs.is_running(), |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
                         choice = Some(Choice::Save);
@@ -199,14 +199,14 @@ impl HeditApp {
                     }
                 });
             });
-            if self.busy {
+            if self.jobs.is_running() {
                 ui.spinner();
             }
         });
-        if !self.busy && response.should_close() {
+        if !self.jobs.is_running() && response.should_close() {
             choice = Some(Choice::Cancel);
         }
-        if !self.busy
+        if !self.jobs.is_running()
             && choice.is_none()
             && response.is_top_modal
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))

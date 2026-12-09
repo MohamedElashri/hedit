@@ -124,7 +124,7 @@ impl HeditApp {
         directory: bool,
         rename: bool,
     ) {
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return;
         }
         self.focus_explorer(ctx);
@@ -219,7 +219,7 @@ impl HeditApp {
         }
     }
     pub(super) fn submit_explorer_entry(&mut self, ctx: &egui::Context) {
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return;
         }
         let Some(draft) = self.project.create.as_mut() else {
@@ -341,7 +341,11 @@ impl HeditApp {
         self.sync_folder_view();
     }
     pub(super) fn explorer_shortcuts(&mut self, ctx: &egui::Context) -> bool {
-        if self.busy || self.closing || self.open_menu.is_some() || egui::Popup::is_any_open(ctx) {
+        if self.jobs.is_running()
+            || self.closing
+            || self.open_menu.is_some()
+            || egui::Popup::is_any_open(ctx)
+        {
             return false;
         }
         let focused = ctx.memory(|m| m.focused());

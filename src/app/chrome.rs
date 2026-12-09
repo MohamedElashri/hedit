@@ -617,7 +617,7 @@ impl HeditApp {
                             }
 
                             if ui
-                                .add_enabled_ui(!self.busy && !self.closing, |ui| {
+                                .add_enabled_ui(!self.jobs.is_running() && !self.closing, |ui| {
                                     hedit::icons::button(ui, hedit::icons::Icon::Add, "New file")
                                 })
                                 .inner
@@ -632,7 +632,7 @@ impl HeditApp {
                         });
                     });
             });
-        if !self.busy && !self.closing {
+        if !self.jobs.is_running() && !self.closing {
             if let Some((id, target)) = reorder {
                 let active = self.active().view.id;
                 if let Some(source) = self.workspace.open.iter().position(|b| b.view.id == id) {
@@ -754,10 +754,10 @@ impl HeditApp {
                             {
                                 self.toggle_notifications();
                             }
-                            if self.busy {
+                            if self.jobs.is_running() {
                                 ui.spinner();
                                 if ui.small_button("Cancel").clicked() {
-                                    self.cancel.store(true, Ordering::Relaxed);
+                                    self.jobs.cancel();
                                 }
                             }
                             // Show each new notice briefly, like Sublime's status messages.
@@ -1167,7 +1167,9 @@ impl HeditApp {
                 {
                     self.shelf_open = true;
                 }
-                ui.add_enabled_ui(!self.busy && !self.closing, |ui| self.folder_tree(ui));
+                ui.add_enabled_ui(!self.jobs.is_running() && !self.closing, |ui| {
+                    self.folder_tree(ui)
+                });
             });
     }
     pub(super) fn search_panel(&mut self, root: &mut egui::Ui) {
@@ -1211,11 +1213,14 @@ impl HeditApp {
                     }
                     wrap_search_control(ui, "Find next", 0.0);
                     let clicked = ui
-                        .add_enabled(!self.busy && !self.closing, egui::Button::new("Find next"))
+                        .add_enabled(
+                            !self.jobs.is_running() && !self.closing,
+                            egui::Button::new("Find next"),
+                        )
                         .clicked();
-                    if (clicked || enter) && !self.busy && !self.closing {
+                    if (clicked || enter) && !self.jobs.is_running() && !self.closing {
                         self.find(ctx);
-                    } else if previous && !self.busy && !self.closing {
+                    } else if previous && !self.jobs.is_running() && !self.closing {
                         self.find_advanced(ctx, true);
                     }
                     ui.toggle_value(&mut self.replace_open, "Replace");
@@ -1247,7 +1252,7 @@ impl HeditApp {
                     }
                     wrap_search_control(ui, "Previous", 0.0);
                     if ui
-                        .add_enabled(!self.busy, egui::Button::new("Previous"))
+                        .add_enabled(!self.jobs.is_running(), egui::Button::new("Previous"))
                         .clicked()
                     {
                         self.find_advanced(ctx, true);
@@ -1285,7 +1290,7 @@ impl HeditApp {
                         });
                         if response.lost_focus()
                             && ui.input(|i| i.key_pressed(Key::Enter))
-                            && !self.busy
+                            && !self.jobs.is_running()
                             && !self.closing
                         {
                             self.find(ctx);

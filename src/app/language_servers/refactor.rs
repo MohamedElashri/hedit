@@ -58,7 +58,11 @@ impl HeditApp {
         })
     }
     pub(in crate::app) fn rename_symbol(&mut self, ctx: &egui::Context) {
-        if self.busy || self.closing || self.active().follow || self.active().page.info.paged {
+        if self.jobs.is_running()
+            || self.closing
+            || self.active().follow
+            || self.active().page.info.paged
+        {
             return;
         }
         let Some(origin) = self.refactor_origin() else {
@@ -238,7 +242,7 @@ impl HeditApp {
                     if !current {
                         ui.colored_label(self.theme.warning.color(), "The editor changed. Request a fresh preview.");
                     }
-                    apply = ui.add_enabled(current && !self.busy && !self.closing, egui::Button::new("Apply all text changes")).clicked();
+                    apply = ui.add_enabled(current && !self.jobs.is_running() && !self.closing, egui::Button::new("Apply all text changes")).clicked();
                 });
             if open && apply {
                 self.apply_refactor(ctx, review);
@@ -430,7 +434,7 @@ mod tests {
         assert!(app.request_language_feature(&ctx, Feature::Rename));
         pump(&ctx, &mut app, |a| a.languages.refactor.review.is_some());
         assert_eq!(app.active().page.text, before);
-        assert!(!app.busy);
+        assert!(!app.jobs.is_running());
         let review = app.languages.refactor.review.take().unwrap();
         assert_eq!(review.preview.files.len(), 2);
         app.apply_refactor(&ctx, review);
@@ -501,7 +505,7 @@ mod tests {
         std::fs::write(&target, "externally changed").unwrap();
         app.apply_refactor(&ctx, review);
         let started = Instant::now();
-        while app.busy {
+        while app.jobs.is_running() {
             app.receive(&ctx);
             assert!(started.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(5));
@@ -531,7 +535,7 @@ mod tests {
         let review = app.languages.refactor.review.take().unwrap();
         app.workspace.open[app.workspace.active].view.head = 0;
         app.apply_refactor(&ctx, review);
-        assert!(!app.busy);
+        assert!(!app.jobs.is_running());
         assert_eq!(app.active().page.text, "fo");
         assert!(app.notice.contains("fresh preview"));
     }

@@ -3,7 +3,7 @@ use super::*;
 
 fn settle(app: &mut HeditApp, ctx: &egui::Context) {
     let start = Instant::now();
-    while app.busy || app.checkpoint_pending {
+    while app.jobs.is_running() || app.checkpoint_pending {
         assert!(start.elapsed() < Duration::from_secs(5));
         app.receive(ctx);
         thread::sleep(Duration::from_millis(5));

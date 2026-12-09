@@ -238,10 +238,21 @@ Managed SSH connections use a bounded bootstrap before opening the RPC transport
 The client probes UID, home, OS, and architecture with the same restricted OpenSSH
 options as RPC; root accounts are rejected before setup writes anything. Native
 packages include `hedit-remote`; cross-platform clients fetch an exact-version
-standalone helper and verify its release checksum before uploading. Published Linux
-helpers use static musl targets so remote hosts do not need a matching glibc. Release
-publication requires all three standalone helpers and their checksums in addition
-to the editor packages.
+standalone helper and verify its signed release checksum before uploading. The
+client uses a compatible GitHub CLI when installed and can fetch a separately
+pinned verifier for supported platforms.
+
+For cross-platform development before a tag is published, build the remote
+helper from the editor's checkout for the target host. Place it next to the
+editor in `ssh-helpers/hedit-remote-<version>-linux-<arch>` or
+`ssh-helpers/hedit-remote-<version>-macos-universal`. These local files have
+the same trust as the editor installation. The host checks both the package
+and setup protocol versions before installing a helper. Use a new version tag
+when shipping a protocol change so its signed assets can be fetched by that build.
+
+Published Linux helpers use static musl targets so remote hosts do not need
+a matching glibc. Release publication requires all three standalone helpers
+and their signed checksums in addition to the editor packages.
 
 The helper's `setup` command installs atomically under
 `~/.local/share/hedit/remote/<version>/<os>-<arch>/hedit-remote` with mode 0700.
@@ -628,8 +639,11 @@ workflow publishes Linux x86-64/ARM64 tarballs, DEB/RPM/AppImage packages,
 a universal macOS ZIP, and a Windows x86-64 ZIP with checksums and changelog notes.
 Hyphenated tags are prereleases. Manual workflows build without publishing.
 
-Updaters verify checksum, archive paths, candidate version, and macOS signature;
-preserve rollback and checkpoint before restarting. macOS swaps the whole bundle.
+The release workflow signs the asset digests with GitHub artifact attestations.
+The updater pins verification to that workflow and the exact release tag before
+unpacking. It also checks asset checksums, archive paths, candidate versions, and
+the macOS bundle signature. macOS swaps the whole bundle. Keep rollback and
+checkpoint behavior intact.
 The installer is served from `main`; keep published asset names compatible.
 
 ## Provenance and license

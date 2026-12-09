@@ -87,9 +87,8 @@ mod tests {
         app.settings.ui_font_face = " newest ".into();
         app.ui_font.generation = 2;
         app.ui_font.loading = Some(2);
-        app.busy = true;
         let focus = egui::Id::unique("document-job");
-        app.job_editor_focus = Some(focus);
+        app.start_test_job(Some(focus));
         app.tx
             .send(Ok(Action::UiFont(
                 1,
@@ -113,9 +112,9 @@ mod tests {
         app.receive(&ctx);
         assert!(app.ui_font.data.is_some());
         assert_eq!(app.ui_font.loading, None);
-        assert!(app.busy);
-        assert_eq!(app.job_editor_focus, Some(focus));
-        app.busy = false;
+        assert!(app.jobs.is_running());
+        assert_eq!(app.test_job_focus(), Some(focus));
+        app.clear_test_job();
     }
     #[test]
     fn ui_metrics_follow_theme_changes_and_leave_document_preferences_unchanged() {

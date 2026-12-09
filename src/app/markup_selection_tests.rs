@@ -79,7 +79,7 @@ fn markup_selection_availability_and_rebinding_respect_editor_focus() {
     let before = app.selections();
     // An editor-only custom shortcut must not act on the document from Find.
     frame(&ctx, &mut app, vec![key(Key::F7, Modifiers::ALT)]);
-    assert!(!app.busy);
+    assert!(!app.jobs.is_running());
     assert_eq!(app.selections(), before);
 }
 

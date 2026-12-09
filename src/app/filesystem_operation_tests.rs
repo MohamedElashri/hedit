@@ -20,7 +20,7 @@ fn add_folder(app: &mut HeditApp, path: &Path) {
 
 fn drain(app: &mut HeditApp, ctx: &egui::Context) {
     let started = Instant::now();
-    while app.busy || app.opens.pending() || !app.pending_paths.is_empty() {
+    while app.jobs.is_running() || app.opens.pending() || !app.pending_paths.is_empty() {
         assert!(started.elapsed() < Duration::from_secs(5));
         app.receive(ctx);
         thread::sleep(Duration::from_millis(5));

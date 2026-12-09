@@ -737,7 +737,7 @@ fn export_explorer_previews() {
         );
         scene.app.project.create.as_mut().unwrap().name = "report.rs".into();
         scene.app.submit_explorer_entry(&scene.ctx);
-        scene.wait(|app| !app.busy);
+        scene.wait(|app| !app.jobs.is_running());
         scene.save(
             &output,
             if light {

@@ -1,9 +1,10 @@
 //! Hold incoming buffer data during commit; reopen deferred disk reads off the UI.
-use crate::app::{opening, Action, HeditApp};
+use crate::app::{jobs, opening, Action, HeditApp};
 use eframe::egui;
 pub(in crate::app) struct Deferred {
     pub event: Result<Action, String>,
     pub request: Option<opening::Request>,
+    pub job: Option<jobs::Id>,
     pub refresh: bool,
 }
 
@@ -17,7 +18,7 @@ impl HeditApp {
                 Action::Page(id, ..)
                 | Action::Reloaded(id, ..)
                 | Action::History(id, ..)
-                | Action::Saved(id, ..)
+                | Action::Saved { view: id, .. }
                 | Action::Discarded(id, ..),
             ) => self.workspace.editor.workspace_document_frozen(*id),
             _ => false,

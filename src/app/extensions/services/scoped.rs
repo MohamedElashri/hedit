@@ -588,7 +588,7 @@ pub(super) fn show(
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
-                        preview.plan.live() && !app.busy,
+                        preview.plan.live() && !app.jobs.is_running(),
                         egui::Button::new("Apply workspace edit"),
                     )
                     .clicked()

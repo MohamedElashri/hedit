@@ -163,7 +163,7 @@ impl HeditApp {
                             ui.horizontal(|ui| {
                                 if ui
                                     .add_enabled(
-                                        !self.busy && !self.closing,
+                                        !self.jobs.is_running() && !self.closing,
                                         egui::Button::new(&preset.name),
                                     )
                                     .clicked()

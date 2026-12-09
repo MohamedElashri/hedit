@@ -22,8 +22,7 @@ pub(super) struct RemoteTaskReview {
 pub(super) struct BuildState {
     pub open: bool,
     running: Option<Running>,
-    /// The build waits for the active file to finish saving.
-    pending: bool,
+    pending: Option<PendingBuild>,
     pub name: String,
     pub output: String,
     output_rows: Option<(usize, Vec<std::ops::Range<usize>>)>,
@@ -38,9 +37,58 @@ pub(super) struct BuildState {
     pub status: String,
 }
 
+struct PendingBuild {
+    operation: hedit::remote::SaveId,
+    document: u64,
+    revision: u64,
+    path: Option<String>,
+    saved: bool,
+}
+
 impl BuildState {
     pub(super) fn running(&self) -> bool {
         self.running.is_some()
+    }
+
+    pub(super) fn wait_for_save(
+        &mut self,
+        info: &hedit::document::Info,
+        operation: hedit::remote::SaveId,
+    ) {
+        self.pending = Some(PendingBuild {
+            operation,
+            document: info.id,
+            revision: info.revision,
+            path: info.path.clone(),
+            saved: false,
+        });
+    }
+
+    pub(super) fn saved(
+        &mut self,
+        operation: Option<&hedit::remote::SaveId>,
+        source_revision: u64,
+        info: &hedit::document::Info,
+    ) {
+        if let Some(pending) = self.pending.as_mut().filter(|pending| {
+            operation == Some(&pending.operation)
+                && pending.document == info.id
+                && pending.revision == source_revision
+                && pending.path == info.path
+        }) {
+            pending.revision = info.revision;
+            pending.saved = !info.dirty;
+        }
+    }
+
+    pub(super) fn cancel_save(&mut self, operation: &hedit::remote::SaveId) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| &pending.operation == operation)
+        {
+            self.pending = None;
+        }
     }
     /// Find locations in the complete lines received so far.
     fn parse(&mut self, all: bool) {
@@ -69,16 +117,27 @@ impl HeditApp {
     /// Build the active file with the chosen (or automatic) build system,
     /// saving it first.
     pub(super) fn build(&mut self, ctx: &egui::Context) {
-        let b = self.active();
-        let Some(path) = b.page.info.path.clone() else {
-            self.error = Some("Save the file before building it.".into());
-            return;
-        };
-        if b.page.info.dirty {
-            self.build.pending = true;
-            self.save_file(ctx, false);
+        if self.jobs.is_running() || self.closing || self.close_flow.is_some() {
             return;
         }
+        self.build.pending = None;
+        let b = self.active();
+        if b.page.info.path.is_none() {
+            self.error = Some("Save the file before building it.".into());
+            return;
+        }
+        if b.page.info.dirty {
+            self.save_to_path_then(ctx, b.view.id, None, true);
+            return;
+        }
+        self.build_file(ctx, self.workspace.active);
+    }
+
+    fn build_file(&mut self, ctx: &egui::Context, index: usize) {
+        let b = &self.workspace.open[index];
+        let Some(path) = b.page.info.path.clone() else {
+            return;
+        };
         let systems = build::all(&self.settings.build_systems);
         let language = b.language();
         let Some(system) =
@@ -253,7 +312,7 @@ impl HeditApp {
     }
 
     pub(super) fn run_project_task(&mut self, ctx: &egui::Context, name: &str) {
-        if self.workspace.remote.is_some() || self.busy || self.closing {
+        if self.workspace.remote.is_some() || self.jobs.is_running() || self.closing {
             return;
         }
         let Some(project) = self.quality.project_path.as_ref() else {
@@ -373,10 +432,26 @@ impl HeditApp {
         };
         self.show_build_output();
     }
-    /// After a save finishes, run a build that was waiting for it.
-    pub(super) fn build_after_save(&mut self, ctx: &egui::Context) {
-        if std::mem::take(&mut self.build.pending) && !self.active().page.info.dirty {
-            self.build(ctx);
+    /// Run only the build whose saved revision is still current.
+    pub(super) fn run_saved_build(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.build.pending else {
+            return;
+        };
+        let Some(index) = self.workspace.open.iter().position(|buffer| {
+            buffer.page.info.id == pending.document
+                && buffer.page.info.revision == pending.revision
+                && buffer.page.info.path == pending.path
+        }) else {
+            self.build.pending = None;
+            return;
+        };
+        if self.closing {
+            self.build.pending = None;
+        } else if pending.saved && !self.jobs.is_running() && self.close_flow.is_none() {
+            self.build.pending = None;
+            if !self.workspace.open[index].page.info.dirty {
+                self.build_file(ctx, index);
+            }
         }
     }
     pub(super) fn cancel_build(&mut self) {

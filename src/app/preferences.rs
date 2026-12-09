@@ -532,13 +532,18 @@ impl HeditApp {
                         "Enter a positive whole line number.",
                     );
                 }
-                choice =
-                    controls::dialog_buttons(ui, &self.theme, "Go", !self.busy && valid, enter);
+                choice = controls::dialog_buttons(
+                    ui,
+                    &self.theme,
+                    "Go",
+                    !self.jobs.is_running() && valid,
+                    enter,
+                );
             });
         if choice == controls::Choice::Cancel {
             open = false;
         }
-        if choice == controls::Choice::Confirm && !self.busy {
+        if choice == controls::Choice::Confirm && !self.jobs.is_running() {
             if self.goto.parse::<u64>().is_ok_and(|line| line > 0) {
                 self.goto_line(ctx);
                 open = false;

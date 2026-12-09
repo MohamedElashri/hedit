@@ -1086,7 +1086,7 @@ impl HeditApp {
         operation: Operation,
         after: Option<Operation>,
     ) {
-        if self.source_control.pending || self.busy || self.closing {
+        if self.source_control.pending || self.jobs.is_running() || self.closing {
             return;
         }
         let unsaved = if operation.changes_worktree()
@@ -1168,7 +1168,7 @@ impl HeditApp {
                 if !self.source_control.open {
                     self.git_activity(ui);
                 }
-                let pending = self.source_control.pending || self.busy || self.closing;
+                let pending = self.source_control.pending || self.jobs.is_running() || self.closing;
                 let Some(snapshot) = self.source_control.snapshot.clone() else {
                     self.git_sidebar_feedback(ui, ctx);
                     ui.add_space(18.0);
@@ -1394,7 +1394,7 @@ impl HeditApp {
                     if let Some(label) = action {
                         let enabled = count > 0
                             && !self.source_control.pending
-                            && !self.busy
+                            && !self.jobs.is_running()
                             && !self.closing;
                         let glyph = if kind == DiffKind::Staged { "−" } else { "+" };
                         if hovered || header.has_focus() {
@@ -1408,7 +1408,7 @@ impl HeditApp {
                             .add_enabled(
                                 count > 0
                                     && !self.source_control.pending
-                                    && !self.busy
+                                    && !self.jobs.is_running()
                                     && !self.closing,
                                 egui::Button::new(label),
                             )
@@ -1594,7 +1594,8 @@ impl HeditApp {
                 } else {
                     "Stage Changes"
                 };
-                let enabled = !self.source_control.pending && !self.busy && !self.closing;
+                let enabled =
+                    !self.source_control.pending && !self.jobs.is_running() && !self.closing;
                 let can_stage = enabled && !kind.read_only();
                 let mut stage = false;
                 row.context_menu(|ui| {
@@ -2108,7 +2109,7 @@ impl HeditApp {
             return;
         };
         let pending = self.source_control.pending
-            || self.busy
+            || self.jobs.is_running()
             || self.closing
             || self.source_control.prompt.is_some();
         let alternate = self

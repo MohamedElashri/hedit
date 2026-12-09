@@ -2,6 +2,7 @@
 mod install;
 #[cfg(target_os = "macos")]
 mod macos;
+mod provenance;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
@@ -23,6 +24,7 @@ pub const RELEASES_URL: &str = "https://github.com/MohamedElashri/hedit/releases
 const METADATA_LIMIT: u64 = 1024 * 1024;
 const ARCHIVE_LIMIT: u64 = 512 * 1024 * 1024;
 const CHECKSUM_LIMIT: u64 = 4096;
+const PROVENANCE_LIMIT: u64 = 1024 * 1024;
 
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -114,6 +116,7 @@ impl Release {
 #[derive(Clone)]
 pub struct Client {
     curl: PathBuf,
+    gh: PathBuf,
     #[cfg(not(target_os = "macos"))]
     tar: PathBuf,
 }
@@ -121,6 +124,7 @@ impl Default for Client {
     fn default() -> Self {
         Self {
             curl: "curl".into(),
+            gh: "gh".into(),
             #[cfg(not(target_os = "macos"))]
             tar: "tar".into(),
         }
@@ -143,9 +147,24 @@ impl Client {
         if !allowed.iter().any(|n| n == name) {
             return Err("Invalid SSH helper asset name.".into());
         }
+        let tag = format!("v{version}");
+        let verifier = provenance::Verifier::prepare(self, Some(cancel))?;
+        let checksum_path = verifier.path("artifact.sha256");
+        let checksum = File::create(&checksum_path).map_err(error)?;
+        let url = format!("{RELEASES_URL}/download/{tag}/{name}");
+        run_tool_cancellable(
+            &mut self.curl(&format!("{url}.sha256"), CHECKSUM_LIMIT),
+            &checksum,
+            CHECKSUM_LIMIT,
+            Duration::from_secs(60),
+            Some(cancel),
+        )
+        .map_err(|error| {
+            format!("The exact helper release {tag} is unavailable. Use a matching packaged helper or configure an SSH helper built from this checkout.\n{error}")
+        })?;
+        verifier.verify(self, &tag, &checksum_path, Some(cancel))?;
+
         let output = File::create(destination).map_err(error)?;
-        let checksum = tempfile::tempfile().map_err(error)?;
-        let url = format!("{RELEASES_URL}/download/v{version}/{name}");
         run_tool_cancellable(
             &mut self.curl(&url, 64 * 1024 * 1024),
             &output,
@@ -153,14 +172,8 @@ impl Client {
             Duration::from_secs(300),
             Some(cancel),
         )?;
-        run_tool_cancellable(
-            &mut self.curl(&format!("{url}.sha256"), CHECKSUM_LIMIT),
-            &checksum,
-            CHECKSUM_LIMIT,
-            Duration::from_secs(60),
-            Some(cancel),
-        )?;
-        verify_checksum(destination, &read_text(&checksum, CHECKSUM_LIMIT)?, name)
+        let checksum = fs::read_to_string(checksum_path).map_err(error)?;
+        verify_checksum(destination, &checksum, name)
     }
     fn curl(&self, url: &str, limit: u64) -> Command {
         let mut command = Command::new(&self.curl);
@@ -238,10 +251,13 @@ impl Client {
             .map_err(error)?;
         let archive = work.path().join(&release.archive.name);
         let checksum = work.path().join(&release.checksum.name);
-        progress("Downloading release and checksum…");
-        self.download(release, &release.archive, &archive)?;
+        progress("Preparing release verifier…");
+        let verifier = provenance::Verifier::prepare(self, None)?;
+        progress("Verifying release provenance…");
         self.download(release, &release.checksum, &checksum)?;
-        progress("Verifying SHA-256 checksum…");
+        verifier.verify(self, &release.tag, &checksum, None)?;
+        progress("Downloading verified release…");
+        self.download(release, &release.archive, &archive)?;
         verify_checksum(
             &archive,
             &fs::read_to_string(checksum).map_err(error)?,
@@ -271,6 +287,33 @@ impl Client {
         progress("Installing update… Keep hedit open until this finishes.");
         installation.replace(&package)
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn provenance_fixture(root: &Path, version: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(
+        root.join(format!("hedit-v{version}.provenance.json")),
+        b"signed fixture",
+    )
+    .unwrap();
+    let gh = root.join("fake-gh");
+    fs::write(&gh, format!(r#"#!/usr/bin/env python3
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+if args == ['attestation', 'verify', '--help']:
+    print('--bundle --source-ref --cert-identity --deny-self-hosted-runners')
+    sys.exit(0)
+assert args[:2] == ['attestation', 'verify']
+assert Path(args[2]).is_file()
+assert Path(args[2]).suffix == '.sha256'
+assert args[3:8] == ['--repo', '{REPOSITORY}', '--hostname', 'github.com', '--bundle']
+assert Path(args[8]).read_bytes() == b'signed fixture'
+assert args[9:] == ['--cert-identity', 'https://github.com/{REPOSITORY}/.github/workflows/release.yml@refs/tags/v{version}', '--source-ref', 'refs/tags/v{version}', '--deny-self-hosted-runners']
+"#)).unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    gh
 }
 
 fn read_text(file: &File, limit: u64) -> Result<String, String> {

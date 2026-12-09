@@ -3,12 +3,12 @@ mod preview;
 pub use preview::{browse_directories, DirectoryPreview};
 
 use super::{diagnostics::SetupPhase, Config};
+use hedit_core::file_io;
 use hedit_remote::client::{SetupInfo, SETUP_VERSION};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
-    path::PathBuf,
     process::{Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -16,6 +16,7 @@ use std::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LIMIT: u64 = 64 * 1024;
+const HELPER_LIMIT: u64 = 64 * 1024 * 1024;
 const CACHE_MISS: &str = "HEDIT_CACHE_MISS";
 
 #[derive(Debug)]
@@ -217,18 +218,14 @@ pub fn prepare(
         temporary.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let download = temporary.tempdir().map_err(|e| e.to_string())?;
-    let source = match bundled(&account, cancel)? {
-        Some(path) => path,
+    let input = match bundled(&account, cancel)? {
+        Some(file) => file,
         None => {
             progress(SetupPhase::DownloadHelper);
-            let path = download.path().join(account.asset());
-            crate::update::Client::default().download_helper(
-                VERSION,
-                &account.asset(),
-                &path,
-                cancel,
-            )?;
-            path
+            let asset = account.asset();
+            let path = download.path().join(&asset);
+            crate::update::Client::default().download_helper(VERSION, &asset, &path, cancel)?;
+            File::open(path).map_err(|e| e.to_string())?
         }
     };
     progress(SetupPhase::InstallHelper);
@@ -259,9 +256,8 @@ fi
         workspace = quote(&config.root),
         state = quote(&config.target.state),
     );
-    let input = File::open(&source).map_err(|e| e.to_string())?;
     let size = input.metadata().map_err(|e| e.to_string())?.len();
-    if size == 0 || size > 64 * 1024 * 1024 {
+    if size == 0 || size > HELPER_LIMIT {
         return Err("Invalid SSH helper size.".into());
     }
     let (status, output) = run(config.setup_command(&command)?, Some(input), cancel)?;
@@ -274,14 +270,28 @@ fi
     account.resolve(config, &output)
 }
 
-fn bundled(account: &Account, cancel: &AtomicBool) -> Result<Option<PathBuf>, String> {
-    if account.os != std::env::consts::OS || account.arch != std::env::consts::ARCH {
-        return Ok(None);
-    }
+fn bundled(account: &Account, cancel: &AtomicBool) -> Result<Option<File>, String> {
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     let parent = executable
         .parent()
         .ok_or("Cannot locate the editor installation.")?;
+    // These are installation files, under the same trust boundary as the
+    // adjacent native helper. Cross-platform source builds can stage exact
+    // candidate binaries here without contacting the public release channel.
+    let asset = parent.join("ssh-helpers").join(account.asset());
+    match file_io::open_regular(&asset) {
+        Ok(file) => return Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "Cannot open the staged SSH helper {}: {error}",
+                asset.display()
+            ))
+        }
+    }
+    if account.os != std::env::consts::OS || account.arch != std::env::consts::ARCH {
+        return Ok(None);
+    }
     let mut candidates = vec![parent.join("hedit-remote")];
     // Cargo's test executables live one directory below the development binaries.
     if cfg!(debug_assertions)
@@ -296,8 +306,7 @@ fn bundled(account: &Account, cancel: &AtomicBool) -> Result<Option<PathBuf>, St
     let version = format!("hedit-remote {VERSION}");
     let setup_version = SETUP_VERSION.to_string();
     for path in candidates {
-        if std::fs::symlink_metadata(&path)
-            .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024 * 1024)
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= HELPER_LIMIT)
             && [
                 ("--version", version.as_str()),
                 ("--setup-version", setup_version.as_str()),
@@ -310,7 +319,8 @@ fn bundled(account: &Account, cancel: &AtomicBool) -> Result<Option<PathBuf>, St
                     .is_ok_and(|(status, output)| status.success() && output.trim() == expected)
             })
         {
-            return Ok(Some(path));
+            let file = file_io::open_regular(&path).map_err(|e| e.to_string())?;
+            return Ok(Some(file));
         }
     }
     Ok(None)

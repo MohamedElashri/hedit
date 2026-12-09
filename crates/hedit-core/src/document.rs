@@ -2139,11 +2139,34 @@ impl Document {
         target: Option<&Path>,
         expected_digest: Option<[u8; 32]>,
     ) -> Result<Info, String> {
-        let path = self.path.clone().ok_or("Remote location missing.")?;
-        let backend = crate::backend::lookup(&path)?.ok_or("Remote workspace unavailable.")?;
-        let saved = backend.save(&path, target, self.remote_sequence, expected_digest)?;
+        self.save_remote_via(target, |path, target, sequence| {
+            let backend = crate::backend::lookup(path)?.ok_or("Remote workspace unavailable.")?;
+            backend.save(path, target, sequence, expected_digest)
+        })
+    }
+
+    /// Apply a transport-specific save result while keeping the document's
+    /// sequence and local acknowledgement in one place.
+    pub fn save_remote_via<E: From<String>>(
+        &mut self,
+        target: Option<&Path>,
+        save: impl FnOnce(&Path, Option<&Path>, u64) -> Result<PathBuf, E>,
+    ) -> Result<Info, E> {
+        self.ensure_workspace_writable()?;
+        if !self.ephemeral {
+            return Err("The file is not an SSH document.".to_owned().into());
+        }
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| "Remote location missing.".to_owned())?;
+        let saved = save(&path, target, self.remote_sequence)?;
         self.confirm_remote_save(&path, &saved, self.remote_sequence)
-            .ok_or("The SSH document changed before applying the save receipt.".into())
+            .ok_or_else(|| {
+                "The SSH document changed before applying the save receipt."
+                    .to_owned()
+                    .into()
+            })
     }
 
     pub fn save(&mut self, target: Option<PathBuf>) -> Result<Info, String> {

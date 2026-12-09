@@ -16,11 +16,11 @@ fn pending_opens_wait_for_commit_and_reopen_the_current_disk_copy() {
         .editor
         .freeze_workspace(generation, 7, &[])
         .unwrap();
-    app.tx
-        .send(Ok(Action::Add(Box::new(document), page, 0)))
-        .unwrap();
+    app.start_test_job(None);
+    app.send_test_job_result(Ok(Action::Add(Box::new(document), page, 0)));
     app.receive(&ctx);
     assert_eq!(app.broker_deferred.len(), 1);
+    assert!(app.jobs.is_running());
     assert!(!app
         .workspace
         .open
@@ -40,6 +40,7 @@ fn pending_opens_wait_for_commit_and_reopen_the_current_disk_copy() {
         app.receive(&ctx);
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
+    assert!(!app.jobs.is_running());
     assert_eq!(
         app.workspace
             .open
@@ -92,13 +93,18 @@ fn stale_pages_and_save_replies_cannot_roll_back_reconciled_buffers_or_leave_job
     for action in [
         Action::Page(id, old.clone(), None),
         Action::Reloaded(id, old.clone(), None),
-        Action::Saved(id, old.info.clone()),
+        Action::Saved {
+            view: id,
+            source_revision: old.info.revision,
+            info: old.info.clone(),
+            operation: None,
+        },
         Action::Discarded(id, Some(old.clone())),
     ] {
-        app.busy = true;
-        app.tx.send(Ok(action)).unwrap();
+        app.start_test_job(None);
+        app.send_test_job_result(Ok(action));
         app.receive(&ctx);
-        assert!(!app.busy);
+        assert!(!app.jobs.is_running());
         assert_eq!(app.active().page.text, "after");
         assert_eq!(app.active().page.info.revision, old.info.revision + 1);
     }

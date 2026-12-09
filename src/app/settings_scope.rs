@@ -87,7 +87,7 @@ impl HeditApp {
         )
     }
     pub(super) fn save_scope_settings(&mut self) {
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return;
         }
         if self.settings_scope.scope == Scope::Project {
@@ -99,7 +99,7 @@ impl HeditApp {
         }
     }
     pub(super) fn settings_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return;
         }
         if self.handle_chords(ctx) {
@@ -385,7 +385,7 @@ mod interaction_tests {
         app.quality.project_editor.draft.formatting.indent_size = Some(6);
         app.sync_project_settings_gui();
         frame(&ctx, &mut app, vec![key(Key::S, Modifiers::COMMAND)]);
-        assert!(!app.busy && app.preferences_open);
+        assert!(!app.jobs.is_running() && app.preferences_open);
         assert!(app.active().page.info.dirty);
         assert_eq!(app.active().page.text, "Keep the unsaved document");
         let value: serde_json::Value =

@@ -845,7 +845,7 @@ impl HeditApp {
     }
 
     fn markdown_link(&mut self, ctx: &egui::Context, root: &std::path::Path, target: &str) {
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return;
         }
         if target.starts_with("https://")

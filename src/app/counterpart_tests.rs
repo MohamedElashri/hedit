@@ -98,7 +98,7 @@ fn counterpart_availability_no_match_and_stale_replies() {
         &ctx,
         quality::Event::Counterparts(id, source.clone(), vec![source]),
     );
-    assert!(!app.busy);
+    assert!(!app.jobs.is_running());
     assert!(!app.palette);
     assert!(app.active().page.info.path.is_none());
 }
@@ -120,7 +120,7 @@ fn counterpart_removed_after_lookup_does_not_create_an_empty_buffer() {
     let count = app.workspace.open.len();
     app.show_counterparts(&ctx, id, source.canonicalize().unwrap(), found);
     let until = Instant::now() + Duration::from_secs(5);
-    while app.busy || app.opens.pending() {
+    while app.jobs.is_running() || app.opens.pending() {
         assert!(Instant::now() < until);
         app.receive(&ctx);
         thread::sleep(Duration::from_millis(5));

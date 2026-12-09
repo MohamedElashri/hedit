@@ -130,7 +130,7 @@ fn close_prompts_without_writing_and_cancel_keeps_edits() {
     app.receive(&ctx);
     assert!(app.close_flow.is_some());
     assert!(!app.exit_ready);
-    assert!(!app.busy);
+    assert!(!app.jobs.is_running());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\n");
     assert_eq!(app.active().view.id, id);
     frame(&ctx, &mut app, vec![]);
@@ -253,7 +253,7 @@ fn finish_quit(app: &mut HeditApp, ctx: &egui::Context) {
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "quit stalled: closing={}, busy={}, checkpoint_pending={}, worker_finished={:?}, generation={}, persisted={}, close_flow={}, installing={}",
-            app.closing, app.busy, app.checkpoint_pending,
+            app.closing, app.jobs.is_running(), app.checkpoint_pending,
             app.checkpoint_worker.as_ref().map(|worker| worker.is_finished()),
             app.generation, app.persisted, app.close_flow.is_some(), app.updates.installing(),
         );
@@ -299,7 +299,7 @@ fn failed_save_aborts_close_and_retains_edits() {
     app.execute(&ctx, Command::Close);
     app.choose_close(&ctx, Choice::Save);
     let started = Instant::now();
-    while app.busy || app.opens.pending() {
+    while app.jobs.is_running() || app.opens.pending() {
         assert!(started.elapsed() < Duration::from_secs(5));
         app.receive(&ctx);
         thread::sleep(Duration::from_millis(5));
@@ -540,7 +540,8 @@ fn cancelling_save_as_cancels_close_and_a_chosen_path_saves_then_shelves_the_not
     let id = app.active().view.id;
     app.execute(&ctx, Command::Close);
     // Deliver the native Save As dialog's cancellation/result without opening it in tests.
-    app.tx.send(Ok(Action::SaveCancelled)).unwrap();
+    app.start_test_job(None);
+    app.send_test_job_result(Ok(Action::SaveCancelled));
     app.receive(&ctx);
     assert!(!app.closing);
     assert!(app.close_flow.is_none());
@@ -549,7 +550,8 @@ fn cancelling_save_as_cancels_close_and_a_chosen_path_saves_then_shelves_the_not
     assert!(app.workspace.closed.is_empty());
     assert!(!path.exists());
     app.execute(&ctx, Command::Close);
-    app.tx.send(Ok(Action::SaveTo(id, path.clone()))).unwrap();
+    app.start_test_job(None);
+    app.send_test_job_result(Ok(Action::SaveTo(id, path.clone())));
     app.receive(&ctx);
     finish_app_job(&mut app, &ctx);
     assert!(!app.closing);
@@ -595,9 +597,9 @@ fn cancelling_pending_save_as_during_quit_still_preserves_the_session() {
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
     edit(&mut app, "pending save λ");
     // Deliver the native dialog's cancellation after the window-close request.
-    app.busy = true;
+    app.start_test_job(None);
     app.request_quit();
-    app.tx.send(Ok(Action::SaveCancelled)).unwrap();
+    app.send_test_job_result(Ok(Action::SaveCancelled));
     app.receive(&ctx);
     assert!(
         app.closing,
@@ -626,10 +628,11 @@ fn save_as_formatting_failure_cancels_tab_close_and_keeps_the_note() {
     edit(&mut app, "keep this λ");
     let id = app.active().view.id;
     app.execute(&ctx, Command::Close);
-    app.tx.send(Ok(Action::SaveTo(id, path.clone()))).unwrap();
+    app.start_test_job(None);
+    app.send_test_job_result(Ok(Action::SaveTo(id, path.clone())));
     app.receive(&ctx);
     assert!(app.error.is_some(), "Latin-1 cannot encode λ");
-    assert!(!app.busy);
+    assert!(!app.jobs.is_running());
     assert!(!app.closing);
     assert!(app.close_flow.is_none());
     assert_eq!(app.active().view.id, id);

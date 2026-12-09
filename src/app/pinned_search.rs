@@ -189,7 +189,7 @@ impl HeditApp {
                     );
                     if ui
                         .add_enabled(
-                            !self.busy && !self.closing,
+                            !self.jobs.is_running() && !self.closing,
                             egui::Button::new(label)
                                 .truncate()
                                 .min_size(egui::vec2(ui.available_width(), height)),

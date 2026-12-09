@@ -116,8 +116,7 @@ impl HeditApp {
             })
             .collect();
         open.sort_by_key(|o| o.view != active);
-        let cancel = Arc::clone(&self.cancel);
-        self.job(ctx, move || {
+        self.job_with_cancel(ctx, move |cancel| {
             let mut found: Vec<Location> = vec![];
             let mut seen = std::collections::HashSet::new();
             for o in &open {
@@ -288,7 +287,7 @@ impl HeditApp {
             return;
         }
         let target = self.hover_target.take();
-        if !self.settings.show_definitions || self.busy {
+        if !self.settings.show_definitions || self.jobs.is_running() {
             self.hover = None;
             return;
         }

@@ -104,10 +104,14 @@ impl HeditApp {
     }
 
     pub(super) fn insert_indentation(&mut self) {
-        if !self.active().follow && !self.busy && !self.closing && self.expand_trigger() {
+        if !self.active().follow
+            && !self.jobs.is_running()
+            && !self.closing
+            && self.expand_trigger()
+        {
             return;
         }
-        if self.active().follow || self.closing || self.busy {
+        if self.active().follow || self.closing || self.jobs.is_running() {
             return;
         }
         let buffer = self.active();
@@ -159,7 +163,7 @@ impl HeditApp {
     }
 
     pub(super) fn insert_crlf(&mut self) {
-        if self.active().follow || self.busy || self.closing {
+        if self.active().follow || self.jobs.is_running() || self.closing {
             return;
         }
         let buffer = self.active();

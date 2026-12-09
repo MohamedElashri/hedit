@@ -99,7 +99,7 @@ fn invalid_and_conflicting_inline_names_keep_the_draft_and_existing_file() {
     app.start_explorer_entry(&ctx, root.to_string_lossy().into_owned(), false, false);
     app.project.create.as_mut().unwrap().name = "../escape".into();
     app.submit_explorer_entry(&ctx);
-    assert!(!app.busy);
+    assert!(!app.jobs.is_running());
     assert!(app.project.create.as_ref().unwrap().error.is_some());
     app.project.create.as_mut().unwrap().name = "alpha.txt".into();
     app.submit_explorer_entry(&ctx);
