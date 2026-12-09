@@ -89,6 +89,8 @@ windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Security_
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDictionary", "NSValue", "NSObject", "NSString", "NSUserDefaults"] }
 plist = "1"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

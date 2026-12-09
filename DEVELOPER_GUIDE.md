@@ -238,11 +238,21 @@ Managed SSH connections use a bounded bootstrap before opening the RPC transport
 The client probes UID, home, OS, and architecture with the same restricted OpenSSH
 options as RPC; root accounts are rejected before setup writes anything. Native
 packages include `hedit-remote`; cross-platform clients fetch an exact-version
-standalone helper and verify its release checksum and signed provenance before
-uploading. The download path requires a GitHub CLI with `gh attestation verify`. Published Linux
-helpers use static musl targets so remote hosts do not need a matching glibc. Release
-publication requires all three standalone helpers and their checksums in addition
-to the editor packages.
+standalone helper and verify its signed release checksum before uploading. The
+client uses a compatible GitHub CLI when installed and can fetch a separately
+pinned verifier for supported platforms.
+
+For cross-platform development before a tag is published, build the remote
+helper from the editor's checkout for the target host. Place it next to the
+editor in `ssh-helpers/hedit-remote-<version>-linux-<arch>` or
+`ssh-helpers/hedit-remote-<version>-macos-universal`. These local files have
+the same trust as the editor installation. The host checks both the package
+and setup protocol versions before installing a helper. Use a new version tag
+when shipping a protocol change so its signed assets can be fetched by that build.
+
+Published Linux helpers use static musl targets so remote hosts do not need
+a matching glibc. Release publication requires all three standalone helpers
+and their signed checksums in addition to the editor packages.
 
 The helper's `setup` command installs atomically under
 `~/.local/share/hedit/remote/<version>/<os>-<arch>/hedit-remote` with mode 0700.

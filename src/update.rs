@@ -2,6 +2,7 @@
 mod install;
 #[cfg(target_os = "macos")]
 mod macos;
+mod provenance;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
@@ -146,9 +147,24 @@ impl Client {
         if !allowed.iter().any(|n| n == name) {
             return Err("Invalid SSH helper asset name.".into());
         }
+        let tag = format!("v{version}");
+        let verifier = provenance::Verifier::prepare(self, Some(cancel))?;
+        let checksum_path = verifier.path("artifact.sha256");
+        let checksum = File::create(&checksum_path).map_err(error)?;
+        let url = format!("{RELEASES_URL}/download/{tag}/{name}");
+        run_tool_cancellable(
+            &mut self.curl(&format!("{url}.sha256"), CHECKSUM_LIMIT),
+            &checksum,
+            CHECKSUM_LIMIT,
+            Duration::from_secs(60),
+            Some(cancel),
+        )
+        .map_err(|error| {
+            format!("The exact helper release {tag} is unavailable. Use a matching packaged helper or configure an SSH helper built from this checkout.\n{error}")
+        })?;
+        verifier.verify(self, &tag, &checksum_path, Some(cancel))?;
+
         let output = File::create(destination).map_err(error)?;
-        let checksum = tempfile::tempfile().map_err(error)?;
-        let url = format!("{RELEASES_URL}/download/v{version}/{name}");
         run_tool_cancellable(
             &mut self.curl(&url, 64 * 1024 * 1024),
             &output,
@@ -156,63 +172,8 @@ impl Client {
             Duration::from_secs(300),
             Some(cancel),
         )?;
-        run_tool_cancellable(
-            &mut self.curl(&format!("{url}.sha256"), CHECKSUM_LIMIT),
-            &checksum,
-            CHECKSUM_LIMIT,
-            Duration::from_secs(60),
-            Some(cancel),
-        )?;
-        verify_checksum(destination, &read_text(&checksum, CHECKSUM_LIMIT)?, name)?;
-        self.verify_provenance(&format!("v{version}"), destination, Some(cancel))
-    }
-    fn verify_provenance(
-        &self,
-        tag: &str,
-        artifact: &Path,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), String> {
-        let work = tempfile::tempdir().map_err(error)?;
-        let bundle_path = work.path().join("provenance.json");
-        let bundle = File::create(&bundle_path).map_err(error)?;
-        let url = format!("{RELEASES_URL}/download/{tag}/hedit-{tag}.provenance.json");
-        run_tool_cancellable(
-            &mut self.curl(&url, PROVENANCE_LIMIT),
-            &bundle,
-            PROVENANCE_LIMIT,
-            Duration::from_secs(60),
-            cancel,
-        )
-        .map_err(|error| format!("Could not download release provenance.\n{error}"))?;
-
-        let output = tempfile::tempfile().map_err(error)?;
-        let source_ref = format!("refs/tags/{tag}");
-        let identity =
-            format!("https://github.com/{REPOSITORY}/.github/workflows/release.yml@{source_ref}");
-        run_tool_cancellable(
-            Command::new(&self.gh)
-                .args(["attestation", "verify"])
-                .arg(artifact)
-                .args(["--repo", REPOSITORY, "--hostname", "github.com", "--bundle"])
-                .arg(&bundle_path)
-                .args([
-                    "--cert-identity", &identity,
-                    "--source-ref", &source_ref,
-                    "--deny-self-hosted-runners",
-                ])
-                .env("GH_CONFIG_DIR", work.path())
-                .env("GH_PROMPT_DISABLED", "1")
-                .env("GH_NO_UPDATE_NOTIFIER", "1")
-                .env_remove("GH_TOKEN")
-                .env_remove("GITHUB_TOKEN"),
-            &output,
-            64 * 1024,
-            Duration::from_secs(90),
-            cancel,
-        )
-        .map_err(|error| format!(
-            "Release provenance could not be verified. Install a recent GitHub CLI (gh) with attestation verification.\n{error}"
-        ))
+        let checksum = fs::read_to_string(checksum_path).map_err(error)?;
+        verify_checksum(destination, &checksum, name)
     }
     fn curl(&self, url: &str, limit: u64) -> Command {
         let mut command = Command::new(&self.curl);
@@ -290,17 +251,18 @@ impl Client {
             .map_err(error)?;
         let archive = work.path().join(&release.archive.name);
         let checksum = work.path().join(&release.checksum.name);
-        progress("Downloading release and checksum…");
-        self.download(release, &release.archive, &archive)?;
+        progress("Preparing release verifier…");
+        let verifier = provenance::Verifier::prepare(self, None)?;
+        progress("Verifying release provenance…");
         self.download(release, &release.checksum, &checksum)?;
-        progress("Verifying SHA-256 checksum…");
+        verifier.verify(self, &release.tag, &checksum, None)?;
+        progress("Downloading verified release…");
+        self.download(release, &release.archive, &archive)?;
         verify_checksum(
             &archive,
             &fs::read_to_string(checksum).map_err(error)?,
             &release.archive.name,
         )?;
-        progress("Verifying release provenance…");
-        self.verify_provenance(&release.tag, &archive, None)?;
         progress("Validating and unpacking the release…");
         let unpacked = work.path().join("unpacked");
         fs::create_dir(&unpacked).map_err(error)?;
@@ -340,8 +302,12 @@ fn provenance_fixture(root: &Path, version: &str) -> PathBuf {
 import sys
 from pathlib import Path
 args = sys.argv[1:]
+if args == ['attestation', 'verify', '--help']:
+    print('--bundle --source-ref --cert-identity --deny-self-hosted-runners')
+    sys.exit(0)
 assert args[:2] == ['attestation', 'verify']
 assert Path(args[2]).is_file()
+assert Path(args[2]).suffix == '.sha256'
 assert args[3:8] == ['--repo', '{REPOSITORY}', '--hostname', 'github.com', '--bundle']
 assert Path(args[8]).read_bytes() == b'signed fixture'
 assert args[9:] == ['--cert-identity', 'https://github.com/{REPOSITORY}/.github/workflows/release.yml@refs/tags/v{version}', '--source-ref', 'refs/tags/v{version}', '--deny-self-hosted-runners']

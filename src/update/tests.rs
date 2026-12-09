@@ -544,7 +544,7 @@ fn external_binary_replacement_during_staging_is_not_overwritten() {
 fn rejected_provenance_leaves_the_existing_installation_in_place() {
     let fixture = Fixture::new();
     let release = fixture.client.check().unwrap();
-    executable(&fixture.client.gh, "#!/bin/sh\nexit 1\n");
+    executable(&fixture.client.gh, "#!/bin/sh\nif [ \"$3\" = --help ]; then echo --bundle --source-ref --cert-identity --deny-self-hosted-runners; exit 0; fi\nexit 1\n");
     let error = fixture
         .client
         .install(&release, &fixture.installation(), |_| {})
