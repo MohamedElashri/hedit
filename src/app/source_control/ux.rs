@@ -682,6 +682,11 @@ impl HeditApp {
 
     pub(in crate::app) fn git_status_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(snapshot) = self.source_control.snapshot.clone() else {
+            if self.source_control.trust_required().is_some()
+                && ui.small_button("Review Git Trust…").clicked()
+            {
+                self.show_git_sidebar(ctx);
+            }
             return;
         };
         let pending = self.source_control.pending

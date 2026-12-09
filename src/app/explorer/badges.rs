@@ -1,5 +1,6 @@
 //! Event-driven status queries; drawing rows never starts Git or an LSP session.
 use super::*;
+use crate::app::source_control::GitTrust;
 use std::collections::{BTreeMap, BTreeSet};
 const MAX_FILES: usize = 10_000;
 const INTERVAL: Duration = Duration::from_secs(1);
@@ -103,7 +104,13 @@ fn metadata_directories(git: &hedit::git::Git, root: &Path, reply: &mut Reply) {
         }
     }
 }
-fn collect(git: &hedit::git::Git, generation: u64, roots: Vec<PathBuf>, local: bool) -> Reply {
+fn collect(
+    git: &hedit::git::Git,
+    trust: &GitTrust,
+    generation: u64,
+    roots: Vec<PathBuf>,
+    local: bool,
+) -> Reply {
     let mut reply = Reply {
         generation,
         files: BTreeMap::new(),
@@ -121,7 +128,7 @@ fn collect(git: &hedit::git::Git, generation: u64, roots: Vec<PathBuf>, local: b
         let Ok(root) = git.discover(&directory) else {
             continue;
         };
-        if !repositories.insert(root.clone()) {
+        if !repositories.insert(root.clone()) || trust.check(&root).is_err() {
             continue;
         }
         if local {
@@ -252,6 +259,7 @@ impl HeditApp {
         let generation = state.generation;
         let wake = ctx.clone();
         let local = self.workspace.remote.is_none();
+        let trust = self.source_control.git_trust();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let (tx, rx) = mpsc::channel();
@@ -259,7 +267,7 @@ impl HeditApp {
             .name("hedit-explorer-status".into())
             .spawn(move || {
                 let git = hedit::git::Git { cancel: stop };
-                let result = collect(&git, generation, roots, local);
+                let result = collect(&git, &trust, generation, roots, local);
                 let _ = tx.send(result);
                 wake.request_repaint();
             }) {
@@ -304,12 +312,13 @@ mod tests {
         git(&["commit", "--quiet", "-m", "fixture"]);
         std::fs::write(root.join("src/tracked.rs"), "after\n").unwrap();
         std::fs::write(root.join("new.rs"), "new\n").unwrap();
-        let reply = collect(
-            &hedit::git::Git::default(),
-            3,
-            vec![root.clone(), root.join("src")],
-            true,
-        );
+        let git = hedit::git::Git::default();
+        let roots = vec![root.clone(), root.join("src")];
+        let mut trust = GitTrust::default();
+        let untrusted = collect(&git, &trust, 2, roots.clone(), true);
+        assert!(untrusted.files.is_empty() && untrusted.metadata.is_empty());
+        trust.grant(root.clone());
+        let reply = collect(&git, &trust, 3, roots, true);
         assert_eq!(reply.generation, 3);
         assert!(!reply.limited);
         assert_eq!(reply.files[&root.join("src/tracked.rs")], 'M');
@@ -370,7 +379,15 @@ mod reference_watch_tests {
     #[test]
     fn metadata_includes_the_current_branch_reference_directory() {
         let (_directory, root) = repository();
-        let reply = collect(&hedit::git::Git::default(), 1, vec![root.clone()], true);
+        let mut trust = GitTrust::default();
+        trust.grant(root.clone());
+        let reply = collect(
+            &hedit::git::Git::default(),
+            &trust,
+            1,
+            vec![root.clone()],
+            true,
+        );
         let parent = ref_parent(&root);
         assert!(
             reply.metadata.iter().any(|p| Path::new(p) == parent),
@@ -393,7 +410,15 @@ mod reference_watch_tests {
                 "../linked",
             ],
         );
-        let reply = collect(&hedit::git::Git::default(), 1, vec![linked.clone()], true);
+        let mut trust = GitTrust::default();
+        trust.grant(linked.clone());
+        let reply = collect(
+            &hedit::git::Git::default(),
+            &trust,
+            1,
+            vec![linked.clone()],
+            true,
+        );
         let common = root.join(".git").canonicalize().unwrap();
         let parent = ref_parent(&linked);
         assert!(
@@ -417,6 +442,14 @@ mod reference_watch_tests {
         let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
         app.choose_terminal(false);
         app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
+        app.show_git_sidebar(&ctx);
+        let discovery = Instant::now();
+        while app.source_control.pending {
+            app.poll_source_control(&ctx);
+            assert!(discovery.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        app.trust_git_repository(&ctx);
         let started = Instant::now();
         let mut quiet = None;
         loop {
