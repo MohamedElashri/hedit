@@ -47,7 +47,10 @@ fn stamp(metadata: &std::fs::Metadata) -> Stamp {
     }
 }
 pub(crate) fn directory(directory: &Dir) -> io::Result<Identity> {
-    let file = directory.try_clone()?.into_std_file();
+    directory_file(&directory.try_clone()?.into_std_file())
+}
+
+pub(crate) fn directory_file(file: &std::fs::File) -> io::Result<Identity> {
     #[cfg(unix)]
     {
         let metadata = file.metadata()?;
@@ -58,12 +61,35 @@ pub(crate) fn directory(directory: &Dir) -> io::Result<Identity> {
     }
     #[cfg(windows)]
     {
-        let (stamp, attributes, _) = windows(&file)?;
+        let (stamp, attributes, _) = windows(file)?;
         if attributes & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Err(denied());
         }
         Ok(stamp.identity)
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn pin_local_directory(path: &Path) -> io::Result<std::fs::File> {
+    Dir::open_ambient_dir(path, ambient_authority()).map(Dir::into_std_file)
+}
+
+#[cfg(windows)]
+pub(crate) fn pin_local_directory(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    // A cap-std directory capability intentionally prevents renames on
+    // Windows. This metadata-only handle must let the directory move so the
+    // grant can observe a replacement instead of blocking it.
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }
 pub(crate) fn regular(file: &File) -> io::Result<Stamp> {
     let (stamp, links) = regular_descriptor(&file.try_clone()?.into_std())?;

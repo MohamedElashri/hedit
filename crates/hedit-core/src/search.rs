@@ -489,11 +489,9 @@ pub fn folders(
         let (text, bytes, encoding, bom) = if let Some(text) = in_editor {
             (text.clone(), vec![], "", false)
         } else {
-            if std::fs::metadata(&path).map_or(true, |m| m.len() > FILE_LIMIT) {
-                result.skipped += 1;
-                continue;
-            }
-            let bytes = match std::fs::read(&path) {
+            let bytes = match crate::file_io::open_regular(&path)
+                .and_then(|file| crate::file_io::read_bounded(file, FILE_LIMIT))
+            {
                 Ok(b) => b,
                 Err(_) => {
                     result.skipped += 1;
@@ -572,7 +570,7 @@ pub fn folders(
                 continue;
             }
             retained += text.len() + after.len();
-            if retained > 128 * 1024 * 1024 {
+            if retained > REPLACEMENT_PREVIEW_LIMIT {
                 return Err("Replacement preview exceeds 128 MiB; narrow the search.".into());
             }
             result.plans.push(FilePlan {
@@ -607,15 +605,15 @@ pub fn restore(record: &Restore) -> Result<(), String> {
         return result;
     }
 
+    verify_written(&record.path, &record.written)?;
     let mut doc = crate::document::Document::open(1, &record.path)?;
-    verify_restore(record)?;
     doc.replace(
         0,
         doc.info().size,
         record.before.clone(),
         doc.info().revision,
     )?;
-    doc.save(None)?;
+    doc.save_reviewed(&record.path, &record.written)?;
     Ok(())
 }
 
@@ -634,21 +632,38 @@ pub fn verify_restore(record: &Restore) -> Result<(), String> {
 }
 
 pub(crate) fn verify_written(path: &Path, written: &[u8; 32]) -> Result<(), String> {
-    let changed = || {
-        format!(
+    if !has_disk_digest(path, written)? {
+        return Err(format!(
             "{} changed after the replacement; it was left as it is.",
             path.display()
-        )
-    };
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > crate::text_encoding::DECODE_LIMIT {
-        return Err(changed());
-    }
-    let current = std::fs::read(path).map_err(|e| e.to_string())?;
-    if &<[u8; 32]>::from(Sha256::digest(&current)) != written {
-        return Err(changed());
+        ));
     }
     Ok(())
+}
+
+pub(crate) const REPLACEMENT_PREVIEW_LIMIT: usize = 128 * 1024 * 1024;
+
+/// Keep reviewed replacement output within the bounds used to read its undo source.
+pub fn check_undo_size(size: u64, limit: u64) -> Result<(), String> {
+    if size > limit {
+        return Err(format!(
+            "The replacement would exceed the {}-byte workspace undo limit. Narrow the replacement.",
+            limit
+        ));
+    }
+    Ok(())
+}
+
+fn has_disk_digest(path: &Path, expected: &[u8; 32]) -> Result<bool, String> {
+    crate::document::Document::recover_reviewed_save(path)?;
+    let limit = crate::text_encoding::DECODE_LIMIT;
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Ok(false);
+    }
+    let file = crate::file_io::open_regular(path).map_err(|e| e.to_string())?;
+    let actual = crate::file_io::sha256(file, limit).map_err(|e| e.to_string())?;
+    Ok(actual == *expected)
 }
 /// Apply a reviewed replacement and return how to undo it.
 pub fn apply_recorded(plan: &FilePlan) -> Result<Restore, String> {
@@ -660,23 +675,24 @@ pub fn apply_recorded(plan: &FilePlan) -> Result<Restore, String> {
         return result;
     }
 
-    apply(plan)?;
-    let written = std::fs::read(&plan.path).map_err(|e| e.to_string())?;
     Ok(Restore {
+        written: apply_local(plan)?,
         path: plan.path.clone(),
         before: plan.before.clone(),
-        written: Sha256::digest(&written).into(),
     })
 }
 pub fn apply(plan: &FilePlan) -> Result<(), String> {
+    apply_local(plan).map(|_| ())
+}
+
+fn apply_local(plan: &FilePlan) -> Result<[u8; 32], String> {
     if plan.open {
         return Err(format!(
             "{} is open; its replacement belongs in the editor.",
             plan.path.display()
         ));
     }
-    let current = std::fs::read(&plan.path).map_err(|e| e.to_string())?;
-    if <[u8; 32]>::from(Sha256::digest(&current)) != plan.hash {
+    if !has_disk_digest(&plan.path, &plan.hash)? {
         return Err(format!(
             "{} changed since preview; search again.",
             plan.path.display()
@@ -690,8 +706,7 @@ pub fn apply(plan: &FilePlan) -> Result<(), String> {
         return Err("The file changed while opening the reviewed replacement.".into());
     }
     doc.replace(0, doc.info().size, plan.after.clone(), doc.info().revision)?;
-    doc.save(None)?;
-    Ok(())
+    doc.save_reviewed(&plan.path, &plan.hash)
 }
 pub fn diff(before: &str, after: &str, name: &Path) -> String {
     diff_with_labels(
@@ -726,6 +741,49 @@ mod tests {
             &Default::default(),
             &AtomicBool::new(false),
         )
+    }
+
+    #[test]
+    fn recorded_replacement_hashes_and_restores_the_encoded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let encode = |text| crate::text_encoding::encode(text, "UTF-16LE", true).unwrap();
+        let original = encode("needle α\r\n");
+        std::fs::write(&path, &original).unwrap();
+        let results = search_folder(dir.path(), Some("found")).unwrap();
+        let expected = encode("found α\r\n");
+
+        let record = apply_recorded(&results.plans[0]).unwrap();
+        assert_eq!(record.written, <[u8; 32]>::from(Sha256::digest(&expected)));
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        restore(&record).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn replacement_checks_the_encoded_size_including_its_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let original = crate::text_encoding::encode("needle", "UTF-16LE", true).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let mut plan = search_folder(dir.path(), Some("found"))
+            .unwrap()
+            .plans
+            .remove(0);
+        let limit = crate::text_encoding::DECODE_LIMIT;
+        // This decoded text fits comfortably. Its UTF-16 BOM puts the
+        // encoded file over the undo reader's byte limit.
+        plan.after = "a".repeat(limit as usize / 2);
+        assert!(apply_recorded(&plan).unwrap_err().contains("undo limit"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        plan.after.pop();
+        let record = apply_recorded(&plan).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), limit);
+        verify_restore(&record).unwrap();
+        restore(&record).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     #[test]

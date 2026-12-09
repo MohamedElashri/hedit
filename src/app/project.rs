@@ -3,7 +3,10 @@ use hedit::{
     folder::{self, FolderListing, QuickOpen},
     session::FolderView,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::Path,
+};
 mod names;
 pub(super) mod tree;
 
@@ -245,6 +248,9 @@ impl HeditApp {
     }
     pub(super) fn close_folder(&mut self) {
         let removed = std::mem::take(&mut self.workspace.folders);
+        for folder in &removed {
+            self.forget_language_workspace(Path::new(&folder.path));
+        }
         self.git_folders_removed(removed.into_iter().map(|folder| PathBuf::from(folder.path)));
         self.project.invalidate();
         self.project.expanded.clear();
@@ -253,6 +259,7 @@ impl HeditApp {
     }
     fn remove_folder(&mut self, path: &str) {
         self.workspace.folders.retain(|f| f.path != path);
+        self.forget_language_workspace(Path::new(path));
         self.git_folders_removed([PathBuf::from(path)]);
         self.project.invalidate();
         self.project.create = None;

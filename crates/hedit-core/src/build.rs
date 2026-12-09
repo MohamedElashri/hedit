@@ -243,7 +243,7 @@ pub struct Running {
     #[cfg(not(windows))]
     done: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(windows)]
-    job: Option<std::os::windows::io::OwnedHandle>,
+    job: Option<crate::windows_process::Job>,
     pub events: mpsc::Receiver<Event>,
     remote_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -409,11 +409,7 @@ impl Running {
         }
         #[cfg(windows)]
         if let Some(job) = &self.job {
-            use std::os::windows::io::AsRawHandle;
-            // The kernel terminates the entire job, including new descendants.
-            unsafe {
-                windows_sys::Win32::System::JobObjects::TerminateJobObject(job.as_raw_handle(), 1);
-            }
+            job.terminate();
         }
         #[cfg(not(windows))]
         self.cancel_process_group();
@@ -463,31 +459,20 @@ fn wait_for_exit(child: &Mutex<Option<Child>>) -> Option<ExitStatus> {
 }
 
 #[cfg(windows)]
-fn spawn_in_build_job(
-    mut shell: Command,
-) -> std::io::Result<(Child, std::os::windows::io::OwnedHandle)> {
-    use std::io::{self, Write};
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+fn spawn_in_build_job(mut shell: Command) -> std::io::Result<(Child, crate::windows_process::Job)> {
+    use std::io::Write;
 
     // Keep the default job limits so closing the handle does not cancel a build.
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    let job = crate::windows_process::Job::new()?;
     let mut child = shell.stdin(Stdio::piped()).spawn()?;
-    let result =
-        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            // Taking and dropping the pipe also gives the user command EOF on stdin.
-            child
-                .stdin
-                .take()
-                .expect("stdin is piped")
-                .write_all(b"1\r\n")
-        };
+    let result = job.assign(&child).and_then(|()| {
+        // Taking and dropping the pipe also gives the user command EOF on stdin.
+        child
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(b"1\r\n")
+    });
     if let Err(error) = result {
         let _ = child.kill();
         let _ = child.wait();

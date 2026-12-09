@@ -1,6 +1,7 @@
 //! Native source control, using the user's Git executable and configuration.
-//! All commands have bounded output/time, run without a shell, and accept literal
-//! paths. The UI calls this module only on background workers.
+//! Commands have bounded output and deadlines. Hedit invokes Git directly, and
+//! repository configuration can cause Git to run other programs. The UI calls
+//! this module on background workers.
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
@@ -21,9 +22,16 @@ pub use inspect::{
     BlameLine, Comparison, HistoryScope, Reconciliation, ReflogEntry, StashPreview, Tag,
 };
 
+type Authority = dyn Fn(&Path) -> Result<()> + Send + Sync;
+
 #[derive(Clone, Default)]
 pub struct Git {
     pub cancel: Arc<AtomicBool>,
+    authorize: Option<Arc<Authority>>,
+}
+enum Invocation<'a> {
+    Passive,
+    Repository { index: Option<&'a Path> },
 }
 struct Output {
     success: bool,
@@ -31,6 +39,14 @@ struct Output {
     stderr: String,
 }
 impl Output {
+    fn checked(self) -> Result<Vec<u8>> {
+        if self.success {
+            Ok(self.stdout)
+        } else {
+            Err(self.error())
+        }
+    }
+
     fn error(self) -> String {
         let message = format!(
             "{}\n{}",
@@ -62,6 +78,23 @@ fn read_bounded(mut stream: impl Read) -> std::io::Result<Vec<u8>> {
 }
 
 impl Git {
+    pub fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            authorize: None,
+        }
+    }
+
+    /// Validate local repository authority immediately before launching each
+    /// command that can consume repository-controlled execution settings.
+    pub fn with_authority(
+        mut self,
+        authorize: impl Fn(&Path) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.authorize = Some(Arc::new(authorize));
+        self
+    }
+
     fn remote<T: serde::de::DeserializeOwned>(
         &self,
         root: &Path,
@@ -83,15 +116,21 @@ impl Git {
         input: Option<&[u8]>,
         remote: bool,
     ) -> Result<Output> {
-        self.run_with_index(root, args, input, remote, None)
+        self.run_git(
+            root,
+            args,
+            input,
+            remote,
+            Invocation::Repository { index: None },
+        )
     }
-    fn run_with_index(
+    fn run_git(
         &self,
         root: &Path,
         args: &[OsString],
         input: Option<&[u8]>,
         remote: bool,
-        index: Option<&Path>,
+        invocation: Invocation<'_>,
     ) -> Result<Output> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err("Git operation cancelled.".into());
@@ -151,8 +190,19 @@ impl Git {
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(index) = index {
-            command.env("GIT_INDEX_FILE", index);
+        match invocation {
+            Invocation::Passive => {
+                // Looking up a missing object must not start a promisor fetch.
+                // The protocol allowlist also covers Git versions that do not
+                // understand GIT_NO_LAZY_FETCH.
+                command
+                    .env("GIT_NO_LAZY_FETCH", "1")
+                    .env("GIT_ALLOW_PROTOCOL", "");
+            }
+            Invocation::Repository { index: Some(index) } => {
+                command.env("GIT_INDEX_FILE", index);
+            }
+            Invocation::Repository { index: None } => {}
         }
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -160,6 +210,13 @@ impl Git {
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        if let Some(authorize) = self
+            .authorize
+            .as_ref()
+            .filter(|_| matches!(invocation, Invocation::Repository { .. }))
+        {
+            authorize(root)?;
         }
         let mut child = command.spawn().map_err(|e| {
             format!("Cannot start Git: {e}. Install Git and make sure it is on PATH.")
@@ -169,7 +226,13 @@ impl Git {
         let out = std::thread::spawn(move || read_bounded(stdout));
         let err = std::thread::spawn(move || read_bounded(stderr));
         let start = Instant::now();
-        let timeout = Duration::from_secs(if remote { 120 } else { 30 });
+        let timeout = Duration::from_secs(if matches!(invocation, Invocation::Passive) {
+            5
+        } else if remote {
+            120
+        } else {
+            30
+        });
         let mut stopped = None;
         let status = loop {
             if self.cancel.load(Ordering::Relaxed) || start.elapsed() > timeout {
@@ -251,30 +314,47 @@ impl Git {
         input: Option<&[u8]>,
         remote: bool,
     ) -> Result<Vec<u8>> {
-        let out = self.run(root, args, input, remote)?;
-        if out.success {
-            Ok(out.stdout)
-        } else {
-            Err(out.error())
-        }
+        self.run(root, args, input, remote)?.checked()
     }
+
+    fn passive_read(&self, root: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
+        self.run_git(root, &args(arguments), None, false, Invocation::Passive)?
+            .checked()
+    }
+
     pub fn discover(&self, directory: &Path) -> Result<PathBuf> {
         if let Some(result) = self.remote(directory, crate::backend::GitQuery::Discover) {
             return result;
         }
 
-        let out = self.checked(
-            directory,
-            &args(&["rev-parse", "--show-toplevel"]),
-            None,
-            false,
-        )?;
+        self.passive_path(directory, "--show-toplevel")
+    }
+
+    fn passive_path(&self, directory: &Path, flag: &str) -> Result<PathBuf> {
+        let out = self.passive_read(directory, &["rev-parse", flag])?;
         let bytes = out.strip_suffix(b"\n").unwrap_or(&out);
         #[cfg(windows)]
         let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-        PathBuf::from(os_path(bytes)?)
+        directory
+            .join(os_path(bytes)?)
             .canonicalize()
             .map_err(|e| e.to_string())
+    }
+
+    pub fn metadata_directories(&self, root: &Path) -> Result<[PathBuf; 2]> {
+        Ok([
+            self.passive_path(root, "--absolute-git-dir")?,
+            self.passive_path(root, "--git-common-dir")?,
+        ])
+    }
+    /// Read a stored HEAD blob without attributes, text conversion, or fetching.
+    pub fn head_blob(&self, root: &Path, relative: &str) -> Result<String> {
+        let object = format!("HEAD:{relative}");
+        let bytes = self.passive_read(root, &["cat-file", "blob", &object])?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err("Git output exceeds 16 MiB.".into());
+        }
+        String::from_utf8(bytes).map_err(|e| e.to_string())
     }
     /// Read only working-tree status; no history, branches, remotes or diffs.
     pub fn status_files(&self, root: &Path) -> Result<Vec<FileStatus>> {
@@ -716,7 +796,15 @@ impl Git {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let index = directory.path().join("index");
         let run = |arguments: &[OsString]| {
-            let output = self.run_with_index(root, arguments, None, false, Some(&index))?;
+            let output = self.run_git(
+                root,
+                arguments,
+                None,
+                false,
+                Invocation::Repository {
+                    index: Some(&index),
+                },
+            )?;
             if output.success {
                 Ok(output.stdout)
             } else {

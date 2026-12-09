@@ -55,6 +55,13 @@ fn change_groups_reuse_rows_until_the_snapshot_changes() {
 }
 
 fn fixture() -> (tempfile::TempDir, egui::Context, HeditApp, Git) {
+    let (directory, ctx, mut app, git) = fixture_untrusted();
+    app.trust_git_repository(&ctx);
+    finish_git(&ctx, &mut app);
+    (directory, ctx, app, git)
+}
+
+fn fixture_untrusted() -> (tempfile::TempDir, egui::Context, HeditApp, Git) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("project");
     std::fs::create_dir(&root).unwrap();
@@ -100,6 +107,86 @@ fn fixture() -> (tempfile::TempDir, egui::Context, HeditApp, Git) {
     app.open_source_control(&ctx);
     finish_git(&ctx, &mut app);
     (directory, ctx, app, git)
+}
+
+#[test]
+fn local_source_control_requires_trust_for_each_repository() {
+    let (_directory, ctx, mut app, git) = fixture_untrusted();
+    let root = app.source_control.root.clone().unwrap();
+    assert_eq!(app.source_control.trust_required(), Some(root.as_path()));
+    assert!(app.source_control.snapshot.is_none());
+    assert!(app.source_control.due().is_none());
+    app.source_control.request(&ctx, None);
+    assert!(!app.source_control.pending);
+
+    click_label(&ctx, &mut app, "Trust Git Repository");
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.snapshot.as_ref().unwrap().root, root);
+
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    git.command(&nested, &["init", "-b", "main"]).unwrap();
+    let nested = git.discover(&nested).unwrap();
+    app.workspace.folders.push(hedit::session::FolderView {
+        path: nested.to_string_lossy().into_owned(),
+        visible: true,
+        collapsed: false,
+        expanded: vec![],
+    });
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.repos.contains(&nested));
+    app.source_control.change_root(&ctx, nested.clone());
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.trust_required(), Some(nested.as_path()));
+    assert!(app.source_control.snapshot.is_none());
+
+    let mut storage = Storage::default();
+    app.source_control.save(&mut storage);
+    assert!(SourceControl::load(Some(&storage))
+        .git_trust()
+        .check(&root)
+        .is_err());
+}
+
+#[test]
+fn replacing_repository_metadata_revokes_late_git_workers() {
+    let (directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let worker = app
+        .source_control
+        .git_trust()
+        .runner(Arc::new(AtomicBool::new(false)));
+    assert!(worker.status_files(&root).is_ok());
+
+    std::fs::rename(
+        root.join(".git"),
+        directory.path().join("previous-metadata"),
+    )
+    .unwrap();
+    git.command(&root, &["init", "-b", "replacement"]).unwrap();
+    assert!(worker.status_files(&root).is_err());
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.trust_required(), Some(root.as_path()));
+    assert!(app.source_control.snapshot.is_none());
+}
+
+#[test]
+fn reattaching_a_folder_requires_fresh_git_trust() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let worker = app
+        .source_control
+        .git_trust()
+        .runner(Arc::new(AtomicBool::new(false)));
+    app.close_folder();
+    assert!(worker.status_files(&root).is_err());
+    app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.trust_required(), Some(root.as_path()));
+    app.trust_git_repository(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot.is_some());
+    assert!(worker.status_files(&root).is_err());
 }
 
 #[test]
@@ -1615,6 +1702,7 @@ fn discovery_keeps_new_repositories_when_the_selected_repository_disappears() {
     assert!(app.source_control.snapshot.is_none());
     assert!(app.source_control.repos.contains(&available));
     app.source_control.change_root(&ctx, available.clone());
+    app.trust_git_repository(&ctx);
     finish_git(&ctx, &mut app);
     assert_eq!(
         app.source_control.snapshot.as_ref().unwrap().root,

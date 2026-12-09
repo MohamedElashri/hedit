@@ -13,8 +13,15 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// Rechecks the original local workspace grant throughout a server session.
+pub type ExecutionLease = Arc<dyn Fn() -> bool + Send + Sync>;
+/// A captured grant can resolve a server project on the service worker.
+pub type WorkspaceLease = Arc<dyn Fn(&Path) -> Option<ExecutionLease> + Send + Sync>;
+type WorkspaceAuthority = dyn Fn(&Path) -> Option<WorkspaceLease> + Send + Sync;
+pub(super) const WORKSPACE_TRUST_ENDED: &str = "Language server workspace trust ended.";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Document {
@@ -231,6 +238,7 @@ pub enum Event {
 struct Envelope {
     ticket: u64,
     operation: Operation,
+    grants: Option<BTreeMap<PathBuf, WorkspaceLease>>,
 }
 /// Dropping a service cancels downloads/requests and tears down all owned
 /// children on its worker. No joins or filesystem operations run on the UI.
@@ -239,15 +247,36 @@ pub struct Service {
     output: mpsc::Receiver<Event>,
     cancel: Arc<AtomicBool>,
     processes: Arc<super::client::Processes>,
+    authority: Option<Arc<WorkspaceAuthority>>,
 }
 impl Service {
     pub fn start(root: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::start_inner(root, wake, None)
+    }
+
+    /// Local editors supply a memory-only grant lookup for each submitted
+    /// attachment. The resulting lease resolves the project on the service
+    /// worker. SSH hosts enforce their connection's trust separately.
+    pub fn start_guarded(
+        root: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        authorize: impl Fn(&Path) -> Option<WorkspaceLease> + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_inner(root, wake, Some(Arc::new(authorize)))
+    }
+
+    fn start_inner(
+        root: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        authority: Option<Arc<WorkspaceAuthority>>,
+    ) -> Self {
         let (input, rx) = mpsc::sync_channel::<Envelope>(8);
         let (tx, output) = mpsc::sync_channel::<Event>(32);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let processes = Arc::new(super::client::Processes::default());
         let worker_processes = processes.clone();
+        let guarded = authority.is_some();
         std::thread::spawn(move || {
             let emit = |event: Event| {
                 let sent = tx.send(event).is_ok();
@@ -261,11 +290,16 @@ impl Service {
                 failed: HashSet::new(),
                 stopped: HashSet::new(),
                 processes: worker_processes,
+                grants: guarded.then(BTreeMap::new),
+                authority_at: Instant::now(),
             };
             while !stop.load(Ordering::Relaxed) {
                 match rx.recv_timeout(Duration::from_millis(40)) {
                     Ok(envelope) => {
                         let ticket = envelope.ticket;
+                        if let Some(grants) = envelope.grants {
+                            worker.grants = Some(grants);
+                        }
                         let request = matches!(
                             &envelope.operation,
                             Operation::Request { .. } | Operation::Rename { .. }
@@ -298,6 +332,7 @@ impl Service {
             output,
             cancel,
             processes,
+            authority,
         }
     }
     /// Adapt the same bounded mailbox to an SSH service. The callback owns
@@ -341,12 +376,30 @@ impl Service {
             output,
             cancel,
             processes: Arc::new(super::client::Processes::default()),
+            authority: None,
         }
     }
     pub fn submit(&self, ticket: u64, operation: Operation) -> Result<(), String> {
         operation.validate()?;
+        // Capture the active grant with the snapshot. A queued document cannot
+        // inherit a new grant if its folder is revoked and then trusted again.
+        let grants = match (&self.authority, &operation) {
+            (Some(authorize), Operation::Sync { documents }) => Some(
+                documents
+                    .iter()
+                    .filter_map(|document| {
+                        authorize(&document.root).map(|grant| (document.root.clone(), grant))
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        };
         self.input
-            .try_send(Envelope { ticket, operation })
+            .try_send(Envelope {
+                ticket,
+                operation,
+                grants,
+            })
             .map_err(|_| "Language-server worker is busy or disconnected.".into())
     }
     pub fn poll(&self) -> Vec<Event> {
@@ -402,6 +455,22 @@ struct Worker {
     failed: HashSet<(String, PathBuf)>,
     stopped: HashSet<String>,
     processes: Arc<super::client::Processes>,
+    grants: Option<BTreeMap<PathBuf, WorkspaceLease>>,
+    authority_at: Instant,
+}
+
+#[derive(Default)]
+struct Wanted {
+    documents: Vec<usize>,
+    leases: BTreeMap<PathBuf, ExecutionLease>,
+}
+
+impl Wanted {
+    fn authority(self) -> (Vec<usize>, Option<ExecutionLease>) {
+        let lease = (!self.leases.is_empty())
+            .then(|| Arc::new(move || self.leases.values().all(|lease| lease())) as ExecutionLease);
+        (self.documents, lease)
+    }
 }
 impl Worker {
     fn status(key: &(String, PathBuf), state: &str, detail: &str) -> Event {
@@ -662,7 +731,7 @@ impl Worker {
         emit: &impl Fn(Event) -> bool,
     ) -> Result<(), String> {
         let registered = self.manager.list()?;
-        let mut wanted: HashMap<(String, PathBuf), Vec<usize>> = HashMap::new();
+        let mut wanted: HashMap<(String, PathBuf), Wanted> = HashMap::new();
         for (index, document) in documents.iter().enumerate() {
             for entry in &registered {
                 if self.stopped.contains(&entry.id)
@@ -679,10 +748,26 @@ impl Worker {
                     continue;
                 }
                 let root = project_root(document, &entry.registration.root_markers);
-                wanted
-                    .entry((entry.id.clone(), root))
-                    .or_default()
-                    .push(index);
+                let key = (entry.id.clone(), root);
+                let existing_lease = wanted
+                    .get(&key)
+                    .is_some_and(|session| session.leases.contains_key(&document.root));
+                let lease = match &self.grants {
+                    Some(grants) if !existing_lease => {
+                        let Some(lease) =
+                            grants.get(&document.root).and_then(|grant| grant(&key.1))
+                        else {
+                            continue;
+                        };
+                        Some(lease)
+                    }
+                    _ => None,
+                };
+                let session = wanted.entry(key).or_default();
+                if let Some(lease) = lease {
+                    session.leases.insert(document.root.clone(), lease);
+                }
+                session.documents.push(index);
             }
         }
         // Retain crash suppression for all still-open projects, including ones
@@ -700,8 +785,8 @@ impl Worker {
                 .map_or(0, |r| r.registration.priority)
         };
         keys.sort_by(|a, b| {
-            wanted[a][0]
-                .cmp(&wanted[b][0])
+            wanted[a].documents[0]
+                .cmp(&wanted[b].documents[0])
                 .then_with(|| priority(&b.0).cmp(&priority(&a.0)))
                 .then_with(|| a.cmp(b))
         });
@@ -718,9 +803,11 @@ impl Worker {
         self.documents = documents;
         let obsolete: Vec<_> = self
             .sessions
-            .keys()
-            .filter(|k| !wanted.contains_key(*k))
-            .cloned()
+            .iter()
+            .filter(|(key, session)| {
+                !wanted.contains_key(*key) || !session.client.workspace_authorized()
+            })
+            .map(|(key, _)| key.clone())
             .collect();
         for key in obsolete {
             if let Some(mut s) = self.sessions.remove(&key) {
@@ -729,7 +816,7 @@ impl Worker {
             }
         }
         for key in selected_keys {
-            let docs = wanted.remove(&key).unwrap();
+            let (docs, workspace) = wanted.remove(&key).unwrap().authority();
             manager::check_cancel(cancel)?;
             if !self.sessions.contains_key(&key) && !self.failed.contains(&key) {
                 if self.sessions.len() >= 8 {
@@ -754,6 +841,7 @@ impl Worker {
                         .unwrap_or_else(|| registration.configuration.clone()),
                     environment: registration.environment.clone(),
                     section: key.0.clone(),
+                    workspace: workspace.clone(),
                 };
                 let started = self.manager.launch(&key.0).and_then(|(launch, lease)| {
                     Client::start_owned(
@@ -781,8 +869,12 @@ impl Worker {
                         emit(Self::status(&key, "Running", ""));
                     }
                     Err(e) => {
-                        self.failed.insert(key.clone());
-                        emit(Self::status(&key, "Failed", &e));
+                        if workspace.as_ref().is_some_and(|check| !check()) {
+                            emit(Self::status(&key, "Stopped", &e));
+                        } else {
+                            self.failed.insert(key.clone());
+                            emit(Self::status(&key, "Failed", &e));
+                        }
                         continue;
                     }
                 }
@@ -790,6 +882,12 @@ impl Worker {
             let Some(session) = self.sessions.get_mut(&key) else {
                 continue;
             };
+            if !session.client.workspace_authorized() {
+                self.sessions.remove(&key);
+                emit(Self::status(&key, "Stopped", WORKSPACE_TRUST_ENDED));
+                continue;
+            }
+            session.client.update_workspace_authority(workspace);
             // Clone text only for the bounded set of selected sessions.
             let docs = docs
                 .into_iter()
@@ -813,14 +911,30 @@ impl Worker {
                     .is_some_and(|d| d.revision == *revision)
             });
             if let Err(e) = result {
+                let revoked = !session.client.workspace_authorized();
                 self.sessions.remove(&key);
-                self.failed.insert(key.clone());
-                emit(Self::status(&key, "Failed", &e));
+                if revoked {
+                    emit(Self::status(&key, "Stopped", &e));
+                } else {
+                    self.failed.insert(key.clone());
+                    emit(Self::status(&key, "Failed", &e));
+                }
             }
         }
         Ok(())
     }
     fn poll(&mut self, emit: &impl Fn(Event) -> bool) {
+        if self.grants.is_some() && self.authority_at.elapsed() >= Duration::from_millis(250) {
+            self.authority_at = Instant::now();
+            self.sessions.retain(|key, session| {
+                if session.client.workspace_authorized() {
+                    true
+                } else {
+                    emit(Self::status(key, "Stopped", WORKSPACE_TRUST_ENDED));
+                    false
+                }
+            });
+        }
         let mut failed = vec![];
         for (key, session) in &mut self.sessions {
             if let Err(e) = session.client.poll() {
@@ -1104,6 +1218,8 @@ mod tests {
             failed: HashSet::new(),
             stopped: HashSet::new(),
             processes: Arc::new(super::super::client::Processes::default()),
+            grants: None,
+            authority_at: Instant::now(),
         };
         let document = Document {
             path: dir.path().join("main.rs"),

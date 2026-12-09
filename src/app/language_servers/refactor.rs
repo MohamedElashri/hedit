@@ -459,13 +459,10 @@ mod tests {
         assert_eq!(app.active().view.id, active);
         assert_eq!(app.active().page.text, before);
         assert_eq!(app.workspace.open[index].page.text, "😀 target\n");
-        app.workspace.checkpoint().unwrap();
-        let started = Instant::now();
-        while app.checkpoint_pending {
-            app.receive(&ctx);
-            assert!(started.elapsed() < Duration::from_secs(5));
-            thread::sleep(Duration::from_millis(5));
+        if let Some(worker) = app.checkpoint_worker.take() {
+            worker.join().unwrap();
         }
+        app.workspace.checkpoint().unwrap();
         drop(app);
         let (restored, errors) =
             Workspace::restore(dir.path().canonicalize().unwrap().join("session")).unwrap();

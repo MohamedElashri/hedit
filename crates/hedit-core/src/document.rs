@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, Metadata},
-    io::{self, Write},
+    io::{self, Seek, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -39,6 +39,13 @@ struct Stamp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<(u64, u64)>,
 }
+
+struct SaveReview<'a> {
+    path: &'a Path,
+    expected: &'a [u8; 32],
+    written: [u8; 32],
+}
+
 impl Stamp {
     fn read(path: &Path) -> Result<Self, String> {
         Self::from_metadata(&fs::metadata(path).map_err(err)?)
@@ -356,6 +363,10 @@ pub fn save_destination(requested: &Path) -> Result<PathBuf, String> {
     if requested.exists() {
         return fs::canonicalize(requested).map_err(err);
     }
+    entry_in_existing_parent(requested)
+}
+
+fn entry_in_existing_parent(requested: &Path) -> Result<PathBuf, String> {
     let parent = requested
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -752,12 +763,21 @@ impl Document {
         }
     }
     pub fn open(id: u64, path: &Path) -> Result<Self, String> {
-        if crate::backend::is_remote(path) {
-            return Err("Remote files must be opened through their workspace.".into());
-        }
+        Self::recover_reviewed_save(path)?;
+        Self::open_local(id, path, None)
+    }
 
+    pub fn open_with_encoding(id: u64, path: &Path, label: &str) -> Result<Self, String> {
+        Self::recover_reviewed_save(path)?;
+        Self::open_local(id, path, Some(label))
+    }
+
+    fn open_local(id: u64, path: &Path, label: Option<&str>) -> Result<Self, String> {
         let path = fs::canonicalize(path).map_err(err)?;
         let file = crate::file_io::open_regular(&path).map_err(err)?;
+        if let Some(label) = label {
+            return Self::from_encoded_file(id, path, file, label);
+        }
         let mut prefix = [0; 3];
         let count = file.metadata().map_err(err)?.len().min(3) as usize;
         read_exact_at(&file, &mut prefix[..count], 0)?;
@@ -767,14 +787,19 @@ impl Document {
         }
         Self::from_file(id, file, Some(path))
     }
-    pub fn open_with_encoding(id: u64, path: &Path, label: &str) -> Result<Self, String> {
+    pub(crate) fn recover_reviewed_save(path: &Path) -> Result<(), String> {
         if crate::backend::is_remote(path) {
             return Err("Remote files must be opened through their workspace.".into());
         }
+        save_target::review::recover(&entry_in_existing_parent(path)?)
+    }
 
-        let path = fs::canonicalize(path).map_err(err)?;
-        let file = crate::file_io::open_regular(&path).map_err(err)?;
-        Self::from_encoded_file(id, path, file, label)
+    pub(crate) fn reviewed_save_artifact(name: &str) -> bool {
+        save_target::review::is_artifact(name)
+    }
+
+    pub(crate) fn recover_reviewed_save_entry(path: PathBuf) -> Result<Option<PathBuf>, String> {
+        save_target::review::recover_missing_entry(path)
     }
     fn from_encoded_file(
         id: u64,
@@ -782,7 +807,6 @@ impl Document {
         mut file: File,
         label: &str,
     ) -> Result<Self, String> {
-        use std::io::Seek;
         let metadata = file.metadata().map_err(err)?;
         if !metadata.is_file() || metadata.len() > crate::text_encoding::DECODE_LIMIT {
             return Err("Encoding conversion supports regular files up to 32 MiB.".into());
@@ -1192,23 +1216,15 @@ impl Document {
         Ok(doc)
     }
     pub fn open_or_new(id: u64, path: &Path) -> Result<Self, String> {
-        if crate::backend::is_remote(path) {
-            return Err("Remote files must be opened through their workspace.".into());
-        }
-
         Self::open_or_new_with_encoding(id, path, "UTF-8")
     }
     /// Restore a named buffer using its selected encoding, including when the
     /// file has not been created yet. UTF-8 retains automatic BOM detection.
     pub fn open_or_new_with_encoding(id: u64, path: &Path, label: &str) -> Result<Self, String> {
-        if crate::backend::is_remote(path) {
-            return Err("Remote files must be opened through their workspace.".into());
-        }
-
+        Self::recover_reviewed_save(path)?;
         let label = crate::text_encoding::canonical(label)?;
         match fs::symlink_metadata(path) {
-            Ok(_) if label == "UTF-8" => Self::open(id, path),
-            Ok(_) => Self::open_with_encoding(id, path, label),
+            Ok(_) => Self::open_local(id, path, (label != "UTF-8").then_some(label)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let parent = fs::canonicalize(path.parent().ok_or("Invalid file directory.")?)
                     .map_err(err)?;
@@ -2135,19 +2151,56 @@ impl Document {
         if self.ephemeral {
             return self.save_remote(target.as_deref(), None);
         }
+        self.save_local(target, None)
+    }
 
-        self.check_source()?;
+    pub(crate) fn save_reviewed(
+        &mut self,
+        path: &Path,
+        expected_digest: &[u8; 32],
+    ) -> Result<[u8; 32], String> {
+        self.ensure_workspace_writable()?;
+        if self.ephemeral {
+            return Err("Remote replacements must be saved by their workspace.".into());
+        }
+        crate::search::check_undo_size(self.size, crate::text_encoding::DECODE_LIMIT)?;
+        let mut review = SaveReview {
+            path,
+            expected: expected_digest,
+            written: [0; 32],
+        };
+        self.save_local(None, Some(&mut review))?;
+        Ok(review.written)
+    }
+
+    fn save_local(
+        &mut self,
+        target: Option<PathBuf>,
+        mut review: Option<&mut SaveReview<'_>>,
+    ) -> Result<Info, String> {
         let requested = target
             .or_else(|| self.path.clone())
             .ok_or("Choose a path using Save As.")?;
-        if self.path.as_ref() == Some(&requested) {
+        let target = if let Some(review) = &review {
+            entry_in_existing_parent(review.path)?
+        } else {
+            save_destination(&requested)?
+        };
+        save_target::review::recover(&target)?;
+        self.check_source()?;
+        if self
+            .path
+            .as_ref()
+            .is_some_and(|path| path == &requested || path == &target)
+        {
             self.check_original()?;
         }
-        let target = save_destination(&requested)?;
-        if self.path.as_ref() == Some(&target) {
-            self.check_original()?;
-        }
-        let target_metadata = match fs::metadata(&target) {
+        let metadata = if review.is_some() {
+            fs::symlink_metadata(&target)
+        } else {
+            fs::metadata(&target)
+        };
+        let target_metadata = match metadata {
             Ok(meta) => Some(meta),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(err(error)),
@@ -2162,14 +2215,33 @@ impl Document {
             .as_ref()
             .map(Stamp::from_metadata)
             .transpose()?;
+        if review.is_some()
+            && (!target_metadata.as_ref().is_some_and(Metadata::is_file)
+                || !self
+                    .stamp
+                    .as_ref()
+                    .zip(target_stamp.as_ref())
+                    .is_some_and(|(original, target)| original.matches(target)))
+        {
+            return Err("The reviewed replacement file changed before saving.".into());
+        }
         let parent = target.parent().ok_or("Invalid save directory.")?;
-        let staging = target_stamp
-            .as_ref()
-            .map(|_| save_target::staging_directory(parent))
-            .transpose()
-            .map_err(err)?;
-        let mut temp = NamedTempFile::new_in(staging.as_ref().map_or(parent, |dir| dir.path()))
-            .map_err(err)?;
+        let staging = if review.is_some() {
+            Some(save_target::review::staging_directory(parent).map_err(err)?)
+        } else {
+            target_stamp
+                .as_ref()
+                .map(|_| save_target::staging_directory(parent))
+                .transpose()
+                .map_err(err)?
+        };
+        let directory = staging.as_ref().map_or(parent, |dir| dir.path());
+        let mut temp = if review.is_some() {
+            save_target::review::candidate(directory)
+        } else {
+            NamedTempFile::new_in(directory)
+        }
+        .map_err(err)?;
         // Preserve access restrictions before any content reaches the temporary
         // file, as well as when it replaces the destination.
         if target_metadata.is_some() {
@@ -2177,6 +2249,13 @@ impl Document {
                 .map_err(|error| format!("Could not preserve save permissions: {error}"))?;
         }
         self.write_encoded_content(temp.as_file_mut())?;
+        if let Some(review) = review.as_mut() {
+            let file = temp.as_file_mut();
+            let size = file.metadata().map_err(err)?.len();
+            crate::search::check_undo_size(size, crate::text_encoding::DECODE_LIMIT)?;
+            file.rewind().map_err(err)?;
+            review.written = crate::file_io::sha256(file, size).map_err(err)?;
+        }
         self.check_source()?;
         if self.path.as_ref() == Some(&target) {
             self.check_original()?;
@@ -2198,8 +2277,19 @@ impl Document {
         }
         // A destination checked as absent must still be absent at publication.
         let file = if let (Some(expected), Some(staging)) = (target_stamp, staging) {
-            save_target::replace(temp, staging, &target, &expected)
-                .map_err(|error| format!("Could not publish the saved file: {error}"))?
+            if let Some(review) = review {
+                save_target::review::replace(
+                    temp,
+                    staging,
+                    &target,
+                    &expected,
+                    *review.expected,
+                    review.written,
+                )
+            } else {
+                save_target::replace(temp, staging, &target, &expected)
+            }
+            .map_err(|error| format!("Could not publish the saved file: {error}"))?
         } else {
             temp.persist_noclobber(&target).map_err(|failure| {
                 if failure.error.kind() == io::ErrorKind::AlreadyExists {

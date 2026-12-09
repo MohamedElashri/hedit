@@ -864,6 +864,66 @@ fn dropping_a_workspace_stops_a_server_during_initialize_and_releases_its_lease(
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn revoking_workspace_trust_stops_the_language_servers_helper() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Manager::new(dir.path().join("servers"));
+    let pid_file = dir.path().join("helper.pid");
+    manager
+        .configure(
+            "fixture",
+            registration(&["--helper-pid-file", pid_file.to_str().unwrap()]),
+        )
+        .unwrap();
+    let trusted = Arc::new(AtomicBool::new(true));
+    let flag = trusted.clone();
+    let execution: ExecutionLease = Arc::new(move || flag.load(Ordering::Acquire));
+    let workspace: WorkspaceLease = Arc::new(move |_| Some(execution.clone()));
+    let service = Service::start_guarded(manager.root().to_owned(), Arc::new(|| {}), move |_| {
+        Some(workspace.clone())
+    });
+    service
+        .submit(
+            1,
+            Operation::Sync {
+                documents: vec![Document {
+                    path: dir.path().join("main.rs"),
+                    root: dir.path().into(),
+                    language: "rust".into(),
+                    revision: 1,
+                    text: "fn main() {}".into(),
+                    dirty: true,
+                }],
+            },
+        )
+        .unwrap();
+    let (result, events) = wait(&service, 1);
+    result.unwrap();
+    let contents = std::fs::read_to_string(pid_file).unwrap_or_else(|e| {
+        panic!("Language-server fixture helper did not start: {e}; {events:?}")
+    });
+    let pid = contents.parse().unwrap();
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+    let helper = unsafe { OwnedHandle::from_raw_handle(handle) };
+    assert_eq!(
+        unsafe { WaitForSingleObject(helper.as_raw_handle(), 0) },
+        WAIT_TIMEOUT
+    );
+    trusted.store(false, Ordering::Release);
+    assert_eq!(
+        unsafe { WaitForSingleObject(helper.as_raw_handle(), 5000) },
+        WAIT_OBJECT_0
+    );
+}
+
 #[test]
 fn raw_server_settings_are_returned_for_the_registered_configuration_section() {
     let dir = tempfile::tempdir().unwrap();
