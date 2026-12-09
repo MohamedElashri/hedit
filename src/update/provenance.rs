@@ -221,7 +221,7 @@ fn allows_execution(path: &Path) -> std::io::Result<bool> {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: statfs initialized the structure on success.
-    Ok(unsafe { mount.assume_init() }.f_flags & libc::MNT_NOEXEC == 0)
+    Ok(unsafe { mount.assume_init() }.f_flags & libc::MNT_NOEXEC as u32 == 0)
 }
 
 // Digests are pinned to the upstream GitHub CLI release and are independent of
