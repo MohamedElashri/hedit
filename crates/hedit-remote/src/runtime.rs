@@ -1269,7 +1269,7 @@ mod tests {
         let (_temp, journal, _, _) = language_fixture();
         let root = journal.root_file().unwrap();
         let source = journal.root_path().unwrap().join("main.rs");
-        let publish = |text, expected| {
+        let publish = |text: &str, expected: &[u8]| {
             host::publish_replacement(&root, b"main.rs", text, "UTF-8", false, expected)
         };
         let original = Sha256::digest(b"fo");
