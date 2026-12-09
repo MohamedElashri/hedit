@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "hedit"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "ab_glyph",
  "accesskit_consumer",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-broker"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-json-tools"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "hedit-broker",
  "hedit-plugin",
@@ -2111,7 +2111,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-plugin"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "getrandom 0.4.3",
  "hex",
@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-protocol"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-remote"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.23.1",
  "cap-std",
