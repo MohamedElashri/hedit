@@ -2,7 +2,8 @@
 use super::{local_image_path, PixelBudget, PixelReservation, PreviewImageError, IMAGE_SCHEME};
 use eframe::egui;
 use egui::load::{
-    LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll,
+    ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint, SizedTexture, TextureLoadResult,
+    TextureLoader, TexturePoll,
 };
 use image::ImageDecoder as _;
 use std::{
@@ -89,15 +90,14 @@ impl Raster {
 }
 
 impl Cache {
-    fn byte_size(&self) -> usize {
+    fn byte_size(&self, textures: bool) -> usize {
         self.entries
             .values()
             .filter_map(|entry| match &entry.state {
-                Poll::Ready(Ok(raster)) => Some(
-                    raster.image.pixels.len()
-                        * size_of::<egui::Color32>()
-                        * (1 + raster.textures.len()),
-                ),
+                Poll::Ready(Ok(raster)) => {
+                    let copies = if textures { raster.textures.len() } else { 1 };
+                    Some(raster.image.pixels.len() * size_of::<egui::Color32>() * copies)
+                }
                 _ => None,
             })
             .sum()
@@ -234,18 +234,12 @@ fn decode(bytes: &[u8], side: u32) -> Result<egui::ColorImage, String> {
     ))
 }
 
-impl TextureLoader for Images {
+impl ImageLoader for Images {
     fn id(&self) -> &str {
         IMAGE_SCHEME
     }
 
-    fn load(
-        &self,
-        ctx: &egui::Context,
-        uri: &str,
-        options: egui::TextureOptions,
-        _: SizeHint,
-    ) -> TextureLoadResult {
+    fn load(&self, ctx: &egui::Context, uri: &str, _: SizeHint) -> ImageLoadResult {
         let decoded = uri
             .strip_prefix(IMAGE_SCHEME)
             .ok_or(LoadError::NotSupported)?;
@@ -264,12 +258,13 @@ impl TextureLoader for Images {
         }) {
             cache.entries.remove(uri);
         }
-        let budget = cache.pixels.clone();
-        if let Some(entry) = cache.entries.get_mut(uri) {
-            return match &mut entry.state {
-                Poll::Ready(Ok(raster)) => raster.texture(ctx, uri, options, &budget),
+        if let Some(entry) = cache.entries.get(uri) {
+            return match &entry.state {
+                Poll::Ready(Ok(raster)) => Ok(ImagePoll::Ready {
+                    image: raster.image.clone(),
+                }),
                 Poll::Ready(Err(error)) => Err(LoadError::Loading(error.message().to_owned())),
-                Poll::Pending => Ok(TexturePoll::Pending { size: None }),
+                Poll::Pending => Ok(ImagePoll::Pending { size: None }),
             };
         }
         if cache.entries.len() >= MAX_IMAGES {
@@ -278,7 +273,7 @@ impl TextureLoader for Images {
             ));
         }
         if cache.working >= MAX_WORKERS {
-            return Ok(TexturePoll::Pending { size: None });
+            return Ok(ImagePoll::Pending { size: None });
         }
         cache.working += 1;
         cache.sequence = cache.sequence.wrapping_add(1);
@@ -315,7 +310,7 @@ impl TextureLoader for Images {
                 .complete(uri, request, Err(error.clone()));
             return Err(LoadError::Loading(error));
         }
-        Ok(TexturePoll::Pending { size: None })
+        Ok(ImagePoll::Pending { size: None })
     }
 
     fn forget(&self, uri: &str) {
@@ -327,7 +322,48 @@ impl TextureLoader for Images {
     }
 
     fn byte_size(&self) -> usize {
-        self.cache.lock().unwrap().byte_size()
+        self.cache.lock().unwrap().byte_size(false)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.cache.lock().unwrap().working != 0
+    }
+}
+
+impl TextureLoader for Images {
+    fn id(&self) -> &str {
+        IMAGE_SCHEME
+    }
+
+    fn load(
+        &self,
+        ctx: &egui::Context,
+        uri: &str,
+        options: egui::TextureOptions,
+        size_hint: SizeHint,
+    ) -> TextureLoadResult {
+        if let ImagePoll::Pending { size } = ImageLoader::load(self, ctx, uri, size_hint)? {
+            return Ok(TexturePoll::Pending { size });
+        }
+        let Cache {
+            entries, pixels, ..
+        } = &mut *self.cache.lock().unwrap();
+        match entries.get_mut(uri).map(|entry| &mut entry.state) {
+            Some(Poll::Ready(Ok(raster))) => raster.texture(ctx, uri, options, pixels),
+            _ => Ok(TexturePoll::Pending { size: None }),
+        }
+    }
+
+    fn forget(&self, uri: &str) {
+        ImageLoader::forget(self, uri);
+    }
+
+    fn forget_all(&self) {
+        ImageLoader::forget_all(self);
+    }
+
+    fn byte_size(&self) -> usize {
+        self.cache.lock().unwrap().byte_size(true)
     }
 }
 
@@ -362,10 +398,10 @@ mod image_path_tests {
         cache.working = 2;
         let image = egui::ColorImage::filled([3, 2], egui::Color32::WHITE);
         cache.complete(uri, 1, Ok(image.clone()));
-        assert_eq!(cache.byte_size(), 0);
+        assert_eq!(cache.byte_size(false), 0);
         assert!(cache.entries[uri].state.is_pending());
         cache.complete(uri, 2, Ok(image));
-        assert_eq!(cache.byte_size(), 24);
+        assert_eq!(cache.byte_size(false), 24);
         assert_eq!(cache.working, 0);
     }
 
@@ -428,13 +464,7 @@ mod image_path_tests {
             "%5C%5C%3F%5CGLOBALROOT%5CDevice%5Cimage.png",
         ] {
             let uri = format!("{IMAGE_SCHEME}1/{target}");
-            let error = images
-                .load(
-                    &ctx,
-                    &uri,
-                    egui::TextureOptions::LINEAR,
-                    SizeHint::default(),
-                )
+            let error = ImageLoader::load(&images, &ctx, &uri, SizeHint::default())
                 .err()
                 .expect("network and device images must be rejected")
                 .to_string();

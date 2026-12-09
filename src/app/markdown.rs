@@ -616,6 +616,7 @@ impl HeditApp {
             self.markdown.media.forget(retired);
         }
         if !self.markdown.installed {
+            ui.ctx().add_image_loader(self.markdown.images.clone());
             ui.ctx().add_texture_loader(self.markdown.images.clone());
             self.markdown.installed = true;
         }
