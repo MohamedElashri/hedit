@@ -489,11 +489,9 @@ pub fn folders(
         let (text, bytes, encoding, bom) = if let Some(text) = in_editor {
             (text.clone(), vec![], "", false)
         } else {
-            if std::fs::metadata(&path).map_or(true, |m| m.len() > FILE_LIMIT) {
-                result.skipped += 1;
-                continue;
-            }
-            let bytes = match std::fs::read(&path) {
+            let bytes = match crate::file_io::open_regular(&path)
+                .and_then(|file| crate::file_io::read_bounded(file, FILE_LIMIT))
+            {
                 Ok(b) => b,
                 Err(_) => {
                     result.skipped += 1;
