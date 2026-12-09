@@ -182,16 +182,22 @@ pub fn read_encoded(root: &File, bytes: &[u8]) -> Result<(String, String, bool, 
     Ok((text, encoding, bom, Sha256::digest(&raw).to_vec()))
 }
 
-pub(crate) fn encode_replacement(
+pub(crate) fn publish_replacement(
+    root: &File,
+    path: &[u8],
     text: &str,
     encoding: &str,
     bom: bool,
-) -> std::result::Result<Vec<u8>, String> {
+    expected: &[u8],
+) -> std::result::Result<[u8; 32], String> {
     use hedit_core::search::check_undo_size;
+    use sha2::{Digest, Sha256};
+
     check_undo_size(text.len() as u64, MAX_DOCUMENT as u64)?;
     let bytes = hedit_core::text_encoding::encode(text, encoding, bom)?;
     check_undo_size(bytes.len() as u64, ENCODED_DOCUMENT_LIMIT)?;
-    Ok(bytes)
+    atomic_save(root, path, &bytes, Some(expected)).map_err(|error| error.to_string())?;
+    Ok(Sha256::digest(&bytes).into())
 }
 
 pub fn atomic_save(root: &File, path: &[u8], bytes: &[u8], expected: Option<&[u8]>) -> Result<()> {
