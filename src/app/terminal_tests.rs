@@ -1061,8 +1061,7 @@ fn stale_terminal_font_results_do_not_replace_a_new_selection() {
         size: 20.0,
     });
     app.terminal_font_generation = 2;
-    app.busy = true;
-    app.job_editor_focus = Some(egui::Id::unique("busy-editor"));
+    app.start_test_job(Some(egui::Id::unique("busy-editor")));
     let notice = app.notice.clone();
     app.tx
         .send(Ok(Action::TerminalFont(
@@ -1072,8 +1071,8 @@ fn stale_terminal_font_results_do_not_replace_a_new_selection() {
         )))
         .unwrap();
     app.receive(&ctx);
-    assert!(app.busy);
-    assert_eq!(app.job_editor_focus, Some(egui::Id::unique("busy-editor")));
+    assert!(app.jobs.is_running());
+    assert_eq!(app.test_job_focus(), Some(egui::Id::unique("busy-editor")));
     assert_eq!(app.notice, notice);
     assert!(app.terminal_font.is_none());
     app.settings.terminal_font = None;
@@ -1085,8 +1084,8 @@ fn stale_terminal_font_results_do_not_replace_a_new_selection() {
         )))
         .unwrap();
     app.receive(&ctx);
-    assert!(app.busy);
-    assert_eq!(app.job_editor_focus, Some(egui::Id::unique("busy-editor")));
+    assert!(app.jobs.is_running());
+    assert_eq!(app.test_job_focus(), Some(egui::Id::unique("busy-editor")));
     assert_eq!(app.notice, notice);
     assert!(app.terminal_font.is_none());
     app.settings.terminal_font = Some(TerminalFont {
@@ -1101,10 +1100,10 @@ fn stale_terminal_font_results_do_not_replace_a_new_selection() {
         )))
         .unwrap();
     app.receive(&ctx);
-    assert!(app.busy);
-    assert_eq!(app.job_editor_focus, Some(egui::Id::unique("busy-editor")));
+    assert!(app.jobs.is_running());
+    assert_eq!(app.test_job_focus(), Some(egui::Id::unique("busy-editor")));
     assert!(app.notice.contains("cannot load selected font"));
-    app.busy = false;
+    app.clear_test_job();
     settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
 }
 

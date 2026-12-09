@@ -95,7 +95,7 @@ impl HeditApp {
     }
 
     pub(super) fn review_workspace_undo(&mut self, ctx: &egui::Context) {
-        if self.busy || self.closing || !self.can_undo_workspace_edit() {
+        if self.jobs.is_running() || self.closing || !self.can_undo_workspace_edit() {
             return;
         }
         let open = self.workspace_undo_open_buffers();
@@ -158,7 +158,7 @@ impl HeditApp {
                     });
                 apply = ui
                     .add_enabled(
-                        available > 0 && !self.busy && !self.closing,
+                        available > 0 && !self.jobs.is_running() && !self.closing,
                         egui::Button::new(format!("Undo changes in {available} files")),
                     )
                     .clicked();
@@ -171,7 +171,7 @@ impl HeditApp {
     }
 
     pub(super) fn undo_workspace_edit(&mut self, ctx: &egui::Context) {
-        if self.busy || self.closing || !self.can_undo_workspace_edit() {
+        if self.jobs.is_running() || self.closing || !self.can_undo_workspace_edit() {
             return;
         }
         let open = self.workspace_undo_open_buffers();
@@ -302,7 +302,7 @@ mod tests {
         std::fs::write(root.join("changed-later.txt"), "external after review").unwrap();
         app.undo_workspace_edit(&ctx);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while app.busy {
+        while app.jobs.is_running() {
             assert!(Instant::now() < deadline, "remote undo did not finish");
             app.receive(&ctx);
             thread::sleep(Duration::from_millis(5));

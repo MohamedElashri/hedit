@@ -13,8 +13,7 @@ impl HeditApp {
             .iter()
             .map(|f| PathBuf::from(&f.path))
             .collect::<Vec<_>>();
-        let cancel = Arc::clone(&self.cancel);
-        self.job(ctx, move || {
+        self.job_with_cancel(ctx, move |cancel| {
             let found = hedit::counterpart::find(&path, &roots, &cancel)?;
             Ok(Action::Quality(Box::new(quality::Event::Counterparts(
                 view, path, found,

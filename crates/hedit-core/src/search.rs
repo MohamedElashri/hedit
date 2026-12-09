@@ -1,6 +1,7 @@
 //! Shared Unicode search and reviewable, guarded folder replacements.
 use regex::{Regex, RegexBuilder};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -9,6 +10,63 @@ use std::{
 
 pub const MATCH_LIMIT: usize = 20_000;
 pub const FILE_LIMIT: u64 = 16 * 1024 * 1024;
+const REPLACEMENT_LIMIT: usize = 64 * 1024 * 1024;
+/// Memory reserved for one SSH task's immutable open-buffer snapshot.
+#[derive(Default)]
+pub struct RemoteOverlayBudget {
+    bytes: usize,
+    files: usize,
+}
+
+impl RemoteOverlayBudget {
+    pub fn reserve(&mut self, path: &Path, text_bytes: usize) -> Result<(), String> {
+        let bytes = self
+            .bytes
+            .saturating_add(path.as_os_str().len())
+            .saturating_add(text_bytes);
+        if self.files == 128 || bytes > FILE_LIMIT as usize {
+            return Err("The SSH search snapshot exceeds 16 MiB or 128 files. Narrow the folders or save some edits and retry.".into());
+        }
+        self.bytes = bytes;
+        self.files += 1;
+        Ok(())
+    }
+}
+
+pub fn remote_open_buffers<'a>(
+    roots: &[PathBuf],
+    filter: &str,
+    open: impl IntoIterator<Item = (PathBuf, &'a str)>,
+) -> Result<HashMap<PathBuf, String>, String> {
+    let Some(root) = roots.first() else {
+        return Ok(HashMap::new());
+    };
+    let remote = root
+        .to_str()
+        .ok_or("Invalid remote path.")?
+        .replace('\\', "/");
+    let workspace = remote
+        .strip_prefix("hedit-ssh://")
+        .ok_or("Invalid remote path.")?;
+    let session = workspace.split('/').next().unwrap_or_default();
+    let prefix = format!("hedit-ssh://{session}");
+    let relative = |path: &Path| crate::backend::remote_relative_bytes(&prefix, path);
+    let roots = roots
+        .iter()
+        .map(|root| relative(root))
+        .collect::<Result<_, _>>()?;
+    let filter = RemoteFilenameFilter::compile(roots, filter)?;
+    let mut budget = RemoteOverlayBudget::default();
+    let mut snapshot = HashMap::new();
+    for (path, text) in open {
+        if relative(&path).is_ok_and(|bytes| filter.matches(&bytes)) {
+            budget.reserve(&path, text.len())?;
+            snapshot.insert(path, text.to_owned());
+        }
+    }
+    Ok(snapshot)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -117,45 +175,85 @@ pub fn replace(
 ) -> Result<(String, usize), String> {
     let re = options.compile(query)?;
     let found = matching_ranges(&re, text, scope)?;
-    replace_matches(text, replacement, options.regex.then_some(&re), &found)
+    replace_matches(
+        text,
+        replacement,
+        options.regex.then_some(&re),
+        &found,
+        REPLACEMENT_LIMIT,
+    )
 }
 
-fn replace_matches(
+pub fn replace_matches(
     text: &str,
     replacement: &str,
     captures: Option<&Regex>,
     found: &[Range<usize>],
+    limit: usize,
 ) -> Result<(String, usize), String> {
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    if let Some(re) = captures {
-        for hit in found {
-            let captures = re.captures_at(text, hit.start).unwrap();
-            out.push_str(&text[at..hit.start]);
-            captures.expand(replacement, &mut out);
-            at = hit.end;
-            if out.len() > 64 * 1024 * 1024 {
-                return Err("Replacement exceeds 64 MiB; narrow the search.".into());
-            }
-        }
-    } else {
-        for hit in found {
-            out.push_str(&text[at..hit.start]);
-            out.push_str(replacement);
-            at = hit.end;
-            if out.len() > 64 * 1024 * 1024 {
-                return Err("Replacement exceeds 64 MiB; narrow the search.".into());
-            }
-        }
+    fn exceeded() -> String {
+        "Replacement exceeds the preview limit. Narrow the search or shorten the replacement."
+            .into()
     }
-    if out.len() + text.len() - at > 64 * 1024 * 1024 {
-        return Err("Replacement exceeds 64 MiB; narrow the search.".into());
+    if replacement.len() > limit {
+        return Err(exceeded());
+    }
+    let indices: HashMap<_, _> = captures
+        .into_iter()
+        .flat_map(Regex::capture_names)
+        .enumerate()
+        .filter_map(|(index, name)| Some((name?, index)))
+        .collect();
+    let mut out = String::with_capacity(text.len().min(limit));
+    let mut at = 0;
+    for hit in found {
+        let preceding = text.get(at..hit.start).ok_or("Invalid search match.")?;
+        if hit.end < hit.start
+            || !text.is_char_boundary(hit.end)
+            || out.len().saturating_add(preceding.len()) > limit
+        {
+            return Err(exceeded());
+        }
+        out.push_str(preceding);
+        if let Some(regex) = captures {
+            let captures = regex
+                .captures_at(text, hit.start)
+                .ok_or("Search match changed.")?;
+            let mut overflow = false;
+            regex_automata::util::interpolate::string(
+                replacement,
+                |index, out| {
+                    if let Some(value) = captures.get(index) {
+                        if out.len() + value.len() > limit {
+                            overflow = true;
+                        } else if !overflow {
+                            out.push_str(value.as_str());
+                        }
+                    }
+                },
+                |name| indices.get(name).copied(),
+                &mut out,
+            );
+            if overflow || out.len() > limit {
+                return Err(exceeded());
+            }
+        } else {
+            if out.len() + replacement.len() > limit {
+                return Err(exceeded());
+            }
+            out.push_str(replacement);
+        }
+        at = hit.end;
+    }
+    if out.len() + text.len() - at > limit {
+        return Err(exceeded());
     }
     out.push_str(&text[at..]);
     Ok((out, found.len()))
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Hit {
+    #[serde(with = "crate::wire_path")]
     pub path: PathBuf,
     pub line: usize,
     pub column: usize,
@@ -172,12 +270,14 @@ pub struct ContextLine {
 /// One file's matches, with a line of context around each.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FileHits {
+    #[serde(with = "crate::wire_path")]
     pub path: PathBuf,
     pub count: usize,
     pub lines: Vec<ContextLine>,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FilePlan {
+    #[serde(with = "crate::wire_path")]
     pub path: PathBuf,
     /// The text came from a file open in the editor rather than from disk.
     pub open: bool,
@@ -188,7 +288,7 @@ pub struct FilePlan {
     pub bom: bool,
     pub selected: bool,
 }
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Results {
     pub hits: Vec<Hit>,
     pub files: Vec<FileHits>,
@@ -230,9 +330,6 @@ fn walk_counting_skips(
             (directory || !name.ends_with(".hedit-workspace"))
                 && !crate::folder::excluded(&name, directory)
         });
-    if filter.len() > 4096 {
-        return Err("Filename filters are limited to 4096 bytes.".into());
-    }
     let patterns = filename_patterns(filter)?;
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -267,7 +364,10 @@ fn walk_counting_skips(
     Ok((out, skipped))
 }
 
-fn filename_patterns(filter: &str) -> Result<Vec<globset::GlobMatcher>, String> {
+fn filename_globs(filter: &str, remote: bool) -> Result<Vec<globset::Glob>, String> {
+    if filter.len() > 4096 {
+        return Err("Filename filters are limited to 4096 bytes.".into());
+    }
     let mut start = 0;
     let mut braces = 0usize;
     let mut class = false;
@@ -291,14 +391,69 @@ fn filename_patterns(filter: &str) -> Result<Vec<globset::GlobMatcher>, String> 
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(|pattern| {
+            let remote_pattern;
+            let pattern = if remote {
+                remote_pattern = pattern.replace('\\', "\\\\");
+                remote_pattern.as_str()
+            } else {
+                pattern
+            };
             globset::GlobBuilder::new(pattern)
                 .literal_separator(true)
-                .backslash_escape(false)
+                .backslash_escape(remote)
                 .build()
-                .map(|g| g.compile_matcher())
                 .map_err(|e| e.to_string())
         })
         .collect()
+}
+
+fn filename_patterns(filter: &str) -> Result<Vec<globset::GlobMatcher>, String> {
+    Ok(filename_globs(filter, false)?
+        .iter()
+        .map(globset::Glob::compile_matcher)
+        .collect())
+}
+
+/// Match workspace-relative Unix path bytes on both the editor and SSH host.
+pub struct RemoteFilenameFilter {
+    roots: Vec<Vec<u8>>,
+    patterns: regex::bytes::RegexSet,
+}
+
+impl RemoteFilenameFilter {
+    pub fn compile(roots: Vec<Vec<u8>>, filter: &str) -> Result<Self, String> {
+        let globs = filename_globs(filter, true)?;
+        // GlobMatcher normalizes native separators. An SSH path always has
+        // Unix separators, even when the editor runs on Windows.
+        let patterns = regex::bytes::RegexSetBuilder::new(globs.iter().map(globset::Glob::regex))
+            .dot_matches_new_line(true)
+            .build()
+            .map_err(|error| error.to_string())?;
+        Ok(Self { roots, patterns })
+    }
+
+    pub fn matches(&self, path: &[u8]) -> bool {
+        if path.is_empty() || path.starts_with(&[0]) {
+            return false;
+        }
+        let mut relative = self.roots.iter().filter_map(|root| {
+            if root.is_empty() {
+                Some(path)
+            } else {
+                path.strip_prefix(root.as_slice())?.strip_prefix(b"/")
+            }
+        });
+        let Some(first) = relative.next() else {
+            return false;
+        };
+        self.patterns.is_empty()
+            || self.patterns.is_match(path)
+            || self
+                .patterns
+                .is_match(path.rsplit(|byte| *byte == b'/').next().unwrap_or(path))
+            || self.patterns.is_match(first)
+            || relative.any(|path| self.patterns.is_match(path))
+    }
 }
 
 fn filename_matches(path: &Path, roots: &[PathBuf], patterns: &[globset::GlobMatcher]) -> bool {
@@ -374,33 +529,28 @@ fn glob_matches(pattern: &str, text: &str, backslash_escape: bool) -> bool {
 /// The lines to show for matches on `matched` lines (1-based, with the
 /// column of the first match): each with the line before and after it.
 fn context(text: &str, matched: &[(usize, usize, String)]) -> Vec<ContextLine> {
-    let lines: Vec<&str> = text.split('\n').collect();
     let mut wanted: Vec<usize> = matched
         .iter()
-        .flat_map(|(line, _, _)| line.saturating_sub(1).max(1)..=(line + 1).min(lines.len()))
+        .flat_map(|(line, _, _)| line.saturating_sub(1).max(1)..=line + 1)
         .collect();
     wanted.sort_unstable();
     wanted.dedup();
+    let mut lines = text.split('\n').enumerate();
     wanted
         .into_iter()
-        .map(|line| {
+        .map_while(|line| {
+            let (_, source) = lines.find(|(index, _)| *index + 1 == line)?;
             let hit = matched
                 .binary_search_by_key(&line, |(number, _, _)| *number)
                 .ok();
-            ContextLine {
+            Some(ContextLine {
                 line,
                 text: hit.map_or_else(
-                    || {
-                        lines[line - 1]
-                            .trim_end_matches('\r')
-                            .chars()
-                            .take(240)
-                            .collect()
-                    },
+                    || source.trim_end_matches('\r').chars().take(240).collect(),
                     |index| matched[index].2.clone(),
                 ),
                 column: hit.map(|index| matched[index].1),
-            }
+            })
         })
         .collect()
 }
@@ -417,6 +567,70 @@ fn excerpt(line: &str, match_byte: usize) -> String {
     text.extend(line.chars().skip(skip).take(LIMIT - usize::from(skip > 0)));
     text
 }
+pub struct FileMatches {
+    pub hits: Vec<Hit>,
+    pub lines: Vec<ContextLine>,
+    pub spans: Vec<Range<usize>>,
+    pub truncated: bool,
+}
+
+pub fn file_matches(
+    path: &Path,
+    text: &str,
+    regex: &Regex,
+    limit: usize,
+    for_replacement: bool,
+) -> FileMatches {
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    let mut matched = Vec::new();
+    let mut spans = Vec::new();
+    let mut line = 1;
+    let mut column = 1;
+    let mut previous = 0;
+    let mut line_start = 0;
+    for hit in regex.find_iter(text) {
+        if hits.len() == limit {
+            truncated = true;
+            break;
+        }
+        for newline in memchr::memchr_iter(b'\n', &text.as_bytes()[previous..hit.start()]) {
+            line += 1;
+            line_start = previous + newline + 1;
+            column = 1;
+        }
+        column += text[line_start.max(previous)..hit.start()]
+            .encode_utf16()
+            .count();
+        previous = hit.start();
+        if matched.last().is_none_or(|(number, _, _)| *number != line) {
+            let end = text[hit.start()..]
+                .find('\n')
+                .map_or(text.len(), |i| hit.start() + i);
+            matched.push((
+                line,
+                column,
+                excerpt(&text[line_start..end], hit.start() - line_start),
+            ));
+        }
+        if for_replacement {
+            spans.push(hit.range());
+        }
+        hits.push(Hit {
+            path: path.to_owned(),
+            line,
+            column,
+            text: matched.last().unwrap().2.clone(),
+        });
+    }
+    FileMatches {
+        hits,
+        lines: context(text, &matched),
+        spans,
+        truncated,
+    }
+}
+
 /// Search the files under `roots`, reading files open in the editor from
 /// `open` (their current, possibly unsaved, text) instead of from disk, and
 /// plan replacements when `replacement` is given.
@@ -429,17 +643,24 @@ pub fn folders(
     open: &std::collections::HashMap<PathBuf, String>,
     cancel: &AtomicBool,
 ) -> Result<Results, String> {
-    if let Some(first) = roots.first() {
+    if roots
+        .first()
+        .is_some_and(|root| crate::backend::is_remote(root))
+    {
         if let Some(result) = crate::backend::route(
-            first,
-            crate::backend::Call::Search {
-                roots: roots.to_vec(),
-                filter: filter.into(),
-                query: query.into(),
-                replacement: replacement.map(str::to_owned),
-                options: options.clone(),
-                open: open.clone(),
-            },
+            crate::backend::task::search(
+                roots.to_vec(),
+                filter.into(),
+                query.into(),
+                replacement.map(str::to_owned),
+                options.clone(),
+                remote_open_buffers(
+                    roots,
+                    filter,
+                    open.iter()
+                        .map(|(path, text)| (path.clone(), text.as_str())),
+                )?,
+            ),
             cancel,
         ) {
             return result;
@@ -489,11 +710,9 @@ pub fn folders(
         let (text, bytes, encoding, bom) = if let Some(text) = in_editor {
             (text.clone(), vec![], "", false)
         } else {
-            if std::fs::metadata(&path).map_or(true, |m| m.len() > FILE_LIMIT) {
-                result.skipped += 1;
-                continue;
-            }
-            let bytes = match std::fs::read(&path) {
+            let bytes = match crate::file_io::open_regular(&path)
+                .and_then(|file| crate::file_io::read_bounded(file, FILE_LIMIT))
+            {
                 Ok(b) => b,
                 Err(_) => {
                     result.skipped += 1;
@@ -510,69 +729,46 @@ pub fn folders(
             };
             (text, bytes, encoding, bom)
         };
-        let first_hit = result.hits.len();
-        let mut matched = Vec::new();
-        let mut spans = Vec::new();
-        let mut line = 1;
-        let mut column = 1;
-        let mut previous = 0;
-        let mut line_start = 0;
-        for hit in regex.find_iter(&text) {
-            if result.hits.len() == MATCH_LIMIT {
-                result.truncated = true;
-                break;
-            }
-            for newline in memchr::memchr_iter(b'\n', &text.as_bytes()[previous..hit.start()]) {
-                line += 1;
-                line_start = previous + newline + 1;
-                column = 1;
-            }
-            column += text[line_start.max(previous)..hit.start()]
-                .encode_utf16()
-                .count();
-            previous = hit.start();
-            if matched.last().is_none_or(|(number, _, _)| *number != line) {
-                let end = text[hit.start()..]
-                    .find('\n')
-                    .map_or(text.len(), |i| hit.start() + i);
-                matched.push((
-                    line,
-                    column,
-                    excerpt(&text[line_start..end], hit.start() - line_start),
-                ));
-            }
-            if replacement.is_some() {
-                spans.push(hit.range());
-            }
-            result.hits.push(Hit {
+        let FileMatches {
+            hits,
+            lines,
+            spans,
+            truncated,
+        } = file_matches(
+            &path,
+            &text,
+            &regex,
+            MATCH_LIMIT - result.hits.len(),
+            replacement.is_some(),
+        );
+        if !hits.is_empty() {
+            result.files.push(FileHits {
                 path: path.clone(),
-                line,
-                column,
-                text: matched.last().unwrap().2.clone(),
+                count: hits.len(),
+                lines,
             });
+            result.hits.extend(hits);
         }
-        if result.hits.len() == first_hit {
-            if result.truncated {
-                break;
-            }
-            continue;
-        }
-        result.files.push(FileHits {
-            path: path.clone(),
-            count: result.hits.len() - first_hit,
-            lines: context(&text, &matched),
-        });
-        if result.truncated {
+        if truncated {
+            result.truncated = true;
             break;
         }
+        if spans.is_empty() {
+            continue;
+        }
         if let Some(replacement) = replacement {
-            let (after, _) =
-                replace_matches(&text, replacement, options.regex.then_some(&regex), &spans)?;
+            let (after, _) = replace_matches(
+                &text,
+                replacement,
+                options.regex.then_some(&regex),
+                &spans,
+                REPLACEMENT_LIMIT,
+            )?;
             if after == text {
                 continue;
             }
             retained += text.len() + after.len();
-            if retained > 128 * 1024 * 1024 {
+            if retained > REPLACEMENT_PREVIEW_LIMIT {
                 return Err("Replacement preview exceeds 128 MiB; narrow the search.".into());
             }
             result.plans.push(FilePlan {
@@ -592,6 +788,7 @@ pub fn folders(
 /// What a replacement wrote to disk, to put the file back.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Restore {
+    #[serde(with = "crate::wire_path")]
     pub path: PathBuf,
     pub before: String,
     /// The file's bytes after the replacement, to tell whether it changed since.
@@ -600,32 +797,27 @@ pub struct Restore {
 /// Put back a file changed by `apply`, unless it has changed since.
 pub fn restore(record: &Restore) -> Result<(), String> {
     if let Some(result) = crate::backend::route(
-        &record.path,
-        crate::backend::Call::Restore(record.clone()),
+        crate::backend::task::restore(record.clone()),
         &AtomicBool::new(false),
     ) {
         return result;
     }
 
+    verify_written(&record.path, &record.written)?;
     let mut doc = crate::document::Document::open(1, &record.path)?;
-    verify_restore(record)?;
     doc.replace(
         0,
         doc.info().size,
         record.before.clone(),
         doc.info().revision,
     )?;
-    doc.save(None)?;
+    doc.save_reviewed(&record.path, &record.written)?;
     Ok(())
 }
 
 pub fn verify_restore(record: &Restore) -> Result<(), String> {
     if let Some(result) = crate::backend::route(
-        &record.path,
-        crate::backend::Call::VerifyRestore {
-            path: record.path.clone(),
-            written: record.written,
-        },
+        crate::backend::task::verify_restore(record.path.clone(), record.written),
         &AtomicBool::new(false),
     ) {
         return result;
@@ -634,49 +826,66 @@ pub fn verify_restore(record: &Restore) -> Result<(), String> {
 }
 
 pub(crate) fn verify_written(path: &Path, written: &[u8; 32]) -> Result<(), String> {
-    let changed = || {
-        format!(
+    if !has_disk_digest(path, written)? {
+        return Err(format!(
             "{} changed after the replacement; it was left as it is.",
             path.display()
-        )
-    };
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > crate::text_encoding::DECODE_LIMIT {
-        return Err(changed());
-    }
-    let current = std::fs::read(path).map_err(|e| e.to_string())?;
-    if &<[u8; 32]>::from(Sha256::digest(&current)) != written {
-        return Err(changed());
+        ));
     }
     Ok(())
+}
+
+pub(crate) const REPLACEMENT_PREVIEW_LIMIT: usize = 128 * 1024 * 1024;
+
+/// Keep reviewed replacement output within the bounds used to read its undo source.
+pub fn check_undo_size(size: u64, limit: u64) -> Result<(), String> {
+    if size > limit {
+        return Err(format!(
+            "The replacement would exceed the {}-byte workspace undo limit. Narrow the replacement.",
+            limit
+        ));
+    }
+    Ok(())
+}
+
+fn has_disk_digest(path: &Path, expected: &[u8; 32]) -> Result<bool, String> {
+    crate::document::Document::recover_reviewed_save(path)?;
+    let limit = crate::text_encoding::DECODE_LIMIT;
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Ok(false);
+    }
+    let file = crate::file_io::open_regular(path).map_err(|e| e.to_string())?;
+    let actual = crate::file_io::sha256(file, limit).map_err(|e| e.to_string())?;
+    Ok(actual == *expected)
 }
 /// Apply a reviewed replacement and return how to undo it.
 pub fn apply_recorded(plan: &FilePlan) -> Result<Restore, String> {
     if let Some(result) = crate::backend::route(
-        &plan.path,
-        crate::backend::Call::Replace(plan.clone()),
+        crate::backend::task::replace(plan.clone()),
         &AtomicBool::new(false),
     ) {
         return result;
     }
 
-    apply(plan)?;
-    let written = std::fs::read(&plan.path).map_err(|e| e.to_string())?;
     Ok(Restore {
+        written: apply_local(plan)?,
         path: plan.path.clone(),
         before: plan.before.clone(),
-        written: Sha256::digest(&written).into(),
     })
 }
 pub fn apply(plan: &FilePlan) -> Result<(), String> {
+    apply_local(plan).map(|_| ())
+}
+
+fn apply_local(plan: &FilePlan) -> Result<[u8; 32], String> {
     if plan.open {
         return Err(format!(
             "{} is open; its replacement belongs in the editor.",
             plan.path.display()
         ));
     }
-    let current = std::fs::read(&plan.path).map_err(|e| e.to_string())?;
-    if <[u8; 32]>::from(Sha256::digest(&current)) != plan.hash {
+    if !has_disk_digest(&plan.path, &plan.hash)? {
         return Err(format!(
             "{} changed since preview; search again.",
             plan.path.display()
@@ -690,8 +899,7 @@ pub fn apply(plan: &FilePlan) -> Result<(), String> {
         return Err("The file changed while opening the reviewed replacement.".into());
     }
     doc.replace(0, doc.info().size, plan.after.clone(), doc.info().revision)?;
-    doc.save(None)?;
-    Ok(())
+    doc.save_reviewed(&plan.path, &plan.hash)
 }
 pub fn diff(before: &str, after: &str, name: &Path) -> String {
     diff_with_labels(
@@ -716,6 +924,45 @@ pub fn diff_with_labels(before: &str, after: &str, left: &str, right: &str) -> S
 mod tests {
     use super::*;
 
+    #[test]
+    fn replacement_budget_accounts_for_expanded_captures() {
+        let regex = Regex::new("(abc)").unwrap();
+        let hits: Vec<_> = regex.find_iter("abc").map(|hit| hit.range()).collect();
+        assert_eq!(
+            replace_matches("abc", "[$1$1]", Some(&regex), &hits, 8)
+                .unwrap()
+                .0,
+            "[abcabc]"
+        );
+        assert!(replace_matches("abc", "[$1$1]", Some(&regex), &hits, 7).is_err());
+    }
+
+    #[test]
+    fn ssh_open_snapshot_budget_is_scoped_and_filtered() {
+        let roots = vec![PathBuf::from("hedit-ssh://session/source")];
+        let oversized = "x".repeat(FILE_LIMIT as usize);
+        let open = [
+            (PathBuf::from("hedit-ssh://session/source/%FF.rs"), "draft"),
+            (
+                PathBuf::from("hedit-ssh://session/source/other.txt"),
+                oversized.as_str(),
+            ),
+            (
+                PathBuf::from("hedit-ssh://session/source-other/file.rs"),
+                oversized.as_str(),
+            ),
+        ];
+        let snapshot = remote_open_buffers(&roots, "*.rs,*.toml", open).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(
+            snapshot[Path::new("hedit-ssh://session/source/%FF.rs")],
+            "draft"
+        );
+        assert!(RemoteOverlayBudget::default()
+            .reserve(Path::new("file"), FILE_LIMIT as usize)
+            .is_err());
+    }
+
     fn search_folder(root: &Path, replacement: Option<&str>) -> Result<Results, String> {
         folders(
             &[root.to_owned()],
@@ -726,6 +973,49 @@ mod tests {
             &Default::default(),
             &AtomicBool::new(false),
         )
+    }
+
+    #[test]
+    fn recorded_replacement_hashes_and_restores_the_encoded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let encode = |text| crate::text_encoding::encode(text, "UTF-16LE", true).unwrap();
+        let original = encode("needle α\r\n");
+        std::fs::write(&path, &original).unwrap();
+        let results = search_folder(dir.path(), Some("found")).unwrap();
+        let expected = encode("found α\r\n");
+
+        let record = apply_recorded(&results.plans[0]).unwrap();
+        assert_eq!(record.written, <[u8; 32]>::from(Sha256::digest(&expected)));
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        restore(&record).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn replacement_checks_the_encoded_size_including_its_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let original = crate::text_encoding::encode("needle", "UTF-16LE", true).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let mut plan = search_folder(dir.path(), Some("found"))
+            .unwrap()
+            .plans
+            .remove(0);
+        let limit = crate::text_encoding::DECODE_LIMIT;
+        // This decoded text fits comfortably. Its UTF-16 BOM puts the
+        // encoded file over the undo reader's byte limit.
+        plan.after = "a".repeat(limit as usize / 2);
+        assert!(apply_recorded(&plan).unwrap_err().contains("undo limit"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        plan.after.pop();
+        let record = apply_recorded(&plan).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), limit);
+        verify_restore(&record).unwrap();
+        restore(&record).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     #[test]
@@ -767,9 +1057,7 @@ mod tests {
     fn regression_folder_search_reports_a_missing_root() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
-        let error = search_folder(&missing, None)
-            .err()
-            .expect("missing folder looked empty");
+        let error = search_folder(&missing, None).expect_err("missing folder looked empty");
         assert!(error.contains("missing"));
     }
 

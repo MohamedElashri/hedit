@@ -47,7 +47,7 @@ impl HeditApp {
     pub(super) fn request_inlays(&mut self) {
         if !self.settings.show_inlay_hints
             || self.workspace.remote.is_some()
-            || self.busy
+            || self.jobs.is_running()
             || self.closing
             || self.languages.pending.values().any(|intent| {
                 matches!(
@@ -117,6 +117,9 @@ impl HeditApp {
     }
 
     pub(super) fn receive_inlays(&mut self, key: Key, reply: Result<lsp::Reply, String>) {
+        if !self.language_root_trusted(&self.language_root(&key.path)) {
+            return;
+        }
         let hints = reply
             .ok()
             .filter(|reply| {

@@ -67,7 +67,8 @@ pub struct BlameLine {
 
 impl Git {
     pub fn resolve_commit(&self, root: &Path, reference: &str) -> Result<String> {
-        if let Some(result) = self.remote(root, crate::backend::GitQuery::Resolve(reference.into()))
+        if let Some(result) =
+            self.remote(crate::backend::task::git::resolve(root, reference.into()))
         {
             return result;
         }
@@ -92,13 +93,11 @@ impl Git {
         limit: usize,
         scope: &HistoryScope,
     ) -> Result<Vec<Commit>> {
-        if let Some(result) = self.remote(
+        if let Some(result) = self.remote(crate::backend::task::git::scoped_history(
             root,
-            crate::backend::GitQuery::ScopedHistory {
-                limit,
-                scope: scope.clone(),
-            },
-        ) {
+            limit,
+            scope.clone(),
+        )) {
             return result;
         }
 
@@ -159,14 +158,12 @@ impl Git {
         head: &str,
         merge_base: bool,
     ) -> Result<Comparison> {
-        if let Some(result) = self.remote(
+        if let Some(result) = self.remote(crate::backend::task::git::compare(
             root,
-            crate::backend::GitQuery::Compare {
-                base: base.into(),
-                head: head.into(),
-                merge_base,
-            },
-        ) {
+            base.into(),
+            head.into(),
+            merge_base,
+        )) {
             return result;
         }
 
@@ -210,13 +207,11 @@ impl Git {
         })
     }
     pub fn reconcile(&self, root: &Path, upstream: &str, limit: usize) -> Result<Reconciliation> {
-        if let Some(result) = self.remote(
+        if let Some(result) = self.remote(crate::backend::task::git::reconcile(
             root,
-            crate::backend::GitQuery::Reconcile {
-                upstream: upstream.into(),
-                limit,
-            },
-        ) {
+            upstream.into(),
+            limit,
+        )) {
             return result;
         }
         self.require_root(root)?;
@@ -266,7 +261,8 @@ impl Git {
     }
 
     pub fn stash_preview(&self, root: &Path, oid: &str) -> Result<StashPreview> {
-        if let Some(result) = self.remote(root, crate::backend::GitQuery::StashPreview(oid.into()))
+        if let Some(result) =
+            self.remote(crate::backend::task::git::stash_preview(root, oid.into()))
         {
             return result;
         }
@@ -302,7 +298,7 @@ impl Git {
     }
 
     pub fn tags(&self, root: &Path) -> Result<Vec<Tag>> {
-        if let Some(result) = self.remote(root, crate::backend::GitQuery::Tags) {
+        if let Some(result) = self.remote(crate::backend::task::git::tags(root)) {
             return result;
         }
 
@@ -353,7 +349,7 @@ impl Git {
         Ok(tags)
     }
     pub fn reflog(&self, root: &Path, limit: usize) -> Result<Vec<ReflogEntry>> {
-        if let Some(result) = self.remote(root, crate::backend::GitQuery::Reflog(limit)) {
+        if let Some(result) = self.remote(crate::backend::task::git::reflog(root, limit)) {
             return result;
         }
 
@@ -391,13 +387,11 @@ impl Git {
     }
     /// Blame committed text only: unsaved and unstaged edits never masquerade as history.
     pub fn blame(&self, root: &Path, reference: &str, path: &Path) -> Result<Vec<BlameLine>> {
-        if let Some(result) = self.remote(
+        if let Some(result) = self.remote(crate::backend::task::git::blame(
             root,
-            crate::backend::GitQuery::Blame {
-                reference: reference.into(),
-                path: path.to_owned(),
-            },
-        ) {
+            reference.into(),
+            path.to_owned(),
+        )) {
             return result;
         }
 

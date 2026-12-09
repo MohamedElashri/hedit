@@ -534,7 +534,7 @@ impl HeditApp {
                     ui,
                     &self.theme,
                     "Save settings",
-                    !self.busy && !self.closing,
+                    !self.jobs.is_running() && !self.closing,
                 )
                 .clicked();
                 close = ui

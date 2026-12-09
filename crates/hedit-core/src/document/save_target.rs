@@ -7,11 +7,17 @@ use std::{
 };
 use tempfile::{Builder, NamedTempFile, TempDir, TempPath};
 
+pub(super) mod review;
+
 const CONFLICT: &str = "The destination changed while saving. Your edits are still available.";
 
 pub(super) fn staging_directory(parent: &Path) -> io::Result<TempDir> {
+    staging_directory_with_prefix(parent, ".hedit-save-")
+}
+
+fn staging_directory_with_prefix(parent: &Path, prefix: &str) -> io::Result<TempDir> {
     let mut builder = Builder::new();
-    builder.prefix(".hedit-save-");
+    builder.prefix(prefix);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -71,12 +77,12 @@ pub(super) fn replace(
         Err(error) => return Err(err(error)),
     };
 
-    if !matches_entry(&displaced, expected) {
+    if !matches_entry(&displaced, expected, None) {
         // Exchange back so the competing write stays at the public path.
         // If a third writer changed that path, this exchange captures its
         // entry as well. Keep it rather than deleting it with our staging.
         match atomic_replace(&displaced, target, &directory.path().join("intervening")) {
-            Ok(Some(captured)) if matches_entry(&captured, &written) => {
+            Ok(Some(captured)) if matches_entry(&captured, &written, None) => {
                 sync_rename(target, directory.path())
                     .map_err(|error| preserve(directory, &err(error)))?;
                 return Err(CONFLICT.into());
@@ -146,12 +152,18 @@ mod windows_handle {
     }
 }
 
-fn matches_entry(path: &Path, expected: &Stamp) -> bool {
-    fs::symlink_metadata(path)
+fn matches_entry(path: &Path, expected: &Stamp, expected_digest: Option<&[u8; 32]>) -> bool {
+    let matches_stamp = fs::symlink_metadata(path)
         .ok()
         .filter(|metadata| metadata.is_file())
         .and_then(|metadata| Stamp::from_metadata(&metadata).ok())
-        .is_some_and(|actual| expected.matches(&actual))
+        .is_some_and(|actual| expected.matches(&actual));
+    matches_stamp
+        && expected_digest.is_none_or(|digest| {
+            crate::file_io::open_regular(path)
+                .and_then(|file| crate::file_io::sha256(file, expected.size))
+                .is_ok_and(|actual| actual == *digest)
+        })
 }
 
 fn preserve(directory: TempDir, message: &str) -> String {
@@ -160,13 +172,17 @@ fn preserve(directory: TempDir, message: &str) -> String {
 }
 
 fn sync_rename(target: &Path, staging: &Path) -> io::Result<()> {
+    sync_directory(staging)?;
+    sync_directory(target.parent().expect("save target has a parent"))
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        File::open(staging)?.sync_all()?;
-        File::open(target.parent().expect("save target has a parent"))?.sync_all()?;
+        File::open(path)?.sync_all()?;
     }
     #[cfg(not(unix))]
-    let _ = (target, staging);
+    let _ = path;
     Ok(())
 }
 
@@ -188,7 +204,7 @@ fn replace_with_backup(
     directory: TempDir,
 ) -> Result<(), String> {
     fs::rename(target, backup).map_err(err)?;
-    if !matches_entry(backup, expected) {
+    if !matches_entry(backup, expected, None) {
         return match move_without_replacing(backup, target) {
             Ok(()) => Err(CONFLICT.into()),
             Err(_) => Err(preserve(directory, CONFLICT)),

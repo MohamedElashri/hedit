@@ -3,7 +3,10 @@ use hedit::{
     folder::{self, FolderListing, QuickOpen},
     session::FolderView,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::Path,
+};
 mod names;
 pub(super) mod tree;
 
@@ -245,6 +248,9 @@ impl HeditApp {
     }
     pub(super) fn close_folder(&mut self) {
         let removed = std::mem::take(&mut self.workspace.folders);
+        for folder in &removed {
+            self.forget_language_workspace(Path::new(&folder.path));
+        }
         self.git_folders_removed(removed.into_iter().map(|folder| PathBuf::from(folder.path)));
         self.project.invalidate();
         self.project.expanded.clear();
@@ -253,6 +259,7 @@ impl HeditApp {
     }
     fn remove_folder(&mut self, path: &str) {
         self.workspace.folders.retain(|f| f.path != path);
+        self.forget_language_workspace(Path::new(path));
         self.git_folders_removed([PathBuf::from(path)]);
         self.project.invalidate();
         self.project.create = None;
@@ -755,7 +762,7 @@ impl HeditApp {
             let named = !create.name.trim().is_empty();
             choice = controls::dialog_buttons(ui, &self.theme, "Create", named, enter);
         });
-        if choice == controls::Choice::Confirm && !self.busy && !self.closing {
+        if choice == controls::Choice::Confirm && !self.jobs.is_running() && !self.closing {
             let create = self.project.create.take().unwrap();
             self.job(ctx, move || {
                 let result = if create.directory {
@@ -1065,7 +1072,7 @@ mod tests {
             }],
         );
         let started = Instant::now();
-        while app.busy || app.opens.pending() || !app.pending_paths.is_empty() {
+        while app.jobs.is_running() || app.opens.pending() || !app.pending_paths.is_empty() {
             app.receive(&ctx);
             assert!(started.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(5));

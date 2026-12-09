@@ -154,7 +154,7 @@ impl HeditApp {
                 .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let clear = ui
                         .add_enabled(
-                            !self.busy && !self.closing,
+                            !self.jobs.is_running() && !self.closing,
                             egui::Button::new("Clear scope"),
                         )
                         .clicked();
@@ -286,7 +286,7 @@ impl HeditApp {
                         } else {
                             "Find all"
                         },
-                        !self.busy
+                        !self.jobs.is_running()
                             && !self.closing
                             && !self.quality.folder_query.is_empty()
                             && !roots.is_empty(),
@@ -305,7 +305,7 @@ impl HeditApp {
                         ui,
                         &self.theme,
                         &format!("Apply to {count} files"),
-                        !self.busy
+                        !self.jobs.is_running()
                             && !self.closing
                             && self.folder_preview_valid()
                             && !self.quality.results.truncated
@@ -468,7 +468,7 @@ impl HeditApp {
                     } else {
                         run |= controls::primary_button(ui, &self.theme,
                             if self.quality.folder_replace { "Preview" } else { "Find all" },
-                            !self.busy && !self.closing && !self.quality.folder_query.is_empty() && !roots.is_empty()).clicked();
+                            !self.jobs.is_running() && !self.closing && !self.quality.folder_query.is_empty() && !roots.is_empty()).clicked();
                     }
                 });
                 if self.quality.folder_replace {
@@ -505,7 +505,7 @@ impl HeditApp {
                             self.pin_search(ctx);
                             pinned = true;
                         }
-                        let has_hits = !self.quality.results.hits.is_empty() && !self.busy;
+                        let has_hits = !self.quality.results.hits.is_empty() && !self.jobs.is_running();
                         if ui.add_enabled(has_hits, egui::Button::new("Next")).on_hover_text("F4").clicked() {
                             navigate = Some(true);
                         }
@@ -569,10 +569,10 @@ impl HeditApp {
                         if self.quality.folder_replace && !self.quality.results.plans.is_empty() {
                             let count = self.quality.results.plans.iter().filter(|p| p.selected).count();
                             apply = controls::primary_button(ui, &self.theme, &format!("Apply to {count} {}", if count == 1 { "file" } else { "files" }),
-                                !self.busy && !self.closing && self.folder_preview_valid() && !self.quality.results.truncated && count > 0).clicked();
+                                !self.jobs.is_running() && !self.closing && self.folder_preview_valid() && !self.quality.results.truncated && count > 0).clicked();
                         }
                         if self.can_undo_workspace_edit() {
-                            undo = ui.add_enabled(!self.busy && !self.closing, egui::Button::new("Undo replacements")).clicked();
+                            undo = ui.add_enabled(!self.jobs.is_running() && !self.closing, egui::Button::new("Undo replacements")).clicked();
                         }
                     });
                 });

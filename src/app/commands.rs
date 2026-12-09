@@ -1175,7 +1175,7 @@ impl HeditApp {
         self.palette_index = 0;
     }
     pub(super) fn command_enabled(&self, command: Command) -> bool {
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return false;
         }
         if self.preferences_open && matches!(command, Command::Save | Command::Close) {

@@ -1,9 +1,15 @@
 //! Regular-file reads that cannot wait for pipe writers or exceed a byte limit.
+use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read},
     path::Path,
 };
+
+#[cfg(windows)]
+mod windows_local;
+#[cfg(windows)]
+pub use windows_local::open_local_regular;
 
 pub fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
@@ -24,21 +30,38 @@ pub fn open_regular(path: &Path) -> io::Result<File> {
 }
 
 pub fn read_bounded(file: File, limit: u64) -> io::Result<Vec<u8>> {
-    let too_large = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("File exceeds the {limit}-byte limit."),
-        )
-    };
     if file.metadata()?.len() > limit {
-        return Err(too_large());
+        return Err(size_limit(limit));
     }
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
-        return Err(too_large());
+        return Err(size_limit(limit));
     }
     Ok(bytes)
+}
+
+pub(crate) fn sha256(input: impl Read, limit: u64) -> io::Result<[u8; 32]> {
+    let mut input = input.take(limit.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(hasher.finalize().into());
+        }
+        if input.limit() == 0 {
+            return Err(size_limit(limit));
+        }
+        hasher.update(&buffer[..count]);
+    }
+}
+
+fn size_limit(limit: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("File exceeds the {limit}-byte limit."),
+    )
 }
 
 /// Acquire an exclusive lock with a bounded wait for transient owners.

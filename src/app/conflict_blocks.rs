@@ -119,7 +119,7 @@ impl HeditApp {
     }
 
     pub(super) fn conflict_blocks_window(&mut self, ctx: &egui::Context) {
-        if !self.opens.pending() && !self.busy {
+        if !self.opens.pending() && !self.jobs.is_running() {
             if let Some((path, width)) = self.quality.conflict_path.take() {
                 let buffer = self.active();
                 if buffer.page.info.path.as_deref().is_some_and(|name| {
@@ -246,7 +246,7 @@ impl HeditApp {
                 apply = ui
                     .add_enabled(
                         valid
-                            && !self.busy
+                            && !self.jobs.is_running()
                             && !self.closing
                             && draft.blocks.as_ref().is_ok_and(Vec::is_empty),
                         egui::Button::new("Apply to Editor"),

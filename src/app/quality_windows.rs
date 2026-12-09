@@ -311,7 +311,7 @@ impl HeditApp {
         let mut selected = None;
         egui::Window::new("Go to symbol").open(&mut open).max_width((ctx.viewport_rect().width()-32.0).max(300.0)).max_height((ctx.viewport_rect().height()-32.0).max(220.0)).vscroll(true).collapsible(false).default_width(620.0).show(ctx,|ui|{
             let response=ui.add(egui::TextEdit::singleline(&mut self.quality.symbol_query).id(egui::Id::unique(SYMBOLS_FIELD)));if self.quality.symbol_focus{response.request_focus();self.quality.symbol_focus=false;}
-            ui.horizontal(|ui|{reload=ui.checkbox(&mut self.quality.symbols_project,"All project folders").changed();reload|=ui.add_enabled(!self.busy,egui::Button::new("Refresh symbols")).clicked();});
+            ui.horizontal(|ui|{reload=ui.checkbox(&mut self.quality.symbols_project,"All project folders").changed();reload|=ui.add_enabled(!self.jobs.is_running(),egui::Button::new("Refresh symbols")).clicked();});
             ui.weak("Functions, classes and types detected from source lines; generated and ignored folders are skipped.");
             let query=self.quality.symbol_query.to_lowercase();
             egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui|{for symbol in self.quality.symbols.iter().filter(|s|s.name.to_lowercase().contains(&query)){
@@ -319,7 +319,7 @@ impl HeditApp {
             }});
         });
         self.quality.symbols_open = open;
-        if reload && !self.busy {
+        if reload && !self.jobs.is_running() {
             self.list_symbols(ctx);
         }
         if let Some((path, line)) = selected {
@@ -359,7 +359,7 @@ impl HeditApp {
             if self.quality.diff.is_empty(){ui.label("No changes.");}
             egui::ScrollArea::both().max_height(460.0).show(ui,|ui|{let mut text=self.quality.diff.as_str();ui.add(egui::TextEdit::multiline(&mut text).code_editor().desired_width(f32::INFINITY));});
             if !self.quality.git_diff && files.is_none() {
-                let valid=!self.busy&&self.quality.diff_target.as_ref().is_some_and(|(id,revision,_)|*id==self.active().view.id&&*revision==self.active().page.info.revision)&&!self.active().page.info.paged;
+                let valid=!self.jobs.is_running()&&self.quality.diff_target.as_ref().is_some_and(|(id,revision,_)|*id==self.active().view.id&&*revision==self.active().page.info.revision)&&!self.active().page.info.paged;
                 ui.label("Taking the disk version keeps your previous text in Undo. Keeping the editor version overwrites the compared disk version.");
                 ui.horizontal(|ui|{disk=ui.add_enabled(valid,egui::Button::new("Take disk version")).clicked();mine=ui.add_enabled(valid,egui::Button::new("Keep editor version and save")).clicked();});
             }
@@ -418,7 +418,7 @@ impl HeditApp {
                     ui,
                     &self.theme,
                     confirm,
-                    !self.busy && !self.closing,
+                    !self.jobs.is_running() && !self.closing,
                     enter,
                 );
             });
@@ -441,7 +441,7 @@ impl HeditApp {
             ui.collapsing("Command identifiers",|ui|{egui::ScrollArea::vertical().max_height(120.0).show(ui,|ui|{for command in Command::ALL{ui.label(format!("{} — {}",serde_json::to_value(command).unwrap().as_str().unwrap(),command.label()));}});});
             ui.label("Formatting defaults are under Settings → Formatting.");
             egui::ScrollArea::vertical().max_height((ctx.viewport_rect().height()-260.0).clamp(100.0,380.0)).show(ui,|ui|{ui.add(egui::TextEdit::multiline(&mut self.quality.settings_json).code_editor().desired_rows(18).desired_width(f32::INFINITY));});
-            save=ui.add_enabled(!self.busy,egui::Button::new("Save settings")).clicked();
+            save=ui.add_enabled(!self.jobs.is_running(),egui::Button::new("Save settings")).clicked();
         });
         self.quality.settings_open = open;
         if save {
@@ -487,7 +487,7 @@ impl HeditApp {
             ui.label(format!("Current: {}",self.active().page.info.encoding));
             egui::ComboBox::from_label("Encoding").selected_text(&self.quality.encoding).show_ui(ui,|ui|{for &label in hedit::text_encoding::LABELS{ui.selectable_value(&mut self.quality.encoding,label.to_owned(),label);}});
             ui.label("Conversion rejects characters the target encoding cannot represent. UTF-16 BOMs are detected automatically; legacy encodings must be selected explicitly.");
-            ui.add_enabled_ui(!self.busy&&!self.active().follow,|ui|{
+            ui.add_enabled_ui(!self.jobs.is_running()&&!self.active().follow,|ui|{
                 convert=ui.button("Use encoding for next save").clicked();
                 reopen=ui.add_enabled(!self.active().page.info.dirty&&self.active().page.info.path.is_some(),egui::Button::new("Reopen current file with encoding")).clicked();
                 choose=ui.button("Open file with encoding…").clicked();
@@ -575,7 +575,7 @@ impl HeditApp {
             });
         self.quality.snippets_open = open;
         if let Some(snippet) = selected {
-            if !self.busy {
+            if !self.jobs.is_running() {
                 self.insert_snippet(snippet, 0);
             }
             self.quality.snippets_open = false;

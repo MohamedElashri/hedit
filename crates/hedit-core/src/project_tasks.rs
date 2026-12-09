@@ -48,7 +48,7 @@ pub fn validate_tasks(tasks: &[Task]) -> Result<(), String> {
     }
     Ok(())
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Catalog {
     pub tasks: Vec<Task>,
     pub digest: [u8; 32],

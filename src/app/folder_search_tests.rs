@@ -262,13 +262,13 @@ fn stale_or_incomplete_replacement_previews_cannot_be_applied() {
     tests::finish_app_job(&mut app, &ctx);
     app.quality.folder_query = "different".into();
     app.apply_folder_replacements(&ctx);
-    assert!(!app.busy);
+    assert!(!app.jobs.is_running());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "old text\n");
     assert_eq!(app.quality.results.plans.len(), 1);
     app.quality.folder_query = "old".into();
     app.quality.results.truncated = true;
     app.apply_folder_replacements(&ctx);
-    assert!(!app.busy);
+    assert!(!app.jobs.is_running());
     assert_eq!(std::fs::read_to_string(path).unwrap(), "old text\n");
     assert_eq!(app.quality.results.plans.len(), 1);
 }
@@ -318,7 +318,7 @@ fn pending_folder_search_keeps_typing_and_other_job_errors_independent() {
     app.focus_editor = true;
     frame_size(&ctx, &mut app, vec![], egui::vec2(900.0, 700.0));
     app.folder_search(&ctx, true);
-    assert!(!app.busy);
+    assert!(!app.jobs.is_running());
     // Hold a result channel open to model a slow disk or SSH host deterministically.
     let (_tx, rx) = mpsc::channel();
     app.quality.folder_task = Some(folder_search::Task {
@@ -333,8 +333,8 @@ fn pending_folder_search_keeps_typing_and_other_job_errors_independent() {
     );
     assert_eq!(app.active().page.text, "typed while searching");
     assert!(!app.folder_preview_valid());
-    app.busy = true;
-    app.tx.send(Err("Unrelated save failed".into())).unwrap();
+    app.start_test_job(None);
+    app.send_test_job_result(Err("Unrelated save failed".into()));
     app.receive(&ctx);
     assert_eq!(app.error.as_deref(), Some("Unrelated save failed"));
     assert!(matches!(
@@ -353,16 +353,16 @@ fn search_completion_cannot_unlock_a_mutation_and_cancel_is_scoped() {
         rx,
     });
     app.quality.folder_state = folder_search::State::Searching;
-    app.busy = true;
+    let (_, foreground_cancel) = app.start_test_job(None);
     cancel.store(true, Ordering::Relaxed);
     tx.send(Ok(Default::default())).unwrap();
     app.receive(&ctx);
     assert!(
-        app.busy,
+        app.jobs.is_running(),
         "a search receipt cannot release another operation's lock"
     );
     assert!(
-        !app.cancel.load(Ordering::Relaxed),
+        !foreground_cancel.load(Ordering::Relaxed),
         "search cancellation is independent"
     );
     assert!(matches!(
@@ -404,7 +404,7 @@ fn regression_folder_undo_can_retry_a_temporarily_missing_file() {
     std::fs::rename(&file, &moved).unwrap();
     app.undo_workspace_edit(&ctx);
     let started = Instant::now();
-    while app.busy {
+    while app.jobs.is_running() {
         assert!(started.elapsed() < Duration::from_secs(5));
         app.receive(&ctx);
         thread::sleep(Duration::from_millis(5));
@@ -438,7 +438,7 @@ fn add_folder(app: &mut HeditApp, path: &Path) {
 
 fn drain(app: &mut HeditApp, ctx: &egui::Context) {
     let started = Instant::now();
-    while app.busy || app.opens.pending() || !app.pending_paths.is_empty() {
+    while app.jobs.is_running() || app.opens.pending() || !app.pending_paths.is_empty() {
         assert!(started.elapsed() < Duration::from_secs(5));
         app.receive(ctx);
         thread::sleep(Duration::from_millis(5));

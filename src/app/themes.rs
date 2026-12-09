@@ -371,14 +371,14 @@ impl HeditApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Export…"))
+                    .add_enabled(!self.jobs.is_running(), egui::Button::new("Export…"))
                     .on_hover_text("Save the current colors as a JSON file")
                     .clicked()
                 {
                     self.export_theme(ctx);
                 }
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Import…"))
+                    .add_enabled(!self.jobs.is_running(), egui::Button::new("Import…"))
                     .on_hover_text("Add a hedit theme JSON file to your themes")
                     .clicked()
                 {

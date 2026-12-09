@@ -193,6 +193,11 @@ fn dispatch(
             max_frame: protocol::MAX_FRAME,
         }),
         Request::Ping {} => Ok(Response::Pong {}),
+        Request::TaskStart {
+            session,
+            epoch,
+            call,
+        } => runtime.start_task(journal, connection, &session, epoch, call),
         Request::Workspace { path } => {
             if !runtime.ready_for_owner() {
                 return Err(Error::Busy);

@@ -2100,6 +2100,7 @@ mod tests {
                 initialization_options: r.initialization_options.unwrap(),
                 environment: r.environment,
                 section: id.into(),
+                workspace: None,
             };
             let mut client = Client::start_owned(
                 launch,

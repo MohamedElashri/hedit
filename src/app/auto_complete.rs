@@ -123,7 +123,7 @@ impl HeditApp {
         }
     }
     fn completion_available(&self) -> bool {
-        !self.busy
+        !self.jobs.is_running()
             && !self.closing
             && !self.source_control.open
             && !self.palette

@@ -456,7 +456,7 @@ impl HeditApp {
         self.poll_live_find(ctx);
     }
     pub(super) fn navigate_find(&mut self, ctx: &egui::Context, previous: bool) {
-        if self.query.is_empty() || self.busy || self.closing {
+        if self.query.is_empty() || self.jobs.is_running() || self.closing {
             return;
         }
         self.schedule_find(false, previous);
@@ -518,7 +518,7 @@ impl HeditApp {
             self.quality.match_status.clear();
             return;
         }
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return;
         }
         let key = self.find_key();
@@ -968,7 +968,7 @@ mod tests {
         app.workspace.open[0].view.anchor = 100_000;
         app.workspace.open[0].view.head = 100_000;
         app.navigate_find(&ctx, false);
-        assert!(!app.busy);
+        assert!(!app.jobs.is_running());
         wait(&mut app, &ctx);
         assert_eq!(
             (app.active().view.anchor, app.active().view.head),
@@ -1015,7 +1015,7 @@ mod tests {
         assert!(flag.load(Ordering::Relaxed));
         assert_eq!(app.active().page.text, format!("kept{source}"));
         assert_eq!(app.active().view.head, 4);
-        assert!(!app.busy);
+        assert!(!app.jobs.is_running());
     }
     #[test]
     fn escape_query_scope_revision_and_tab_changes_reject_late_navigation() {

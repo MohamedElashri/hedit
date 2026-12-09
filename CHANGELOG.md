@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.8.1] - 2026-12-09
+
+### Workspace trust and release verification
+
+- Require workspace trust before running local Git or language servers. Revoking trust stops the language server and its child processes on Windows.
+- Verify signed release provenance before installing an update or downloading an SSH helper. Use private executable storage for the pinned verifier when the temporary volume disallows execution.
+- Bound Markdown preview image memory. On Windows, automatic image previews open local files without following redirected paths.
+
+### Editing and SSH workspaces
+
+- Keep workspace replacements within undo limits. If reviewed-save recovery finds a newer write, preserve the staged copies and let the current file reopen.
+- Bound local folder search reads. On SSH workspaces, apply filename filters before loading drafts or charging the search budget.
+- Preserve SSH filenames and typed task results across the connection. Start a deferred build only after its own save is confirmed, including saves recovered after reconnect.
+- Use the SSH helper that matches the editor version. Close any running 0.8.0 worker for the workspace before opening it in 0.8.1, and retain the existing recovery directory.
+
 ## [0.8.0] - 2026-12-06
 
 ### Remote development

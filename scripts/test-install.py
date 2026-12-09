@@ -30,6 +30,20 @@ with open(os.environ['MOCK_LOG'], 'a') as log:
 if tool == 'uname':
     print(os.environ.get('MOCK_OS', 'Linux') if args == ['-s'] else os.environ.get('MOCK_ARCH', 'x86_64'))
     sys.exit(0)
+if tool == 'gh':
+    if args == ['attestation', 'verify', '--help']:
+        sys.exit(1 if os.environ.get('MOCK_FAIL') == 'verifier' else 0)
+    assert args[:2] == ['attestation', 'verify']
+    assert Path(args[2]).name.endswith('.sha256')
+    assert args[3:8] == ['--repo', 'MohamedElashri/hedit', '--hostname', 'github.com', '--bundle']
+    assert Path(args[8]).read_text() == 'signed fixture'
+    assert args[9:] == [
+        '--cert-identity',
+        'https://github.com/MohamedElashri/hedit/.github/workflows/release.yml@refs/tags/v0.1.2',
+        '--source-ref', 'refs/tags/v0.1.2', '--deny-self-hosted-runners',
+    ]
+    assert 'GH_TOKEN' not in os.environ
+    sys.exit(1 if os.environ.get('MOCK_FAIL') == 'provenance' else 0)
 if os.environ.get('MOCK_FAIL') == 'download':
     sys.exit(22)
 if tool == 'shasum':
@@ -67,7 +81,7 @@ class ReleaseInstaller(unittest.TestCase):
         self.fixtures.mkdir()
         self.bin = self.work / 'bin'
         self.bin.mkdir()
-        for command in ['curl', 'uname', 'ditto', 'shasum', 'codesign']:
+        for command in ['curl', 'uname', 'ditto', 'shasum', 'codesign', 'gh']:
             path = self.bin / command
             path.write_text(MOCK)
             path.chmod(0o755)
@@ -79,6 +93,8 @@ class ReleaseInstaller(unittest.TestCase):
                                 TMPDIR=str(self.work))
         for key in ['MOCK_OS', 'MOCK_ARCH', 'MOCK_FAIL']:
             self.environment.pop(key, None)
+        self.environment['GH_TOKEN'] = 'private-fixture-token'
+        (self.fixtures / 'hedit-v0.1.2.provenance.json').write_text('signed fixture')
         for arch in ['x86_64', 'aarch64']:
             name = f'hedit-0.1.2-linux-{arch}'
             stage = self.work / name
@@ -175,6 +191,19 @@ class ReleaseInstaller(unittest.TestCase):
         self.run_installer('--version', TAG, succeeds=False)
         self.assertFalse(self.prefix.exists())
 
+    def test_rejected_provenance_keeps_archive_out_of_the_installer(self):
+        self.environment['MOCK_FAIL'] = 'provenance'
+        result = self.run_installer(succeeds=False)
+        self.assertIn('Release provenance could not be verified.', result.stderr)
+        self.assertFalse(any(request[-1].endswith('.tar.gz') for request in self.requests()))
+        self.assertFalse(self.prefix.exists())
+
+    def test_missing_verifier_is_reported_before_network_requests(self):
+        self.environment['MOCK_FAIL'] = 'verifier'
+        result = self.run_installer('--version', TAG, succeeds=False)
+        self.assertIn('attestation verification', result.stderr)
+        self.assertFalse(any(request[0] == 'curl' for request in self.requests()))
+
     def test_macos_installs_app_and_launcher(self):
         self.run_macos_installer()
         launcher = self.prefix / 'bin/hedit'
@@ -212,6 +241,13 @@ class ReleaseInstaller(unittest.TestCase):
         self.app_dir = self.work / 'bad"dir'
         self.run_macos_installer(succeeds=False)
         self.assertFalse(any(request[0] == 'curl' for request in self.requests()))
+
+    def test_macos_signature_verification_precedes_execution(self):
+        marker = self.work / 'binary-ran'
+        self.write_macos_fixture(f'#!/bin/sh\ntouch "{marker}"\n')
+        self.environment['MOCK_FAIL'] = 'codesign'
+        self.run_macos_installer(succeeds=False)
+        self.assertFalse(marker.exists())
 
     def test_unsupported_system_does_not_download(self):
         for setting, value in [('MOCK_OS', 'FreeBSD'), ('MOCK_ARCH', 'riscv64')]:

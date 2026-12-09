@@ -35,9 +35,11 @@ Download packages and their `.sha256` checksums from
 curl -fsSL https://raw.githubusercontent.com/MohamedElashri/hedit/main/install.sh | sh
 ```
 
-The installer verifies checksums and installs under `~/.local` on Linux or
-`~/Applications` on macOS. Add `~/.local/bin` to `PATH` for the `hedit` command.
-To inspect the script, select a release, or change the destination:
+The installer authenticates the release checksum before unpacking. It pins the
+final legacy release and uses `gh attestation verify` for signed releases. It installs
+under `~/.local` on Linux or `~/Applications` on macOS. Add `~/.local/bin` to
+`PATH` for the `hedit` command. To inspect the script, select a release, or
+change the destination:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MohamedElashri/hedit/main/install.sh -o hedit-install.sh
@@ -95,15 +97,16 @@ Settings and [recovery data](#recovery) are retained; back them up before deleti
 
 | Installation | How to update |
 | --- | --- |
-| Writable Linux tarball install | **Help → Check for updates…**. Requires `curl` and GNU `tar`. |
-| Writable macOS app | **Help → Check for updates…**. Keep custom themes outside the signed bundle. |
+| Writable Linux tarball install | **Help → Check for updates…**. Requires `curl`, GNU `tar`, and a GitHub CLI with `gh attestation verify`. |
+| Writable macOS app | **Help → Check for updates…**. Requires `curl` and a GitHub CLI with `gh attestation verify`. Keep custom themes outside the signed bundle. |
 | Linux DEB / RPM | Update through the package manager. |
 | Linux AppImage | Replace the AppImage. |
 | System-owned tarball or source build | Rerun the installer or rebuild the checkout. |
 | Windows portable | Close hedit and [replace the ZIP](#windows-installation). |
 
-The in-app updater runs on request. It verifies checksums, the candidate version,
-and the macOS signature. An installation failure restores the previous version.
+The in-app updater runs on request. It checks the checksum and verifies signed
+provenance from the release workflow for the exact tag before unpacking. It also
+checks the candidate version and the macOS bundle signature. An installation failure restores the previous version.
 Choose **Restart hedit** after installation or **Later** to keep working.
 
 ## Files and folders
@@ -194,11 +197,11 @@ changes to SSH config. Removing an alias hides it until it returns.
 
 Verify the host key with OpenSSH first. Automatic setup transfers the
 matching helper to a non-root account with safe directory permissions. hedit
-uses its bundled helper when possible. Otherwise it downloads the exact editor
-version and verifies SHA-256 locally before transfer. Future connections reuse
-the versioned user-local helper. The host needs SSH and compatible storage.
-The client handles downloads and compilation is unnecessary. Setup progress
-and cancellation appear in the sidebar.
+uses its bundled helper when possible. Downloading the exact editor version
+for another platform requires `curl` and a GitHub CLI with `gh attestation verify`.
+The client checks the checksum and signed release provenance before transfer.
+Future connections reuse the versioned user-local helper. The host needs SSH
+and compatible storage. Setup progress and cancellation appear in the sidebar.
 
 | Connection option | Behavior |
 | --- | --- |
@@ -256,7 +259,7 @@ after five minutes.
 | SSH routes | Supported jump routes use `ProxyJump`. Arbitrary `ProxyCommand`, reverse forwarding, and dynamic forwarding are unavailable. |
 | Storage | Private host-local ext-family, XFS, btrfs, ZFS, or APFS. Ancestor permissions are checked. Network filesystems and tmpfs are unsupported. |
 | Recovery | Up to 128 retained documents. Each can hold up to 8 MiB of decoded text. Recovery and undo capacity are bounded. |
-| Files | Browsing skips symlinks and non-UTF-8 names. Directory duplication and cross-filesystem trash moves are unavailable. |
+| Files | Browsing skips symlinks. Non-UTF-8 filenames display replacement characters and retain their original file identity. Directory duplication and cross-filesystem trash moves are unavailable. |
 | Editor tools | Trusted host language servers provide navigation in the workspace. Remote project persistence, Markdown preview, CUDA/debugging, compare-disk, and mini-diff are unavailable. |
 
 See the [developer guide](DEVELOPER_GUIDE.md#ssh-architecture-and-testing) for helper details.
@@ -422,6 +425,12 @@ library, binary, or integration-test targets and streams the result to Output.
 Open **Settings → Language Servers**, **Preferences → Language servers: manage…**,
 or **LSP** in the status bar. Use **Refresh** to update logs. Managed downloads
 start when you choose **Install**.
+
+For local editing, choose **Trust Workspace for Language Servers** in the
+manager before a server can start in a folder. Servers may run project code.
+Trust applies to the displayed folder in the current window. Revoking trust,
+closing the folder, or replacing it on disk stops its servers. To trust another
+folder, select a file in that folder and return to Language Servers.
 
 | Install choice | Servers and setup |
 | --- | --- |
@@ -619,6 +628,12 @@ Leave the keys out or use `null` to follow the app appearance.
 **Ctrl+Shift+G** opens Source Control beside the editor. Select a file to see
 its diff in **Git review**. Hedit uses Git 2.30+ and honors your Git credential
 helpers, SSH agent, signing, and hooks.
+
+Choose **Trust Git Repository** in Source Control to allow status, diffs,
+and Explorer Git badges for a local repository. Git can run programs configured
+by the repository. Trust applies to the current repository and window, and is
+cleared if you detach its folder or replace its Git metadata. Mini Diff can read
+the stored HEAD version before trust is granted.
 
 | Task | Usage |
 | --- | --- |

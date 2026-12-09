@@ -39,7 +39,7 @@ pub struct SetupInfo {
 }
 // Advance when an installed helper can no longer serve this editor's wire protocol.
 // Managed setup must replace cached helpers that still serve the old wire version.
-pub const SETUP_VERSION: u32 = 10;
+pub const SETUP_VERSION: u32 = 11;
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 

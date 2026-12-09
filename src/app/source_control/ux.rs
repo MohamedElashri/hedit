@@ -433,7 +433,7 @@ impl HeditApp {
     pub(super) fn git_repository_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         use hedit::icons::{self, Icon};
 
-        let pending = self.source_control.pending || self.busy || self.closing;
+        let pending = self.source_control.pending || self.jobs.is_running() || self.closing;
         let snapshot = self.source_control.snapshot.clone();
         ui.horizontal(|ui| {
             if self.settings.show_activity_bar {
@@ -682,10 +682,15 @@ impl HeditApp {
 
     pub(in crate::app) fn git_status_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(snapshot) = self.source_control.snapshot.clone() else {
+            if self.source_control.trust_required().is_some()
+                && ui.small_button("Review Git Trust…").clicked()
+            {
+                self.show_git_sidebar(ctx);
+            }
             return;
         };
         let pending = self.source_control.pending
-            || self.busy
+            || self.jobs.is_running()
             || self.closing
             || self.source_control.prompt.is_some();
         let branch = if snapshot.branch == "(detached)" {
@@ -1006,7 +1011,7 @@ impl HeditApp {
     }
     fn git_submit_message(&mut self, ctx: &egui::Context, after: Option<Operation>) {
         if !self.git_commit_context()
-            || self.busy
+            || self.jobs.is_running()
             || self.closing
             || !self.source_control.can_commit()
         {
@@ -1098,7 +1103,7 @@ impl HeditApp {
         }
 
         let ready = !self.source_control.pending
-            && !self.busy
+            && !self.jobs.is_running()
             && !self.closing
             && self.source_control.prompt.is_none();
         let has_changes = snapshot
@@ -1243,7 +1248,7 @@ impl HeditApp {
     pub(in crate::app) fn git_review_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let sidebar = self.git_sidebar_visible();
         if (!self.source_control.open && !sidebar)
-            || self.busy
+            || self.jobs.is_running()
             || self.closing
             || self.transient_overlay_open()
             || egui::Popup::is_any_open(ctx)
@@ -1287,7 +1292,7 @@ impl HeditApp {
         if self.source_control.ux.return_view.is_none() && index.is_none() {
             return;
         }
-        let ready = !self.busy
+        let ready = !self.jobs.is_running()
             && !self.closing
             && self.source_control.ux.activity.is_none()
             && self.source_control.prompt.is_none();

@@ -4,7 +4,7 @@ use hedit_core::backend::FsQuery;
 use hedit_remote::client::DownloadSchedule;
 use hedit_remote::protocol::{Error, SaveOutcome};
 
-type SaveReply = mpsc::SyncSender<Result<PathBuf, String>>;
+type SaveReply = mpsc::SyncSender<Result<PathBuf, SaveFailure>>;
 type SaveResolution = Result<DocumentInfo, String>;
 
 struct WaitingSave {
@@ -17,14 +17,14 @@ pub(super) struct TaskRequest {
     pub(super) epoch: u64,
     pub(super) call: Call,
     pub(super) stop: Arc<AtomicBool>,
-    pub(super) reply: mpsc::SyncSender<Result<Value, String>>,
+    pub(super) reply: mpsc::SyncSender<Result<TaskReply, String>>,
 }
 
 struct RunningTask {
     id: u64,
     read_only: bool,
     stop: Arc<AtomicBool>,
-    reply: mpsc::SyncSender<Result<Value, String>>,
+    reply: mpsc::SyncSender<Result<TaskReply, String>>,
 }
 
 #[derive(Default)]
@@ -156,7 +156,7 @@ impl SaveAttempt {
             epoch,
             document: self.document,
             sequence: self.sequence,
-            operation: self.operation.clone(),
+            operation: self.operation.0.clone(),
             path: self.path.clone(),
         }
     }
@@ -189,6 +189,7 @@ fn finish_save(waiting: WaitingSave, result: SaveResolution, shared: &Mutex<Stat
             .insert(target.to_string_lossy().into_owned(), info);
         if waiting.reply.is_none() {
             state.recovered_save = Some(RecoveredSave {
+                operation: waiting.attempt.operation.clone(),
                 sequence: waiting.attempt.sequence,
                 from: waiting.attempt.from,
                 target: target.clone(),
@@ -197,9 +198,9 @@ fn finish_save(waiting: WaitingSave, result: SaveResolution, shared: &Mutex<Stat
         target
     });
     if let Some(reply) = waiting.reply {
-        let _ = reply.send(result);
+        let _ = reply.send(result.map_err(SaveFailure::Definitive));
     } else if let Err(error) = result {
-        state.save_notice = Some(error);
+        state.save_notice = Some((waiting.attempt.operation, error));
     }
 }
 
@@ -216,7 +217,7 @@ fn submit_save(
         epoch: attempt.epoch,
         document: attempt.document,
         sequence: attempt.sequence,
-        operation: attempt.operation.clone(),
+        operation: attempt.operation.0.clone(),
         target: attempt.target.clone(),
         expected_source: attempt.expected_source.clone(),
     });
@@ -298,9 +299,7 @@ fn finish_waiting_if_offline(pending: &mut Option<WaitingSave>, shared: &Mutex<S
     let state = shared.lock().unwrap();
     if !state.connected && (!state.retry.enabled || state.retry.attempts >= 5) {
         if let Some(reply) = pending.as_mut().and_then(|save| save.reply.take()) {
-            let _ = reply.send(Err(
-                "Save remains unconfirmed. Reconnect to check its outcome.".into(),
-            ));
+            let _ = reply.send(Err(SaveFailure::Unconfirmed));
         }
     }
 }
@@ -601,10 +600,14 @@ pub(super) fn run(
             }
             Work::Save(save, reply) => {
                 if pending_save.is_some() {
-                    let _ = reply.send(Err("An earlier save is awaiting reconciliation.".into()));
+                    let _ = reply.send(Err(SaveFailure::Definitive(
+                        "An earlier save is awaiting reconciliation.".into(),
+                    )));
                 } else if !connected || save.epoch != shared.lock().unwrap().epoch {
                     shared.lock().unwrap().save_pending = false;
-                    let _ = reply.send(Err("The SSH session changed before Save started.".into()));
+                    let _ = reply.send(Err(SaveFailure::Definitive(
+                        "The SSH session changed before Save started.".into(),
+                    )));
                 } else {
                     submit_save(
                         save,
@@ -771,7 +774,7 @@ mod tests {
             session: "fixture".into(),
             document: 4,
             sequence: 2,
-            operation: "a".repeat(64),
+            operation: SaveId("a".repeat(64)),
             from: PathBuf::from("hedit-ssh://fixture/old"),
             path: b"expected".to_vec(),
             target: Some(b"expected".to_vec()),
@@ -805,7 +808,7 @@ mod tests {
                 (session, epoch, document, sequence),
                 ("fixture".into(), 3, 4, 2)
             );
-            assert_eq!(operation, attempt.operation);
+            assert_eq!(operation, attempt.operation.0);
             assert_eq!(path, attempt.path);
             Ok(Response::SaveStatus {
                 outcome: SaveOutcome::Committed { info: info.clone() },

@@ -1,6 +1,6 @@
 [package]
 name = "hedit-core"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 rust-version = "1.99"
 license = "MIT"
@@ -16,6 +16,7 @@ tempfile = "3"
 memchr = "2"
 memmap2 = "0.9"
 regex = "1"
+regex-automata = { version = "0.4", default-features = false, features = ["alloc"] }
 ignore = "0.4"
 globset = "0.4"
 encoding_rs = "0.8"
@@ -30,4 +31,4 @@ url = "2"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_System_JobObjects", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security_Authorization", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_SystemServices", "Win32_System_JobObjects", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }

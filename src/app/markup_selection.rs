@@ -8,8 +8,7 @@ impl HeditApp {
         let html = buffer.language() == syntax::Language::Html;
         let text = buffer.page.text.clone();
         let before = self.selections();
-        let cancel = Arc::clone(&self.cancel);
-        self.job(ctx, move || {
+        self.job_with_cancel(ctx, move |cancel| {
             let after = hedit::markup::expand(&text, &before, html, &cancel)?;
             Ok(Action::Quality(Box::new(quality::Event::TagSelections(
                 view, revision, before, after,

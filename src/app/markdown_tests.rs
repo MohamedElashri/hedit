@@ -356,10 +356,12 @@ fn markdown_file_urls_cannot_bypass_bounded_image_loading() {
     std::fs::write(&path, b"unbounded file loader probe").unwrap();
     app.execute(&ctx, Command::MarkdownPreview);
     frame(&ctx, &mut app, vec![]);
-    // CommonMark installs its loaders on the first preview frame. An explicit
-    // file URL must not select a second loader with no size/type/thread limits.
+    // Explicit file URLs must never select a separate, unbounded loader.
     let uri = format!("file://{}", path.display());
     assert!(ctx.try_load_bytes(&uri).is_err());
+    assert!(ctx
+        .try_load_image(&uri, egui::load::SizeHint::default())
+        .is_err());
 }
 
 #[test]
@@ -376,24 +378,7 @@ fn markdown_local_images_resolve_relative_and_absolute_paths_without_blocking() 
         path.to_string_lossy().into_owned(),
     ] {
         let uri = format!("hedit-markdown://{}/{target}", app.active().view.id);
-        let started = Instant::now();
-        loop {
-            match ctx.try_load_bytes(&uri).unwrap() {
-                egui::load::BytesPoll::Ready { bytes, .. } => {
-                    assert_eq!(image::load_from_memory(bytes.as_ref()).unwrap().width(), 12);
-                    if matches!(
-                        ctx.try_load_image(&uri, egui::load::SizeHint::default())
-                            .unwrap(),
-                        egui::load::ImagePoll::Ready { .. }
-                    ) {
-                        break;
-                    }
-                }
-                egui::load::BytesPoll::Pending { .. } => {}
-            }
-            assert!(started.elapsed() < Duration::from_secs(3));
-            thread::sleep(Duration::from_millis(5));
-        }
+        assert_eq!(loaded_image(&ctx, &uri).unwrap().size, [12, 12]);
     }
     let moved = directory.path().join("moved");
     std::fs::create_dir(&moved).unwrap();

@@ -16,7 +16,7 @@ fn open(app: &mut HeditApp, ctx: &egui::Context, path: &Path) {
 
 fn drain(app: &mut HeditApp, ctx: &egui::Context) {
     let start = Instant::now();
-    while app.busy
+    while app.jobs.is_running()
         || app.opens.pending()
         || !app.pending_paths.is_empty()
         || app.quality.folder_task.is_some()

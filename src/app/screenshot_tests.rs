@@ -366,6 +366,8 @@ fn export_readme_screenshots() {
     std::fs::write(scene.root.join("src/main.rs"), MAIN_RS.replace("    let total:", "    // Ignore invalid samples before computing the summary.\n    let total:").replace("    let average = total / readings.len() as f64;", "    let average = if readings.is_empty() {\n        0.0\n    } else {\n        total / readings.len() as f64\n    };" )).unwrap();
     scene.app.open_source_control(&scene.ctx);
     scene.wait(|app| !app.source_control.pending);
+    scene.click("Trust Git Repository");
+    scene.wait(|app| !app.source_control.pending);
     scene.click("main.rs");
     scene.wait(|app| !app.source_control.pending);
     scene.click("Unified");
@@ -735,7 +737,7 @@ fn export_explorer_previews() {
         );
         scene.app.project.create.as_mut().unwrap().name = "report.rs".into();
         scene.app.submit_explorer_entry(&scene.ctx);
-        scene.wait(|app| !app.busy);
+        scene.wait(|app| !app.jobs.is_running());
         scene.save(
             &output,
             if light {

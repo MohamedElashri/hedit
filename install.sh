@@ -14,7 +14,7 @@ Install the latest stable hedit release, or select a release tag.
 Linux: installs under the prefix (default ~/.local); requires tar and sha256sum.
 macOS: installs hedit.app in the app directory (default ~/Applications) and a
 hedit command under the prefix; requires ditto and shasum.
-Both need curl.
+Both need curl. Signed releases also need GitHub CLI with attestation support.
 HELP
     }
 
@@ -47,7 +47,7 @@ HELP
     case "$(uname -s)" in
         Linux) platform=linux; tools='tar sha256sum mktemp install' ;;
         # The macOS app is universal, so one archive serves both architectures.
-        Darwin) platform=macos; tools='ditto shasum mktemp' ;;
+        Darwin) platform=macos; tools='ditto shasum mktemp codesign' ;;
         *) fail 'This installer supports Linux and macOS. On Windows, download the portable ZIP from GitHub Releases.' ;;
     esac
     for tool in $tools; do
@@ -56,7 +56,7 @@ HELP
     repo=MohamedElashri/hedit
     command -v curl >/dev/null 2>&1 || fail 'Required command not found: curl.'
     if [ -z "$version" ]; then
-        release_url=$(curl --fail --silent --show-error --location --retry 3 \
+        release_url=$(curl --disable --fail --silent --show-error --location --retry 3 \
             --connect-timeout 15 --max-time 300 \
             --proto '=https' --proto-redir '=https' --output /dev/null \
             --write-out '%{url_effective}' "https://github.com/$repo/releases/latest") || \
@@ -85,24 +85,55 @@ HELP
     trap 'rm -rf "$work_dir"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
-    printf 'Downloading hedit %s for %s…\n' "$version" "$label"
-    for asset in "$archive" "$archive.sha256"; do
-        curl --fail --silent --show-error --location --retry 3 \
+    bundle=hedit-$version.provenance.json
+    fetch() {
+        curl --disable --fail --silent --show-error --location --retry 3 \
             --connect-timeout 15 --max-time 300 \
-            --proto '=https' --proto-redir '=https' \
-            --output "$work_dir/$asset" \
-            "https://github.com/$repo/releases/download/$version/$asset" || \
-            fail 'Release download failed. Check the tag and architecture.'
-    done
-    # Accept exactly one checksum for the expected archive, never paths from a manifest.
-    checksum=$(cat "$work_dir/$archive.sha256")
-    read -r expected filename extra <<CHECKSUM
+            --proto '=https' --proto-redir '=https' --max-filesize "$2" \
+            --output "$work_dir/$1" \
+            "https://github.com/$repo/releases/download/$version/$1"
+    }
+
+    case "$archive" in
+        # Pin the last release published before attestation support. Every other
+        # tag must provide signed provenance even if the bundle download fails.
+        hedit-0.8.0-linux-x86_64.tar.gz)
+            expected=7c44bdb8aa559f7fc9cc08161cd68b2b82cd87ed8d1cfa535d981d48310ba168 ;;
+        hedit-0.8.0-linux-aarch64.tar.gz)
+            expected=09f563a054b9cfec1d2fa7a26aa6f04063ed1ee0ce3e9bf164d4a51d36075650 ;;
+        hedit-0.8.0-macos-universal.zip)
+            expected=69f3a834286c6932042afa4c4d62447954b390f2f19a0ceebb54c621af1b1ebd ;;
+        *)
+            if ! gh attestation verify --help >/dev/null 2>&1; then
+                fail 'Install a recent GitHub CLI (gh) with attestation verification.'
+            fi
+            printf 'Verifying the hedit %s release for %s…\n' "$version" "$label"
+            fetch "$archive.sha256" 4096 || fail 'Cannot download the release checksum.'
+            fetch "$bundle" 1048576 || fail 'No signed provenance is available for this release.'
+            source_ref=refs/tags/$version
+            if ! (
+                unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+                GH_CONFIG_DIR="$work_dir" GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
+                    gh attestation verify "$work_dir/$archive.sha256" \
+                        --repo "$repo" --hostname github.com --bundle "$work_dir/$bundle" \
+                        --cert-identity "https://github.com/$repo/.github/workflows/release.yml@$source_ref" \
+                        --source-ref "$source_ref" --deny-self-hosted-runners
+            ); then
+                fail 'Release provenance could not be verified.'
+            fi
+
+            # Accept exactly one checksum and the one expected archive name.
+            checksum=$(cat "$work_dir/$archive.sha256")
+            read -r expected filename extra <<CHECKSUM
 $checksum
 CHECKSUM
-    [ -z "$extra" ] && [ "$filename" = "$archive" ] || fail 'Invalid checksum file.'
-    [ "${#expected}" -eq 64 ] || fail 'Invalid SHA-256 checksum.'
-    case "$expected" in *[!0-9a-f]*) fail 'Invalid SHA-256 checksum.' ;; esac
-    [ "$checksum" = "$expected  $archive" ] || fail 'Invalid checksum file.'
+            [ -z "$extra" ] && [ "$filename" = "$archive" ] || fail 'Invalid checksum file.'
+            [ "${#expected}" -eq 64 ] || fail 'Invalid SHA-256 checksum.'
+            case "$expected" in *[!0-9a-f]*) fail 'Invalid SHA-256 checksum.' ;; esac
+            [ "$checksum" = "$expected  $archive" ] || fail 'Invalid checksum file.' ;;
+    esac
+    printf 'Downloading hedit %s for %s…\n' "$version" "$label"
+    fetch "$archive" 536870912 || fail 'Release download failed. Check the tag and architecture.'
     if [ "$platform" = linux ]; then
         actual=$(sha256sum "$work_dir/$archive")
     else
@@ -133,10 +164,8 @@ install_macos() {
     ditto -x -k "$work_dir/$archive" "$work_dir/unpacked" || fail 'Cannot extract the macOS archive.'
     app=$work_dir/unpacked/hedit.app
     [ -x "$app/Contents/MacOS/hedit" ] || fail 'The macOS archive does not contain hedit.app.'
+    codesign --verify --deep --strict "$app" || fail 'The app signature is invalid; nothing was installed.'
     "$app/Contents/MacOS/hedit" --version || fail 'This package cannot run on your system.'
-    if command -v codesign >/dev/null 2>&1; then
-        codesign --verify --deep --strict "$app" || fail 'The app signature is invalid; nothing was installed.'
-    fi
     mkdir -p "$app_dir" "$install_prefix/bin"
     target=$app_dir/hedit.app
     # Stage beside the target so the swap is a rename, and keep the old app until it succeeds.

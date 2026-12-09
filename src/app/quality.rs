@@ -896,8 +896,7 @@ impl HeditApp {
             None
         };
         let editor = Arc::clone(&self.workspace.editor);
-        let cancel = Arc::clone(&self.cancel);
-        self.job(ctx, move || {
+        self.job_with_cancel(ctx, move |cancel| {
             let shared = editor.get(id)?;
             let mut doc = shared.lock().map_err(|e| e.to_string())?;
             let pattern = options.compile(&query)?;
@@ -925,7 +924,7 @@ impl HeditApp {
         });
     }
     pub(super) fn replace_advanced(&mut self, all: bool) {
-        if self.active().follow || self.busy || self.closing {
+        if self.active().follow || self.jobs.is_running() || self.closing {
             return;
         }
         if self.active().page.info.paged {
@@ -1022,7 +1021,7 @@ impl HeditApp {
     }
 
     pub(super) fn folder_search(&mut self, ctx: &egui::Context, preview: bool) {
-        if self.busy {
+        if self.jobs.is_running() {
             return;
         }
         let roots = self.folder_search_roots();
@@ -1048,16 +1047,28 @@ impl HeditApp {
             )
         });
         // Search what open files hold now, saved or not.
-        let open: std::collections::HashMap<PathBuf, String> = self
+        let buffers = self
             .workspace
             .open
             .iter()
             .filter(|b| !b.page.info.paged && !b.follow)
             .filter_map(|b| {
                 let path = b.page.info.path.as_ref()?;
-                Some((search_path(path), b.page.text.clone()))
-            })
-            .collect();
+                Some((search_path(path), b.page.text.as_str()))
+            });
+        let open = if self.workspace.remote.is_some() {
+            match search::remote_open_buffers(&roots, &filter, buffers) {
+                Ok(open) => open,
+                Err(error) => {
+                    self.quality.folder_state = folder_search::State::Failed(error);
+                    return;
+                }
+            }
+        } else {
+            buffers
+                .map(|(path, text)| (path, text.to_owned()))
+                .collect()
+        };
         // Search holds immutable snapshots, never the UI's mutation lock.
         self.quality.folder_revisions = self
             .workspace
@@ -1088,7 +1099,8 @@ impl HeditApp {
         });
     }
     pub(super) fn apply_folder_replacements(&mut self, ctx: &egui::Context) {
-        if self.busy || !self.folder_preview_valid() || self.quality.results.truncated {
+        if self.jobs.is_running() || !self.folder_preview_valid() || self.quality.results.truncated
+        {
             self.notice = "Generate a fresh, complete replacement preview before applying.".into();
             return;
         }
@@ -1222,7 +1234,11 @@ impl HeditApp {
         let Some(left) = self.quality.compare_source.clone() else {
             return;
         };
-        if self.workspace.remote.is_some() || self.busy || self.closing || left == right {
+        if self.workspace.remote.is_some()
+            || self.jobs.is_running()
+            || self.closing
+            || left == right
+        {
             return;
         }
         let open: Vec<_> = self
@@ -1287,10 +1303,8 @@ impl HeditApp {
                 ))));
             }
             let (version, diff) = if let Some(snapshot) =
-                hedit_core::backend::file::<hedit_core::backend::SourceSnapshot>(
-                    &path,
-                    hedit_core::backend::FsQuery::SourceSnapshot,
-                ) {
+                hedit_core::backend::file(hedit_core::backend::task::file::source_snapshot(&path))
+            {
                 let snapshot = snapshot?;
                 let diff = search::diff(&snapshot.text, &text, &path);
                 (
@@ -1339,10 +1353,12 @@ impl HeditApp {
                 )),
                 DiskVersion::Local(text) => {
                     doc.accept_disk_version(&text)?;
-                    Ok(Action::Saved(
-                        id,
-                        file_history::save(&mut doc, None, history)?,
-                    ))
+                    Ok(Action::Saved {
+                        view: id,
+                        source_revision: revision,
+                        info: file_history::save(&mut doc, None, history)?,
+                        operation: None,
+                    })
                 }
                 DiskVersion::Host { path, digest } => {
                     if doc.remote_location() != Some(&path) {
@@ -1351,7 +1367,12 @@ impl HeditApp {
                     if take_disk {
                         Ok(Action::Page(id, doc.take_host_disk_version(digest)?, None))
                     } else {
-                        Ok(Action::Saved(id, doc.save_over_host_disk_version(digest)?))
+                        Ok(Action::Saved {
+                            view: id,
+                            source_revision: revision,
+                            info: doc.save_over_host_disk_version(digest)?,
+                            operation: None,
+                        })
                     }
                 }
             }
@@ -1520,7 +1541,6 @@ impl HeditApp {
             .clone()
             .map(PathBuf::from)
             .unwrap_or_default();
-        let cancel = Arc::clone(&self.cancel);
         let overrides = self
             .workspace
             .open
@@ -1534,7 +1554,7 @@ impl HeditApp {
                     .map(|p| (PathBuf::from(p), b.page.text.clone()))
             })
             .collect::<std::collections::HashMap<_, _>>();
-        self.job(ctx, move || {
+        self.job_with_cancel(ctx, move |cancel| {
             let mut symbols = intelligence::symbols(&current, &path);
             if project {
                 for file in search::walk(&roots, "", &cancel)? {
@@ -1725,7 +1745,7 @@ impl HeditApp {
         path: PathBuf,
         operation: FileOperation,
     ) {
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return;
         }
         self.quality.file_name = path
@@ -1752,7 +1772,7 @@ impl HeditApp {
         }
     }
     pub(super) fn perform_file_action(&mut self, ctx: &egui::Context) {
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return;
         }
         if let Err(error) = self.workspace.editor.check_membership_writable() {
@@ -1943,7 +1963,7 @@ impl HeditApp {
             return;
         }
         if self.quality.incoming.is_some() {
-            if !self.busy
+            if !self.jobs.is_running()
                 && !self.opens.pending()
                 && self.pending_paths.is_empty()
                 && !self.checkpoint_pending
@@ -1958,7 +1978,7 @@ impl HeditApp {
             }
             return;
         }
-        if self.busy || self.opens.pending() || !self.pending_paths.is_empty() {
+        if self.jobs.is_running() || self.opens.pending() || !self.pending_paths.is_empty() {
             return;
         }
         let Some(incoming) = hedit::ipc::receive(self.workspace.store.directory()) else {
@@ -2001,7 +2021,7 @@ impl HeditApp {
         if self.workspace.remote.is_some()
             || self.settings.mini_diff == "off"
             || self.quality.git_pending
-            || self.busy
+            || self.jobs.is_running()
             || self.closing
         {
             return None;

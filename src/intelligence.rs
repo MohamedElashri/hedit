@@ -1,9 +1,7 @@
 //! Lightweight text navigation and completion; does not require a language server.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 pub struct Symbol {
     pub path: PathBuf,
@@ -441,15 +439,16 @@ pub fn git_diff(path: &Path, text: &str) -> Result<String, String> {
 /// The file's text in Git's HEAD commit.
 pub fn git_base(path: &Path) -> Result<String, String> {
     let parent = path.parent().ok_or("No file directory.")?;
-    let root = crate::git::Git::default().discover(parent)?;
+    let git = crate::git::Git::default();
+    let root = git.discover(parent)?;
     // Git reports the real location; resolve symlinks (such as /var → /private/var
     // on macOS) in the file path too, so the repository prefix matches.
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let relative = resolved.strip_prefix(&root).map_err(|e| e.to_string())?;
     let relative = relative.to_str().ok_or("Git paths must be UTF-8.")?;
     #[cfg(windows)]
-    let relative = relative.replace('\\', "/");
-    let base = git_output(&root, &["show", &format!("HEAD:{relative}")])?;
+    let relative = &relative.replace('\\', "/");
+    let base = git.head_blob(&root, relative)?;
     Ok(base.strip_prefix('\u{feff}').unwrap_or(&base).to_owned())
 }
 
@@ -492,51 +491,6 @@ pub fn changes(base: &str, text: &str) -> Vec<Change> {
             })
         })
         .collect()
-}
-pub fn git_output(directory: &Path, args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new("git")
-        .args(["--no-pager", "--literal-pathspecs"])
-        .args(args)
-        .current_dir(directory)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let mut output = child.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        output
-            .by_ref()
-            .take(16 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-    });
-    let start = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break status;
-        }
-        if start.elapsed() > std::time::Duration::from_secs(5) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Git operation timed out.".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    let bytes = reader
-        .join()
-        .map_err(|_| "Git output worker failed.")?
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("Git HEAD is unavailable for this file.".into());
-    }
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err("Git output exceeds 16 MiB.".into());
-    }
-    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 pub fn changed_lines(diff: &str) -> BTreeSet<usize> {
     let re = regex::Regex::new(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@").unwrap();

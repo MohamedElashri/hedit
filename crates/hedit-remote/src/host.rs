@@ -13,6 +13,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+const ENCODED_DOCUMENT_LIMIT: u64 = MAX_DOCUMENT as u64 * 4;
+
 fn components(path: &Path, absolute: bool) -> Result<Vec<OsString>> {
     if path.is_absolute() != absolute || path.as_os_str().as_bytes().len() > 4096 {
         return Err(Error::Permission);
@@ -57,6 +59,12 @@ pub fn private_directory(path: &Path) -> Result<File> {
     private_directory_mode(path, true)
 }
 pub fn private_directory_mode(path: &Path, durable: bool) -> Result<File> {
+    open_private_directory(path, durable, true)
+}
+pub fn existing_private_directory(path: &Path) -> Result<File> {
+    open_private_directory(path, true, false)
+}
+fn open_private_directory(path: &Path, durable: bool, create: bool) -> Result<File> {
     let mut dir = File::open("/").map_err(|_| Error::Permission)?;
     for part in components(path, true)? {
         let meta = dir.metadata().map_err(|_| Error::Permission)?;
@@ -67,10 +75,12 @@ pub fn private_directory_mode(path: &Path, durable: bool) -> Result<File> {
             return Err(Error::Permission);
         }
         private_acl(&dir)?;
-        match sys::mkdirat(&dir, &part, Mode::from_bits_truncate(0o700)) {
-            Ok(()) => dir.sync_all().map_err(|_| Error::Storage)?,
-            Err(rustix::io::Errno::EXIST) => (),
-            Err(_) => return Err(Error::Permission),
+        if create {
+            match sys::mkdirat(&dir, &part, Mode::from_bits_truncate(0o700)) {
+                Ok(()) => dir.sync_all().map_err(|_| Error::Storage)?,
+                Err(rustix::io::Errno::EXIST) => (),
+                Err(_) => return Err(Error::Permission),
+            }
         }
         dir = open_dir(&dir, &part)?;
     }
@@ -157,7 +167,7 @@ pub fn read_encoded(root: &File, bytes: &[u8]) -> Result<(String, String, bool, 
     use sha2::{Digest, Sha256};
     let mut file = open_source(root, bytes)?;
     let before = file.metadata().map_err(|_| Error::Storage)?;
-    let limit = crate::protocol::MAX_DOCUMENT as u64 * 4;
+    let limit = ENCODED_DOCUMENT_LIMIT;
     if before.len() > limit {
         return Err(Error::Limit);
     }
@@ -179,6 +189,25 @@ pub fn read_encoded(root: &File, bytes: &[u8]) -> Result<(String, String, bool, 
     }
     Ok((text, encoding, bom, Sha256::digest(&raw).to_vec()))
 }
+
+pub(crate) fn publish_replacement(
+    root: &File,
+    path: &[u8],
+    text: &str,
+    encoding: &str,
+    bom: bool,
+    expected: &[u8],
+) -> std::result::Result<[u8; 32], String> {
+    use hedit_core::search::check_undo_size;
+    use sha2::{Digest, Sha256};
+
+    check_undo_size(text.len() as u64, MAX_DOCUMENT as u64)?;
+    let bytes = hedit_core::text_encoding::encode(text, encoding, bom)?;
+    check_undo_size(bytes.len() as u64, ENCODED_DOCUMENT_LIMIT)?;
+    atomic_save(root, path, &bytes, Some(expected)).map_err(|error| error.to_string())?;
+    Ok(Sha256::digest(&bytes).into())
+}
+
 pub fn atomic_save(root: &File, path: &[u8], bytes: &[u8], expected: Option<&[u8]>) -> Result<()> {
     atomic_save_with(root, path, bytes, expected, |_, _| Ok(()))
 }
@@ -365,15 +394,28 @@ pub(crate) fn discard_unpublished_save(root: &File, path: &[u8], proof: &[u8]) -
 }
 
 pub fn private_file(dir: &File, name: &str) -> Result<File> {
+    open_private_file(dir, name, OFlags::RDWR | OFlags::CREATE)
+}
+
+pub fn existing_private_file(dir: &File, name: &str) -> Result<File> {
+    open_private_file(dir, name, OFlags::RDONLY)
+}
+
+fn open_private_file(dir: &File, name: &str, flags: OFlags) -> Result<File> {
     let file: File = sys::openat(
         dir,
         name,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::from_bits_truncate(0o600),
     )
     .map(File::from)
     .map_err(|_| Error::Permission)?;
-    let m = file.metadata().map_err(|_| Error::Permission)?;
+    check_private_file_metadata(&file.metadata().map_err(|_| Error::Permission)?)?;
+    private_acl(&file)?;
+    Ok(file)
+}
+
+pub fn check_private_file_metadata(m: &Metadata) -> Result<()> {
     if !m.is_file()
         || m.uid() != rustix::process::geteuid().as_raw()
         || m.mode() & 0o077 != 0
@@ -381,8 +423,7 @@ pub fn private_file(dir: &File, name: &str) -> Result<File> {
     {
         return Err(Error::Permission);
     }
-    private_acl(&file)?;
-    Ok(file)
+    Ok(())
 }
 
 pub fn path(bytes: &[u8]) -> Result<PathBuf> {

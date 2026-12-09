@@ -22,6 +22,42 @@ pub fn local_file_identity(file: &std::fs::File) -> io::Result<Identity> {
 pub fn local_path_identity(path: &Path) -> io::Result<Identity> {
     local_file_identity(&std::fs::File::open(path)?)
 }
+
+/// Pins a local directory so a replacement at the same path cannot reuse its
+/// identity while a workspace grant refers to the original.
+pub struct LocalDirectory {
+    path: PathBuf,
+    canonical: PathBuf,
+    identity: Identity,
+    _directory: std::fs::File,
+}
+
+impl LocalDirectory {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let canonical = path.canonicalize()?;
+        let directory = identity::pin_local_directory(&canonical)?;
+        let identity = identity::directory_file(&directory)?;
+        Ok(Self {
+            path: path.to_owned(),
+            canonical,
+            identity,
+            _directory: directory,
+        })
+    }
+
+    pub fn canonical(&self) -> &Path {
+        &self.canonical
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.path
+            .canonicalize()
+            .is_ok_and(|path| path == self.canonical)
+            && identity::pin_local_directory(&self.canonical)
+                .and_then(|directory| identity::directory_file(&directory))
+                .is_ok_and(|identity| identity == self.identity)
+    }
+}
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_SCAN_ENTRIES: usize = 20_000;
 pub const MAX_RESULTS: usize = 512;

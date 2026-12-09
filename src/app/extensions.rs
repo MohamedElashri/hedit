@@ -86,7 +86,7 @@ impl HeditApp {
                 .any(|selection| selection.anchor != selection.head);
         let one_time = self.extension_manager.one_time_command();
         let available = (!self.extensions.is_empty() || one_time.is_some())
-            && !self.busy
+            && !self.jobs.is_running()
             && !self.closing
             && !self.preferences_open
             && !self.source_control.open

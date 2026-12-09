@@ -54,6 +54,9 @@ pub fn set_excludes(folders: &[String], files: &[String]) -> Result<(), String> 
 
 /// Whether a folder or file with this name is hidden from folder walks.
 pub fn excluded(name: &str, directory: bool) -> bool {
+    if crate::document::Document::reviewed_save_artifact(name) {
+        return true;
+    }
     let current = EXCLUDES.read().unwrap_or_else(|e| e.into_inner()).clone();
     match current {
         Some(excludes) if directory => excludes.folders.is_match(name),
@@ -65,25 +68,25 @@ pub fn excluded(name: &str, directory: bool) -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FolderEntry {
+pub struct FolderEntry<P = String> {
     pub name: String,
-    pub path: String,
+    pub path: P,
     pub is_directory: bool,
     pub is_symlink: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FolderListing {
+pub struct FolderListing<P = String> {
     pub name: String,
-    pub path: String,
-    pub entries: Vec<FolderEntry>,
+    pub path: P,
+    pub entries: Vec<FolderEntry<P>>,
     pub truncated: bool,
     pub unsupported_names: bool,
 }
 
 pub fn read_directory(path: PathBuf) -> Result<FolderListing, String> {
-    if let Some(result) = crate::backend::file(path.as_path(), crate::backend::FsQuery::List) {
+    if let Some(result) = crate::backend::file(crate::backend::task::file::list(&path)) {
         return result;
     }
 
@@ -92,38 +95,66 @@ pub fn read_directory(path: PathBuf) -> Result<FolderListing, String> {
     let mut entries = Vec::new();
     let mut truncated = false;
     let mut unsupported_names = false;
+    use crate::document::Document;
+    const RECOVERY_LIMIT: usize = 8;
+    let mut recovery_attempts = 0;
+    let mut recovered_file = false;
     for (visited, entry) in fs::read_dir(&path).map_err(|e| e.to_string())?.enumerate() {
         if visited >= 2000 {
             truncated = true;
             break;
         }
         let entry = entry.map_err(|e| e.to_string())?;
+        let mut entry_path = entry.path();
+        let kind = if entry
+            .file_name()
+            .to_str()
+            .is_some_and(Document::reviewed_save_artifact)
+        {
+            if recovery_attempts == RECOVERY_LIMIT {
+                continue;
+            }
+            recovery_attempts += 1;
+            let Ok(Some(recovered)) = Document::recover_reviewed_save_entry(entry_path) else {
+                continue;
+            };
+            let Ok(metadata) = fs::symlink_metadata(&recovered) else {
+                continue;
+            };
+            recovered_file = true;
+            entry_path = recovered;
+            metadata.file_type()
+        } else {
+            entry.file_type().map_err(|e| e.to_string())?
+        };
         // Folder paths are UTF-8. Never expose a lossy path that could name a
         // different file (for example a literal Unicode replacement character).
-        if entry.file_name().to_str().is_none() {
+        let Some(name) = entry_path.file_name().and_then(|name| name.to_str()) else {
             unsupported_names = true;
             continue;
-        }
-        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        };
         // Follow symlinks, but omit broken links and special files such as pipes.
         let (is_directory, is_file) = if kind.is_symlink() {
-            match fs::metadata(entry.path()) {
+            match fs::metadata(&entry_path) {
                 Ok(metadata) => (metadata.is_dir(), metadata.is_file()),
                 Err(_) => continue,
             }
         } else {
             (kind.is_dir(), kind.is_file())
         };
-        if (is_directory || is_file)
-            && !excluded(&entry.file_name().to_string_lossy(), is_directory)
-        {
+        if (is_directory || is_file) && !excluded(name, is_directory) {
             entries.push(FolderEntry {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                path: entry.path().to_string_lossy().into_owned(),
+                name: name.to_owned(),
+                path: entry_path.to_string_lossy().into_owned(),
                 is_directory,
                 is_symlink: kind.is_symlink(),
             });
         }
+    }
+    if recovered_file {
+        // A live directory iterator may also emit a file we just recovered.
+        let mut seen = std::collections::HashSet::new();
+        entries.retain(|entry| seen.insert(entry.path.clone()));
     }
     entries.sort_by_cached_key(|entry| (!entry.is_directory, entry.name.to_lowercase()));
     Ok(FolderListing {
@@ -141,8 +172,8 @@ pub fn read_directory(path: PathBuf) -> Result<FolderListing, String> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QuickOpen {
-    pub entries: Vec<FolderEntry>,
+pub struct QuickOpen<P = String> {
+    pub entries: Vec<FolderEntry<P>>,
     pub truncated: bool,
     pub skipped_directories: u64,
 }
@@ -273,13 +304,11 @@ pub fn display_path(roots: &[PathBuf], path: &Path) -> String {
 /// breadth-first so a large first root does not immediately starve later roots.
 pub fn quick_open_roots(roots: &[PathBuf], query: &str) -> Result<QuickOpen, String> {
     if let Some(first) = roots.first() {
-        if let Some(result) = crate::backend::file(
+        if let Some(result) = crate::backend::file(crate::backend::task::file::quick_open(
             first,
-            crate::backend::FsQuery::QuickOpen {
-                roots: roots.to_vec(),
-                query: query.into(),
-            },
-        ) {
+            roots.to_vec(),
+            query.into(),
+        )) {
             return result;
         }
     }
@@ -390,7 +419,7 @@ fn leaf_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-fn path_string(path: &Path) -> Result<String, String> {
+pub(crate) fn path_string(path: &Path) -> Result<String, String> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| "This path is not valid UTF-8. Manage it in the system file manager.".into())
@@ -403,7 +432,7 @@ fn canonical_path(path: &str) -> Result<PathBuf, String> {
 /// Resolve ancestors for a folder action, keeping the named symlink itself.
 /// Use this path for buffer matching before renaming or removing the entry.
 pub fn entry_path(path: &Path) -> Result<PathBuf, String> {
-    if let Some(result) = crate::backend::file(path, crate::backend::FsQuery::Entry) {
+    if let Some(result) = crate::backend::file(crate::backend::task::file::entry(path)) {
         return result;
     }
 
@@ -436,14 +465,12 @@ fn require_absent(path: &Path) -> Result<(), String> {
 
 /// Create an empty file inside `parent`. Fails when the target already exists.
 pub fn create_file(parent: String, name: String) -> Result<String, String> {
-    if let Some(result) = crate::backend::file(
-        std::path::Path::new(&parent),
-        crate::backend::FsQuery::Create {
-            name: name.clone(),
-            directory: false,
-        },
-    ) {
-        return result;
+    if let Some(result) = crate::backend::file(crate::backend::task::file::create(
+        Path::new(&parent),
+        name.clone(),
+        false,
+    )) {
+        return result.and_then(|path| path_string(&path));
     }
 
     let leaf = leaf_name(&name)?.to_owned();
@@ -464,14 +491,12 @@ pub fn create_file(parent: String, name: String) -> Result<String, String> {
 
 /// Create a folder inside `parent`. Fails when the target already exists.
 pub fn create_folder(parent: String, name: String) -> Result<String, String> {
-    if let Some(result) = crate::backend::file(
-        std::path::Path::new(&parent),
-        crate::backend::FsQuery::Create {
-            name: name.clone(),
-            directory: true,
-        },
-    ) {
-        return result;
+    if let Some(result) = crate::backend::file(crate::backend::task::file::create(
+        Path::new(&parent),
+        name.clone(),
+        true,
+    )) {
+        return result.and_then(|path| path_string(&path));
     }
 
     let leaf = leaf_name(&name)?.to_owned();
@@ -488,11 +513,11 @@ pub fn create_folder(parent: String, name: String) -> Result<String, String> {
 
 /// Rename `from` to a sibling leaf `name`. Never overwrites an existing path.
 pub fn rename_path(from: String, name: String) -> Result<String, String> {
-    if let Some(result) = crate::backend::file(
-        std::path::Path::new(&from),
-        crate::backend::FsQuery::Rename(name.clone()),
-    ) {
-        return result;
+    if let Some(result) = crate::backend::file(crate::backend::task::file::rename(
+        Path::new(&from),
+        name.clone(),
+    )) {
+        return result.and_then(|path| path_string(&path));
     }
 
     let leaf = leaf_name(&name)?.to_owned();
@@ -551,7 +576,7 @@ fn rename_no_replace(from: &Path, target: &Path) -> std::io::Result<()> {
 /// Move within a filesystem without replacing an existing destination.
 pub fn move_path(from: &Path, target: &Path) -> Result<PathBuf, String> {
     if let Some(result) =
-        crate::backend::file(from, crate::backend::FsQuery::Move(target.to_owned()))
+        crate::backend::file(crate::backend::task::file::move_to(from, target.to_owned()))
     {
         return result;
     }
@@ -570,9 +595,10 @@ pub fn move_path(from: &Path, target: &Path) -> Result<PathBuf, String> {
 
 /// Duplicate regular files and directories; never follow symlinks or overwrite.
 pub fn duplicate_path(from: &Path, target: &Path) -> Result<(), String> {
-    if let Some(result) =
-        crate::backend::file(from, crate::backend::FsQuery::Duplicate(target.to_owned()))
-    {
+    if let Some(result) = crate::backend::file(crate::backend::task::file::duplicate(
+        from,
+        target.to_owned(),
+    )) {
         return result;
     }
 
@@ -661,10 +687,10 @@ pub fn duplicate_path(from: &Path, target: &Path) -> Result<(), String> {
     published.map_err(|e| e.to_string())
 }
 pub fn duplicate_sibling(from: &Path, name: &str) -> Result<PathBuf, String> {
-    if let Some(result) = crate::backend::file(
+    if let Some(result) = crate::backend::file(crate::backend::task::file::duplicate_sibling(
         from,
-        crate::backend::FsQuery::DuplicateSibling(name.to_owned()),
-    ) {
+        name.to_owned(),
+    )) {
         return result;
     }
 
@@ -674,7 +700,7 @@ pub fn duplicate_sibling(from: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 pub fn trash_path(path: &Path) -> Result<(), String> {
-    if let Some(result) = crate::backend::file(path, crate::backend::FsQuery::Trash) {
+    if let Some(result) = crate::backend::file(crate::backend::task::file::trash(path)) {
         return result;
     }
 
@@ -687,7 +713,7 @@ pub fn trash_path(path: &Path) -> Result<(), String> {
 
 /// Permanently remove the entry, without traversing symlink targets.
 pub fn delete_path(path: &Path) -> Result<(), String> {
-    if let Some(result) = crate::backend::file(path, crate::backend::FsQuery::Delete) {
+    if let Some(result) = crate::backend::file(crate::backend::task::file::delete(path)) {
         return result;
     }
 

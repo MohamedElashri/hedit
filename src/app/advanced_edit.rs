@@ -179,7 +179,7 @@ impl HeditApp {
     }
     pub(super) fn advanced_input(&mut self, ctx: &egui::Context) {
         let multiple = !self.active().view.selections.is_empty();
-        let readonly = self.active().follow || self.busy || self.closing;
+        let readonly = self.active().follow || self.jobs.is_running() || self.closing;
         let paged = self.active().page.info.paged;
         let events = ctx.input(|i| i.events.clone());
         let mut consumed = vec![];

@@ -99,10 +99,10 @@ fn escape_closes_only_the_topmost_window_then_extra_cursors() {
 fn escape_closes_windows_while_a_background_job_runs() {
     let (_directory, ctx, mut app) = app_with("");
     app.execute(&ctx, Command::Palette);
-    app.busy = true;
+    app.start_test_job(None);
     escape(&ctx, &mut app);
     assert!(!app.palette);
-    app.busy = false;
+    app.clear_test_job();
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn enter_types_a_newline_beside_a_non_modal_window() {
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
     assert!(
-        !app.busy,
+        !app.jobs.is_running(),
         "Enter outside the window does not start a search"
     );
     assert_eq!(app.active().page.text.matches('\n').count(), 1);
@@ -177,7 +177,7 @@ fn routine_search_outcomes_are_notices_not_errors() {
     app.query = "absent".into();
     app.find(&ctx);
     let started = Instant::now();
-    while app.busy || app.opens.pending() {
+    while app.jobs.is_running() || app.opens.pending() {
         assert!(started.elapsed() < Duration::from_secs(5));
         app.receive(&ctx);
         thread::sleep(Duration::from_millis(5));
@@ -190,7 +190,7 @@ fn open_binary(ctx: &egui::Context, app: &mut HeditApp, path: &std::path::Path) 
     std::fs::write(path, [0, 1, 2, 3]).unwrap();
     app.open(ctx, Some(path.to_owned()));
     let started = Instant::now();
-    while app.busy
+    while app.jobs.is_running()
         || app.opens.pending()
         || app.checkpoint_pending
         || app.generation != app.persisted
@@ -279,9 +279,9 @@ fn an_idle_window_schedules_no_redraws() {
     app.generation = app.generation.wrapping_add(1);
     assert!(app.next_wake(&ctx).unwrap() <= Duration::from_secs(2));
     app.generation = app.persisted;
-    app.busy = true;
+    app.start_test_job(None);
     assert_eq!(app.next_wake(&ctx), Some(Duration::from_millis(50)));
-    app.busy = false;
+    app.clear_test_job();
     app.workspace.open[0].follow = true;
     assert!(app.next_wake(&ctx).unwrap() <= Duration::from_secs(1));
 }

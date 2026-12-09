@@ -660,7 +660,7 @@ fn scoped_find_keeps_a_different_paged_tab_out_of_scope() {
     finish_app_job(&mut app, &ctx);
     assert!(app.active().page.info.paged);
     app.find_advanced(&ctx, false);
-    assert!(!app.busy);
+    assert!(!app.jobs.is_running());
     assert!(app.quality.match_status.contains("this tab"));
     assert_eq!(app.active().view.anchor, app.active().view.head);
 }
