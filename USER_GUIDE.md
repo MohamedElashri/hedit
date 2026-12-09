@@ -423,6 +423,12 @@ Open **Settings → Language Servers**, **Preferences → Language servers: mana
 or **LSP** in the status bar. Use **Refresh** to update logs. Managed downloads
 start when you choose **Install**.
 
+For local editing, choose **Trust Workspace for Language Servers** in the
+manager before a server can start in a folder. Servers may run project code.
+Trust applies to the displayed folder in the current window. Revoking trust,
+closing the folder, or replacing it on disk stops its servers. To trust another
+folder, select a file in that folder and return to Language Servers.
+
 | Install choice | Servers and setup |
 | --- | --- |
 | Managed | rust-analyzer, clangd, ty, Ruff, LuaLS, Tombi. Install, repair, or remove in Settings. Upstream GitHub releases need a SHA-256 digest. Downloads need `curl`. Updates are manual. |

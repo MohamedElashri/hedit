@@ -121,8 +121,8 @@ impl GitTrust {
         self.insert(root, grant);
     }
 
-    pub(super) fn retain(&mut self, keep: impl FnMut(&Path) -> bool) {
-        self.0.retain(keep);
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
+        self.0.retain(|root, _| keep(root));
     }
 
     pub(super) fn permits(&self, root: &Path) -> bool {

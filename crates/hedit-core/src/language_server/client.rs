@@ -97,12 +97,14 @@ pub(crate) struct Client {
     _lease: File,
     stopped: bool,
     processes: Arc<Processes>,
+    workspace: Option<super::ExecutionLease>,
 }
 pub(crate) struct ClientSettings {
     pub configuration: Value,
     pub initialization_options: Value,
     pub environment: std::collections::BTreeMap<String, String>,
     pub section: String,
+    pub workspace: Option<super::ExecutionLease>,
 }
 impl Client {
     #[cfg(test)]
@@ -122,6 +124,7 @@ impl Client {
                 configuration,
                 environment: Default::default(),
                 section: String::new(),
+                workspace: None,
             },
             cancel,
             Arc::new(Processes::default()),
@@ -153,6 +156,9 @@ impl Client {
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
+        }
+        if settings.workspace.as_ref().is_some_and(|check| !check()) {
+            return Err(super::service::WORKSPACE_TRUST_ENDED.into());
         }
         let mut child = command
             .spawn()
@@ -227,6 +233,7 @@ impl Client {
             _lease: lease,
             stopped: false,
             processes,
+            workspace: settings.workspace,
         };
         let response=client.request("initialize",json!({"processId":std::process::id(),"clientInfo":{"name":"hedit","version":env!("CARGO_PKG_VERSION")},"rootUri":client.root,"workspaceFolders":[{"uri":client.root,"name":root.file_name().unwrap_or_default().to_string_lossy()}],"capabilities":{"general":{"positionEncodings":["utf-8","utf-16","utf-32"]},"workspace":{"configuration":true,"workspaceFolders":true,"applyEdit":false,"workspaceEdit":{"documentChanges":true,"resourceOperations":[]}}, "textDocument":{"inlayHint":{"dynamicRegistration":false},"semanticTokens":{
             "requests":{"full":true},
@@ -250,12 +257,29 @@ impl Client {
             .get(capability)
             .is_some_and(|v| !v.is_null() && v != false)
     }
+    pub fn workspace_authorized(&self) -> bool {
+        self.workspace.as_ref().is_none_or(|check| check())
+    }
+
+    pub fn update_workspace_authority(&mut self, workspace: Option<super::ExecutionLease>) {
+        self.workspace = workspace;
+    }
+
+    fn check_workspace(&self) -> Result<(), String> {
+        if self.workspace_authorized() {
+            Ok(())
+        } else {
+            Err(super::service::WORKSPACE_TRUST_ENDED.into())
+        }
+    }
+
     fn send(&self, value: Value) -> Result<(), String> {
         let sender = self.input.as_ref().ok_or("Language server has stopped.")?;
         let mut message = wire::encode(&value, Limits::BUILTIN).map_err(error)?;
         drop(value);
         let started = Instant::now();
         loop {
+            self.check_workspace()?;
             match sender.try_send(message) {
                 Ok(()) => return Ok(()),
                 Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -286,6 +310,7 @@ impl Client {
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
         let start = Instant::now();
         loop {
+            self.check_workspace()?;
             if let Err(e) = check_cancel(cancel) {
                 let _ = self.notify("$/cancelRequest", json!({"id":id}));
                 return Err(e);
@@ -296,6 +321,7 @@ impl Client {
             }
             match self.output.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(value)) => {
+                    self.check_workspace()?;
                     if value["id"] == id && value.get("method").is_none() {
                         if let Some(e) = value.get("error") {
                             return Err(format!(

@@ -59,10 +59,6 @@ struct StageRequest {
     message: String,
     after: Option<Operation>,
 }
-type PendingTrust = (
-    PathBuf,
-    Receiver<Result<workspace_trust::Grant<Repository>, String>>,
-);
 struct Reply {
     repositories: Vec<(PathBuf, PathBuf)>,
     explicit_repository: bool,
@@ -126,7 +122,7 @@ pub(super) struct SourceControl {
     removed_folders: BTreeSet<PathBuf>,
     explicit_roots: BTreeSet<PathBuf>,
     trust: GitTrust,
-    trust_pending: Option<PendingTrust>,
+    trust_pending: Option<workspace_trust::GrantRequest<Repository>>,
     pub view: View,
     pub prompt: Option<Prompt>,
     pub pending: bool,
@@ -575,25 +571,21 @@ impl HeditApp {
         };
         self.source_control.error = None;
         self.source_control.pending = true;
-        let (sender, receiver) = mpsc::channel();
-        self.source_control.trust_pending = Some((root.clone(), receiver));
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let _ = sender.send(Repository::capture(&Git::default(), &root));
-            ctx.request_repaint();
-        });
+        self.source_control.trust_pending =
+            Some(workspace_trust::GrantRequest::start(root, ctx, |root| {
+                Repository::capture(&Git::default(), root)
+            }));
     }
 
     fn poll_git_trust(&mut self, ctx: &egui::Context) {
-        let Some((root, reply)) = self.source_control.trust_pending.as_ref() else {
+        let Some((root, result)) = self
+            .source_control
+            .trust_pending
+            .as_ref()
+            .and_then(workspace_trust::GrantRequest::poll)
+        else {
             return;
         };
-        let result = match reply.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("Could not record Git trust.".into()),
-        };
-        let root = root.clone();
         self.source_control.trust_pending = None;
         self.source_control.pending = false;
         if self.source_control.root.as_ref() != Some(&root) || self.closing {
@@ -810,7 +802,7 @@ impl HeditApp {
             if state
                 .trust_pending
                 .as_ref()
-                .is_some_and(|(root, _)| affected(root))
+                .is_some_and(|pending| affected(pending.root()))
             {
                 state.trust_pending = None;
                 state.pending = false;

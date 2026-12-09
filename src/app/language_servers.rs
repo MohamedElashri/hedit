@@ -1,4 +1,5 @@
 //! Native management UI and revision-checked language-server results.
+use super::workspace_trust::GrantRequest;
 use super::*;
 use hedit::language_server::{
     self as lsp,
@@ -56,7 +57,9 @@ mod inlay;
 mod problems;
 pub(super) mod refactor;
 mod signature;
+mod trust;
 use problems::ProblemRow;
+use trust::{LocalTrust, Scope};
 
 struct Diagnostics {
     server: String,
@@ -94,6 +97,8 @@ pub(super) struct LanguageServers {
     semantic: Option<(SemanticKey, Arc<Vec<text::SemanticToken>>)>,
     pub(super) inlay: inlay::State,
     signature: signature::State,
+    local_trust: LocalTrust,
+    trust_pending: Option<GrantRequest<Scope>>,
 }
 struct Configuration {
     id: String,
@@ -303,7 +308,8 @@ impl HeditApp {
                     .map(|d| d.data_local_dir().join("language-servers"))
             });
             let Some(directory) = directory else { return };
-            Service::start(directory, wake)
+            let trust = self.languages.local_trust.clone();
+            Service::start_guarded(directory, wake, move |root| trust.lease(root))
         };
         self.languages.service = Some(service);
         self.languages.listed = false;
@@ -324,6 +330,71 @@ impl HeditApp {
             .or_else(|| path.parent().map(PathBuf::from))
             .unwrap_or_default()
     }
+
+    fn language_scope(&self, root: &Path) -> Option<Scope> {
+        if self
+            .workspace
+            .folders
+            .iter()
+            .any(|folder| Path::new(&folder.path) == root)
+        {
+            Some(Scope::Attached)
+        } else if self.workspace.open.iter().any(|buffer| {
+            buffer.page.info.path.as_deref().is_some_and(|path| {
+                let path = Path::new(path);
+                path.parent() == Some(root) && self.language_root(path) == root
+            })
+        }) {
+            Some(Scope::Loose)
+        } else {
+            None
+        }
+    }
+
+    fn language_root_trusted(&self, root: &Path) -> bool {
+        self.workspace.remote.is_some() || self.languages.local_trust.permits(root)
+    }
+
+    pub(super) fn forget_language_workspace(&mut self, root: &Path) {
+        self.languages
+            .local_trust
+            .retain(|candidate, _| candidate != root);
+        if self
+            .languages
+            .trust_pending
+            .as_ref()
+            .is_some_and(|request| request.root() == root)
+        {
+            self.languages.trust_pending = None;
+        }
+    }
+
+    fn poll_language_trust(&mut self) {
+        if self.workspace.remote.is_some() {
+            return;
+        }
+        let trust = self.languages.local_trust.clone();
+        trust.retain(|root, scope| self.language_scope(root) == Some(*scope));
+        let Some((root, result)) = self
+            .languages
+            .trust_pending
+            .as_ref()
+            .and_then(GrantRequest::poll)
+        else {
+            return;
+        };
+        self.languages.trust_pending = None;
+        match result {
+            Ok(grant) if !self.closing && self.language_scope(&root) == Some(*grant.proof()) => {
+                trust.insert(root, grant);
+                self.languages.snapshots.clear();
+                self.languages.observed = None;
+            }
+            Ok(_) => {}
+            Err(error) => self.languages.error = Some(error),
+        }
+    }
+
     fn language_server_id<'a>(&'a self, buffer: &hedit::workspace::Buffer) -> &'a str {
         let language = if self.workspace.remote.is_some() {
             buffer.language().id()
@@ -361,14 +432,15 @@ impl HeditApp {
             })
             .filter_map(|b| {
                 let path = PathBuf::from(b.page.info.path.as_ref()?);
-                if b.page.text.len() > remaining {
+                let root = self.language_root(&path);
+                if b.page.text.len() > remaining || !self.language_root_trusted(&root) {
                     return None;
                 }
                 remaining -= b.page.text.len();
                 Some(Snapshot {
                     id: b.view.id,
                     revision: b.page.info.revision,
-                    root: self.language_root(&path),
+                    root,
                     path,
                     language: self.language_server_id(b).into(),
                     dirty: b.page.info.dirty,
@@ -435,6 +507,7 @@ impl HeditApp {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.cancel_language_requests();
         }
+        self.poll_language_trust();
         if let Some(remote) = &self.workspace.remote {
             let (connected, trusted, _, _) = remote.status();
             if !connected || !trusted {
@@ -627,6 +700,9 @@ impl HeditApp {
                 encoding,
                 items,
             } => {
+                if !self.language_root_trusted(&self.language_root(&path)) {
+                    return;
+                }
                 if self.workspace.open.iter().any(|b| {
                     b.page
                         .info
@@ -709,6 +785,9 @@ impl HeditApp {
                 let guard = match self.languages.pending.remove(&ticket) {
                     Some(Intent::Feature(guard)) => guard,
                     Some(Intent::Semantics(key)) => {
+                        if !self.language_root_trusted(&self.language_root(Path::new(&key.path))) {
+                            return;
+                        }
                         let tokens = result
                             .ok()
                             .filter(|reply| {
@@ -732,6 +811,7 @@ impl HeditApp {
                 };
                 let b = self.active();
                 if b.view.id != guard.view
+                    || !self.language_root_trusted(&guard.root)
                     || self.language_server_id(b) != guard.language
                     || (guard.feature == Feature::Formatting
                         && (
@@ -796,6 +876,9 @@ impl HeditApp {
         };
         let language = self.language_server_id(self.active());
         let root = self.language_root(&path);
+        if !self.language_root_trusted(&root) {
+            return false;
+        }
         if !self.languages.installed.iter().any(|e| {
             e.registration.enabled_at(&root)
                 && e.registration.features.enabled(feature)
@@ -1037,6 +1120,45 @@ impl HeditApp {
             self.languages.error = Some(e);
         }
     }
+
+    fn language_trust_controls(&mut self, ui: &mut egui::Ui) {
+        let root = self
+            .active()
+            .page
+            .info
+            .path
+            .as_deref()
+            .map(|path| self.language_root(Path::new(path)))
+            .or_else(|| {
+                self.workspace
+                    .folders
+                    .first()
+                    .map(|folder| PathBuf::from(&folder.path))
+            });
+        let Some((root, scope)) =
+            root.and_then(|root| self.language_scope(&root).map(|scope| (root, scope)))
+        else {
+            return;
+        };
+        ui.label(root.display().to_string());
+        if self.languages.local_trust.permits(&root) {
+            if ui.button("Revoke Language Server Trust").clicked() {
+                self.forget_language_workspace(&root);
+            }
+        } else {
+            ui.weak("Language servers may run code from this workspace.");
+            if ui
+                .add_enabled(
+                    !self.closing && self.languages.trust_pending.is_none(),
+                    egui::Button::new("Trust Workspace for Language Servers"),
+                )
+                .clicked()
+            {
+                self.languages.trust_pending = Some(LocalTrust::request(root, scope, ui.ctx()));
+            }
+        }
+    }
+
     pub(super) fn language_preferences(&mut self, ui: &mut egui::Ui) {
         if self.workspace.remote.is_some() && self.languages.service.is_none() {
             ui.weak("Allow execution in the SSH bar to manage language servers on the host.");
@@ -1082,6 +1204,9 @@ impl HeditApp {
         if self.languages.editor.is_some() {
             self.language_configuration_editor(ui);
             return;
+        }
+        if self.workspace.remote.is_none() {
+            self.language_trust_controls(ui);
         }
         ui.horizontal_wrapped(|ui| {
             ui.weak(format!(
@@ -1561,6 +1686,10 @@ mod tests {
     use super::super::tests::{finish_app_job, frame, frame_size};
     use super::*;
     pub(super) fn app() -> (tempfile::TempDir, egui::Context, HeditApp) {
+        fixture(true)
+    }
+
+    fn fixture(trusted: bool) -> (tempfile::TempDir, egui::Context, HeditApp) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (workspace, _) = Workspace::restore(root.join("session")).unwrap();
@@ -1598,13 +1727,70 @@ mod tests {
             )
             .unwrap();
         app.languages.directory = Some(manager.root().to_owned());
-        pump(&ctx, &mut app, |a| {
-            a.languages.statuses.values().any(|s| s.state == "Running")
-                && a.languages.pending.is_empty()
-                && !a.languages.diagnostics.is_empty()
-        });
+        if trusted {
+            app.languages.local_trust.grant(&root, Scope::Loose);
+            pump(&ctx, &mut app, |a| {
+                a.languages.statuses.values().any(|s| s.state == "Running")
+                    && a.languages.pending.is_empty()
+                    && !a.languages.diagnostics.is_empty()
+            });
+        } else {
+            pump(&ctx, &mut app, |a| a.languages.listed);
+        }
         frame(&ctx, &mut app, vec![]);
         (dir, ctx, app)
+    }
+
+    #[test]
+    fn opening_a_file_does_not_start_a_configured_server_until_local_trust() {
+        let (directory, ctx, mut app) = fixture(false);
+        let root = directory.path().canonicalize().unwrap();
+        assert!(app.languages.statuses.is_empty());
+        assert!(app.language_snapshots().is_empty());
+        assert!(!app.request_language_feature(&ctx, Feature::Hover));
+
+        app.languages.trust_pending = Some(LocalTrust::request(root, Scope::Loose, &ctx));
+        pump(&ctx, &mut app, |a| {
+            a.languages
+                .statuses
+                .values()
+                .any(|status| status.state == "Running")
+        });
+        assert_eq!(app.language_snapshots().len(), 1);
+    }
+
+    #[test]
+    fn detaching_a_trusted_folder_stops_only_its_language_server() {
+        let (directory, ctx, mut app) = fixture(true);
+        let loose = directory.path().canonicalize().unwrap();
+        let folder = loose.join("attached");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("second.rs");
+        std::fs::write(&path, "fn second() {}").unwrap();
+        app.set_folder(hedit::folder::read_directory(folder.clone()).unwrap());
+        app.open(&ctx, Some(path));
+        finish_app_job(&mut app, &ctx);
+        app.languages.local_trust.grant(&folder, Scope::Attached);
+        pump(&ctx, &mut app, |a| {
+            a.languages
+                .statuses
+                .values()
+                .any(|status| status.root == folder && status.state == "Running")
+        });
+
+        app.close_folder();
+        pump(&ctx, &mut app, |a| {
+            a.languages
+                .statuses
+                .values()
+                .any(|status| status.root == folder && status.state == "Stopped")
+        });
+        assert!(app
+            .languages
+            .statuses
+            .values()
+            .any(|status| status.root == loose && status.state == "Running"));
+        assert!(!app.languages.local_trust.permits(&folder));
     }
     pub(super) fn pump(ctx: &egui::Context, app: &mut HeditApp, done: impl Fn(&HeditApp) -> bool) {
         let start = Instant::now();
@@ -1644,6 +1830,7 @@ mod tests {
         app.extensions = contributions;
         app.open(&ctx, Some(path.clone()));
         finish_app_job(&mut app, &ctx);
+        app.languages.local_trust.grant(&root, Scope::Loose);
         let id = "demo-json.language";
         assert_eq!(app.language_server_id(app.active()), id);
         assert_eq!(app.language_snapshots()[0].language, id);
@@ -2521,6 +2708,7 @@ mod explorer_badge_tests {
             hedit::document::Document::open(app.workspace.editor.id(), &path).unwrap();
         let page = document.page(0).unwrap();
         app.workspace.add(document, page).unwrap();
+        app.languages.local_trust.grant(&root, Scope::Loose);
         let revision = app.active().page.info.revision;
         let diagnostic = |severity| json!({"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"severity":severity,"message":"fixture"});
         for (server, items) in [

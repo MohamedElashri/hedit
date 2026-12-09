@@ -117,6 +117,9 @@ impl HeditApp {
     }
 
     pub(super) fn receive_inlays(&mut self, key: Key, reply: Result<lsp::Reply, String>) {
+        if !self.language_root_trusted(&self.language_root(&key.path)) {
+            return;
+        }
         let hints = reply
             .ok()
             .filter(|reply| {
