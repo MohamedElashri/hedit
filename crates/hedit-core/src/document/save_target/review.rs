@@ -34,6 +34,31 @@ struct Record {
     staged_file_id: Option<(u32, u64)>,
 }
 
+impl Record {
+    fn matches_written(&self, path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            // NTFS can transfer a former entry's creation time to its replacement.
+            // Read the volume/file ID and hash the same handle across publication.
+            let Some(expected) = self.staged_file_id else {
+                return false;
+            };
+            if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+                return false;
+            }
+            let Ok(file) = crate::file_io::open_regular(path) else {
+                return false;
+            };
+            staged_file_id(&file) == Some(expected)
+                && file.metadata().is_ok_and(|metadata| metadata.len() == self.written.size)
+                && crate::file_io::sha256(file, self.written.size)
+                    .is_ok_and(|digest| digest == self.written_digest)
+        }
+        #[cfg(not(windows))]
+        matches_entry(path, &self.written, Some(&self.written_digest))
+    }
+}
+
 struct Transaction {
     marker: PathBuf,
     lock: File,
@@ -195,12 +220,7 @@ impl Transaction {
         }
         #[cfg(windows)]
         {
-            self.record.staged_file_id.is_some_and(|expected| {
-                crate::file_io::open_regular(&self.stage.join(CANDIDATE))
-                    .ok()
-                    .and_then(|file| staged_file_id(&file))
-                    == Some(expected)
-            })
+            self.record.staged_file_id.is_some()
         }
         #[cfg(not(windows))]
         self.record.written.identity.is_some()
@@ -211,20 +231,12 @@ impl Transaction {
         let previous = self.stage.join(PREVIOUS);
         let has_target = present(target)?;
         let has_previous = present(&previous)?;
-        let has_unpublished_candidate = matches_entry(
-            &candidate,
-            &self.record.written,
-            Some(&self.record.written_digest),
-        );
+        let has_unpublished_candidate = self.record.matches_written(&candidate);
 
         if has_target && has_previous {
             // A no-clobber move may briefly retain both links to the candidate.
             // Prove publication by file identity and bytes, not by which names remain.
-            if !matches_entry(
-                target,
-                &self.record.written,
-                Some(&self.record.written_digest),
-            ) || !matches_entry(
+            if !self.record.matches_written(target) || !matches_entry(
                 &previous,
                 &self.record.expected,
                 Some(&self.record.expected_digest),
@@ -374,6 +386,9 @@ pub(in crate::document) fn replace(
         .ok_or("Invalid reviewed save folder name.")?
         .to_owned();
     let written = Stamp::from_metadata(&candidate.as_file().metadata().map_err(err)?)?;
+    #[cfg(windows)]
+    let file_id = staged_file_id(candidate.as_file())
+        .ok_or("The destination filesystem did not provide a file identity for the reviewed save.")?;
     let (file, mut path) = candidate.into_parts();
     path.disable_cleanup(true);
     let record = Record {
@@ -385,7 +400,7 @@ pub(in crate::document) fn replace(
         written,
         written_digest,
         #[cfg(windows)]
-        staged_file_id: staged_file_id(&file),
+        staged_file_id: Some(file_id),
     };
     let transaction = Transaction::begin(target, directory, record)?;
     let previous = transaction.stage.join(PREVIOUS);
@@ -512,7 +527,7 @@ mod tests {
         fs::rename(&target, &previous).unwrap();
         fs::write(&target, b"later text").unwrap();
         sync_rename(&target, &transaction.stage).unwrap();
-        let stage = transaction.stage.clone();
+        let stage = fs::canonicalize(&transaction.stage).unwrap();
         drop(transaction);
 
         let error = Document::open(1, &target).err().unwrap();
