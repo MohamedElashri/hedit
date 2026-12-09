@@ -1028,14 +1028,12 @@ fn execute(
             {
                 return Err("The file changed after preview; edits were preserved.".into());
             }
-            let bytes = host::encode_replacement(&plan.after, &encoding, bom)?;
-            host::atomic_save(&files.root, &path, &bytes, Some(&hash))
-                .map_err(|e| e.to_string())?;
-            use sha2::Digest;
+            let written =
+                host::publish_replacement(&files.root, &path, &plan.after, &encoding, bom, &hash)?;
             Ok(TaskReply::Restored(hedit_core::search::Restore {
                 path: files.actual(&plan.path).map_err(|e| e.to_string())?,
                 before,
-                written: sha2::Sha256::digest(&bytes).into(),
+                written,
             }))
         }
         Call::VerifyRestore { path, written } => {
@@ -1046,9 +1044,14 @@ fn execute(
         Call::Restore(record) => {
             let path = Files::relative(&record.path).map_err(|e| e.to_string())?;
             let (encoding, bom) = restore_format(&files, &path, &record.written)?;
-            let bytes = host::encode_replacement(&record.before, &encoding, bom)?;
-            host::atomic_save(&files.root, &path, &bytes, Some(&record.written))
-                .map_err(|e| e.to_string())?;
+            host::publish_replacement(
+                &files.root,
+                &path,
+                &record.before,
+                &encoding,
+                bom,
+                &record.written,
+            )?;
             Ok(TaskReply::Done(()))
         }
         Call::Git { path, mut query } => {
@@ -1261,49 +1264,28 @@ mod tests {
 
     #[test]
     fn workspace_replace_keeps_output_within_the_host_undo_limit() {
-        use hedit_core::search::{FilePlan, Restore};
         use sha2::{Digest, Sha256};
 
-        let (_temp, journal, runtime, _) = language_fixture();
-        let path = PathBuf::from("main.rs");
-        let source = journal.root_path().unwrap().join(&path);
-        let run = |call| {
-            execute(
-                Files {
-                    root: journal.root_file().unwrap(),
-                    path: journal.root_path().unwrap(),
-                    state: journal.state_path().to_owned(),
-                },
-                call,
-                HashMap::new(),
-                Arc::new(AtomicBool::new(false)),
-                runtime.git_lock.clone(),
-            )
+        let (_temp, journal, _, _) = language_fixture();
+        let root = journal.root_file().unwrap();
+        let source = journal.root_path().unwrap().join("main.rs");
+        let publish = |text, expected| {
+            host::publish_replacement(&root, b"main.rs", text, "UTF-8", false, expected)
         };
-        let mut plan = FilePlan {
-            path: path.clone(),
-            open: false,
-            before: "fo".into(),
-            after: "a".repeat(protocol::MAX_DOCUMENT + 1),
-            hash: Sha256::digest(b"fo").into(),
-            encoding: "UTF-8".into(),
-            bom: false,
-            selected: true,
-        };
-        assert!(run(Call::Replace(plan.clone()))
+        let original = Sha256::digest(b"fo");
+        let mut replacement = "a".repeat(protocol::MAX_DOCUMENT + 1);
+        assert!(publish(&replacement, original.as_slice())
             .unwrap_err()
             .contains("undo limit"));
         assert_eq!(std::fs::read(&source).unwrap(), b"fo");
 
-        plan.after.pop();
-        let mut record: Restore =
-            serde_json::from_value(run(Call::Replace(plan)).unwrap()).unwrap();
-        record.path = path;
+        replacement.pop();
+        let written = publish(&replacement, original.as_slice()).unwrap();
         assert_eq!(
             std::fs::metadata(&source).unwrap().len(),
             protocol::MAX_DOCUMENT as u64
         );
-        run(Call::Restore(record)).unwrap();
+        publish("fo", &written).unwrap();
         assert_eq!(std::fs::read(source).unwrap(), b"fo");
     }
 
