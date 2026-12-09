@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -13,6 +14,7 @@ parser.add_argument('--encoding', default='utf-16')
 parser.add_argument('--fragment', action='store_true')
 parser.add_argument('--crash-on-open', action='store_true')
 parser.add_argument('--hang-initialize', action='store_true')
+parser.add_argument('--helper-pid-file', type=Path)
 parser.add_argument('--unsupported-definitions', action='store_true')
 args = parser.parse_args()
 record = open(args.record, 'a', encoding='utf-8') if args.record else None
@@ -56,6 +58,11 @@ while True:
     request_id = value.get('id')
     if method == 'initialize':
         root = params['rootUri']
+        if args.helper_pid_file:
+            helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL)
+            args.helper_pid_file.write_text(str(helper.pid), encoding='ascii')
         if args.hang_initialize:
             continue
         send({'id': 'configuration', 'method': 'workspace/configuration', 'params': {'items': [{'section': 'fixture'}]}})

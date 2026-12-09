@@ -7,12 +7,12 @@ use super::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{atomic::AtomicBool, mpsc, Arc},
+    sync::{atomic::AtomicBool, mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -20,67 +20,104 @@ use std::{
 /// if its worker is waiting for a response. Reaping stays on the worker.
 #[derive(Default)]
 pub(crate) struct Processes {
-    pids: std::sync::Mutex<std::collections::HashSet<u32>>,
-    closed: AtomicBool,
+    state: Mutex<ProcessState>,
 }
-impl Processes {
-    fn add(&self, pid: u32) {
-        let mut pids = self.pids.lock().unwrap_or_else(|e| e.into_inner());
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            kill_process(pid);
-        } else {
-            pids.insert(pid);
-        }
-    }
-    fn kill(&self, pid: u32) {
-        if !self
-            .pids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&pid)
-        {
-            return;
-        }
-        kill_process(pid);
-    }
-    pub fn kill_all(&self) {
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
-        let pids: Vec<_> = self
-            .pids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .collect();
-        for pid in pids {
-            kill_process(pid);
-        }
-    }
+#[derive(Default)]
+struct ProcessState {
+    groups: HashMap<u32, ProcessGroup>,
+    closed: bool,
 }
-fn kill_process(pid: u32) {
-    #[cfg(unix)]
-    {
-        if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+
+#[cfg(windows)]
+use crate::windows_process::Job as ProcessGroup;
+
+#[cfg(not(windows))]
+struct ProcessGroup(u32);
+
+#[cfg(not(windows))]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = rustix::process::Pid::from_raw(self.0 as i32) {
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
     }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE},
-        };
-        // SAFETY: this PID is registered while the owned Child is alive; the
-        // returned handle is used only for termination and closed exactly once.
-        unsafe {
-            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !process.is_null() {
-                TerminateProcess(process, 1);
-                CloseHandle(process);
-            }
+}
+
+impl Processes {
+    fn add(&self, pid: u32, group: ProcessGroup) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err("Language-server service has stopped.".into());
         }
+        state.groups.insert(pid, group);
+        Ok(())
     }
-    let _ = pid;
+
+    fn kill(&self, pid: u32) {
+        let group = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .groups
+            .remove(&pid);
+        drop(group);
+    }
+
+    pub fn kill_all(&self) {
+        let groups = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            std::mem::take(&mut state.groups)
+        };
+        drop(groups);
+    }
+
+    fn spawn(
+        &self,
+        mut command: Command,
+        check_start: impl Fn() -> Result<(), String>,
+        executable: &Path,
+    ) -> Result<Child, String> {
+        let launch_error = |e| format!("Cannot start {}: {e}", executable.display());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        #[cfg(windows)]
+        let group = {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+            ProcessGroup::kill_on_close().map_err(launch_error)?
+        };
+        check_start()?;
+        let mut child = command.spawn().map_err(launch_error)?;
+        let pid = child.id();
+        #[cfg(not(windows))]
+        let group = ProcessGroup(pid);
+        let registered = (|| {
+            #[cfg(windows)]
+            let thread = {
+                group.assign(&child).map_err(launch_error)?;
+                let thread =
+                    crate::windows_process::InitialThread::open(&child).map_err(launch_error)?;
+                check_start()?;
+                thread
+            };
+            self.add(pid, group)?;
+            // The child can run only after the registry owns its job. A close
+            // that races with launch drops the job and terminates the child.
+            #[cfg(windows)]
+            thread.resume().map_err(launch_error)?;
+            Ok(())
+        })();
+        if let Err(e) = registered {
+            self.kill(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        Ok(child)
+    }
 }
 pub(crate) struct Client {
     child: Child,
@@ -138,7 +175,7 @@ impl Client {
         cancel: &AtomicBool,
         processes: Arc<Processes>,
     ) -> Result<Self, String> {
-        check_cancel(cancel)?;
+        let root_uri = text::uri(root)?;
         let mut command = Command::new(&launch.executable);
         command
             .args(&launch.arguments)
@@ -147,23 +184,14 @@ impl Client {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        if settings.workspace.as_ref().is_some_and(|check| !check()) {
-            return Err(super::service::WORKSPACE_TRUST_ENDED.into());
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("Cannot start {}: {e}", launch.executable.display()))?;
-        processes.add(child.id());
+        let check_start = || {
+            check_cancel(cancel)?;
+            if settings.workspace.as_ref().is_some_and(|check| !check()) {
+                return Err(super::service::WORKSPACE_TRUST_ENDED.into());
+            }
+            Ok(())
+        };
+        let mut child = processes.spawn(command, check_start, &launch.executable)?;
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
@@ -229,7 +257,7 @@ impl Client {
             next: 1,
             configuration: settings.configuration,
             configuration_section: settings.section,
-            root: text::uri(root)?,
+            root: root_uri,
             _lease: lease,
             stopped: false,
             processes,
