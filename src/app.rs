@@ -2282,7 +2282,7 @@ impl HeditApp {
             self.finish_tab_drag(ctx);
             return;
         }
-        self.markdown.retain_documents(ctx, &self.workspace.open);
+        self.markdown.retain_documents(&self.workspace.open);
         self.retain_table_previews();
         let theme = self.theme.clone();
         egui::CentralPanel::default()

@@ -1,5 +1,5 @@
 //! Cached native equation and Mermaid rendering, performed off the UI thread.
-use super::markdown::{PixelBudget, PixelReservation, PIXEL_LIMIT};
+use super::markdown::{PixelBudget, PixelReservation, PreviewImageError, PIXEL_LIMIT};
 use super::*;
 use std::{collections::HashMap, sync::Mutex};
 
@@ -34,7 +34,7 @@ pub(super) struct Raster {
 }
 
 struct Entry {
-    result: Option<Result<Arc<Raster>, String>>,
+    result: Option<Result<Arc<Raster>, PreviewImageError>>,
     tiles: Vec<Tile>,
     reservation: Option<PixelReservation>,
 }
@@ -153,6 +153,11 @@ impl Media {
             dark: ui.visuals().dark_mode,
         };
         let mut entries = self.entries.lock().unwrap();
+        if entries.get(&key).is_some_and(|entry| {
+            matches!(&entry.lock().unwrap().result, Some(Err(error)) if error.can_retry(&self.pixels))
+        }) {
+            entries.remove(&key);
+        }
         let at_capacity = !entries.contains_key(&key) && entries.len() >= 256;
         let entry = if let Some(entry) = entries.get(&key) {
             Some(entry.clone())
@@ -170,11 +175,14 @@ impl Media {
             let ctx = ui.ctx().clone();
             let request = key.clone();
             thread::spawn(move || {
-                let result = jobs::run(|| {
-                    let raster = render(&request)?;
-                    let reservation = pixels.reserve(raster.image.pixels.len())?;
-                    Ok((Arc::new(raster), reservation))
-                });
+                let result = jobs::run(|| render(&request))
+                    .map_err(PreviewImageError::Render)
+                    .and_then(|raster| {
+                        let reservation = pixels
+                            .reserve(raster.image.pixels.len())
+                            .map_err(PreviewImageError::Capacity)?;
+                        Ok((Arc::new(raster), reservation))
+                    });
                 let mut output = output.lock().unwrap();
                 output.result = Some(result.map(|(raster, reservation)| {
                     output.reservation = Some(reservation);
@@ -192,7 +200,9 @@ impl Media {
         let result = entry
             .as_ref()
             .and_then(|entry| entry.lock().unwrap().result.clone())
-            .or_else(|| at_capacity.then(|| Err(PIXEL_LIMIT.to_owned())));
+            .or_else(|| {
+                at_capacity.then(|| Err(PreviewImageError::Render(PIXEL_LIMIT.to_owned())))
+            });
         let wide_inline = !block
             && result
                 .as_ref()
@@ -231,14 +241,14 @@ impl Media {
                             "Math could not be rendered"
                         },
                     )
-                    .on_hover_text(error);
+                    .on_hover_text(error.message());
                 }
                 ui.label(
                     RichText::new(source.trim_end_matches('\n'))
                         .monospace()
                         .text_style(egui::TextStyle::Monospace),
                 )
-                .on_hover_text(error);
+                .on_hover_text(error.message());
             }
             None => {
                 if block {

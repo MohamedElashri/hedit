@@ -1,7 +1,9 @@
 //! Bound local Markdown image reads, decoding, and retained pixels together.
-use super::{local_image_path, PixelBudget, PixelReservation, IMAGE_SCHEME};
+use super::{local_image_path, PixelBudget, PixelReservation, PreviewImageError, IMAGE_SCHEME};
 use eframe::egui;
-use egui::load::{ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
+use egui::load::{
+    LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll,
+};
 use image::ImageDecoder as _;
 use std::{
     collections::{HashMap, HashSet},
@@ -39,8 +41,51 @@ struct Cache {
 
 struct Entry {
     request: u64,
-    state: Poll<Result<Arc<egui::ColorImage>, String>>,
-    reservation: Option<PixelReservation>,
+    state: Poll<Result<Raster, PreviewImageError>>,
+}
+
+struct Raster {
+    image: Arc<egui::ColorImage>,
+    _reservation: PixelReservation,
+    textures: HashMap<egui::TextureOptions, Texture>,
+}
+
+struct Texture {
+    handle: egui::TextureHandle,
+    _extra_reservation: Option<PixelReservation>,
+}
+
+impl Raster {
+    fn texture(
+        &mut self,
+        ctx: &egui::Context,
+        uri: &str,
+        options: egui::TextureOptions,
+        budget: &Arc<PixelBudget>,
+    ) -> TextureLoadResult {
+        // The raster's reservation also covers its first upload. Extra sampler
+        // variants must each reserve their own pixels.
+        let first = self.textures.is_empty();
+        let texture = match self.textures.entry(options) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let extra = (!first)
+                    .then(|| budget.reserve(self.image.pixels.len()))
+                    .transpose()
+                    .map_err(|error| {
+                        LoadError::Loading(PreviewImageError::Capacity(error).message().to_owned())
+                    })?;
+                let handle = ctx.load_texture(uri, self.image.clone(), options);
+                entry.insert(Texture {
+                    handle,
+                    _extra_reservation: extra,
+                })
+            }
+        };
+        Ok(TexturePoll::Ready {
+            texture: SizedTexture::new(texture.handle.id(), self.image.source_size),
+        })
+    }
 }
 
 impl Cache {
@@ -48,7 +93,11 @@ impl Cache {
         self.entries
             .values()
             .filter_map(|entry| match &entry.state {
-                Poll::Ready(Ok(image)) => Some(image.pixels.len() * size_of::<egui::Color32>()),
+                Poll::Ready(Ok(raster)) => Some(
+                    raster.image.pixels.len()
+                        * size_of::<egui::Color32>()
+                        * (1 + raster.textures.len()),
+                ),
                 _ => None,
             })
             .sum()
@@ -61,10 +110,18 @@ impl Cache {
             .get_mut(uri)
             .filter(|entry| entry.request == request)
         {
-            entry.state = Poll::Ready(result.and_then(|image| {
-                entry.reservation = Some(self.pixels.reserve(image.pixels.len())?);
-                Ok(Arc::new(image))
-            }));
+            entry.state =
+                Poll::Ready(result.map_err(PreviewImageError::Render).and_then(|image| {
+                    let reservation = self
+                        .pixels
+                        .reserve(image.pixels.len())
+                        .map_err(PreviewImageError::Capacity)?;
+                    Ok(Raster {
+                        image: Arc::new(image),
+                        _reservation: reservation,
+                        textures: HashMap::new(),
+                    })
+                }));
         }
     }
 }
@@ -102,12 +159,12 @@ impl Images {
         document.last_pass = pass;
         drop(documents);
         for id in &evict {
-            self.forget_document(ctx, *id);
+            self.forget_document(*id);
         }
         evict
     }
 
-    pub(super) fn retain(&self, ctx: &egui::Context, keep: impl Fn(u64) -> bool) {
+    pub(super) fn retain(&self, keep: impl Fn(u64) -> bool) {
         let mut documents = self.documents.lock().unwrap();
         let evict: Vec<_> = documents.keys().copied().filter(|id| !keep(*id)).collect();
         for id in &evict {
@@ -115,38 +172,26 @@ impl Images {
         }
         drop(documents);
         for id in evict {
-            self.forget_document(ctx, id);
+            self.forget_document(id);
         }
     }
 
-    pub(super) fn forget_document(&self, ctx: &egui::Context, id: u64) {
-        self.evict(ctx, id, |_, _| true);
+    pub(super) fn forget_document(&self, id: u64) {
+        self.evict(id, |_, _| true);
     }
 
-    pub(super) fn retain_targets(&self, ctx: &egui::Context, id: u64, targets: &HashSet<String>) {
-        self.evict(ctx, id, |uri, target| {
+    pub(super) fn retain_targets(&self, id: u64, targets: &HashSet<String>) {
+        self.evict(id, |uri, target| {
             !targets.contains(uri) && !targets.contains(target)
         });
     }
 
-    fn evict(&self, ctx: &egui::Context, id: u64, remove: impl Fn(&str, &str) -> bool) {
+    fn evict(&self, id: u64, remove: impl Fn(&str, &str) -> bool) {
         let prefix = format!("{IMAGE_SCHEME}{id}/");
-        let uris: Vec<_> = self
-            .cache
-            .lock()
-            .unwrap()
-            .entries
-            .keys()
-            .filter(|uri| {
-                uri.strip_prefix(&prefix)
-                    .is_some_and(|target| remove(uri, target))
-            })
-            .cloned()
-            .collect();
-        // Forget the corresponding GPU textures as well as the decoded pixels.
-        for uri in uris {
-            ctx.forget_image(&uri);
-        }
+        self.cache.lock().unwrap().entries.retain(|uri, _| {
+            !uri.strip_prefix(&prefix)
+                .is_some_and(|target| remove(uri, target))
+        });
     }
 }
 
@@ -189,12 +234,18 @@ fn decode(bytes: &[u8], side: u32) -> Result<egui::ColorImage, String> {
     ))
 }
 
-impl ImageLoader for Images {
+impl TextureLoader for Images {
     fn id(&self) -> &str {
         IMAGE_SCHEME
     }
 
-    fn load(&self, ctx: &egui::Context, uri: &str, _: SizeHint) -> ImageLoadResult {
+    fn load(
+        &self,
+        ctx: &egui::Context,
+        uri: &str,
+        options: egui::TextureOptions,
+        _: SizeHint,
+    ) -> TextureLoadResult {
         let decoded = uri
             .strip_prefix(IMAGE_SCHEME)
             .ok_or(LoadError::NotSupported)?;
@@ -208,13 +259,17 @@ impl ImageLoader for Images {
             .ok_or_else(|| LoadError::Loading("The Markdown file is no longer open".into()))?;
         let path = local_image_path(&document.root, target).map_err(LoadError::Loading)?;
         let mut cache = self.cache.lock().unwrap();
-        if let Some(entry) = cache.entries.get(uri) {
-            return match &entry.state {
-                Poll::Ready(Ok(image)) => Ok(ImagePoll::Ready {
-                    image: image.clone(),
-                }),
-                Poll::Ready(Err(error)) => Err(LoadError::Loading(error.clone())),
-                Poll::Pending => Ok(ImagePoll::Pending { size: None }),
+        if cache.entries.get(uri).is_some_and(|entry| {
+            matches!(&entry.state, Poll::Ready(Err(error)) if error.can_retry(&cache.pixels))
+        }) {
+            cache.entries.remove(uri);
+        }
+        let budget = cache.pixels.clone();
+        if let Some(entry) = cache.entries.get_mut(uri) {
+            return match &mut entry.state {
+                Poll::Ready(Ok(raster)) => raster.texture(ctx, uri, options, &budget),
+                Poll::Ready(Err(error)) => Err(LoadError::Loading(error.message().to_owned())),
+                Poll::Pending => Ok(TexturePoll::Pending { size: None }),
             };
         }
         if cache.entries.len() >= MAX_IMAGES {
@@ -223,7 +278,7 @@ impl ImageLoader for Images {
             ));
         }
         if cache.working >= MAX_WORKERS {
-            return Ok(ImagePoll::Pending { size: None });
+            return Ok(TexturePoll::Pending { size: None });
         }
         cache.working += 1;
         cache.sequence = cache.sequence.wrapping_add(1);
@@ -233,7 +288,6 @@ impl ImageLoader for Images {
             Entry {
                 request,
                 state: Poll::Pending,
-                reservation: None,
             },
         );
         drop(cache);
@@ -261,7 +315,7 @@ impl ImageLoader for Images {
                 .complete(uri, request, Err(error.clone()));
             return Err(LoadError::Loading(error));
         }
-        Ok(ImagePoll::Pending { size: None })
+        Ok(TexturePoll::Pending { size: None })
     }
 
     fn forget(&self, uri: &str) {
@@ -274,10 +328,6 @@ impl ImageLoader for Images {
 
     fn byte_size(&self) -> usize {
         self.cache.lock().unwrap().byte_size()
-    }
-
-    fn has_pending(&self) -> bool {
-        self.cache.lock().unwrap().working != 0
     }
 }
 
@@ -307,7 +357,6 @@ mod image_path_tests {
             Entry {
                 request: 2,
                 state: Poll::Pending,
-                reservation: None,
             },
         );
         cache.working = 2;
@@ -318,6 +367,51 @@ mod image_path_tests {
         cache.complete(uri, 2, Ok(image));
         assert_eq!(cache.byte_size(), 24);
         assert_eq!(cache.working, 0);
+    }
+
+    #[test]
+    fn texture_upload_keeps_its_budget_until_preview_eviction() {
+        let pixels = Arc::new(PixelBudget::default());
+        let images = Arc::new(Images::with_budget(pixels.clone()));
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.reduce_texture_memory = true);
+        ctx.add_texture_loader(images.clone());
+        let dir = tempfile::tempdir().unwrap();
+        images.visit(&ctx, 1, dir.path());
+        let uri = "hedit-markdown://1/sample.png";
+        let held = pixels.reserve(super::super::RETAINED_PIXELS - 1).unwrap();
+        let mut cache = images.cache.lock().unwrap();
+        cache.entries.insert(
+            uri.to_owned(),
+            Entry {
+                request: 1,
+                state: Poll::Pending,
+            },
+        );
+        cache.working = 1;
+        let image = egui::ColorImage::filled([3, 2], egui::Color32::WHITE);
+        cache.complete(uri, 1, Ok(image.clone()));
+        let Poll::Ready(Err(error)) = &cache.entries[uri].state else {
+            panic!("expected temporary capacity failure");
+        };
+        assert!(!error.can_retry(&pixels));
+        drop(held);
+        assert!(error.can_retry(&pixels));
+
+        cache.working = 1;
+        cache.complete(uri, 1, Ok(image));
+        drop(cache);
+        let Ok(TexturePoll::Ready { texture }) =
+            ctx.try_load_texture(uri, egui::TextureOptions::LINEAR, SizeHint::default())
+        else {
+            panic!("expected uploaded texture");
+        };
+        assert!(ctx.tex_manager().read().meta(texture.id).is_some());
+        assert!(pixels.reserve(super::super::RETAINED_PIXELS).is_err());
+        images.forget_document(1);
+        assert!(ctx.tex_manager().read().meta(texture.id).is_none());
+        assert!(images.cache.lock().unwrap().entries.is_empty());
+        assert!(pixels.reserve(super::super::RETAINED_PIXELS).is_ok());
     }
 
     #[cfg(windows)]
@@ -335,7 +429,12 @@ mod image_path_tests {
         ] {
             let uri = format!("{IMAGE_SCHEME}1/{target}");
             let error = images
-                .load(&ctx, &uri, SizeHint::default())
+                .load(
+                    &ctx,
+                    &uri,
+                    egui::TextureOptions::LINEAR,
+                    SizeHint::default(),
+                )
                 .err()
                 .expect("network and device images must be rejected")
                 .to_string();

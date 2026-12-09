@@ -21,23 +21,49 @@ pub(super) const PIXEL_LIMIT: &str = "The Markdown preview has reached its image
 #[derive(Default)]
 pub(super) struct PixelBudget(AtomicUsize);
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PixelLimit(usize);
+
+#[derive(Clone)]
+pub(super) enum PreviewImageError {
+    Render(String),
+    Capacity(PixelLimit),
+}
+
+impl PreviewImageError {
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::Render(error) => error,
+            Self::Capacity(_) => PIXEL_LIMIT,
+        }
+    }
+
+    pub(super) fn can_retry(&self, budget: &PixelBudget) -> bool {
+        matches!(self, Self::Capacity(limit) if budget.can_retry(*limit))
+    }
+}
+
 pub(super) struct PixelReservation {
     budget: Arc<PixelBudget>,
     pixels: usize,
 }
 
 impl PixelBudget {
-    pub(super) fn reserve(self: &Arc<Self>, pixels: usize) -> Result<PixelReservation, String> {
+    pub(super) fn reserve(self: &Arc<Self>, pixels: usize) -> Result<PixelReservation, PixelLimit> {
         self.0
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(pixels)
                     .filter(|total| *total <= RETAINED_PIXELS)
             })
-            .map_err(|_| PIXEL_LIMIT.to_owned())?;
+            .map_err(|_| PixelLimit(pixels))?;
         Ok(PixelReservation {
             budget: self.clone(),
             pixels,
         })
+    }
+
+    fn can_retry(&self, limit: PixelLimit) -> bool {
+        limit.0 <= RETAINED_PIXELS - self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -225,7 +251,7 @@ fn prepare_checked(text: &str) -> Result<Prepared, String> {
 }
 
 impl Markdown {
-    pub(super) fn retain_documents(&mut self, ctx: &egui::Context, open: &[Buffer]) {
+    pub(super) fn retain_documents(&mut self, open: &[Buffer]) {
         self.scroll.retain(open);
         let closed: Vec<_> = self
             .links
@@ -234,7 +260,7 @@ impl Markdown {
             .copied()
             .collect();
         self.images
-            .retain(ctx, |id| open.iter().any(|b| b.view.id == id));
+            .retain(|id| open.iter().any(|b| b.view.id == id));
         for id in closed {
             self.links.remove(&id);
             self.media.forget(id);
@@ -294,7 +320,7 @@ impl HeditApp {
 
     pub(super) fn refresh_markdown(&mut self, ctx: &egui::Context) {
         let id = self.active().view.id;
-        self.markdown.images.forget_document(ctx, id);
+        self.markdown.images.forget_document(id);
         self.markdown.media.forget(id);
         if let Some(links) = self.markdown.links.get_mut(&id) {
             links.error = None;
@@ -590,7 +616,7 @@ impl HeditApp {
             self.markdown.media.forget(retired);
         }
         if !self.markdown.installed {
-            ui.ctx().add_image_loader(self.markdown.images.clone());
+            ui.ctx().add_texture_loader(self.markdown.images.clone());
             self.markdown.installed = true;
         }
         self.markdown
@@ -672,7 +698,7 @@ impl HeditApp {
             self.markdown.media.retain(id, &prepared.figures);
             self.markdown
                 .images
-                .retain_targets(ui.ctx(), id, &prepared.image_targets);
+                .retain_targets(id, &prepared.image_targets);
         }
         let media = self.markdown.media.clone();
         let measure = move |ui: &egui::Ui, source: &str| media.inline_height(ui, id, source);
