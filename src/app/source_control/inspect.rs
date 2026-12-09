@@ -365,7 +365,7 @@ impl HeditApp {
                 .path
                 .as_ref()?,
         );
-        path.strip_prefix(root).ok().map(Path::to_path_buf)
+        hedit::remote::relative_path(root, path)
     }
     pub(super) fn git_inspection_controls(
         &mut self,

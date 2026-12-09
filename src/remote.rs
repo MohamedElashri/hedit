@@ -617,29 +617,7 @@ impl Connection {
         remote_uri(&self.prefix, relative)
     }
     pub fn relative(&self, path: &Path) -> Result<Vec<u8>, String> {
-        let value = path.to_string_lossy().replace('\\', "/");
-        let tail = if value == self.prefix.trim_end_matches('/') {
-            ""
-        } else {
-            value
-                .strip_prefix(&self.prefix)
-                .ok_or("The path belongs to another workspace.")?
-        };
-        if let Some(id) = tail.strip_prefix("~scratch/") {
-            let mut bytes = vec![0];
-            bytes.extend_from_slice(id.as_bytes());
-            return Ok(bytes);
-        }
-        let decoded = percent_encoding::percent_decode_str(tail).collect::<Vec<_>>();
-        if decoded.starts_with(b"/")
-            || decoded.contains(&0)
-            || decoded
-                .split(|b| *b == b'/')
-                .any(|p| p == b".." || p == b".")
-        {
-            return Err("Invalid remote path.".into());
-        }
-        Ok(decoded)
+        relative_bytes(&self.prefix, path)
     }
     pub fn path(&self, text: &str) -> Result<PathBuf, String> {
         if text.starts_with("hedit-ssh:") {
@@ -1545,6 +1523,51 @@ pub fn join(root: &Path, path: &Path) -> PathBuf {
     root.join(escape_remote_path(&wire_path::bytes(path)))
 }
 
+/// Resolve a repository-relative path using the same codec as SSH file opening.
+pub fn relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    if !backend::is_remote(root) {
+        return path.strip_prefix(root).ok().map(Path::to_path_buf);
+    }
+    let root = root.to_str()?.replace('\\', "/");
+    let bytes = relative_bytes(&root, path).ok()?;
+    if bytes.starts_with(&[0]) {
+        // Scratchpads have no path in a Git repository.
+        return None;
+    }
+    Some(wire_path::from_bytes(bytes))
+}
+
+fn relative_bytes(root: &str, path: &Path) -> Result<Vec<u8>, String> {
+    let value = path
+        .to_str()
+        .ok_or("Invalid remote path.")?
+        .replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let tail = if value == root {
+        ""
+    } else {
+        value
+            .strip_prefix(root)
+            .and_then(|tail| tail.strip_prefix('/'))
+            .ok_or("The path belongs to another workspace.")?
+    };
+    if let Some(id) = tail.strip_prefix("~scratch/") {
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(id.as_bytes());
+        return Ok(bytes);
+    }
+    let decoded = percent_encoding::percent_decode_str(tail).collect::<Vec<_>>();
+    if decoded.starts_with(b"/")
+        || decoded.contains(&0)
+        || decoded
+            .split(|b| *b == b'/')
+            .any(|p| p == b".." || p == b".")
+    {
+        return Err("Invalid remote path.".into());
+    }
+    Ok(decoded)
+}
+
 struct LanguageStream {
     connection: Arc<Connection>,
     epoch: u64,
@@ -2212,8 +2235,19 @@ pub(crate) mod tests {
             join(&remote.path("src").unwrap(), Path::new("~scratch/main.rs")),
             remote.path("src/~scratch/main.rs").unwrap()
         );
+        let repository = remote.path("src/repository").unwrap();
         for file in ["🦀/a %41\\.rs".as_bytes(), b"src/file-\xff.txt"] {
             assert_eq!(remote.relative(&remote.uri(file)).unwrap(), file);
+            let relative = wire_path::from_bytes(file.to_vec());
+            let uri = join(&repository, &relative);
+            assert_eq!(relative_path(&repository, &uri), Some(relative));
         }
+        assert!(relative_path(&remote.root(), &scratch_uri).is_none());
+        assert_eq!(
+            relative_path(&remote.root(), &saved_uri),
+            Some(PathBuf::from(saved))
+        );
+        let sibling = remote.path("src/repository-other/file").unwrap();
+        assert!(relative_path(&repository, &sibling).is_none());
     }
 }
