@@ -226,11 +226,9 @@ impl HeditApp {
         task: Option<String>,
     ) {
         self.job(ctx, move || {
-            let catalog = hedit_core::backend::file::<hedit_core::project_tasks::Catalog>(
-                &project,
-                hedit_core::backend::FsQuery::ProjectTasks,
-            )
-            .ok_or("Choose a project definition in the SSH workspace.")??;
+            let catalog =
+                hedit_core::backend::file(hedit_core::backend::task::file::project_tasks(&project))
+                    .ok_or("Choose a project definition in the SSH workspace.")??;
             if catalog.tasks.is_empty() {
                 return Err("The SSH project definition has no tasks.".into());
             }

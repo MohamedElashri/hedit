@@ -259,7 +259,7 @@ after five minutes.
 | SSH routes | Supported jump routes use `ProxyJump`. Arbitrary `ProxyCommand`, reverse forwarding, and dynamic forwarding are unavailable. |
 | Storage | Private host-local ext-family, XFS, btrfs, ZFS, or APFS. Ancestor permissions are checked. Network filesystems and tmpfs are unsupported. |
 | Recovery | Up to 128 retained documents. Each can hold up to 8 MiB of decoded text. Recovery and undo capacity are bounded. |
-| Files | Browsing skips symlinks and non-UTF-8 names. Directory duplication and cross-filesystem trash moves are unavailable. |
+| Files | Browsing skips symlinks. Non-UTF-8 filenames display replacement characters and retain their original file identity. Directory duplication and cross-filesystem trash moves are unavailable. |
 | Editor tools | Trusted host language servers provide navigation in the workspace. Remote project persistence, Markdown preview, CUDA/debugging, compare-disk, and mini-diff are unavailable. |
 
 See the [developer guide](DEVELOPER_GUIDE.md#ssh-architecture-and-testing) for helper details.

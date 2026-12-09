@@ -2,7 +2,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
@@ -294,7 +294,7 @@ pub enum Response {
     },
     Pending {},
     TaskResult {
-        result: std::result::Result<serde_json::Value, String>,
+        result: std::result::Result<hedit_core::backend::TaskReply, String>,
     },
     Process {
         bytes: Vec<u8>,
@@ -360,22 +360,45 @@ pub fn encode(value: &impl Serialize) -> io::Result<Vec<u8>> {
     encode_limit(value, MAX_FRAME)
 }
 pub fn encode_limit(value: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
-    struct Bounded(Vec<u8>, usize);
-    impl Write for Bounded {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.0.len().saturating_add(bytes.len()) > self.1 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "frame limit"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
+    Ok(encode_to(value, limit, Vec::new())?.output)
+}
+
+#[cfg(unix)]
+pub(crate) fn encoded_size(value: &impl Serialize, limit: usize) -> io::Result<usize> {
+    Ok(limit - encode_to(value, limit, io::sink())?.remaining)
+}
+
+struct BoundedOutput<W> {
+    output: W,
+    remaining: usize,
+}
+
+impl<W: Write> Write for BoundedOutput<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.remaining {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "frame limit"));
         }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+        let written = self.output.write(data)?;
+        self.remaining -= written;
+        Ok(written)
     }
-    let mut out = Bounded(Vec::new(), limit);
-    serde_json::to_writer(&mut out, value).map_err(io::Error::other)?;
-    Ok(out.0)
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+fn encode_to<W: Write>(
+    value: &impl Serialize,
+    limit: usize,
+    output: W,
+) -> io::Result<BoundedOutput<W>> {
+    let mut output = BoundedOutput {
+        output,
+        remaining: limit,
+    };
+    serde_json::to_writer(&mut output, value).map_err(io::Error::other)?;
+    Ok(output)
 }
 
 pub fn write_frame(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {

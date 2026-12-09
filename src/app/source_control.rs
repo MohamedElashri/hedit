@@ -1068,8 +1068,8 @@ impl HeditApp {
             .filter(|b| b.page.info.dirty)
             .filter_map(|b| {
                 let path = b.page.info.path.as_ref()?;
-                let relative = Path::new(path).strip_prefix(root).ok()?;
-                if paths.is_none_or(|p| p.iter().any(|p| p == relative)) {
+                let relative = hedit::remote::relative_path(root, Path::new(path))?;
+                if paths.is_none_or(|paths| paths.contains(&relative)) {
                     Some(b.view.name.clone())
                 } else {
                     None

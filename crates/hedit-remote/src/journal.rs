@@ -219,6 +219,89 @@ pub struct Journal {
     documents: HashMap<u64, Document>,
 }
 
+pub struct DraftReader {
+    state: std::path::PathBuf,
+    directory: File,
+    session: String,
+    epoch: u64,
+}
+
+pub struct DraftSnapshot(Connection);
+
+impl DraftReader {
+    pub fn snapshot(self) -> Result<DraftSnapshot> {
+        let directory = host::existing_private_directory(&self.state)?;
+        let current = directory.metadata().map_err(|_| Error::Storage)?;
+        let expected = self.directory.metadata().map_err(|_| Error::Storage)?;
+        if (current.dev(), current.ino()) != (expected.dev(), expected.ino()) {
+            return Err(Error::Permission);
+        }
+        // Closing a separate descriptor for an SQLite file can release the
+        // process's POSIX locks. Check metadata without opening those files.
+        let metadata = self
+            .state
+            .join("recovery.sqlite3")
+            .symlink_metadata()
+            .map_err(|_| Error::Permission)?;
+        host::check_private_file_metadata(&metadata)?;
+        validate_sidecars(&self.state, None)?;
+        let db = open_database(&self.state, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.execute_batch("BEGIN").map_err(storage)?;
+        let (session, epoch): (String, u64) = db
+            .query_row("SELECT hex(session), epoch FROM state", [], |row| {
+                Ok((row.get(0)?, number(row, 1)?))
+            })
+            .map_err(storage)?;
+        if session != self.session || epoch != self.epoch {
+            return Err(Error::Fenced);
+        }
+        Ok(DraftSnapshot(db))
+    }
+}
+
+impl DraftSnapshot {
+    pub fn documents(&self) -> Result<Vec<DocumentInfo>> {
+        Journal::list_documents(&self.0)
+    }
+
+    pub fn text(&self, info: DocumentInfo) -> Result<String> {
+        Ok(Journal::replay_document(&self.0, info)?.0.text)
+    }
+}
+
+fn validate_sidecars(state: &Path, startup_directory: Option<&File>) -> Result<()> {
+    for name in [
+        "recovery.sqlite3-wal",
+        "recovery.sqlite3-shm",
+        "recovery.sqlite3-journal",
+    ] {
+        match state.join(name).symlink_metadata() {
+            Ok(metadata) => match startup_directory {
+                Some(directory) => {
+                    host::existing_private_file(directory, name)?;
+                }
+                None => host::check_private_file_metadata(&metadata)?,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(Error::Permission),
+        }
+    }
+    Ok(())
+}
+
+fn open_database(state: &Path, access: OpenFlags) -> Result<Connection> {
+    let db = Connection::open_with_flags(
+        state.join("recovery.sqlite3"),
+        access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(storage)?;
+    db.busy_timeout(Duration::from_millis(100))
+        .map_err(storage)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;")
+        .map_err(storage)?;
+    Ok(db)
+}
+
 fn storage(_: rusqlite::Error) -> Error {
     Error::Storage
 }
@@ -244,28 +327,11 @@ impl Journal {
         let writer_lock = JournalLock(writer_lock);
         let db_file = host::private_file(&directory, "recovery.sqlite3")?;
         // Validate sidecars before SQLite can follow/open them.
-        for name in [
-            "recovery.sqlite3-wal",
-            "recovery.sqlite3-shm",
-            "recovery.sqlite3-journal",
-        ] {
-            let p = state.join(name);
-            if p.symlink_metadata().is_ok() {
-                host::private_file(&directory, name)?;
-            }
-        }
+        validate_sidecars(state, Some(&directory))?;
         if rusqlite::version_number() < 3_051_003 {
             return Err(Error::Unsupported);
         }
-        let db = Connection::open_with_flags(
-            state.join("recovery.sqlite3"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(storage)?;
-        db.busy_timeout(Duration::from_millis(100))
-            .map_err(storage)?;
+        let db = open_database(state, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let mut version: i64 = db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(storage)?;
@@ -288,7 +354,7 @@ impl Journal {
             return Err(Error::Unsupported);
         }
         db.execute_batch(
-            "PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;
+            "PRAGMA synchronous=FULL;
             PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;
             PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576;
             PRAGMA max_page_count=65536;",
@@ -414,6 +480,14 @@ impl Journal {
     }
     pub fn state_path(&self) -> &Path {
         &self.state_path
+    }
+    pub fn draft_reader(&self, epoch: u64) -> Result<DraftReader> {
+        Ok(DraftReader {
+            state: self.state_path.clone(),
+            directory: self.directory.try_clone().map_err(|_| Error::Storage)?,
+            session: self.session.clone(),
+            epoch,
+        })
     }
     pub fn dirty_paths(&self) -> Result<Vec<Vec<u8>>> {
         Ok(self
@@ -932,8 +1006,11 @@ impl Journal {
     }
 
     pub fn list(&self) -> Result<Vec<DocumentInfo>> {
-        let mut stmt = self
-            .db
+        Self::list_documents(&self.db)
+    }
+
+    fn list_documents(db: &Connection) -> Result<Vec<DocumentInfo>> {
+        let mut stmt = db
             .prepare("SELECT id FROM documents ORDER BY id LIMIT 129")
             .map_err(storage)?;
         let ids = stmt
@@ -944,142 +1021,154 @@ impl Journal {
         if ids.len() > MAX_DOCUMENTS as usize {
             return Err(Error::Corrupt);
         }
-        ids.into_iter().map(|id| self.info(id)).collect()
+        ids.into_iter()
+            .map(|id| Self::document_info(db, id))
+            .collect()
     }
+
     pub fn info(&self, id: u64) -> Result<DocumentInfo> {
-        self.db.query_row("SELECT id,sequence,bytes,path,saved_revision,encoding,bom,logical!=save_version FROM documents WHERE id=?1",[sql(id)?],|r|Ok(DocumentInfo {document:number(r,0)?,revision:number(r,1)?,bytes:number(r,2)?,path:r.get(3)?,saved_revision:number(r,4)?,encoding:r.get(5)?,bom:r.get(6)?,dirty:r.get(7)?})).optional().map_err(storage)?.ok_or(Error::Missing)
+        Self::document_info(&self.db, id)
     }
+
+    fn document_info(db: &Connection, id: u64) -> Result<DocumentInfo> {
+        db.query_row("SELECT id,sequence,bytes,path,saved_revision,encoding,bom,logical!=save_version FROM documents WHERE id=?1",[sql(id)?],|r|Ok(DocumentInfo {document:number(r,0)?,revision:number(r,1)?,bytes:number(r,2)?,path:r.get(3)?,saved_revision:number(r,4)?,encoding:r.get(5)?,bom:r.get(6)?,dirty:r.get(7)?})).optional().map_err(storage)?.ok_or(Error::Missing)
+    }
+
     fn load(&mut self, id: u64) -> Result<&Document> {
         if !self.documents.contains_key(&id) {
-            let mut info = self.info(id)?;
-            if info.revision > MAX_EVENTS || info.bytes > MAX_DOCUMENT as u64 {
-                return Err(Error::Corrupt);
-            }
-            let (text, digest): (String, Vec<u8>) = self
-                .db
-                .query_row(
-                    "SELECT baseline,baseline_digest FROM documents WHERE id=?1",
-                    [sql(id)?],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(storage)?;
-            if text.len() > MAX_DOCUMENT || Sha256::digest(text.as_bytes()).as_slice() != digest {
-                return Err(Error::Corrupt);
-            }
-            let mut doc = Document {
-                info: DocumentInfo {
-                    document: id,
-                    revision: 0,
-                    bytes: text.len() as u64,
-                    dirty: false,
-                    encoding: self
-                        .db
-                        .query_row(
-                            "SELECT base_encoding FROM documents WHERE id=?1",
-                            [sql(id)?],
-                            |r| r.get(0),
-                        )
-                        .map_err(storage)?,
-                    bom: self
-                        .db
-                        .query_row(
-                            "SELECT base_bom FROM documents WHERE id=?1",
-                            [sql(id)?],
-                            |r| r.get(0),
-                        )
-                        .map_err(storage)?,
-                    ..info.clone()
-                },
-                text,
-                undo: Vec::new(),
-                redo: Vec::new(),
-                logical: 0,
-                saved_logical: 0,
-            };
-            let snapshot: Option<(u64, Vec<u8>, Vec<u8>)> = self
-                .db
-                .query_row(
-                    "SELECT sequence,payload,digest FROM snapshots WHERE document=?1",
-                    [sql(id)?],
-                    |r| Ok((number(r, 0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(storage)?;
-            if let Some((sequence, payload, digest)) = snapshot {
-                if payload.len() > crate::protocol::MAX_VALUE
-                    || Sha256::digest(&payload).as_slice() != digest
-                {
-                    return Err(Error::Corrupt);
-                }
-                doc = serde_json::from_slice(&payload).map_err(|_| Error::Corrupt)?;
-                if doc.info.document != id
-                    || doc.info.revision != sequence
-                    || sequence > info.revision
-                    || doc.text.len() != doc.info.bytes as usize
-                    || doc.text.len() > MAX_DOCUMENT
-                    || doc.undo.len() > 256
-                    || doc.redo.len() > 256
-                {
-                    return Err(Error::Corrupt);
-                }
-                doc.info.path = info.path.clone();
-                doc.info.saved_revision = info.saved_revision;
-            }
-            let mut stmt = self.db.prepare("SELECT sequence,base,payload,digest,bytes FROM edits WHERE document=?1 AND sequence>?2 ORDER BY sequence LIMIT 1000001").map_err(storage)?;
-            let mut rows = stmt
-                .query(params![sql(id)?, sql(doc.info.revision)?])
-                .map_err(storage)?;
-            while let Some(row) = rows.next().map_err(storage)? {
-                let sequence: u64 = number(row, 0).map_err(storage)?;
-                let base: u64 = number(row, 1).map_err(storage)?;
-                let payload: Vec<u8> = row.get(2).map_err(storage)?;
-                let digest: Vec<u8> = row.get(3).map_err(storage)?;
-                let size: u64 = number(row, 4).map_err(storage)?;
-                if sequence != doc.info.revision + 1
-                    || base != doc.info.revision
-                    || payload.len() > crate::protocol::MAX_VALUE
-                    || Sha256::digest(&payload).as_slice() != digest
-                {
-                    return Err(Error::Corrupt);
-                }
-                let action: Action =
-                    serde_json::from_slice(&payload).map_err(|_| Error::Corrupt)?;
-                doc.apply(&action).map_err(|_| Error::Corrupt)?;
-                if doc.info.bytes != size {
-                    return Err(Error::Corrupt);
-                }
-            }
-            let (logical, saved): (i64, u64) = self
-                .db
-                .query_row(
-                    "SELECT logical,save_version FROM documents WHERE id=?1",
-                    [sql(id)?],
-                    |r| Ok((r.get(0)?, number(r, 1)?)),
-                )
-                .map_err(storage)?;
-            let logical = if logical < 0 {
+            let (doc, needs_migration) = Self::replay_document(&self.db, self.info(id)?)?;
+            if needs_migration {
                 self.db
                     .execute(
                         "UPDATE documents SET logical=?1 WHERE id=?2",
                         params![sql(doc.logical)?, sql(id)?],
                     )
                     .map_err(storage)?;
-                info = self.info(id)?;
-                doc.logical
-            } else {
-                logical as u64
-            };
-            if doc.logical != logical {
-                return Err(Error::Corrupt);
-            }
-            doc.saved_logical = saved;
-            doc.info.dirty = logical != saved;
-            if doc.info != info {
-                return Err(Error::Corrupt);
             }
             self.documents.insert(id, doc);
         }
         self.documents.get(&id).ok_or(Error::Missing)
+    }
+
+    fn replay_document(db: &Connection, mut info: DocumentInfo) -> Result<(Document, bool)> {
+        let id = info.document;
+        if info.revision > MAX_EVENTS || info.bytes > MAX_DOCUMENT as u64 {
+            return Err(Error::Corrupt);
+        }
+        let (text, digest): (String, Vec<u8>) = db
+            .query_row(
+                "SELECT baseline,baseline_digest FROM documents WHERE id=?1",
+                [sql(id)?],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(storage)?;
+        if text.len() > MAX_DOCUMENT || Sha256::digest(text.as_bytes()).as_slice() != digest {
+            return Err(Error::Corrupt);
+        }
+        let mut doc = Document {
+            info: DocumentInfo {
+                document: id,
+                revision: 0,
+                bytes: text.len() as u64,
+                dirty: false,
+                encoding: db
+                    .query_row(
+                        "SELECT base_encoding FROM documents WHERE id=?1",
+                        [sql(id)?],
+                        |r| r.get(0),
+                    )
+                    .map_err(storage)?,
+                bom: db
+                    .query_row(
+                        "SELECT base_bom FROM documents WHERE id=?1",
+                        [sql(id)?],
+                        |r| r.get(0),
+                    )
+                    .map_err(storage)?,
+                ..info.clone()
+            },
+            text,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            logical: 0,
+            saved_logical: 0,
+        };
+        let snapshot: Option<(u64, Vec<u8>, Vec<u8>)> = db
+            .query_row(
+                "SELECT sequence,payload,digest FROM snapshots WHERE document=?1",
+                [sql(id)?],
+                |r| Ok((number(r, 0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        if let Some((sequence, payload, digest)) = snapshot {
+            if payload.len() > crate::protocol::MAX_VALUE
+                || Sha256::digest(&payload).as_slice() != digest
+            {
+                return Err(Error::Corrupt);
+            }
+            doc = serde_json::from_slice(&payload).map_err(|_| Error::Corrupt)?;
+            if doc.info.document != id
+                || doc.info.revision != sequence
+                || sequence > info.revision
+                || doc.text.len() != doc.info.bytes as usize
+                || doc.text.len() > MAX_DOCUMENT
+                || doc.undo.len() > 256
+                || doc.redo.len() > 256
+            {
+                return Err(Error::Corrupt);
+            }
+            doc.info.path = info.path.clone();
+            doc.info.saved_revision = info.saved_revision;
+        }
+        let mut stmt = db.prepare("SELECT sequence,base,payload,digest,bytes FROM edits WHERE document=?1 AND sequence>?2 ORDER BY sequence LIMIT 1000001").map_err(storage)?;
+        let mut rows = stmt
+            .query(params![sql(id)?, sql(doc.info.revision)?])
+            .map_err(storage)?;
+        while let Some(row) = rows.next().map_err(storage)? {
+            let sequence: u64 = number(row, 0).map_err(storage)?;
+            let base: u64 = number(row, 1).map_err(storage)?;
+            let payload: Vec<u8> = row.get(2).map_err(storage)?;
+            let digest: Vec<u8> = row.get(3).map_err(storage)?;
+            let size: u64 = number(row, 4).map_err(storage)?;
+            if sequence != doc.info.revision + 1
+                || base != doc.info.revision
+                || payload.len() > crate::protocol::MAX_VALUE
+                || Sha256::digest(&payload).as_slice() != digest
+            {
+                return Err(Error::Corrupt);
+            }
+            let action: Action = serde_json::from_slice(&payload).map_err(|_| Error::Corrupt)?;
+            doc.apply(&action).map_err(|_| Error::Corrupt)?;
+            if doc.info.bytes != size {
+                return Err(Error::Corrupt);
+            }
+        }
+        let (logical, saved): (i64, u64) = db
+            .query_row(
+                "SELECT logical,save_version FROM documents WHERE id=?1",
+                [sql(id)?],
+                |r| Ok((r.get(0)?, number(r, 1)?)),
+            )
+            .map_err(storage)?;
+        let needs_migration = logical < 0;
+        let logical = if needs_migration {
+            doc.logical
+        } else {
+            logical as u64
+        };
+        if needs_migration {
+            info.dirty = logical != saved;
+        }
+        if doc.logical != logical {
+            return Err(Error::Corrupt);
+        }
+        doc.saved_logical = saved;
+        doc.info.dirty = logical != saved;
+        if doc.info != info {
+            return Err(Error::Corrupt);
+        }
+        Ok((doc, needs_migration))
     }
 
     pub fn read(&mut self, id: u64, offset: u64) -> Result<(DocumentInfo, String, bool)> {

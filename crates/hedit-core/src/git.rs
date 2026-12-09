@@ -95,19 +95,11 @@ impl Git {
         self
     }
 
-    fn remote<T: serde::de::DeserializeOwned>(
+    fn remote<T: crate::backend::TaskOutput>(
         &self,
-        root: &Path,
-        query: crate::backend::GitQuery,
+        task: crate::backend::Task<T>,
     ) -> Option<Result<T>> {
-        crate::backend::route(
-            root,
-            crate::backend::Call::Git {
-                path: root.to_owned(),
-                query,
-            },
-            &self.cancel,
-        )
+        crate::backend::route(task, &self.cancel)
     }
     fn run(
         &self,
@@ -292,10 +284,10 @@ impl Git {
         })
     }
     pub fn command(&self, root: &Path, args: &[&str]) -> Result<String> {
-        if let Some(result) = self.remote(
+        if let Some(result) = self.remote(crate::backend::task::git::command(
             root,
-            crate::backend::GitQuery::Command(args.iter().map(|a| a.to_string()).collect()),
-        ) {
+            args.iter().map(|a| a.to_string()).collect(),
+        )) {
             return result;
         }
 
@@ -323,7 +315,7 @@ impl Git {
     }
 
     pub fn discover(&self, directory: &Path) -> Result<PathBuf> {
-        if let Some(result) = self.remote(directory, crate::backend::GitQuery::Discover) {
+        if let Some(result) = self.remote(crate::backend::task::git::discover(directory)) {
             return result;
         }
 
@@ -358,7 +350,7 @@ impl Git {
     }
     /// Read only working-tree status; no history, branches, remotes or diffs.
     pub fn status_files(&self, root: &Path) -> Result<Vec<FileStatus>> {
-        if let Some(result) = self.remote(root, crate::backend::GitQuery::StatusFiles) {
+        if let Some(result) = self.remote(crate::backend::task::git::status_files(root)) {
             return result;
         }
         self.require_root(root)?;
@@ -372,7 +364,7 @@ impl Git {
     }
 
     pub fn snapshot(&self, root: &Path, limit: usize) -> Result<Snapshot> {
-        if let Some(result) = self.remote(root, crate::backend::GitQuery::Snapshot(limit)) {
+        if let Some(result) = self.remote(crate::backend::task::git::snapshot(root, limit)) {
             return result;
         }
         self.require_root(root)?;
@@ -519,7 +511,7 @@ impl Git {
         .find_map(|(file, label)| directory.join(file).exists().then_some(label)))
     }
     pub fn history(&self, root: &Path, limit: usize) -> Result<Vec<Commit>> {
-        if let Some(result) = self.remote(root, crate::backend::GitQuery::History(limit)) {
+        if let Some(result) = self.remote(crate::backend::task::git::history(root, limit)) {
             return result;
         }
 
@@ -560,7 +552,8 @@ impl Git {
         commits
     }
     pub fn diff(&self, root: &Path, selection: &Selection) -> Result<Diff> {
-        if let Some(result) = self.remote(root, crate::backend::GitQuery::Diff(selection.clone())) {
+        if let Some(result) = self.remote(crate::backend::task::git::diff(root, selection.clone()))
+        {
             return result;
         }
 
@@ -711,7 +704,8 @@ impl Git {
             .unwrap_or_else(default_marker_width))
     }
     pub fn commit_files(&self, root: &Path, oid: &str) -> Result<Vec<FileStatus>> {
-        if let Some(result) = self.remote(root, crate::backend::GitQuery::CommitFiles(oid.into())) {
+        if let Some(result) = self.remote(crate::backend::task::git::commit_files(root, oid.into()))
+        {
             return result;
         }
 
@@ -748,7 +742,8 @@ impl Git {
         Ok(parents.split_whitespace().nth(1).map(str::to_owned))
     }
     pub fn commit_message(&self, root: &Path, oid: &str) -> Result<String> {
-        if let Some(result) = self.remote(root, crate::backend::GitQuery::CommitMessage(oid.into()))
+        if let Some(result) =
+            self.remote(crate::backend::task::git::commit_message(root, oid.into()))
         {
             return result;
         }
@@ -776,9 +771,10 @@ impl Git {
     }
 
     pub fn stage_review(&self, root: &Path, paths: &[PathBuf]) -> Result<StageReview> {
-        if let Some(result) =
-            self.remote(root, crate::backend::GitQuery::StageReview(paths.to_vec()))
-        {
+        if let Some(result) = self.remote(crate::backend::task::git::stage_review(
+            root,
+            paths.to_vec(),
+        )) {
             return result;
         }
         self.require_root(root)?;
@@ -825,7 +821,7 @@ impl Git {
 
     pub fn execute(&self, root: &Path, operation: &Operation) -> Result<String> {
         if let Some(result) =
-            self.remote(root, crate::backend::GitQuery::Execute(operation.clone()))
+            self.remote(crate::backend::task::git::execute(root, operation.clone()))
         {
             return result;
         }
@@ -1292,8 +1288,10 @@ impl Git {
         self.operation_output(root, &arguments, Some(&input), false)
     }
     pub fn clone_repository(&self, url: &str, destination: &Path) -> Result<PathBuf> {
-        if let Some(result) = self.remote(destination, crate::backend::GitQuery::Clone(url.into()))
-        {
+        if let Some(result) = self.remote(crate::backend::task::git::clone_repository(
+            destination,
+            url.into(),
+        )) {
             return result;
         }
 

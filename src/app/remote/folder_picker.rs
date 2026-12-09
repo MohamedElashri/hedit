@@ -1,7 +1,7 @@
 //! Browse directories in the active SSH workspace with read-only requests.
 use super::*;
 use hedit::{folder::FolderListing, remote::Connection};
-use hedit_core::backend::{self, Call, FsQuery};
+use hedit_core::backend;
 
 #[derive(Default)]
 pub(super) struct FolderPicker {
@@ -112,16 +112,9 @@ impl FolderPicker {
                 if flag.load(Ordering::Relaxed) {
                     return;
                 }
-                let response = backend::route::<FolderListing>(
-                    &path,
-                    Call::File {
-                        path: path.clone(),
-                        query: FsQuery::List,
-                    },
-                    &flag,
-                )
-                .unwrap_or_else(|| Err("Choose a directory within this SSH workspace.".into()))
-                .map(|listing| Folder::new(listing, location, parent));
+                let response = backend::route(backend::task::file::list(&path), &flag)
+                    .unwrap_or_else(|| Err("Choose a directory within this SSH workspace.".into()))
+                    .map(|listing| Folder::new(listing, location, parent));
                 if tx.send(response).is_ok() {
                     ctx.request_repaint();
                 }
