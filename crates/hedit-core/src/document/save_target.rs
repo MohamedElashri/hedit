@@ -34,6 +34,7 @@ pub(super) fn replace(
     directory: TempDir,
     target: &Path,
     expected: &Stamp,
+    expected_digest: Option<&[u8; 32]>,
 ) -> Result<File, String> {
     let (file, mut staged_path) = staged.into_parts();
     // This name may hold another writer's file after a successful exchange.
@@ -53,7 +54,14 @@ pub(super) fn replace(
     let displaced = match publication {
         Ok(Some(displaced)) => displaced,
         Ok(None) => {
-            replace_with_backup(&staged_path, target, &backup, expected, directory)?;
+            replace_with_backup(
+                &staged_path,
+                target,
+                &backup,
+                expected,
+                expected_digest,
+                directory,
+            )?;
             #[cfg(windows)]
             let file = if fallback {
                 file
@@ -71,12 +79,12 @@ pub(super) fn replace(
         Err(error) => return Err(err(error)),
     };
 
-    if !matches_entry(&displaced, expected) {
+    if !matches_entry(&displaced, expected, expected_digest) {
         // Exchange back so the competing write stays at the public path.
         // If a third writer changed that path, this exchange captures its
         // entry as well. Keep it rather than deleting it with our staging.
         match atomic_replace(&displaced, target, &directory.path().join("intervening")) {
-            Ok(Some(captured)) if matches_entry(&captured, &written) => {
+            Ok(Some(captured)) if matches_entry(&captured, &written, None) => {
                 sync_rename(target, directory.path())
                     .map_err(|error| preserve(directory, &err(error)))?;
                 return Err(CONFLICT.into());
@@ -146,12 +154,18 @@ mod windows_handle {
     }
 }
 
-fn matches_entry(path: &Path, expected: &Stamp) -> bool {
-    fs::symlink_metadata(path)
+fn matches_entry(path: &Path, expected: &Stamp, expected_digest: Option<&[u8; 32]>) -> bool {
+    let matches_stamp = fs::symlink_metadata(path)
         .ok()
         .filter(|metadata| metadata.is_file())
         .and_then(|metadata| Stamp::from_metadata(&metadata).ok())
-        .is_some_and(|actual| expected.matches(&actual))
+        .is_some_and(|actual| expected.matches(&actual));
+    matches_stamp
+        && expected_digest.is_none_or(|digest| {
+            crate::file_io::open_regular(path)
+                .and_then(|file| crate::file_io::sha256(file, expected.size))
+                .is_ok_and(|actual| actual == *digest)
+        })
 }
 
 fn preserve(directory: TempDir, message: &str) -> String {
@@ -185,10 +199,11 @@ fn replace_with_backup(
     target: &Path,
     backup: &Path,
     expected: &Stamp,
+    expected_digest: Option<&[u8; 32]>,
     directory: TempDir,
 ) -> Result<(), String> {
     fs::rename(target, backup).map_err(err)?;
-    if !matches_entry(backup, expected) {
+    if !matches_entry(backup, expected, expected_digest) {
         return match move_without_replacing(backup, target) {
             Ok(()) => Err(CONFLICT.into()),
             Err(_) => Err(preserve(directory, CONFLICT)),
@@ -280,7 +295,7 @@ mod tests {
         let transaction = tempfile::tempdir_in(root.path()).unwrap();
         let mut staged = NamedTempFile::new_in(transaction.path()).unwrap();
         staged.write_all(b"editor copy").unwrap();
-        let mut file = replace(staged, transaction, &path, &expected).unwrap();
+        let mut file = replace(staged, transaction, &path, &expected, None).unwrap();
         fs::rename(&path, root.path().join("moved.txt")).unwrap();
         fs::write(&path, "a later revision").unwrap();
         let mut text = String::new();
@@ -300,7 +315,7 @@ mod tests {
         let mut file = NamedTempFile::new_in(transaction.path()).unwrap();
         file.write_all(b"editor copy").unwrap();
         fs::write(&path, "a competing revision").unwrap();
-        let error = replace(file, transaction, &path, &expected).unwrap_err();
+        let error = replace(file, transaction, &path, &expected, None).unwrap_err();
         assert!(error.contains(CONFLICT), "{error}");
         assert_eq!(fs::read_to_string(path).unwrap(), "a competing revision");
     }
@@ -316,7 +331,24 @@ mod tests {
         let backup = transaction.path().join("backup");
         fs::write(&staged, "editor copy").unwrap();
         fs::write(&target, "a competing revision").unwrap();
-        assert!(replace_with_backup(&staged, &target, &backup, &expected, transaction).is_err());
+        assert!(
+            replace_with_backup(&staged, &target, &backup, &expected, None, transaction).is_err()
+        );
         assert_eq!(fs::read_to_string(target).unwrap(), "a competing revision");
+    }
+
+    #[test]
+    fn reviewed_publication_restores_an_entry_with_a_conflicting_digest() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file.txt");
+        fs::write(&path, "outside").unwrap();
+        let stamp = Stamp::read(&path).unwrap();
+        let digest = crate::file_io::sha256(&b"preview"[..], 7).unwrap();
+        let transaction = tempfile::tempdir_in(root.path()).unwrap();
+        let mut staged = NamedTempFile::new_in(transaction.path()).unwrap();
+        staged.write_all(b"editor copy").unwrap();
+
+        assert!(replace(staged, transaction, &path, &stamp, Some(&digest)).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "outside");
     }
 }

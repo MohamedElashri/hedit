@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, Metadata},
-    io::{self, Write},
+    io::{self, Seek, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -39,6 +39,13 @@ struct Stamp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<(u64, u64)>,
 }
+
+struct SaveReview<'a> {
+    path: &'a Path,
+    expected: &'a [u8; 32],
+    written: [u8; 32],
+}
+
 impl Stamp {
     fn read(path: &Path) -> Result<Self, String> {
         Self::from_metadata(&fs::metadata(path).map_err(err)?)
@@ -356,6 +363,10 @@ pub fn save_destination(requested: &Path) -> Result<PathBuf, String> {
     if requested.exists() {
         return fs::canonicalize(requested).map_err(err);
     }
+    entry_in_existing_parent(requested)
+}
+
+fn entry_in_existing_parent(requested: &Path) -> Result<PathBuf, String> {
     let parent = requested
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -782,7 +793,6 @@ impl Document {
         mut file: File,
         label: &str,
     ) -> Result<Self, String> {
-        use std::io::Seek;
         let metadata = file.metadata().map_err(err)?;
         if !metadata.is_file() || metadata.len() > crate::text_encoding::DECODE_LIMIT {
             return Err("Encoding conversion supports regular files up to 32 MiB.".into());
@@ -2135,7 +2145,32 @@ impl Document {
         if self.ephemeral {
             return self.save_remote(target.as_deref(), None);
         }
+        self.save_local(target, None)
+    }
 
+    pub(crate) fn save_reviewed(
+        &mut self,
+        path: &Path,
+        expected_digest: &[u8; 32],
+    ) -> Result<[u8; 32], String> {
+        self.ensure_workspace_writable()?;
+        if self.ephemeral {
+            return Err("Remote replacements must be saved by their workspace.".into());
+        }
+        let mut review = SaveReview {
+            path,
+            expected: expected_digest,
+            written: [0; 32],
+        };
+        self.save_local(None, Some(&mut review))?;
+        Ok(review.written)
+    }
+
+    fn save_local(
+        &mut self,
+        target: Option<PathBuf>,
+        mut review: Option<&mut SaveReview<'_>>,
+    ) -> Result<Info, String> {
         self.check_source()?;
         let requested = target
             .or_else(|| self.path.clone())
@@ -2143,11 +2178,20 @@ impl Document {
         if self.path.as_ref() == Some(&requested) {
             self.check_original()?;
         }
-        let target = save_destination(&requested)?;
+        let target = if let Some(review) = &review {
+            entry_in_existing_parent(review.path)?
+        } else {
+            save_destination(&requested)?
+        };
         if self.path.as_ref() == Some(&target) {
             self.check_original()?;
         }
-        let target_metadata = match fs::metadata(&target) {
+        let metadata = if review.is_some() {
+            fs::symlink_metadata(&target)
+        } else {
+            fs::metadata(&target)
+        };
+        let target_metadata = match metadata {
             Ok(meta) => Some(meta),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(err(error)),
@@ -2162,6 +2206,16 @@ impl Document {
             .as_ref()
             .map(Stamp::from_metadata)
             .transpose()?;
+        if review.is_some()
+            && (!target_metadata.as_ref().is_some_and(Metadata::is_file)
+                || !self
+                    .stamp
+                    .as_ref()
+                    .zip(target_stamp.as_ref())
+                    .is_some_and(|(original, target)| original.matches(target)))
+        {
+            return Err("The reviewed replacement file changed before saving.".into());
+        }
         let parent = target.parent().ok_or("Invalid save directory.")?;
         let staging = target_stamp
             .as_ref()
@@ -2177,6 +2231,12 @@ impl Document {
                 .map_err(|error| format!("Could not preserve save permissions: {error}"))?;
         }
         self.write_encoded_content(temp.as_file_mut())?;
+        if let Some(review) = review.as_mut() {
+            let file = temp.as_file_mut();
+            let size = file.metadata().map_err(err)?.len();
+            file.rewind().map_err(err)?;
+            review.written = crate::file_io::sha256(file, size).map_err(err)?;
+        }
         self.check_source()?;
         if self.path.as_ref() == Some(&target) {
             self.check_original()?;
@@ -2198,7 +2258,8 @@ impl Document {
         }
         // A destination checked as absent must still be absent at publication.
         let file = if let (Some(expected), Some(staging)) = (target_stamp, staging) {
-            save_target::replace(temp, staging, &target, &expected)
+            let expected_digest = review.map(|review| review.expected);
+            save_target::replace(temp, staging, &target, &expected, expected_digest)
                 .map_err(|error| format!("Could not publish the saved file: {error}"))?
         } else {
             temp.persist_noclobber(&target).map_err(|failure| {
