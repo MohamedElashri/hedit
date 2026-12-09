@@ -9,7 +9,6 @@ use std::{
 
 pub const MATCH_LIMIT: usize = 20_000;
 pub const FILE_LIMIT: u64 = 16 * 1024 * 1024;
-pub(crate) const REPLACEMENT_PREVIEW_LIMIT: usize = 128 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -643,6 +642,8 @@ pub(crate) fn verify_written(path: &Path, written: &[u8; 32]) -> Result<(), Stri
     }
     Ok(())
 }
+
+pub(crate) const REPLACEMENT_PREVIEW_LIMIT: usize = 128 * 1024 * 1024;
 
 fn has_disk_digest(path: &Path, expected: &[u8; 32]) -> Result<bool, String> {
     crate::document::Document::recover_reviewed_save(path)?;

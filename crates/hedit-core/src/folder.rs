@@ -86,9 +86,6 @@ pub struct FolderListing {
 }
 
 pub fn read_directory(path: PathBuf) -> Result<FolderListing, String> {
-    use crate::document::Document;
-    const RECOVERY_LIMIT: usize = 8;
-
     if let Some(result) = crate::backend::file(path.as_path(), crate::backend::FsQuery::List) {
         return result;
     }
@@ -98,6 +95,8 @@ pub fn read_directory(path: PathBuf) -> Result<FolderListing, String> {
     let mut entries = Vec::new();
     let mut truncated = false;
     let mut unsupported_names = false;
+    use crate::document::Document;
+    const RECOVERY_LIMIT: usize = 8;
     let mut recovery_attempts = 0;
     let mut recovered_file = false;
     for (visited, entry) in fs::read_dir(&path).map_err(|e| e.to_string())?.enumerate() {
