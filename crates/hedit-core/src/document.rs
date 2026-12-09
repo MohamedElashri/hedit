@@ -2163,6 +2163,7 @@ impl Document {
         if self.ephemeral {
             return Err("Remote replacements must be saved by their workspace.".into());
         }
+        crate::search::check_undo_size(self.size, crate::text_encoding::DECODE_LIMIT)?;
         let mut review = SaveReview {
             path,
             expected: expected_digest,
@@ -2251,6 +2252,7 @@ impl Document {
         if let Some(review) = review.as_mut() {
             let file = temp.as_file_mut();
             let size = file.metadata().map_err(err)?.len();
+            crate::search::check_undo_size(size, crate::text_encoding::DECODE_LIMIT)?;
             file.rewind().map_err(err)?;
             review.written = crate::file_io::sha256(file, size).map_err(err)?;
         }

@@ -645,6 +645,17 @@ pub(crate) fn verify_written(path: &Path, written: &[u8; 32]) -> Result<(), Stri
 
 pub(crate) const REPLACEMENT_PREVIEW_LIMIT: usize = 128 * 1024 * 1024;
 
+/// Keep reviewed replacement output within the bounds used to read its undo source.
+pub fn check_undo_size(size: u64, limit: u64) -> Result<(), String> {
+    if size > limit {
+        return Err(format!(
+            "The replacement would exceed the {}-byte workspace undo limit. Narrow the replacement.",
+            limit
+        ));
+    }
+    Ok(())
+}
+
 fn has_disk_digest(path: &Path, expected: &[u8; 32]) -> Result<bool, String> {
     crate::document::Document::recover_reviewed_save(path)?;
     let limit = crate::text_encoding::DECODE_LIMIT;
@@ -749,6 +760,32 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), expected);
         restore(&record).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn replacement_checks_the_encoded_size_including_its_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let original = crate::text_encoding::encode("needle", "UTF-16LE", true).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let mut plan = search_folder(dir.path(), Some("found"))
+            .unwrap()
+            .plans
+            .remove(0);
+        let limit = crate::text_encoding::DECODE_LIMIT;
+        // This decoded text fits comfortably. Its UTF-16 BOM puts the
+        // encoded file over the undo reader's byte limit.
+        plan.after = "a".repeat(limit as usize / 2);
+        assert!(apply_recorded(&plan).unwrap_err().contains("undo limit"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        plan.after.pop();
+        let record = apply_recorded(&plan).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), limit);
+        verify_restore(&record).unwrap();
+        restore(&record).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     #[test]

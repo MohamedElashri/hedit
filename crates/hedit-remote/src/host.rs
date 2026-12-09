@@ -13,6 +13,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+const ENCODED_DOCUMENT_LIMIT: u64 = MAX_DOCUMENT as u64 * 4;
+
 fn components(path: &Path, absolute: bool) -> Result<Vec<OsString>> {
     if path.is_absolute() != absolute || path.as_os_str().as_bytes().len() > 4096 {
         return Err(Error::Permission);
@@ -157,7 +159,7 @@ pub fn read_encoded(root: &File, bytes: &[u8]) -> Result<(String, String, bool, 
     use sha2::{Digest, Sha256};
     let mut file = open_source(root, bytes)?;
     let before = file.metadata().map_err(|_| Error::Storage)?;
-    let limit = crate::protocol::MAX_DOCUMENT as u64 * 4;
+    let limit = ENCODED_DOCUMENT_LIMIT;
     if before.len() > limit {
         return Err(Error::Limit);
     }
@@ -179,6 +181,19 @@ pub fn read_encoded(root: &File, bytes: &[u8]) -> Result<(String, String, bool, 
     }
     Ok((text, encoding, bom, Sha256::digest(&raw).to_vec()))
 }
+
+pub(crate) fn encode_replacement(
+    text: &str,
+    encoding: &str,
+    bom: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    use hedit_core::search::check_undo_size;
+    check_undo_size(text.len() as u64, MAX_DOCUMENT as u64)?;
+    let bytes = hedit_core::text_encoding::encode(text, encoding, bom)?;
+    check_undo_size(bytes.len() as u64, ENCODED_DOCUMENT_LIMIT)?;
+    Ok(bytes)
+}
+
 pub fn atomic_save(root: &File, path: &[u8], bytes: &[u8], expected: Option<&[u8]>) -> Result<()> {
     atomic_save_with(root, path, bytes, expected, |_, _| Ok(()))
 }
