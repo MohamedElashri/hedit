@@ -308,7 +308,7 @@ impl TaskOutput for folder::QuickOpen {
 
 impl GitQuery {
     pub fn run(self, path: &Path, cancel: Arc<AtomicBool>) -> Result<TaskReply, String> {
-        let git = git::Git { cancel };
+        let git = git::Git::new(cancel);
         Ok(match self {
             Self::Command(args) => TaskReply::Text(
                 git.command(path, &args.iter().map(String::as_str).collect::<Vec<_>>())?,

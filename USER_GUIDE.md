@@ -620,6 +620,12 @@ Leave the keys out or use `null` to follow the app appearance.
 its diff in **Git review**. Hedit uses Git 2.30+ and honors your Git credential
 helpers, SSH agent, signing, and hooks.
 
+Choose **Trust Git Repository** in Source Control to allow status, diffs,
+and Explorer Git badges for a local repository. Git can run programs configured
+by the repository. Trust applies to the current repository and window, and is
+cleared if you detach its folder or replace its Git metadata. Mini Diff can read
+the stored HEAD version before trust is granted.
+
 | Task | Usage |
 | --- | --- |
 | Review | **Staged Changes** shows what will be committed. **Changes** shows edits outside the index. Conflicts appear under **Merge Changes**. |
