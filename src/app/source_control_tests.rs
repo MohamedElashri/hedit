@@ -148,7 +148,6 @@ fn local_source_control_requires_trust_for_each_repository() {
         .is_err());
 }
 
-#[cfg(unix)]
 #[test]
 fn replacing_repository_metadata_revokes_late_git_workers() {
     let (directory, ctx, mut app, git) = fixture();
