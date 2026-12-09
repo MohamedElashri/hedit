@@ -432,17 +432,19 @@ pub fn folders(
     open: &std::collections::HashMap<PathBuf, String>,
     cancel: &AtomicBool,
 ) -> Result<Results, String> {
-    if let Some(first) = roots.first() {
+    if roots
+        .first()
+        .is_some_and(|root| crate::backend::is_remote(root))
+    {
         if let Some(result) = crate::backend::route(
-            first,
-            crate::backend::Call::Search {
-                roots: roots.to_vec(),
-                filter: filter.into(),
-                query: query.into(),
-                replacement: replacement.map(str::to_owned),
-                options: options.clone(),
-                open: open.clone(),
-            },
+            crate::backend::task::search(
+                roots.to_vec(),
+                filter.into(),
+                query.into(),
+                replacement.map(str::to_owned),
+                options.clone(),
+                open.clone(),
+            ),
             cancel,
         ) {
             return result;
@@ -604,8 +606,7 @@ pub struct Restore {
 /// Put back a file changed by `apply`, unless it has changed since.
 pub fn restore(record: &Restore) -> Result<(), String> {
     if let Some(result) = crate::backend::route(
-        &record.path,
-        crate::backend::Call::Restore(record.clone()),
+        crate::backend::task::restore(record.clone()),
         &AtomicBool::new(false),
     ) {
         return result;
@@ -625,11 +626,7 @@ pub fn restore(record: &Restore) -> Result<(), String> {
 
 pub fn verify_restore(record: &Restore) -> Result<(), String> {
     if let Some(result) = crate::backend::route(
-        &record.path,
-        crate::backend::Call::VerifyRestore {
-            path: record.path.clone(),
-            written: record.written,
-        },
+        crate::backend::task::verify_restore(record.path.clone(), record.written),
         &AtomicBool::new(false),
     ) {
         return result;
@@ -657,8 +654,7 @@ pub(crate) fn verify_written(path: &Path, written: &[u8; 32]) -> Result<(), Stri
 /// Apply a reviewed replacement and return how to undo it.
 pub fn apply_recorded(plan: &FilePlan) -> Result<Restore, String> {
     if let Some(result) = crate::backend::route(
-        &plan.path,
-        crate::backend::Call::Replace(plan.clone()),
+        crate::backend::task::replace(plan.clone()),
         &AtomicBool::new(false),
     ) {
         return result;

@@ -1287,10 +1287,8 @@ impl HeditApp {
                 ))));
             }
             let (version, diff) = if let Some(snapshot) =
-                hedit_core::backend::file::<hedit_core::backend::SourceSnapshot>(
-                    &path,
-                    hedit_core::backend::FsQuery::SourceSnapshot,
-                ) {
+                hedit_core::backend::file(hedit_core::backend::task::file::source_snapshot(&path))
+            {
                 let snapshot = snapshot?;
                 let diff = search::diff(&snapshot.text, &text, &path);
                 (

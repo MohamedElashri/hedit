@@ -3,6 +3,7 @@ use crate::{build, folder, git, project_tasks, search, wire_path::WirePath};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    marker::PhantomData,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, mpsc, Arc, OnceLock, RwLock, Weak},
 };
@@ -447,24 +448,143 @@ pub fn lookup(path: &Path) -> Result<Option<Arc<dyn Backend>>, String> {
         .map(Some)
         .ok_or_else(|| "The remote workspace is disconnected.".into())
 }
-pub fn route<T: TaskOutput>(
-    path: &Path,
+/// A client-side task with a reply type fixed by its operation.
+///
+/// ```compile_fail
+/// use hedit_core::backend::{file, task};
+/// use std::path::Path;
+///
+/// let _: Option<Result<String, String>> = file(task::file::list(Path::new("workspace")));
+/// ```
+pub struct Task<T> {
     call: Call,
-    cancel: &AtomicBool,
-) -> Option<Result<T, String>> {
-    match lookup(path) {
-        Ok(None) => None,
-        Err(error) => Some(Err(error)),
-        Ok(Some(provider)) => Some(provider.request(call, cancel).and_then(T::from_reply)),
+    result: PhantomData<fn() -> T>,
+}
+
+impl<T> Task<T> {
+    fn new(call: Call) -> Self {
+        Self {
+            call,
+            result: PhantomData,
+        }
     }
 }
-pub fn file<T: TaskOutput>(path: &Path, query: FsQuery) -> Option<Result<T, String>> {
-    route(
-        path,
-        Call::File {
-            path: path.to_owned(),
+
+impl Call {
+    fn target(&self) -> Option<&Path> {
+        match self {
+            Self::File { path, .. } | Self::Git { path, .. } | Self::VerifyRestore { path, .. } => {
+                Some(path)
+            }
+            Self::Search { roots, .. } => roots.first().map(PathBuf::as_path),
+            Self::Replace(plan) => Some(&plan.path),
+            Self::Restore(record) => Some(&record.path),
+        }
+    }
+}
+
+/// Pair each client operation with its result type before it reaches the wire.
+pub mod task {
+    use super::*;
+    use crate::git as repository;
+
+    macro_rules! tasks {
+        ($call:ident; $( $name:ident($($arg:ident: $ty:ty),*) -> $result:ty = $query:expr; )+) => {
+            $(pub fn $name(path: &Path, $($arg: $ty),*) -> Task<$result> {
+                Task::new(Call::$call { path: path.to_owned(), query: $query })
+            })+
+        };
+    }
+
+    pub mod file {
+        use super::*;
+
+        tasks!(File;
+            list() -> folder::FolderListing = FsQuery::List;
+            quick_open(roots: Vec<PathBuf>, query: String) -> folder::QuickOpen =
+                FsQuery::QuickOpen { roots, query };
+            entry() -> PathBuf = FsQuery::Entry;
+            create(name: String, directory: bool) -> PathBuf = FsQuery::Create { name, directory };
+            rename(name: String) -> PathBuf = FsQuery::Rename(name);
+            move_to(target: PathBuf) -> PathBuf = FsQuery::Move(target);
+            duplicate(target: PathBuf) -> () = FsQuery::Duplicate(target);
+            duplicate_sibling(name: String) -> PathBuf = FsQuery::DuplicateSibling(name);
+            trash() -> () = FsQuery::Trash;
+            delete() -> () = FsQuery::Delete;
+            source_snapshot() -> SourceSnapshot = FsQuery::SourceSnapshot;
+            project_tasks() -> project_tasks::Catalog = FsQuery::ProjectTasks;
+        );
+    }
+
+    pub mod git {
+        use super::*;
+
+        tasks!(Git;
+            command(args: Vec<String>) -> String = GitQuery::Command(args);
+            discover() -> PathBuf = GitQuery::Discover;
+            snapshot(limit: usize) -> repository::Snapshot = GitQuery::Snapshot(limit);
+            status_files() -> Vec<repository::FileStatus> = GitQuery::StatusFiles;
+            history(limit: usize) -> Vec<repository::Commit> = GitQuery::History(limit);
+            diff(selection: repository::Selection) -> repository::Diff = GitQuery::Diff(selection);
+            commit_files(oid: String) -> Vec<repository::FileStatus> = GitQuery::CommitFiles(oid);
+            stage_review(paths: Vec<PathBuf>) -> repository::StageReview = GitQuery::StageReview(paths);
+            commit_message(oid: String) -> String = GitQuery::CommitMessage(oid);
+            execute(operation: repository::Operation) -> String = GitQuery::Execute(operation);
+            clone_repository(url: String) -> PathBuf = GitQuery::Clone(url);
+            resolve(reference: String) -> String = GitQuery::Resolve(reference);
+            scoped_history(limit: usize, scope: repository::HistoryScope) -> Vec<repository::Commit> =
+                GitQuery::ScopedHistory { limit, scope };
+            compare(base: String, head: String, merge_base: bool) -> repository::Comparison =
+                GitQuery::Compare { base, head, merge_base };
+            reconcile(upstream: String, limit: usize) -> repository::Reconciliation =
+                GitQuery::Reconcile { upstream, limit };
+            stash_preview(oid: String) -> repository::StashPreview = GitQuery::StashPreview(oid);
+            tags() -> Vec<repository::Tag> = GitQuery::Tags;
+            reflog(limit: usize) -> Vec<repository::ReflogEntry> = GitQuery::Reflog(limit);
+            blame(reference: String, entry: PathBuf) -> Vec<repository::BlameLine> =
+                GitQuery::Blame { reference, path: entry };
+        );
+    }
+
+    pub fn search(
+        roots: Vec<PathBuf>,
+        filter: String,
+        query: String,
+        replacement: Option<String>,
+        options: search::Options,
+        open: HashMap<PathBuf, String>,
+    ) -> Task<search::Results> {
+        Task::new(Call::Search {
+            roots,
+            filter,
             query,
-        },
-        &AtomicBool::new(false),
-    )
+            replacement,
+            options,
+            open,
+        })
+    }
+
+    pub fn replace(plan: search::FilePlan) -> Task<search::Restore> {
+        Task::new(Call::Replace(plan))
+    }
+
+    pub fn verify_restore(path: PathBuf, written: [u8; 32]) -> Task<()> {
+        Task::new(Call::VerifyRestore { path, written })
+    }
+
+    pub fn restore(record: search::Restore) -> Task<()> {
+        Task::new(Call::Restore(record))
+    }
+}
+
+pub fn route<T: TaskOutput>(task: Task<T>, cancel: &AtomicBool) -> Option<Result<T, String>> {
+    match lookup(task.call.target()?) {
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
+        Ok(Some(provider)) => Some(provider.request(task.call, cancel).and_then(T::from_reply)),
+    }
+}
+
+pub fn file<T: TaskOutput>(task: Task<T>) -> Option<Result<T, String>> {
+    route(task, &AtomicBool::new(false))
 }
