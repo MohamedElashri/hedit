@@ -8,7 +8,7 @@ use crate::{
 use hedit_core::backend::{Call, FsQuery, GitQuery, TaskReply};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     io::{Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -962,11 +962,11 @@ fn search_overlay(
         let path = host::path_or_empty(&info.path);
         let bytes = Files::relative(&path).map_err(|error| error.to_string())?;
         let path = host::path_or_empty(&bytes);
-        if !open.contains_key(&path) {
+        if let Entry::Vacant(entry) = open.entry(path) {
             let bytes = usize::try_from(info.bytes).map_err(|_| Error::Limit.to_string())?;
-            budget.reserve(&path, bytes)?;
+            budget.reserve(entry.key(), bytes)?;
             let text = drafts.text(info).map_err(|error| error.to_string())?;
-            open.insert(path, text);
+            entry.insert(text);
         }
     }
     Ok(open)
