@@ -56,7 +56,7 @@ ab_glyph = "0.2.32"
 spellbook = "0.4.2"
 egui_commonmark = { version = "0.26.0", default-features = false }
 # Keep the generic loaders disabled. Markdown owns its image decode and cache.
-egui_extras = { version = "0.37.0", default-features = false }
+egui_extras = { version = "0.38.0", default-features = false }
 percent-encoding = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 latex-rust = "3.0.1"
