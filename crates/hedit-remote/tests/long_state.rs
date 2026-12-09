@@ -136,7 +136,13 @@ fn workspace_tasks_preserve_distinct_file_bytes_across_the_wire() {
     let base = directory.path().canonicalize().unwrap();
     let root = base.join("project");
     std::fs::create_dir(&root).unwrap();
-    let raw = wire_path::from_bytes(b"notes-\xff.txt".to_vec());
+    // macOS requires valid UTF-8 filenames. Other hosts exercise the raw-byte
+    // path whose display label collides with the existing replacement character.
+    let raw = if cfg!(target_os = "macos") {
+        wire_path::from_bytes("notes-✓.txt".as_bytes().to_vec())
+    } else {
+        wire_path::from_bytes(b"notes-\xff.txt".to_vec())
+    };
     let similarly_named = Path::new("notes-�.txt");
     std::fs::write(root.join(&raw), "byte path").unwrap();
     std::fs::write(root.join(similarly_named), "UTF-8 path").unwrap();
@@ -182,15 +188,14 @@ fn workspace_tasks_preserve_distinct_file_bytes_across_the_wire() {
         panic!("missing folder listing");
     };
     assert_eq!(listing.entries.len(), 2);
-    assert_eq!(listing.entries[0].name, listing.entries[1].name);
-    assert!(listing
-        .entries
-        .iter()
-        .any(|entry| entry.path.0 == root.join(&raw)));
-    assert!(listing
-        .entries
-        .iter()
-        .any(|entry| entry.path.0 == root.join(similarly_named)));
+    for path in [raw.as_path(), similarly_named] {
+        let entry = listing
+            .entries
+            .iter()
+            .find(|entry| entry.path.0 == root.join(path))
+            .expect("missing listed path");
+        assert_eq!(entry.name, path.to_string_lossy());
+    }
 
     let TaskReply::Bytes(bytes) = run(Call::File {
         path: raw.clone(),
