@@ -4,14 +4,49 @@ use super::*;
 use egui_commonmark::pulldown_cmark::{self, Event, Tag};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer, PreparedMarkdown};
 use hedit::session::MarkdownView;
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicUsize;
+
+mod images;
+use images::Images;
 
 // Rendering is deliberately bounded; large and paged files remain editable.
 const PREVIEW_LIMIT: usize = hedit::document::SMALL_LIMIT as usize;
 const IMAGE_SCHEME: &str = "hedit-markdown://";
 
+// Uploaded textures are bounded by the same pixels as their retained rasters.
+const RETAINED_PIXELS: usize = 16 * 1024 * 1024;
+pub(super) const PIXEL_LIMIT: &str = "The Markdown preview has reached its image memory limit.";
+
 #[derive(Default)]
+pub(super) struct PixelBudget(AtomicUsize);
+
+pub(super) struct PixelReservation {
+    budget: Arc<PixelBudget>,
+    pixels: usize,
+}
+
+impl PixelBudget {
+    pub(super) fn reserve(self: &Arc<Self>, pixels: usize) -> Result<PixelReservation, String> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(pixels)
+                    .filter(|total| *total <= RETAINED_PIXELS)
+            })
+            .map_err(|_| PIXEL_LIMIT.to_owned())?;
+        Ok(PixelReservation {
+            budget: self.clone(),
+            pixels,
+        })
+    }
+}
+
+impl Drop for PixelReservation {
+    fn drop(&mut self) {
+        self.budget.0.fetch_sub(self.pixels, Ordering::Relaxed);
+    }
+}
+
 pub(super) struct Markdown {
     cache: Option<CommonMarkCache>,
     images: Arc<Images>,
@@ -21,6 +56,22 @@ pub(super) struct Markdown {
     pending_link: Option<String>,
     pub(super) media: Arc<Media>,
     pub(super) scroll: markdown_scroll::Sync,
+}
+
+impl Default for Markdown {
+    fn default() -> Self {
+        let pixels = Arc::new(PixelBudget::default());
+        Self {
+            cache: None,
+            images: Arc::new(Images::with_budget(pixels.clone())),
+            installed: false,
+            links: HashMap::new(),
+            anchor: None,
+            pending_link: None,
+            media: Arc::new(Media::with_budget(pixels)),
+            scroll: markdown_scroll::Sync::default(),
+        }
+    }
 }
 
 struct Links {
@@ -44,6 +95,7 @@ pub(super) struct Prepared {
     pub(super) heading_bytes: Vec<usize>,
     pub(super) topics: Vec<(String, u8)>,
     figures: Vec<Figure>,
+    image_targets: HashSet<String>,
     blocks: HashMap<usize, usize>,
     source_len: usize,
 }
@@ -61,6 +113,7 @@ pub(super) fn prepare(text: &str) -> Prepared {
     let mut heading = None;
     let mut figure: Option<Figure> = None;
     let mut figures = vec![];
+    let mut image_targets = HashSet::new();
     let mut blocks = HashMap::new();
     let (mut counted_byte, mut counted_chars) = (0, 0);
     for (event, span) in parsed.events() {
@@ -75,6 +128,9 @@ pub(super) fn prepare(text: &str) -> Prepared {
                 heading = Some((String::new(), *level as u8));
             }
             Event::Start(Tag::Link { dest_url, .. }) => targets.push(dest_url.to_string()),
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                image_targets.insert(dest_url.to_string());
+            }
             Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(info))) => {
                 figure = figure_kind(info).map(|kind| Figure {
                     kind,
@@ -143,6 +199,7 @@ pub(super) fn prepare(text: &str) -> Prepared {
         heading_bytes,
         topics,
         figures,
+        image_targets,
         blocks,
         source_len: counted_chars + text[counted_byte..].chars().count(),
     }
@@ -167,168 +224,18 @@ fn prepare_checked(text: &str) -> Result<Prepared, String> {
         .map_err(|_| "The Markdown preview could not be prepared.".into())
 }
 
-/// Read local images off the UI thread after resolving their paths against
-/// the document, including percent-encoded filenames.
-#[derive(Default)]
-struct Images {
-    roots: std::sync::Mutex<HashMap<u64, PathBuf>>,
-    files: Arc<std::sync::Mutex<HashMap<String, ImageEntry>>>,
-    serial: std::sync::atomic::AtomicU64,
-    in_flight: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-type ImageBytes = std::task::Poll<Result<Arc<[u8]>, String>>;
-struct ImageEntry {
-    request: u64,
-    state: ImageBytes,
-}
-
-fn read_image(path: &std::path::Path) -> Result<Arc<[u8]>, String> {
-    const LIMIT: u64 = 32 * 1024 * 1024;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // A FIFO must not block open() before we can reject its file type.
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
-    }
-    let file = options.open(path).map_err(|e| e.to_string())?;
-    let info = file.metadata().map_err(|e| e.to_string())?;
-    if !info.is_file() {
-        return Err("Local images must be regular files.".into());
-    }
-    if info.len() > LIMIT {
-        return Err("The image exceeds 32 MiB.".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > LIMIT {
-        return Err("The image exceeds 32 MiB.".into());
-    }
-    Ok(bytes.into())
-}
-
-impl egui::load::BytesLoader for Images {
-    fn id(&self) -> &str {
-        IMAGE_SCHEME
-    }
-    fn load(&self, ctx: &egui::Context, uri: &str) -> egui::load::BytesLoadResult {
-        use egui::load::LoadError;
-        let Some(relative) = uri.strip_prefix(IMAGE_SCHEME) else {
-            return Err(LoadError::NotSupported);
-        };
-        let (id, target) = relative
-            .split_once('/')
-            .ok_or_else(|| LoadError::Loading("Invalid image path".into()))?;
-        let root = self
-            .roots
-            .lock()
-            .unwrap()
-            .get(&id.parse::<u64>().unwrap_or(0))
-            .cloned()
-            .ok_or_else(|| LoadError::Loading("The Markdown file is no longer open".into()))?;
-        let path = local_image_path(&root, target).map_err(LoadError::Loading)?;
-        let mut files = self.files.lock().unwrap();
-        if let Some(entry) = files.get(uri) {
-            return match &entry.state {
-                std::task::Poll::Ready(Ok(bytes)) => Ok(egui::load::BytesPoll::Ready {
-                    size: None,
-                    bytes: egui::load::Bytes::Shared(bytes.clone()),
-                    mime: None,
-                }),
-                std::task::Poll::Ready(Err(error)) => Err(LoadError::Loading(error.clone())),
-                std::task::Poll::Pending => Ok(egui::load::BytesPoll::Pending { size: None }),
-            };
-        }
-        // A document containing many images must not spawn unbounded threads.
-        // Finishing reads repaint the UI so the remaining images can start.
-        if self.in_flight.load(Ordering::Relaxed) >= 8 {
-            return Ok(egui::load::BytesPoll::Pending { size: None });
-        }
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let request = self.serial.fetch_add(1, Ordering::Relaxed);
-        files.insert(
-            uri.to_owned(),
-            ImageEntry {
-                request,
-                state: std::task::Poll::Pending,
-            },
-        );
-        drop(files);
-        let files = self.files.clone();
-        let uri = uri.to_owned();
-        let ctx = ctx.clone();
-        let in_flight = self.in_flight.clone();
-        thread::spawn(move || {
-            let result = read_image(&path);
-            if let Some(entry) = files
-                .lock()
-                .unwrap()
-                .get_mut(&uri)
-                .filter(|entry| entry.request == request)
-            {
-                // Refresh or Save As may have replaced this request already.
-                entry.state = std::task::Poll::Ready(result);
-            }
-            in_flight.fetch_sub(1, Ordering::Relaxed);
-            ctx.request_repaint();
-        });
-        Ok(egui::load::BytesPoll::Pending { size: None })
-    }
-    fn forget(&self, uri: &str) {
-        self.files.lock().unwrap().remove(uri);
-    }
-    fn forget_all(&self) {
-        self.files.lock().unwrap().clear();
-    }
-    fn byte_size(&self) -> usize {
-        self.files
-            .lock()
-            .unwrap()
-            .values()
-            .map(|entry| match &entry.state {
-                std::task::Poll::Ready(Ok(bytes)) => bytes.len(),
-                _ => 0,
-            })
-            .sum()
-    }
-}
-
 impl Markdown {
-    fn forget_images(&mut self, ctx: &egui::Context, id: u64) {
-        let prefix = format!("{IMAGE_SCHEME}{id}/");
-        let uris: Vec<_> = self
-            .images
-            .files
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|uri| uri.starts_with(&prefix))
-            .cloned()
-            .collect();
-        // Do not hold the cache lock while egui calls the loader's forget().
-        for uri in uris {
-            ctx.forget_image(&uri);
-        }
-    }
-
     pub(super) fn retain_documents(&mut self, ctx: &egui::Context, open: &[Buffer]) {
         self.scroll.retain(open);
         let closed: Vec<_> = self
-            .images
-            .roots
-            .lock()
-            .unwrap()
+            .links
             .keys()
             .filter(|id| !open.iter().any(|b| b.view.id == **id))
             .copied()
             .collect();
+        self.images
+            .retain(ctx, |id| open.iter().any(|b| b.view.id == id));
         for id in closed {
-            self.forget_images(ctx, id);
-            self.images.roots.lock().unwrap().remove(&id);
             self.links.remove(&id);
             self.media.forget(id);
         }
@@ -387,7 +294,7 @@ impl HeditApp {
 
     pub(super) fn refresh_markdown(&mut self, ctx: &egui::Context) {
         let id = self.active().view.id;
-        self.markdown.forget_images(ctx, id);
+        self.markdown.images.forget_document(ctx, id);
         self.markdown.media.forget(id);
         if let Some(links) = self.markdown.links.get_mut(&id) {
             links.error = None;
@@ -679,24 +586,11 @@ impl HeditApp {
             ui.visuals().dark_mode,
         );
         let root = document_root(path.as_deref());
-        let previous_root = self
-            .markdown
-            .images
-            .roots
-            .lock()
-            .unwrap()
-            .insert(id, root.clone());
-        if previous_root
-            .as_ref()
-            .is_some_and(|previous| previous != &root)
-        {
-            // Save As can move a document to another folder. Identically
-            // named relative images must then be reloaded from the new root.
-            self.markdown.forget_images(ui.ctx(), id);
+        for retired in self.markdown.images.visit(ui.ctx(), id, &root) {
+            self.markdown.media.forget(retired);
         }
         if !self.markdown.installed {
-            egui_extras::install_image_loaders(ui.ctx());
-            ui.ctx().add_bytes_loader(self.markdown.images.clone());
+            ui.ctx().add_image_loader(self.markdown.images.clone());
             self.markdown.installed = true;
         }
         self.markdown
@@ -728,13 +622,14 @@ impl HeditApp {
                 )),
                 Err(mpsc::TryRecvError::Empty) => None,
             });
+        let mut prepared_changed = false;
         if let Some((completed_revision, completed_path, result)) = completed {
             links.job = None;
             if completed_revision == revision && completed_path == path {
                 match result {
                     Ok(prepared) => {
-                        self.markdown.media.retain(id, &prepared.figures);
                         links.prepared = Some(Arc::new(prepared));
+                        prepared_changed = true;
                     }
                     Err(error) => links.error = Some(error),
                 }
@@ -757,8 +652,8 @@ impl HeditApp {
             } else {
                 match prepare_checked(text) {
                     Ok(prepared) => {
-                        self.markdown.media.retain(id, &prepared.figures);
                         links.prepared = Some(Arc::new(prepared));
+                        prepared_changed = true;
                     }
                     Err(error) => links.error = Some(error),
                 }
@@ -773,6 +668,12 @@ impl HeditApp {
             }
             return;
         };
+        if prepared_changed {
+            self.markdown.media.retain(id, &prepared.figures);
+            self.markdown
+                .images
+                .retain_targets(ui.ctx(), id, &prepared.image_targets);
+        }
         let media = self.markdown.media.clone();
         let measure = move |ui: &egui::Ui, source: &str| media.inline_height(ui, id, source);
         let media = self.markdown.media.clone();
@@ -947,71 +848,11 @@ impl HeditApp {
 }
 
 #[cfg(test)]
-mod image_path_tests {
-    use super::*;
-    #[cfg(windows)]
-    use egui::load::BytesLoader;
-    #[cfg(windows)]
-    use std::path::Path;
-
-    #[cfg(windows)]
-    #[test]
-    fn network_and_device_images_are_rejected_before_starting_io() {
-        let images = Images::default();
-        images.roots.lock().unwrap().insert(1, r"C:\notes".into());
-        let ctx = egui::Context::default();
-        for target in [
-            "%5C%5Cserver.invalid%5Cshare%5Cimage.png",
-            "//server.invalid/share/image.png",
-            "%5C%5C%3F%5CUNC%5Cserver.invalid%5Cshare%5Cimage.png",
-            "%5C%5C.%5Cpipe%5Cimage.png",
-            "%5C%5C%3F%5CGLOBALROOT%5CDevice%5Cimage.png",
-        ] {
-            let uri = format!("{IMAGE_SCHEME}1/{target}");
-            let error = images
-                .load(&ctx, &uri)
-                .err()
-                .expect("network and device images must be rejected")
-                .to_string();
-            assert!(error.contains("Network shares and device paths"), "{error}");
-            assert_eq!(images.in_flight.load(Ordering::Relaxed), 0);
-            assert!(images.files.lock().unwrap().is_empty());
-        }
-        for target in [
-            "image.png",
-            "../image.png",
-            "C:/images/a.png",
-            r"\\?\C:\images\a.png",
-        ] {
-            assert!(local_image_path(Path::new(r"C:\notes"), target).is_ok());
-        }
-        assert!(local_image_path(Path::new(r"\\server.invalid\share"), "a.png").is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn fifo_images_are_rejected_without_waiting_for_a_writer() {
-        use std::{os::unix::fs::OpenOptionsExt, process::Command, sync::mpsc};
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("image.png");
-        assert!(Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .unwrap()
-            .success());
-        let input = path.clone();
-        let (tx, rx) = mpsc::channel();
-        let worker = thread::spawn(move || tx.send(read_image(&input)).unwrap());
-        let result = rx.recv_timeout(Duration::from_secs(2));
-        // Release an unfixed reader before asserting, so a failing regression
-        // test never leaves a blocked thread behind.
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-            .open(&path);
-        worker.join().unwrap();
-        assert!(result
-            .expect("opening a FIFO blocked the image worker")
-            .is_err());
-    }
+#[test]
+fn pixel_reservations_release_budget_on_eviction() {
+    let budget = Arc::new(PixelBudget::default());
+    let cached = budget.reserve(RETAINED_PIXELS - 1).unwrap();
+    assert!(budget.reserve(2).is_err());
+    drop(cached);
+    assert!(budget.reserve(RETAINED_PIXELS).is_ok());
 }
