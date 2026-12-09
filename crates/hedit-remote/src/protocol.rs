@@ -363,6 +363,7 @@ pub fn encode_limit(value: &impl Serialize, limit: usize) -> io::Result<Vec<u8>>
     Ok(encode_to(value, limit, Vec::new())?.output)
 }
 
+#[cfg(unix)]
 pub(crate) fn encoded_size(value: &impl Serialize, limit: usize) -> io::Result<usize> {
     Ok(limit - encode_to(value, limit, io::sink())?.remaining)
 }
