@@ -50,7 +50,9 @@ impl Record {
                 return false;
             };
             staged_file_id(&file) == Some(expected)
-                && file.metadata().is_ok_and(|metadata| metadata.len() == self.written.size)
+                && file
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.len() == self.written.size)
                 && crate::file_io::sha256(file, self.written.size)
                     .is_ok_and(|digest| digest == self.written_digest)
         }
@@ -236,11 +238,13 @@ impl Transaction {
         if has_target && has_previous {
             // A no-clobber move may briefly retain both links to the candidate.
             // Prove publication by file identity and bytes, not by which names remain.
-            if !self.record.matches_written(target) || !matches_entry(
-                &previous,
-                &self.record.expected,
-                Some(&self.record.expected_digest),
-            ) {
+            if !self.record.matches_written(target)
+                || !matches_entry(
+                    &previous,
+                    &self.record.expected,
+                    Some(&self.record.expected_digest),
+                )
+            {
                 return Err(io::Error::other(
                     "both the public file and a displaced copy exist",
                 ));
@@ -387,8 +391,9 @@ pub(in crate::document) fn replace(
         .to_owned();
     let written = Stamp::from_metadata(&candidate.as_file().metadata().map_err(err)?)?;
     #[cfg(windows)]
-    let file_id = staged_file_id(candidate.as_file())
-        .ok_or("The destination filesystem did not provide a file identity for the reviewed save.")?;
+    let file_id = staged_file_id(candidate.as_file()).ok_or(
+        "The destination filesystem did not provide a file identity for the reviewed save.",
+    )?;
     let (file, mut path) = candidate.into_parts();
     path.disable_cleanup(true);
     let record = Record {
