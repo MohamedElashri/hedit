@@ -23,6 +23,7 @@ pub const RELEASES_URL: &str = "https://github.com/MohamedElashri/hedit/releases
 const METADATA_LIMIT: u64 = 1024 * 1024;
 const ARCHIVE_LIMIT: u64 = 512 * 1024 * 1024;
 const CHECKSUM_LIMIT: u64 = 4096;
+const PROVENANCE_LIMIT: u64 = 1024 * 1024;
 
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -114,6 +115,7 @@ impl Release {
 #[derive(Clone)]
 pub struct Client {
     curl: PathBuf,
+    gh: PathBuf,
     #[cfg(not(target_os = "macos"))]
     tar: PathBuf,
 }
@@ -121,6 +123,7 @@ impl Default for Client {
     fn default() -> Self {
         Self {
             curl: "curl".into(),
+            gh: "gh".into(),
             #[cfg(not(target_os = "macos"))]
             tar: "tar".into(),
         }
@@ -160,7 +163,56 @@ impl Client {
             Duration::from_secs(60),
             Some(cancel),
         )?;
-        verify_checksum(destination, &read_text(&checksum, CHECKSUM_LIMIT)?, name)
+        verify_checksum(destination, &read_text(&checksum, CHECKSUM_LIMIT)?, name)?;
+        self.verify_provenance(&format!("v{version}"), destination, Some(cancel))
+    }
+    fn verify_provenance(
+        &self,
+        tag: &str,
+        artifact: &Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        let work = tempfile::tempdir().map_err(error)?;
+        let bundle_path = work.path().join("provenance.json");
+        let bundle = File::create(&bundle_path).map_err(error)?;
+        let url = format!("{RELEASES_URL}/download/{tag}/hedit-{tag}.provenance.json");
+        run_tool_cancellable(
+            &mut self.curl(&url, PROVENANCE_LIMIT),
+            &bundle,
+            PROVENANCE_LIMIT,
+            Duration::from_secs(60),
+            cancel,
+        )
+        .map_err(|error| format!("Could not download release provenance.\n{error}"))?;
+
+        let output = tempfile::tempfile().map_err(error)?;
+        let source_ref = format!("refs/tags/{tag}");
+        let identity =
+            format!("https://github.com/{REPOSITORY}/.github/workflows/release.yml@{source_ref}");
+        run_tool_cancellable(
+            Command::new(&self.gh)
+                .args(["attestation", "verify"])
+                .arg(artifact)
+                .args(["--repo", REPOSITORY, "--hostname", "github.com", "--bundle"])
+                .arg(&bundle_path)
+                .args([
+                    "--cert-identity", &identity,
+                    "--source-ref", &source_ref,
+                    "--deny-self-hosted-runners",
+                ])
+                .env("GH_CONFIG_DIR", work.path())
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("GH_NO_UPDATE_NOTIFIER", "1")
+                .env_remove("GH_TOKEN")
+                .env_remove("GITHUB_TOKEN"),
+            &output,
+            64 * 1024,
+            Duration::from_secs(90),
+            cancel,
+        )
+        .map_err(|error| format!(
+            "Release provenance could not be verified. Install a recent GitHub CLI (gh) with attestation verification.\n{error}"
+        ))
     }
     fn curl(&self, url: &str, limit: u64) -> Command {
         let mut command = Command::new(&self.curl);
@@ -247,6 +299,8 @@ impl Client {
             &fs::read_to_string(checksum).map_err(error)?,
             &release.archive.name,
         )?;
+        progress("Verifying release provenance…");
+        self.verify_provenance(&release.tag, &archive, None)?;
         progress("Validating and unpacking the release…");
         let unpacked = work.path().join("unpacked");
         fs::create_dir(&unpacked).map_err(error)?;
@@ -271,6 +325,29 @@ impl Client {
         progress("Installing update… Keep hedit open until this finishes.");
         installation.replace(&package)
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn provenance_fixture(root: &Path, version: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(
+        root.join(format!("hedit-v{version}.provenance.json")),
+        b"signed fixture",
+    )
+    .unwrap();
+    let gh = root.join("fake-gh");
+    fs::write(&gh, format!(r#"#!/usr/bin/env python3
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[:2] == ['attestation', 'verify']
+assert Path(args[2]).is_file()
+assert args[3:8] == ['--repo', '{REPOSITORY}', '--hostname', 'github.com', '--bundle']
+assert Path(args[8]).read_bytes() == b'signed fixture'
+assert args[9:] == ['--cert-identity', 'https://github.com/{REPOSITORY}/.github/workflows/release.yml@refs/tags/v{version}', '--source-ref', 'refs/tags/v{version}', '--deny-self-hosted-runners']
+"#)).unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    gh
 }
 
 fn read_text(file: &File, limit: u64) -> Result<String, String> {

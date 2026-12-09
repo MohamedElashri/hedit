@@ -105,12 +105,16 @@ sys.stdout.buffer.write(path.read_bytes())
         )
         .unwrap();
         fs::set_permissions(&network, fs::Permissions::from_mode(0o755)).unwrap();
+        let client = Client {
+            curl: network,
+            gh: provenance_fixture(directory.path(), VERSION),
+        };
         Self {
             directory,
             installed,
             package,
             archive,
-            client: Client { curl: network },
+            client,
         }
     }
 

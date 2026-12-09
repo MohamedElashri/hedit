@@ -129,6 +129,10 @@ jobs:
     name: Verify the assembled release assets
     needs: [validate, build, macos, windows]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8.0.2
@@ -138,6 +142,24 @@ jobs:
           path: dist
       - name: Validate archive and checksum matrix
         run: python3 scripts/check-release-assets.py dist
+      - name: Sign release artifact provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest@v4.2.2
+        id: provenance
+        with:
+          subject-path: dist/hedit-*
+      - name: Name release provenance bundle
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          PROVENANCE_BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: cp -- "$PROVENANCE_BUNDLE" "dist/hedit-$RELEASE_TAG.provenance.json"
+      - uses: actions/upload-artifact@v7.0.2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: release-provenance
+          path: dist/hedit-*.provenance.json
+          if-no-files-found: error
 
   publish:
     name: Publish GitHub release
@@ -153,6 +175,10 @@ jobs:
           pattern: hedit-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-provenance
+          path: dist
       - name: Upload complete release before publishing
         env:
           GH_TOKEN: ${{ github.token }}
@@ -162,6 +188,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/check-release.py --version-only
+          test -s "dist/hedit-$RELEASE_TAG.provenance.json"
           if gh release view "$RELEASE_TAG" --json isDraft,body > release-state.json; then
             if ! jq -e '.isDraft' release-state.json > /dev/null; then
               echo 'This release is already published. Use a new version tag for changes.' >&2

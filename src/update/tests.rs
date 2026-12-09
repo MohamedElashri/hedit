@@ -122,6 +122,7 @@ sys.stdout.buffer.write(path.read_bytes())
         );
         let client = Client {
             curl: tool,
+            gh: provenance_fixture(directory.path(), VERSION),
             tar: "tar".into(),
         };
         Self {
@@ -432,7 +433,7 @@ fn subprocess_timeout_output_limit_and_network_failure_are_bounded() {
     executable(&tool, "#!/bin/sh\nexit 22\n");
     let client = Client {
         curl: tool,
-        tar: "tar".into(),
+        ..Client::default()
     };
     assert!(client
         .check()
@@ -536,6 +537,25 @@ fn external_binary_replacement_during_staging_is_not_overwritten() {
     assert_eq!(
         fs::read_to_string(fixture.root.join("share/applications/hedit.desktop")).unwrap(),
         "old desktop"
+    );
+}
+
+#[test]
+fn rejected_provenance_leaves_the_existing_installation_in_place() {
+    let fixture = Fixture::new();
+    let release = fixture.client.check().unwrap();
+    executable(&fixture.client.gh, "#!/bin/sh\nexit 1\n");
+    let error = fixture
+        .client
+        .install(&release, &fixture.installation(), |_| {})
+        .unwrap_err();
+    assert!(
+        error.contains("provenance could not be verified"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("bin/hedit")).unwrap(),
+        "#!/bin/sh\nprintf 'old executable\\n'\n"
     );
 }
 

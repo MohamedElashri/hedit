@@ -95,15 +95,16 @@ Settings and [recovery data](#recovery) are retained; back them up before deleti
 
 | Installation | How to update |
 | --- | --- |
-| Writable Linux tarball install | **Help → Check for updates…**. Requires `curl` and GNU `tar`. |
-| Writable macOS app | **Help → Check for updates…**. Keep custom themes outside the signed bundle. |
+| Writable Linux tarball install | **Help → Check for updates…**. Requires `curl`, GNU `tar`, and a GitHub CLI with `gh attestation verify`. |
+| Writable macOS app | **Help → Check for updates…**. Requires `curl` and a GitHub CLI with `gh attestation verify`. Keep custom themes outside the signed bundle. |
 | Linux DEB / RPM | Update through the package manager. |
 | Linux AppImage | Replace the AppImage. |
 | System-owned tarball or source build | Rerun the installer or rebuild the checkout. |
 | Windows portable | Close hedit and [replace the ZIP](#windows-installation). |
 
-The in-app updater runs on request. It verifies checksums, the candidate version,
-and the macOS signature. An installation failure restores the previous version.
+The in-app updater runs on request. It checks the checksum and verifies signed
+provenance from the release workflow for the exact tag before unpacking. It also
+checks the candidate version and the macOS bundle signature. An installation failure restores the previous version.
 Choose **Restart hedit** after installation or **Later** to keep working.
 
 ## Files and folders
@@ -194,11 +195,11 @@ changes to SSH config. Removing an alias hides it until it returns.
 
 Verify the host key with OpenSSH first. Automatic setup transfers the
 matching helper to a non-root account with safe directory permissions. hedit
-uses its bundled helper when possible. Otherwise it downloads the exact editor
-version and verifies SHA-256 locally before transfer. Future connections reuse
-the versioned user-local helper. The host needs SSH and compatible storage.
-The client handles downloads and compilation is unnecessary. Setup progress
-and cancellation appear in the sidebar.
+uses its bundled helper when possible. Downloading the exact editor version
+for another platform requires `curl` and a GitHub CLI with `gh attestation verify`.
+The client checks the checksum and signed release provenance before transfer.
+Future connections reuse the versioned user-local helper. The host needs SSH
+and compatible storage. Setup progress and cancellation appear in the sidebar.
 
 | Connection option | Behavior |
 | --- | --- |
