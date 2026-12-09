@@ -29,14 +29,14 @@ pub struct LocalDirectory {
     path: PathBuf,
     canonical: PathBuf,
     identity: Identity,
-    _directory: Dir,
+    _directory: std::fs::File,
 }
 
 impl LocalDirectory {
     pub fn open(path: &Path) -> io::Result<Self> {
         let canonical = path.canonicalize()?;
-        let directory = Dir::open_ambient_dir(&canonical, ambient_authority())?;
-        let identity = identity::directory(&directory)?;
+        let directory = identity::pin_local_directory(&canonical)?;
+        let identity = identity::directory_file(&directory)?;
         Ok(Self {
             path: path.to_owned(),
             canonical,
@@ -53,8 +53,8 @@ impl LocalDirectory {
         self.path
             .canonicalize()
             .is_ok_and(|path| path == self.canonical)
-            && Dir::open_ambient_dir(&self.canonical, ambient_authority())
-                .and_then(|directory| identity::directory(&directory))
+            && identity::pin_local_directory(&self.canonical)
+                .and_then(|directory| identity::directory_file(&directory))
                 .is_ok_and(|identity| identity == self.identity)
     }
 }
