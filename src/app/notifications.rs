@@ -125,7 +125,7 @@ impl HeditApp {
             if let Some(error) = self.error.clone() {
                 let action = if error.starts_with(CHECKPOINT_FAILED) {
                     Some(Action::Checkpoint)
-                } else if !self.busy {
+                } else if !self.jobs.is_running() {
                     self.notifications.pending_save.take()
                 } else {
                     None
@@ -182,7 +182,7 @@ impl HeditApp {
         }
     }
     fn notification_action(&mut self, ctx: &egui::Context, action: Action) {
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return;
         }
         match action {
@@ -236,7 +236,7 @@ impl HeditApp {
             .default_width(570.0)
             .default_height(400.0)
             .show(ctx, |ui| {
-                if self.busy {
+                if self.jobs.is_running() {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label("Working…");
@@ -310,7 +310,7 @@ impl HeditApp {
                                 if let Some(a) = &entry.action {
                                     if ui
                                         .add_enabled(
-                                            !self.busy && !self.closing,
+                                            !self.jobs.is_running() && !self.closing,
                                             egui::Button::new(a.label()),
                                         )
                                         .clicked()
@@ -458,7 +458,7 @@ mod tests {
                 save_as: false,
             },
         );
-        assert!(!app.busy);
+        assert!(!app.jobs.is_running());
         assert!(app.notice.contains("original file"));
         assert!(app.active().page.info.path.is_none());
     }
@@ -485,12 +485,13 @@ mod tests {
         app.error = Some("Recovery needs attention".into());
         app.observe_notifications();
         app.execute(&ctx, Command::Notifications);
+        let (_, cancel) = app.start_test_job(None);
         for _ in 0..3 {
             frame(&ctx, &mut app, vec![]);
         }
         click_label(&ctx, &mut app, "Clear history");
         assert!(app.notifications.entries.is_empty());
         assert_eq!(app.error.as_deref(), Some("Recovery needs attention"));
-        assert!(!app.cancel.load(Ordering::Relaxed));
+        assert!(!cancel.load(Ordering::Relaxed));
     }
 }

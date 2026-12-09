@@ -524,9 +524,8 @@ fn editor_font_results_trim_names_and_failures_preserve_document_jobs() {
     let (ctx, mut app) = app_in(dir.path(), None);
     let bytes = include_bytes!("../../assets/fonts/NotoSans-Regular.ttf").to_vec();
     app.settings.font_face = " selected font ".into();
-    app.busy = true;
     let focus = egui::Id::unique("document-job");
-    app.job_editor_focus = Some(focus);
+    app.start_test_job(Some(focus));
     app.tx
         .send(Ok(Action::Font("selected font".into(), bytes, 0)))
         .unwrap();
@@ -542,8 +541,8 @@ fn editor_font_results_trim_names_and_failures_preserve_document_jobs() {
         )))
         .unwrap();
     app.receive(&ctx);
-    assert!(app.busy);
-    assert_eq!(app.job_editor_focus, Some(focus));
+    assert!(app.jobs.is_running());
+    assert_eq!(app.test_job_focus(), Some(focus));
     assert!(app.editor_font.is_none());
     assert!(app.notice.contains("missing font"));
     let notice = app.notice.clone();
@@ -555,7 +554,7 @@ fn editor_font_results_trim_names_and_failures_preserve_document_jobs() {
         .unwrap();
     app.receive(&ctx);
     assert_eq!(app.notice, notice);
-    assert!(app.busy);
-    app.busy = false;
+    assert!(app.jobs.is_running());
+    app.clear_test_job();
     settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
 }

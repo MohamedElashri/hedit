@@ -931,7 +931,7 @@ impl HeditApp {
             ui.horizontal(|ui| {
                 let run = ui
                     .add_enabled(
-                        connected && trusted && location.is_some() && !self.busy,
+                        connected && trusted && location.is_some() && !self.jobs.is_running(),
                         egui::Button::new("Run task"),
                     )
                     .clicked();
@@ -1105,7 +1105,7 @@ impl HeditApp {
             if let Some(error) = remote.take_save_notice() {
                 self.error = Some(error);
             }
-            if !self.busy {
+            if !self.jobs.is_running() {
                 self.apply_recovered_ssh_save(ctx, remote);
             }
         }
@@ -1397,7 +1397,7 @@ impl HeditApp {
                 }
                 if ui
                     .add_enabled(
-                        connected && !self.busy,
+                        connected && !self.jobs.is_running(),
                         egui::Button::new("New remote file"),
                     )
                     .clicked()
@@ -1407,7 +1407,7 @@ impl HeditApp {
                 }
                 if ui
                     .add_enabled(
-                        connected && !self.busy,
+                        connected && !self.jobs.is_running(),
                         egui::Button::new("Open remote path…"),
                     )
                     .clicked()
@@ -2559,7 +2559,7 @@ mod tests {
             let _ = wait.recv_timeout(Duration::from_secs(2));
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
-        app.busy = true;
+        app.start_test_job(None);
         let before = Instant::now();
         app.checkpoint(&ctx);
         let elapsed = before.elapsed();
@@ -2570,7 +2570,7 @@ mod tests {
             "remote checkpoint blocked the UI for {elapsed:?} while a document job held its lock"
         );
         assert!(!app.checkpoint_pending);
-        app.busy = false;
+        app.clear_test_job();
         app.checkpoint(&ctx);
         let before = Instant::now();
         while app.checkpoint_pending {

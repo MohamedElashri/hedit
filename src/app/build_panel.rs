@@ -253,7 +253,7 @@ impl HeditApp {
     }
 
     pub(super) fn run_project_task(&mut self, ctx: &egui::Context, name: &str) {
-        if self.workspace.remote.is_some() || self.busy || self.closing {
+        if self.workspace.remote.is_some() || self.jobs.is_running() || self.closing {
             return;
         }
         let Some(project) = self.quality.project_path.as_ref() else {

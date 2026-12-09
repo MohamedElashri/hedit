@@ -286,7 +286,7 @@ impl HeditApp {
                                 ui,
                                 &self.theme,
                                 "Restart hedit",
-                                !self.busy && !self.closing,
+                                !self.jobs.is_running() && !self.closing,
                             )
                             .clicked();
                         } else if newer && !active {
@@ -369,7 +369,11 @@ impl HeditApp {
     }
 
     fn restart_after_update(&mut self) {
-        if self.updates.installed.is_none() || self.updates.active() || self.busy || self.closing {
+        if self.updates.installed.is_none()
+            || self.updates.active()
+            || self.jobs.is_running()
+            || self.closing
+        {
             return;
         }
         self.restart_requested.store(true, Ordering::Relaxed);

@@ -373,7 +373,7 @@ impl HeditApp {
         ctx: &egui::Context,
         snapshot: &Snapshot,
     ) {
-        let pending = self.source_control.pending || self.busy || self.closing;
+        let pending = self.source_control.pending || self.jobs.is_running() || self.closing;
         let active_path = self.git_active_relative_path();
         ui.add_enabled_ui(!pending, |ui| {
             match self.source_control.view {

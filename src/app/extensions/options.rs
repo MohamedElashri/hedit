@@ -224,7 +224,7 @@ impl HeditApp {
         let info = &editor.page.info;
         let language = editor.language();
         if !plugin_runtime::SUPPORTED
-            || self.busy
+            || self.jobs.is_running()
             || self.closing
             || self.preferences_open
             || self.workspace.remote.is_some()

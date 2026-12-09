@@ -1,9 +1,10 @@
 //! Hold incoming buffer data during commit; reopen deferred disk reads off the UI.
-use crate::app::{opening, Action, HeditApp};
+use crate::app::{jobs, opening, Action, HeditApp};
 use eframe::egui;
 pub(in crate::app) struct Deferred {
     pub event: Result<Action, String>,
     pub request: Option<opening::Request>,
+    pub job: Option<jobs::Id>,
     pub refresh: bool,
 }
 

@@ -371,7 +371,7 @@ impl HeditApp {
             let done = match event {
                 egui::Event::Copy => self.copy_lines(ctx, false),
                 egui::Event::Cut => self.copy_lines(ctx, true),
-                egui::Event::Paste(_) if self.busy || self.closing => false,
+                egui::Event::Paste(_) if self.jobs.is_running() || self.closing => false,
                 egui::Event::Paste(text) if std::mem::take(&mut self.paste_indent) || shifted => {
                     if self.active().follow {
                         false

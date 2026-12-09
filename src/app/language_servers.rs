@@ -490,7 +490,7 @@ impl HeditApp {
     }
     fn schedule_semantics(&mut self) {
         if self.workspace.remote.is_some()
-            || self.busy
+            || self.jobs.is_running()
             || self.closing
             || self.languages.pending.values().any(|intent| {
                 matches!(
@@ -749,7 +749,7 @@ impl HeditApp {
                         .is_none_or(|p| self.language_root(&PathBuf::from(p)) != guard.root)
                     || self.panes.focused_id() != guard.pane
                     || self.closing
-                    || self.busy
+                    || self.jobs.is_running()
                 {
                     return;
                 }
@@ -782,7 +782,7 @@ impl HeditApp {
         feature: Feature,
     ) -> bool {
         self.ensure_language_servers(ctx);
-        if self.busy
+        if self.jobs.is_running()
             || self.closing
             || self.languages.managing()
             || self.active().page.info.paged
@@ -1966,7 +1966,7 @@ mod tests {
         let (_dir, ctx, mut app) = app();
         for change in 0..6 {
             if change == 5 {
-                app.busy = false;
+                app.clear_test_job();
                 app.panes.focused = 0;
                 app.split(1);
                 app.focus_group(1, false);
@@ -1996,7 +1996,9 @@ mod tests {
                 1 => app.workspace.open[app.workspace.active].page.info.revision += 1,
                 2 => app.panes.focused = 1,
                 3 => app.workspace.open[app.workspace.active].view.anchor = 1,
-                4 => app.busy = true,
+                4 => {
+                    app.start_test_job(None);
+                }
                 _ => {
                     app.split(0);
                     app.split(1);

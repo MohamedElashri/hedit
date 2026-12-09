@@ -59,7 +59,8 @@ impl HeditApp {
             .iter()
             .map(|b| (b.view.id, b.page.info.path.as_deref().map(Path::new)))
             .collect();
-        let loading = self.busy || self.opens.pending() || !self.pending_paths.is_empty();
+        let loading =
+            self.jobs.is_running() || self.opens.pending() || !self.pending_paths.is_empty();
         self.waits.retain_mut(|wait| {
             if wait.paths.is_empty() {
                 return true; // Released when the window closes.

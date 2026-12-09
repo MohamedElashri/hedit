@@ -179,6 +179,7 @@ use std::{
 };
 
 enum Action {
+    JobCompleted(Box<jobs::Completion>),
     ExtensionDeferred(Box<extensions::DeferredEvent>),
     ExtensionWorkspace(extensions::WorkspaceRefresh),
     ExtensionSave(extensions::SaveResult),
@@ -280,10 +281,9 @@ pub struct HeditApp {
     generation: u64,
     persisted: u64,
     last_saved: Option<Instant>,
-    busy: bool,
+    jobs: jobs::Foreground,
     opens: opening::Opens,
     goto_matches: goto_matches::TargetCache,
-    cancel: Arc<AtomicBool>,
     closing: bool,
     close_flow: Option<close::CloseFlow>,
     exit_ready: bool,
@@ -423,7 +423,6 @@ pub struct HeditApp {
     sanitizer: String,
     poll_at: Instant,
     focus_editor: bool,
-    job_editor_focus: Option<egui::Id>,
     theme: Theme,
     preferences_open: bool,
     appearance: themes::Appearance,
@@ -526,10 +525,9 @@ impl HeditApp {
             generation: 1,
             persisted: 0,
             last_saved: None,
-            busy: false,
+            jobs: jobs::Foreground::default(),
             opens: Default::default(),
             goto_matches: Default::default(),
-            cancel: Arc::new(AtomicBool::new(false)),
             closing: false,
             close_flow: None,
             exit_ready: false,
@@ -644,7 +642,6 @@ impl HeditApp {
             sanitizer: "memcheck".into(),
             poll_at: Instant::now(),
             focus_editor: true,
-            job_editor_focus: None,
             syntax_query: String::new(),
             syntax_focus: true,
             syntax_matches: syntax::Language::ALL.to_vec(),
@@ -735,26 +732,6 @@ impl HeditApp {
     fn active(&self) -> &Buffer {
         &self.workspace.open[self.workspace.active]
     }
-    fn job(
-        &mut self,
-        ctx: &egui::Context,
-        job: impl FnOnce() -> Result<Action, String> + Send + 'static,
-    ) {
-        if self.busy {
-            return;
-        }
-        let editor_id = self.editor_id();
-        self.job_editor_focus = ctx.memory(|m| m.has_focus(editor_id)).then_some(editor_id);
-        self.busy = true;
-        self.opens.interrupt_focus();
-        self.cancel.store(false, Ordering::Relaxed);
-        let sender = self.tx.clone();
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let _ = sender.send(jobs::run(job));
-            ctx.request_repaint();
-        });
-    }
     fn checkpoint(&mut self, ctx: &egui::Context) {
         if self.checkpoint_pending {
             return;
@@ -762,7 +739,7 @@ impl HeditApp {
         // A save/reload job can hold a remote document lock while waiting for
         // SSH. Its host journal already owns content recovery; defer view
         // metadata until the job finishes instead of waiting on the UI thread.
-        if self.busy && self.workspace.remote.is_some() {
+        if self.jobs.is_running() && self.workspace.remote.is_some() {
             return;
         }
         self.checkpoint_at = Instant::now();
@@ -794,7 +771,7 @@ impl HeditApp {
         // Background operations may hold a document lock while scanning a large
         // file. Never block the UI here; the next edit/result or exit also saves
         // project state, while the recovery worker can wait independently.
-        let project_state = if self.busy {
+        let project_state = if self.jobs.is_running() {
             None
         } else {
             self.quality
@@ -1087,6 +1064,9 @@ impl HeditApp {
         }
     }
     fn save_to_path(&mut self, ctx: &egui::Context, id: u64, target: Option<PathBuf>) {
+        if self.jobs.is_running() {
+            return;
+        }
         let Some(index) = self.workspace.open.iter().position(|b| b.view.id == id) else {
             return;
         };
@@ -1180,8 +1160,7 @@ impl HeditApp {
                 .map(char::len_utf8)
                 .sum::<usize>() as u64;
         let editor = Arc::clone(&self.workspace.editor);
-        let cancel = Arc::clone(&self.cancel);
-        self.job(ctx, move || {
+        self.job_with_cancel(ctx, move |cancel| {
             let shared = editor.get(id)?;
             let mut doc = shared.lock().map_err(|e| e.to_string())?;
             let mut start = 0;
@@ -1250,35 +1229,44 @@ impl HeditApp {
             } else {
                 None
             };
-            let (event, request) = if let Some(deferred) = deferred {
+            let (event, request, job) = if let Some(deferred) = deferred {
                 let Some(deferred) = self.reload_broker_deferred(ctx, deferred) else {
                     continue;
                 };
-                (deferred.event, deferred.request)
+                (deferred.event, deferred.request, deferred.job)
             } else if let Ok(event) = self.rx.try_recv() {
                 match event {
+                    Ok(Action::JobCompleted(completion)) => {
+                        (completion.event, None, Some(completion.id))
+                    }
                     Ok(Action::ExtensionDeferred(deferred)) => {
                         self.broker_deferred_running = false;
-                        (deferred.event, deferred.request)
+                        (deferred.event, deferred.request, deferred.job)
                     }
-                    event => (event, None),
+                    event => (event, None, None),
                 }
-            } else if !self.busy {
+            } else if !self.jobs.is_running() {
                 match self.opens.take() {
-                    Some((request, event)) => (event, Some(request)),
+                    Some((request, event)) => (event, Some(request), None),
                     None => break,
                 }
             } else {
                 break;
             };
+            if job.is_some_and(|id| !self.jobs.owns(id)) {
+                continue;
+            }
             if self.defer_broker_event(&event) {
                 self.broker_deferred.push_back(extensions::DeferredEvent {
                     event,
                     request,
+                    job,
                     refresh: true,
                 });
                 continue;
             }
+            let restore_focus = job.and_then(|id| self.jobs.finish(id));
+            let foreground = job.is_some();
             if let Ok(
                 Action::Page(id, page, _)
                 | Action::Reloaded(id, page, _)
@@ -1290,10 +1278,7 @@ impl HeditApp {
                 if self.workspace.open.iter().any(|buffer| {
                     buffer.page.info.id == *id && buffer.page.info.revision > page.info.revision
                 }) {
-                    if request.is_none() {
-                        self.busy = false;
-                        self.job_editor_focus = None;
-                    } else {
+                    if request.is_some() {
                         self.notice =
                             "The file changed while opening. Open the location again.".into();
                     }
@@ -1301,15 +1286,15 @@ impl HeditApp {
                 }
             }
             if let Ok(Action::Saved(id, info)) = &event {
+                if foreground {
+                    self.notifications.pending_save = None;
+                }
                 if self.workspace.open.iter().any(|buffer| {
                     buffer.page.info.id == *id && buffer.page.info.revision > info.revision
                 }) {
-                    self.notifications.pending_save = None;
-                    if request.is_none() {
-                        self.busy = false;
-                        self.job_editor_focus = None;
+                    if !self.jobs.is_running() {
+                        self.build_after_save(ctx);
                     }
-                    self.build_after_save(ctx);
                     continue;
                 }
             }
@@ -1367,34 +1352,10 @@ impl HeditApp {
                     | Action::ReopenRead(..)
                     | Action::Page(..))
             );
-            // Fonts and Git markers load beside jobs, not as them.
-            let side = request.is_some()
-                || match &event {
-                    Ok(Action::Quality(event)) => {
-                        matches!(&**event, quality::Event::GitMarkers(..))
-                    }
-                    Ok(
-                        Action::ExtensionWorkspace(_)
-                        | Action::Font(..)
-                        | Action::FontFailed(..)
-                        | Action::TerminalFont(..)
-                        | Action::UiFont(..)
-                        | Action::GotoPreview(..)
-                        | Action::FallbackFonts
-                        | Action::FontFamilies(_),
-                    ) => true,
-                    _ => false,
-                };
-            let restore_focus = if !side {
-                self.busy = false;
-                self.job_editor_focus.take()
-            } else {
-                None
-            };
             let reloaded = matches!(&event, Ok(Action::Reloaded(..)));
             match event {
-                Ok(Action::ExtensionDeferred(_)) => {
-                    unreachable!("deferred results are unwrapped before dispatch")
+                Ok(Action::JobCompleted(_) | Action::ExtensionDeferred(_)) => {
+                    unreachable!("worker results are unwrapped before dispatch")
                 }
                 Ok(Action::RefactorApplied(applied)) => self.finish_refactor(ctx, *applied),
                 Ok(Action::ExtensionWorkspace(refresh)) => self.refresh_broker_buffers(refresh),
@@ -1552,15 +1513,15 @@ impl HeditApp {
                     }
                 }
                 Ok(Action::ExtensionSave(result)) => self.complete_extension_save(ctx, result),
-                Ok(Action::SaveTo(id, path)) => {
+                Ok(Action::SaveTo(id, path)) if foreground => {
                     self.save_to_path(ctx, id, Some(path));
                     // Formatting can fail before a save worker starts, after
                     // the native Save As dialog has already returned a path.
-                    if !self.busy {
+                    if !self.jobs.is_running() {
                         self.cancel_close();
                     }
                 }
-                Ok(Action::SaveCancelled) => {
+                Ok(Action::SaveCancelled) if foreground => {
                     self.notifications.pending_save = None;
                     // Cancel a pending tab closure, but let an app shutdown
                     // preserve the unsaved buffer through session recovery.
@@ -1569,6 +1530,7 @@ impl HeditApp {
                     }
                     self.focus_editor = !self.closing;
                 }
+                Ok(Action::SaveTo(..) | Action::SaveCancelled) => (),
                 Ok(Action::Discarded(id, page)) => {
                     if let Some(index) = self.workspace.open.iter().position(|b| b.view.id == id) {
                         if let Some(page) = page {
@@ -1587,7 +1549,6 @@ impl HeditApp {
                     self.changed();
                 }
                 Ok(Action::Saved(id, info)) => {
-                    self.notifications.pending_save = None;
                     self.notify(
                         notifications::Kind::Success,
                         format!("Saved {}.", info.name),
@@ -1625,7 +1586,9 @@ impl HeditApp {
                     if settings_file {
                         self.reload_settings(ctx);
                     }
-                    self.build_after_save(ctx);
+                    if !self.jobs.is_running() {
+                        self.build_after_save(ctx);
+                    }
                 }
                 Ok(Action::ThemeImported(theme)) => self.add_imported_theme(ctx, theme),
                 Ok(Action::Font(name, bytes, index)) => {
@@ -1705,21 +1668,23 @@ impl HeditApp {
                     self.notice = error;
                 }
                 Err(error) => {
-                    let action = if !side {
+                    let action = if foreground {
                         self.notifications.pending_save.take()
                     } else {
                         None
                     };
                     self.notifications.seen_error_record(&error);
                     self.notify(notifications::Kind::Error, error.clone(), action);
-                    if self.quality.incoming.is_some() {
-                        self.quality.incoming_error = Some(error.clone());
+                    if foreground || request.is_some() {
+                        if self.quality.incoming.is_some() {
+                            self.quality.incoming_error = Some(error.clone());
+                        }
+                        self.cancel_close();
                     }
                     self.error = Some(error);
-                    self.cancel_close();
                 }
             }
-            if (!side || request.is_some()) && !self.busy && !background {
+            if (foreground || request.is_some()) && !self.jobs.is_running() && !background {
                 self.finish_markdown_link(ctx, opened);
             }
             if let Some((view, focus)) = keep_view {
@@ -1732,9 +1697,10 @@ impl HeditApp {
                 // Disabling TextEdit during a slow job drops keyboard focus.
                 // Restore only the same pane, and leave any newly focused
                 // search/dialog input alone. Save-as can start a second job.
-                if self.busy {
-                    self.job_editor_focus = self.job_editor_focus.or(Some(id));
-                } else if self.editor_id() == id && ctx.memory(|m| m.focused().is_none()) {
+                if !self.jobs.pass_focus_to_active(id)
+                    && self.editor_id() == id
+                    && ctx.memory(|m| m.focused().is_none())
+                {
                     ctx.memory_mut(|m| m.request_focus(id));
                 }
             }
@@ -1757,14 +1723,14 @@ impl HeditApp {
         }
         self.expire_error(Instant::now());
         self.advance_close();
-        if !self.busy && !self.closing && self.opens.room() {
+        if !self.jobs.is_running() && !self.closing && self.opens.room() {
             if let Some(path) = self.pending_paths.pop_front() {
                 self.open(ctx, Some(path));
             }
         }
         if self.closing
             && self.close_flow.is_none()
-            && !self.busy
+            && !self.jobs.is_running()
             && !self.checkpoint_pending
             && !self.updates.installing()
         {
@@ -1793,7 +1759,7 @@ impl HeditApp {
     /// When the next frame is needed without input: soon while work is in
     /// flight, at the next checkpoint or git refresh, or never when idle.
     fn next_wake(&self, ctx: &egui::Context) -> Option<Duration> {
-        let working = self.busy
+        let working = self.jobs.is_running()
             || (self.closing && self.close_flow.is_none())
             || self.checkpoint_pending
             || self.updates.active()
@@ -1832,7 +1798,7 @@ impl HeditApp {
         .min()
     }
     fn poll_external(&mut self, ctx: &egui::Context) {
-        if self.busy
+        if self.jobs.is_running()
             || (self.poll_at.elapsed() < Duration::from_secs(1) && !quality::refocused(ctx))
         {
             return;
@@ -1927,12 +1893,12 @@ impl HeditApp {
         self.trim_auto_indent();
         self.update_completion(ctx);
         self.update_spelling(ctx);
-        if !self.busy && !self.closing && self.handle_chords(ctx) {
+        if !self.jobs.is_running() && !self.closing && self.handle_chords(ctx) {
             return;
         }
         // Escape still closes windows while a background job runs.
         self.escape(ctx);
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return;
         }
         let cmd = Modifiers::COMMAND;
@@ -2375,7 +2341,7 @@ impl HeditApp {
                 );
                 if ui
                     .add_enabled(
-                        !self.busy && !self.active().page.info.dirty,
+                        !self.jobs.is_running() && !self.active().page.info.dirty,
                         egui::Button::new("Reload file"),
                     )
                     .clicked()
@@ -2383,13 +2349,16 @@ impl HeditApp {
                     self.load_page(ctx, self.active().page.start, true);
                 }
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Compare changes…"))
+                    .add_enabled(
+                        !self.jobs.is_running(),
+                        egui::Button::new("Compare changes…"),
+                    )
                     .clicked()
                 {
                     self.compare_disk(ctx, false);
                 }
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Save file as…"))
+                    .add_enabled(!self.jobs.is_running(), egui::Button::new("Save file as…"))
                     .clicked()
                 {
                     self.save_file(ctx, true);
@@ -2397,7 +2366,7 @@ impl HeditApp {
             });
         }
         if self.active().page.info.paged {
-            ui.add_enabled_ui(!self.busy && !self.closing, |ui| {
+            ui.add_enabled_ui(!self.jobs.is_running() && !self.closing, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("|‹ Start").clicked() {
                         self.load_page(ctx, 0, false);
@@ -2774,7 +2743,7 @@ impl HeditApp {
                             })
                             .layouter(&mut layouter)
                             .interactive(
-                                !self.busy
+                                !self.jobs.is_running()
                                     && !self.closing
                                     && self.workspace.remote.as_ref().is_none_or(|r| r.writable())
                                     && !buffer.follow
@@ -3792,7 +3761,7 @@ impl HeditApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Executable");
                     ui.add(egui::TextEdit::singleline(&mut self.debug_program).desired_width(280.0).hint_text("/path/to/cuda-program"));
-                    if ui.add_enabled(!self.busy, egui::Button::new("Browse…")).clicked() {
+                    if ui.add_enabled(!self.jobs.is_running(), egui::Button::new("Browse…")).clicked() {
                         // Native dialogs block; run it off the UI thread like the others.
                         self.job(ctx, || Ok(rfd::FileDialog::new().pick_file().map_or(Action::Nothing, Action::DebugProgram)));
                     }
@@ -4002,7 +3971,7 @@ impl HeditApp {
                         ui,
                         &self.theme,
                         "Apply",
-                        !self.busy && !self.closing,
+                        !self.jobs.is_running() && !self.closing,
                         enter,
                     ) {
                         controls::Choice::Confirm => apply = true,
@@ -4011,7 +3980,7 @@ impl HeditApp {
                     }
                 });
             open &= !cancel;
-            if apply && !self.busy && !self.closing {
+            if apply && !self.jobs.is_running() && !self.closing {
                 if let Some(index) = self
                     .workspace
                     .open
@@ -4069,7 +4038,7 @@ impl HeditApp {
                                     ui.horizontal(|ui| {
                                         if ui
                                             .add_enabled(
-                                                !self.busy && !self.closing,
+                                                !self.jobs.is_running() && !self.closing,
                                                 egui::Button::new("Reopen"),
                                             )
                                             .clicked()
@@ -4126,7 +4095,7 @@ impl HeditApp {
                     ui.label(RichText::new(&self.active().view.name).strong());
                     if ui
                         .add_enabled(
-                            !self.busy && !self.closing,
+                            !self.jobs.is_running() && !self.closing,
                             egui::Button::new(format!(
                                 "Toggle at cursor · {}",
                                 Command::Bookmark.shortcut()
@@ -4148,7 +4117,7 @@ impl HeditApp {
                             for bookmark in bookmarks {
                                 if ui
                                     .add_enabled(
-                                        !self.busy && !self.closing,
+                                        !self.jobs.is_running() && !self.closing,
                                         egui::Button::new(format!(
                                             "{}  ·  byte {}",
                                             bookmark.label, bookmark.offset
@@ -4300,7 +4269,7 @@ impl eframe::App for HeditApp {
         self.search_panel(root);
         self.workbench_panel(root);
         self.editor(root);
-        if !self.busy && !self.closing {
+        if !self.jobs.is_running() && !self.closing {
             self.command_palette(ctx);
         }
         self.preferences(ctx);
@@ -4507,7 +4476,7 @@ mod tests {
 
     pub(super) fn finish_app_job(app: &mut HeditApp, ctx: &egui::Context) {
         let started = Instant::now();
-        while app.busy
+        while app.jobs.is_running()
             || app.opens.pending()
             || app.quality.folder_task.is_some()
             || !app.pending_paths.is_empty()
@@ -5332,7 +5301,7 @@ mod tests {
                 // A slow disk or SSH round trip disables the editor for at
                 // least one frame; instant saves can hide the lost focus.
                 frame(&ctx, &mut app, vec![]);
-                assert!(app.busy);
+                assert!(app.jobs.is_running());
                 if redirect {
                     app.goto_open = true;
                     app.goto_focus = true;
@@ -6074,7 +6043,7 @@ mod tests {
         fn finish_job(app: &mut HeditApp, ctx: &egui::Context) {
             for _ in 0..200 {
                 app.receive(ctx);
-                if !app.busy {
+                if !app.jobs.is_running() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -6098,7 +6067,10 @@ mod tests {
                 key(Key::Enter, Modifiers::NONE),
             ],
         );
-        assert!(!app.busy, "Find navigation must keep the editor available");
+        assert!(
+            !app.jobs.is_running(),
+            "Find navigation must keep the editor available"
+        );
         finish_job(&mut app, &ctx);
         assert_eq!(
             app.active()
@@ -6120,7 +6092,7 @@ mod tests {
                 key(Key::Enter, Modifiers::NONE),
             ],
         );
-        assert!(app.busy, "Go to line should submit on Enter");
+        assert!(app.jobs.is_running(), "Go to line should submit on Enter");
         assert!(!app.goto_open);
         finish_job(&mut app, &ctx);
         assert_eq!(

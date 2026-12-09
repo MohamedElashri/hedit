@@ -206,7 +206,7 @@ impl HeditApp {
             anchor: editor.view.anchor,
             head: editor.view.head,
         };
-        if self.busy
+        if self.jobs.is_running()
             || self.closing
             || self.preferences_open
             || self.source_control.open

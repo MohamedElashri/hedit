@@ -47,7 +47,7 @@ impl HeditApp {
     pub(super) fn request_inlays(&mut self) {
         if !self.settings.show_inlay_hints
             || self.workspace.remote.is_some()
-            || self.busy
+            || self.jobs.is_running()
             || self.closing
             || self.languages.pending.values().any(|intent| {
                 matches!(

@@ -274,7 +274,7 @@ impl HeditApp {
                 ));
             }
         }
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return false;
         }
         if review {

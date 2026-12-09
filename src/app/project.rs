@@ -755,7 +755,7 @@ impl HeditApp {
             let named = !create.name.trim().is_empty();
             choice = controls::dialog_buttons(ui, &self.theme, "Create", named, enter);
         });
-        if choice == controls::Choice::Confirm && !self.busy && !self.closing {
+        if choice == controls::Choice::Confirm && !self.jobs.is_running() && !self.closing {
             let create = self.project.create.take().unwrap();
             self.job(ctx, move || {
                 let result = if create.directory {
@@ -1065,7 +1065,7 @@ mod tests {
             }],
         );
         let started = Instant::now();
-        while app.busy || app.opens.pending() || !app.pending_paths.is_empty() {
+        while app.jobs.is_running() || app.opens.pending() || !app.pending_paths.is_empty() {
             app.receive(&ctx);
             assert!(started.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(5));

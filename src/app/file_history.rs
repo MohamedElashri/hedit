@@ -233,8 +233,11 @@ impl HeditApp {
                 .path
                 .as_deref()
                 .is_some_and(|path| Path::new(path) == review.path);
-        let ready =
-            !self.busy && !self.closing && current && !active.follow && !active.page.info.paged;
+        let ready = !self.jobs.is_running()
+            && !self.closing
+            && current
+            && !active.follow
+            && !active.page.info.paged;
         egui::Window::new("File History")
             .open(&mut open)
             .collapsible(false)

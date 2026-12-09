@@ -1808,10 +1808,10 @@ fn workspace_switcher_preserves_drafts_and_files_across_themes_and_small_sidebar
         assert!(app.workspace.closed.is_empty());
     }
     click_label(&ctx, &mut app, "Files");
-    app.busy = true;
+    app.start_test_job(None);
     click_label(&ctx, &mut app, "Source Control");
     assert_eq!(app.sidebar, workbench_navigation::Sidebar::Files);
-    app.busy = false;
+    app.clear_test_job();
     click_label(&ctx, &mut app, "Source Control");
     finish_git(&ctx, &mut app);
     assert_eq!(app.sidebar, workbench_navigation::Sidebar::SourceControl);

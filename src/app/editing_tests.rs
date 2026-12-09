@@ -1322,7 +1322,7 @@ fn undo_replacements_leaves_files_edited_since_alone() {
     app.review_workspace_undo(&ctx);
     finish_app_job(&mut app, &ctx);
     app.undo_workspace_edit(&ctx);
-    while app.busy || app.opens.pending() {
+    while app.jobs.is_running() || app.opens.pending() {
         app.receive(&ctx);
         thread::sleep(Duration::from_millis(5));
     }

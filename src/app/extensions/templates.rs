@@ -33,7 +33,7 @@ impl HeditApp {
         body: &str,
         language: Option<Language>,
     ) {
-        if self.busy || self.closing {
+        if self.jobs.is_running() || self.closing {
             return;
         }
         let id = self.workspace.editor.id();
