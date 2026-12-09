@@ -200,7 +200,7 @@ class ReleaseInstaller(unittest.TestCase):
 
     def test_missing_verifier_is_reported_before_network_requests(self):
         self.environment['MOCK_FAIL'] = 'verifier'
-        result = self.run_installer(succeeds=False)
+        result = self.run_installer('--version', TAG, succeeds=False)
         self.assertIn('attestation verification', result.stderr)
         self.assertFalse(any(request[0] == 'curl' for request in self.requests()))
 
