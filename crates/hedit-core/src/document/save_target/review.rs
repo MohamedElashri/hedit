@@ -17,6 +17,7 @@ const STAGE_PREFIX: &str = ".hedit-reviewed-save-";
 const MARKER_PREFIX: &str = ".hedit-review-";
 const CANDIDATE: &str = "candidate";
 const PREVIOUS: &str = "previous";
+const ARCHIVED_RECORD: &str = "record.json";
 const VERSION: u8 = 1;
 const RECORD_LIMIT: u64 = 4096;
 
@@ -66,6 +67,11 @@ struct Transaction {
     lock: File,
     stage: PathBuf,
     record: Record,
+}
+
+enum Settlement {
+    Resolved,
+    Preserved,
 }
 
 pub(in crate::document) fn staging_directory(parent: &Path) -> io::Result<TempDir> {
@@ -210,9 +216,15 @@ impl Transaction {
         )
     }
 
-    fn settle(&self, target: &Path) -> Result<(), String> {
-        self.settle_inner(target)
-            .map_err(|error| self.recovery_error(error))
+    fn settle(&self, target: &Path, missing_only: bool) -> Result<(), String> {
+        match self.settle_inner(target, missing_only) {
+            Ok(Settlement::Resolved) => Ok(()),
+            Ok(Settlement::Preserved) => Err(format!(
+                "Earlier save copies are available in {}. Retry to proceed with the current path.",
+                self.stage.display()
+            )),
+            Err(error) => Err(self.recovery_error(error)),
+        }
     }
 
     fn can_discover(&self) -> bool {
@@ -228,7 +240,12 @@ impl Transaction {
         self.record.written.identity.is_some()
     }
 
-    fn settle_inner(&self, target: &Path) -> io::Result<()> {
+    fn settle_inner(&self, target: &Path, missing_only: bool) -> io::Result<Settlement> {
+        if present(&self.stage.join(ARCHIVED_RECORD))? {
+            // An archived operation is terminal even if the public name has
+            // disappeared since the conflict. It cannot restore either copy.
+            return self.preserve_alongside_target(target, missing_only);
+        }
         let candidate = self.stage.join(CANDIDATE);
         let previous = self.stage.join(PREVIOUS);
         let has_target = present(target)?;
@@ -245,28 +262,24 @@ impl Transaction {
                     Some(&self.record.expected_digest),
                 )
             {
-                return Err(io::Error::other(
-                    "both the public file and a displaced copy exist",
-                ));
+                return self.preserve_alongside_target(target, missing_only);
             }
         } else if has_unpublished_candidate && has_previous {
             // Before publication, the public name can be absent while the original
             // is in escrow. A later writer keeps its public path if it won this race.
-            move_without_replacing(&previous, target)?;
+            if let Err(error) = move_without_replacing(&previous, target) {
+                if present(target)? && present(&previous)? {
+                    return self.preserve_alongside_target(target, missing_only);
+                }
+                return Err(error);
+            }
         } else if !has_target || !has_unpublished_candidate {
             return Err(io::Error::other(
                 "the remaining entries do not identify a safe outcome",
             ));
         }
 
-        sync_rename(target, &self.stage)?;
-        let marker_stamp =
-            Stamp::from_metadata(&self.lock.metadata()?).map_err(io::Error::other)?;
-        if !matches_entry(&self.marker, &marker_stamp, None) {
-            return Err(io::Error::other("the reviewed save record changed"));
-        }
-        fs::remove_file(&self.marker)?;
-        sync_directory(target.parent().expect("reviewed save target has a parent"))?;
+        self.finish_record(target, false)?;
         // The outcome is durable. Delete only the entries created by this save.
         if has_unpublished_candidate {
             let _ = fs::remove_file(candidate);
@@ -275,7 +288,46 @@ impl Transaction {
             let _ = fs::remove_file(previous);
         }
         let _ = fs::remove_dir(&self.stage);
-        Ok(())
+        Ok(Settlement::Resolved)
+    }
+
+    fn preserve_alongside_target(
+        &self,
+        target: &Path,
+        missing_only: bool,
+    ) -> io::Result<Settlement> {
+        if missing_only {
+            // Directory listing cannot communicate the recovery location.
+            return Err(io::Error::other(
+                "both the public file and a displaced copy exist",
+            ));
+        }
+        self.finish_record(target, true)?;
+        Ok(Settlement::Preserved)
+    }
+
+    fn finish_record(&self, target: &Path, preserve: bool) -> io::Result<()> {
+        sync_rename(target, &self.stage)?;
+        let marker_stamp =
+            Stamp::from_metadata(&self.lock.metadata()?).map_err(io::Error::other)?;
+        if !matches_entry(&self.marker, &marker_stamp, None) {
+            return Err(io::Error::other("the reviewed save record changed"));
+        }
+        if preserve {
+            let archived = self.stage.join(ARCHIVED_RECORD);
+            if !matches_entry(&archived, &marker_stamp, None) {
+                move_without_replacing(&self.marker, &archived)?;
+            } else {
+                // A no-clobber move may have created the archival link before
+                // interruption. Sync that link before retiring the live name.
+                sync_directory(&self.stage)?;
+                fs::remove_file(&self.marker)?;
+            }
+            sync_rename(target, &self.stage)
+        } else {
+            fs::remove_file(&self.marker)?;
+            sync_directory(target.parent().expect("reviewed save target has a parent"))
+        }
     }
 }
 
@@ -365,7 +417,7 @@ fn recover_marker(marker: PathBuf, missing_only: bool) -> Result<Option<PathBuf>
     if missing_only && !transaction.can_discover() {
         return Ok(None);
     }
-    transaction.settle(&target)?;
+    transaction.settle(&target, missing_only)?;
     Ok(Some(target))
 }
 
@@ -410,20 +462,20 @@ pub(in crate::document) fn replace(
     let transaction = Transaction::begin(target, directory, record)?;
     let previous = transaction.stage.join(PREVIOUS);
     if let Err(error) = fs::rename(target, &previous) {
-        transaction.settle(target)?;
+        transaction.settle(target, false)?;
         return Err(err(error));
     }
     if !matches_entry(&previous, expected, Some(&expected_digest)) {
-        transaction.settle(target)?;
+        transaction.settle(target, false)?;
         return Err(CONFLICT.into());
     }
     // Escrow is durable and verified before the public name can point at the edit.
     sync_rename(target, &transaction.stage).map_err(|error| transaction.recovery_error(error))?;
     if let Err(error) = move_without_replacing(&path, target) {
-        transaction.settle(target)?;
+        transaction.settle(target, false)?;
         return Err(err(error));
     }
-    transaction.settle(target)?;
+    transaction.settle(target, false)?;
     Ok(file)
 }
 
@@ -535,11 +587,55 @@ mod tests {
         let stage = fs::canonicalize(&transaction.stage).unwrap();
         drop(transaction);
 
+        let listing = crate::folder::read_directory(root.path().to_owned()).unwrap();
+        assert_eq!(listing.entries[0].name, "notes.txt");
+        assert!(marker_path(&target).unwrap().exists());
+
         let error = Document::open(1, &target).err().unwrap();
         assert!(error.contains(&stage.display().to_string()), "{error}");
         assert_eq!(fs::read(&target).unwrap(), b"later text");
+        assert_eq!(fs::read(&previous).unwrap(), b"reviewed text");
+        assert!(!marker_path(&target).unwrap().exists());
+        assert!(stage.join(ARCHIVED_RECORD).is_file());
+
+        let mut document = Document::open(1, &target).unwrap();
+        let original = document.info();
+        document
+            .replace(
+                0,
+                original.size,
+                "edited later text".into(),
+                original.revision,
+            )
+            .unwrap();
+        document.save(None).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"edited later text");
+
+        fs::remove_file(&target).unwrap();
+        Document::open_or_new(2, &target).unwrap();
+        assert!(!target.exists());
         assert_eq!(fs::read(previous).unwrap(), b"reviewed text");
-        assert!(marker_path(&target).unwrap().exists());
+    }
+
+    #[test]
+    fn archived_record_never_replays_even_if_its_active_link_survives() {
+        let root = tempfile::tempdir().unwrap();
+        let (target, transaction) = interrupted_save(root.path());
+        let previous = transaction.stage.join(PREVIOUS);
+        fs::rename(&target, &previous).unwrap();
+        let archived = transaction.stage.join(ARCHIVED_RECORD);
+        fs::hard_link(&transaction.marker, &archived).unwrap();
+        sync_rename(&target, &transaction.stage).unwrap();
+        drop(transaction);
+
+        assert!(Document::open_or_new(1, &target)
+            .err()
+            .unwrap()
+            .contains("copies"));
+        assert!(!marker_path(&target).unwrap().exists());
+        assert!(archived.is_file());
+        assert!(!target.exists());
+        assert_eq!(fs::read(previous).unwrap(), b"reviewed text");
     }
 
     #[test]
