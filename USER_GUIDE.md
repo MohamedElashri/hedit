@@ -35,9 +35,11 @@ Download packages and their `.sha256` checksums from
 curl -fsSL https://raw.githubusercontent.com/MohamedElashri/hedit/main/install.sh | sh
 ```
 
-The installer verifies checksums and installs under `~/.local` on Linux or
-`~/Applications` on macOS. Add `~/.local/bin` to `PATH` for the `hedit` command.
-To inspect the script, select a release, or change the destination:
+The installer requires a GitHub CLI with `gh attestation verify` support. It
+authenticates the release checksum before unpacking and installs under
+`~/.local` on Linux or `~/Applications` on macOS. Add `~/.local/bin` to
+`PATH` for the `hedit` command. Use a release that publishes a provenance
+bundle. To inspect the script, select a release, or change the destination:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MohamedElashri/hedit/main/install.sh -o hedit-install.sh
