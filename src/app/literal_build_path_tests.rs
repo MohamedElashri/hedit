@@ -35,14 +35,22 @@ fn a_recovered_save_builds_its_document_after_the_foreground_job_finishes() {
     let other_info = info_for(&app, &other);
     app.build.wait_for_save(&requested_info);
     app.tx
-        .send(Ok(Action::Saved(other_info.id, other_info.clone())))
+        .send(Ok(Action::Saved {
+            view: other_info.id,
+            source_revision: other_info.revision,
+            info: other_info.clone(),
+        }))
         .unwrap();
     app.receive(&ctx);
     assert!(!app.build.running());
 
     let (foreground, _) = app.start_test_job(None);
     app.tx
-        .send(Ok(Action::Saved(requested_info.id, requested_info)))
+        .send(Ok(Action::Saved {
+            view: requested_info.id,
+            source_revision: requested_info.revision,
+            info: requested_info,
+        }))
         .unwrap();
     app.receive(&ctx);
     assert!(app.jobs.owns(foreground));

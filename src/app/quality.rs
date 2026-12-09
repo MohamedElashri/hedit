@@ -1343,10 +1343,11 @@ impl HeditApp {
                 )),
                 DiskVersion::Local(text) => {
                     doc.accept_disk_version(&text)?;
-                    Ok(Action::Saved(
-                        id,
-                        file_history::save(&mut doc, None, history)?,
-                    ))
+                    Ok(Action::Saved {
+                        view: id,
+                        source_revision: revision,
+                        info: file_history::save(&mut doc, None, history)?,
+                    })
                 }
                 DiskVersion::Host { path, digest } => {
                     if doc.remote_location() != Some(&path) {
@@ -1355,7 +1356,11 @@ impl HeditApp {
                     if take_disk {
                         Ok(Action::Page(id, doc.take_host_disk_version(digest)?, None))
                     } else {
-                        Ok(Action::Saved(id, doc.save_over_host_disk_version(digest)?))
+                        Ok(Action::Saved {
+                            view: id,
+                            source_revision: revision,
+                            info: doc.save_over_host_disk_version(digest)?,
+                        })
                     }
                 }
             }

@@ -1543,7 +1543,11 @@ impl HeditApp {
                 view.name.clone_from(&info.name);
             }
             remote.acknowledge_recovered_save();
-            let _ = self.tx.send(Ok(Action::Saved(id, info)));
+            let _ = self.tx.send(Ok(Action::Saved {
+                view: id,
+                source_revision: info.revision,
+                info,
+            }));
             return;
         }
         if locked {

@@ -93,7 +93,11 @@ fn stale_pages_and_save_replies_cannot_roll_back_reconciled_buffers_or_leave_job
     for action in [
         Action::Page(id, old.clone(), None),
         Action::Reloaded(id, old.clone(), None),
-        Action::Saved(id, old.info.clone()),
+        Action::Saved {
+            view: id,
+            source_revision: old.info.revision,
+            info: old.info.clone(),
+        },
         Action::Discarded(id, Some(old.clone())),
     ] {
         app.start_test_job(None);

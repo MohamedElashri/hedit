@@ -18,7 +18,7 @@ impl HeditApp {
                 Action::Page(id, ..)
                 | Action::Reloaded(id, ..)
                 | Action::History(id, ..)
-                | Action::Saved(id, ..)
+                | Action::Saved { view: id, .. }
                 | Action::Discarded(id, ..),
             ) => self.workspace.editor.workspace_document_frozen(*id),
             _ => false,

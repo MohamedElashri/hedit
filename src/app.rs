@@ -204,7 +204,11 @@ enum Action {
         Option<hedit::document::HistorySplice>,
     ),
     CopyFileLocation(String),
-    Saved(u64, Info),
+    Saved {
+        view: u64,
+        source_revision: u64,
+        info: Info,
+    },
     SaveTo(u64, PathBuf),
     SaveCancelled,
     Discarded(u64, Option<Page>),
@@ -1127,8 +1131,13 @@ impl HeditApp {
         self.job(ctx, move || {
             let shared = editor.get(id)?;
             let mut doc = shared.lock().map_err(|error| error.to_string())?;
+            let source_revision = doc.info().revision;
             let info = file_history::save(&mut doc, target, history)?;
-            Ok(Action::Saved(id, info))
+            Ok(Action::Saved {
+                view: id,
+                source_revision,
+                info,
+            })
         });
     }
     fn history(&mut self, ctx: &egui::Context, redo: bool) {
@@ -1298,7 +1307,7 @@ impl HeditApp {
                     continue;
                 }
             }
-            if let Ok(Action::Saved(id, info)) = &event {
+            if let Ok(Action::Saved { view: id, info, .. }) = &event {
                 if foreground {
                     self.notifications.pending_save = None;
                 }
@@ -1558,8 +1567,12 @@ impl HeditApp {
                     }
                     self.changed();
                 }
-                Ok(Action::Saved(id, info)) => {
-                    self.build.saved(&info);
+                Ok(Action::Saved {
+                    view: id,
+                    source_revision,
+                    info,
+                }) => {
+                    self.build.saved(source_revision, &info);
                     self.notify(
                         notifications::Kind::Success,
                         format!("Saved {}.", info.name),

@@ -58,12 +58,13 @@ impl BuildState {
         });
     }
 
-    pub(super) fn saved(&mut self, info: &hedit::document::Info) {
+    pub(super) fn saved(&mut self, source_revision: u64, info: &hedit::document::Info) {
         if let Some(pending) = self.pending.as_mut().filter(|pending| {
             pending.document == info.id
-                && pending.revision == info.revision
+                && pending.revision == source_revision
                 && pending.path == info.path
         }) {
+            pending.revision = info.revision;
             pending.saved = !info.dirty;
         }
     }
