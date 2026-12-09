@@ -1048,16 +1048,28 @@ impl HeditApp {
             )
         });
         // Search what open files hold now, saved or not.
-        let open: std::collections::HashMap<PathBuf, String> = self
+        let buffers = self
             .workspace
             .open
             .iter()
             .filter(|b| !b.page.info.paged && !b.follow)
             .filter_map(|b| {
                 let path = b.page.info.path.as_ref()?;
-                Some((search_path(path), b.page.text.clone()))
-            })
-            .collect();
+                Some((search_path(path), b.page.text.as_str()))
+            });
+        let open = if self.workspace.remote.is_some() {
+            match search::remote_open_buffers(&roots, buffers) {
+                Ok(open) => open,
+                Err(error) => {
+                    self.quality.folder_state = folder_search::State::Failed(error);
+                    return;
+                }
+            }
+        } else {
+            buffers
+                .map(|(path, text)| (path, text.to_owned()))
+                .collect()
+        };
         // Search holds immutable snapshots, never the UI's mutation lock.
         self.quality.folder_revisions = self
             .workspace

@@ -16,6 +16,7 @@ tempfile = "3"
 memchr = "2"
 memmap2 = "0.9"
 regex = "1"
+regex-automata = { version = "0.4", default-features = false, features = ["alloc"] }
 ignore = "0.4"
 globset = "0.4"
 encoding_rs = "0.8"

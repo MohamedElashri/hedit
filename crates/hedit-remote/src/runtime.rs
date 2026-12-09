@@ -10,7 +10,8 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    os::unix::ffi::OsStrExt,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
@@ -502,45 +503,35 @@ impl Runtime {
                     path: journal.root_path()?,
                     state: journal.state_path().to_owned(),
                 };
-                let dirty = journal.dirty_paths()?;
-                if !dirty.is_empty() {
-                    let blocked = match call {
-                        Call::Git {
-                            query: GitQuery::Execute(operation),
-                            ..
-                        } => {
-                            operation.changes_worktree()
-                                || matches!(
-                                    operation,
-                                    hedit_core::git::Operation::Stage(_)
-                                        | hedit_core::git::Operation::StageCommit { .. }
-                                        | hedit_core::git::Operation::Hunk { .. }
-                                        | hedit_core::git::Operation::Lines { .. }
-                                )
-                        }
-                        Call::Replace(plan) => dirty.contains(&Files::relative(&plan.path)?),
-                        Call::VerifyRestore { path, .. } => dirty.contains(&Files::relative(path)?),
-                        Call::Restore(record) => dirty.contains(&Files::relative(&record.path)?),
-                        _ => false,
-                    };
-                    if blocked {
-                        return Err(Error::Conflict);
+                let blocked = match call {
+                    Call::Git {
+                        query: GitQuery::Execute(operation),
+                        ..
+                    } if operation.changes_worktree()
+                        || matches!(
+                            operation,
+                            hedit_core::git::Operation::Stage(_)
+                                | hedit_core::git::Operation::StageCommit { .. }
+                                | hedit_core::git::Operation::Hunk { .. }
+                                | hedit_core::git::Operation::Lines { .. }
+                        ) =>
+                    {
+                        !journal.dirty_paths()?.is_empty()
                     }
-                }
-                let open = if matches!(call, Call::Search { .. }) {
-                    let mut values = HashMap::new();
-                    for info in journal.list()? {
-                        if info.dirty {
-                            values.insert(
-                                files.path.join(host::path_or_empty(&info.path)),
-                                journal.text(info.document)?,
-                            );
-                        }
+                    Call::Replace(plan) => journal
+                        .dirty_paths()?
+                        .contains(&Files::relative(&plan.path)?),
+                    Call::VerifyRestore { path, .. } => {
+                        journal.dirty_paths()?.contains(&Files::relative(path)?)
                     }
-                    values
-                } else {
-                    HashMap::new()
+                    Call::Restore(record) => journal
+                        .dirty_paths()?
+                        .contains(&Files::relative(&record.path)?),
+                    _ => false,
                 };
+                if blocked {
+                    return Err(Error::Conflict);
+                }
                 let retarget = match call {
                     Call::File {
                         path,
@@ -563,10 +554,10 @@ impl Runtime {
                 let result = Arc::new(Mutex::new(None));
                 let output = result.clone();
                 let stop = cancel.clone();
-                let call = call.clone();
+                let call = prepare_task(call, &files, journal);
                 let git_lock = self.git_lock.clone();
                 std::thread::spawn(move || {
-                    let reply = execute(files, call, open, stop, git_lock);
+                    let reply = call.and_then(|call| execute(files, call, stop, git_lock));
                     if let Ok(mut slot) = output.lock() {
                         *slot = Some(reply);
                     }
@@ -928,10 +919,77 @@ fn restore_format(
     Ok((encoding, bom))
 }
 
+fn prepare_task(
+    call: &Call,
+    files: &Files,
+    journal: &mut Journal,
+) -> std::result::Result<Call, String> {
+    let Call::Search {
+        roots,
+        filter,
+        query,
+        replacement,
+        options,
+        open: client_open,
+    } = call
+    else {
+        return Ok(call.clone());
+    };
+    if roots.len() > 128 {
+        return Err(
+            "The SSH search includes more than 128 folders. Narrow the search and retry.".into(),
+        );
+    }
+    let actual_roots = roots
+        .iter()
+        .map(|root| files.actual(root))
+        .collect::<Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    let within_scope = |path: &Path| actual_roots.iter().any(|root| path.starts_with(root));
+
+    // Capture live editor buffers first. Fill the gaps with durable drafts,
+    // checking their recorded sizes before loading any journal contents.
+    let mut budget = hedit_core::search::RemoteOverlayBudget::default();
+    let mut open = HashMap::new();
+    for (path, text) in client_open {
+        if path.as_os_str().as_bytes().starts_with(&[0]) {
+            continue;
+        }
+        let path = files.actual(path).map_err(|error| error.to_string())?;
+        if within_scope(&path) {
+            budget.reserve(&path, text.len())?;
+            if open.insert(path, text.clone()).is_some() {
+                return Err("Duplicate SSH search snapshot path.".into());
+            }
+        }
+    }
+    for info in journal.list().map_err(|error| error.to_string())? {
+        if !info.dirty || info.path.starts_with(&[0]) {
+            continue;
+        }
+        let path = files.path.join(host::path_or_empty(&info.path));
+        if within_scope(&path) && !open.contains_key(&path) {
+            let bytes = usize::try_from(info.bytes).map_err(|_| Error::Limit.to_string())?;
+            budget.reserve(&path, bytes)?;
+            let text = journal
+                .text(info.document)
+                .map_err(|error| error.to_string())?;
+            open.insert(path, text);
+        }
+    }
+    Ok(Call::Search {
+        roots: roots.clone(),
+        filter: filter.clone(),
+        query: query.clone(),
+        replacement: replacement.clone(),
+        options: options.clone(),
+        open,
+    })
+}
+
 fn execute(
     files: Files,
     call: Call,
-    open: HashMap<PathBuf, String>,
     cancel: Arc<AtomicBool>,
     git_lock: Arc<Mutex<()>>,
 ) -> std::result::Result<TaskReply, String> {
@@ -943,23 +1001,16 @@ fn execute(
             query,
             replacement,
             options,
-            open: client_open,
-        } => {
-            let mut merged = open;
-            for (path, text) in client_open {
-                let actual = files.actual(&path).map_err(|e| e.to_string())?;
-                merged.entry(actual).or_insert(text);
-            }
-            Ok(TaskReply::Search(files.search(
-                &roots,
-                &filter,
-                &query,
-                replacement.as_deref(),
-                &options,
-                &merged,
-                &cancel,
-            )?))
-        }
+            open,
+        } => Ok(TaskReply::Search(files.search(
+            &roots,
+            &filter,
+            &query,
+            replacement.as_deref(),
+            &options,
+            &open,
+            &cancel,
+        )?)),
         Call::Replace(plan) => {
             let path = Files::relative(&plan.path).map_err(|e| e.to_string())?;
             let (_, _, _, hash) =
@@ -1012,6 +1063,7 @@ fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     #[test]
     fn near_limit_response_reserves_space_for_its_reply_envelope() {
         let mut runtime = Runtime::default();
@@ -1047,6 +1099,78 @@ mod tests {
     }
 
     #[test]
+    fn search_snapshot_uses_only_scoped_documents_and_prefers_the_editor() {
+        let (_temp, mut journal, _, _) = language_fixture();
+        let root = journal.root_path().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        for path in ["main.rs", "src/live.rs", "src/draft.rs"] {
+            std::fs::write(root.join(path), "disk").unwrap();
+            let id = journal.open_document(path.as_bytes()).unwrap().document;
+            journal
+                .apply(
+                    id,
+                    1,
+                    0,
+                    &protocol::Action::Edit {
+                        start: 0,
+                        end: 4,
+                        text: format!("journal {path}"),
+                    },
+                )
+                .unwrap();
+        }
+        let files = Files {
+            root: journal.root_file().unwrap(),
+            path: root.clone(),
+            state: journal.state_path().to_owned(),
+        };
+        let Call::Search { open, .. } = prepare_task(
+            &Call::Search {
+                roots: vec![PathBuf::from("src")],
+                filter: String::new(),
+                query: "draft".into(),
+                replacement: None,
+                options: Default::default(),
+                open: [(PathBuf::from("src/live.rs"), "editor draft".into())].into(),
+            },
+            &files,
+            &mut journal,
+        )
+        .unwrap() else {
+            panic!("expected prepared search");
+        };
+        assert_eq!(open.len(), 2);
+        assert_eq!(open[&root.join("src/live.rs")], "editor draft");
+        assert_eq!(open[&root.join("src/draft.rs")], "journal src/draft.rs");
+    }
+
+    #[test]
+    fn search_reply_budget_counts_typed_paths_and_escaped_text() {
+        use hedit_core::{search, wire_path};
+        let path = wire_path::from_bytes(b"file-\xff".to_vec());
+        let mut results = search::Results::default();
+        results.hits.push(search::Hit {
+            path: path.clone(),
+            line: 1,
+            column: 1,
+            text: "\n\t\r\"".into(),
+        });
+        results.files.push(search::FileHits {
+            path,
+            count: 1,
+            lines: vec![],
+        });
+        let file = (&results.hits, &results.files[0], results.plans.first());
+        let size = protocol::encode(&file).unwrap().len();
+        assert_eq!(protocol::encoded_size(&file, size).unwrap(), size);
+        assert!(protocol::encoded_size(&file, size - 1).is_err());
+        let response = Response::TaskResult {
+            result: Ok(TaskReply::Search(results)),
+        };
+        assert!(protocol::encode_limit(&response, size + 1024).is_ok());
+    }
+
+    #[test]
     fn restore_review_checks_the_current_host_file_and_apply_checks_it_again() {
         use sha2::{Digest, Sha256};
         let (_temp, journal, runtime, _) = language_fixture();
@@ -1064,7 +1188,6 @@ mod tests {
                     path: path.clone(),
                     written,
                 },
-                HashMap::new(),
                 Arc::new(AtomicBool::new(false)),
                 runtime.git_lock.clone(),
             )
@@ -1082,7 +1205,6 @@ mod tests {
         assert!(execute(
             files(),
             Call::Restore(record.clone()),
-            HashMap::new(),
             Arc::new(AtomicBool::new(false)),
             runtime.git_lock.clone()
         )
@@ -1093,7 +1215,6 @@ mod tests {
         assert!(execute(
             files(),
             Call::Restore(record),
-            HashMap::new(),
             Arc::new(AtomicBool::new(false)),
             runtime.git_lock.clone()
         )

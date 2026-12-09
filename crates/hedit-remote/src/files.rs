@@ -1,7 +1,7 @@
 //! Workspace filesystem capabilities use pinned directory descriptors.
 use crate::{
     host,
-    protocol::{Error, Result},
+    protocol::{self, Error, Result},
 };
 use hedit_core::{
     backend::{FsQuery, SourceSnapshot, TaskReply},
@@ -111,16 +111,22 @@ impl Files {
             unsupported_names: false,
         })
     }
-    fn walk(&self, roots: &[PathBuf], cancel: &AtomicBool) -> Result<Vec<PathBuf>> {
+    fn walk(&self, roots: &[PathBuf], cancel: &AtomicBool) -> Result<(Vec<PathBuf>, bool)> {
         let mut queue = roots.to_vec();
         let mut files = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut visited = 0;
-        while let Some(path) = queue.pop() {
+        let mut path_bytes = roots
+            .iter()
+            .map(|root| root.as_os_str().len())
+            .sum::<usize>();
+        let mut truncated = false;
+        'walk: while let Some(path) = queue.pop() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Unavailable);
             }
             if visited >= 60000 || files.len() >= 30000 || Instant::now() > deadline {
+                truncated = true;
                 break;
             }
             visited += 1;
@@ -128,6 +134,7 @@ impl Files {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            truncated |= listing.truncated;
             for entry in listing.entries {
                 let relative = entry
                     .path
@@ -135,6 +142,11 @@ impl Files {
                     .strip_prefix(&self.path)
                     .map_err(|_| Error::Permission)?
                     .to_owned();
+                path_bytes = path_bytes.saturating_add(relative.as_os_str().len());
+                if path_bytes > 8 * 1024 * 1024 || files.len() >= 30000 {
+                    truncated = true;
+                    break 'walk;
+                }
                 if entry.is_directory {
                     queue.push(relative)
                 } else {
@@ -142,7 +154,7 @@ impl Files {
                 }
             }
         }
-        Ok(files)
+        Ok((files, truncated))
     }
     fn read(&self, path: &Path, limit: u64) -> Result<Vec<u8>> {
         let file = host::open_source(&self.root, &Self::relative(path)?)?;
@@ -210,8 +222,8 @@ impl Files {
             Ok(match query {
                 FsQuery::List => TaskReply::FolderListing(self.listing(path)?),
                 FsQuery::QuickOpen { roots, query } => {
-                    let mut matches = self
-                        .walk(&roots, cancel)?
+                    let (paths, walk_truncated) = self.walk(&roots, cancel)?;
+                    let mut matches = paths
                         .into_iter()
                         .filter_map(|p| {
                             hedit_core::folder::fuzzy_score(&p.to_string_lossy(), &query)
@@ -219,7 +231,7 @@ impl Files {
                         })
                         .collect::<Vec<_>>();
                     matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-                    let truncated = matches.len() > 2000;
+                    let truncated = walk_truncated || matches.len() > 2000;
                     matches.truncate(2000);
                     let entries = matches
                         .into_iter()
@@ -339,8 +351,16 @@ impl Files {
     ) -> std::result::Result<search::Results, String> {
         let regex = options.compile(query)?;
         let mut result = search::Results::default();
-        let mut retained = 0;
-        for path in self.walk(roots, cancel).map_err(|e| e.to_string())? {
+        // Leave room for the TaskResult wrapper and result metadata. Size each
+        // file with the actual wire codec before adding it to the response.
+        let mut remaining = protocol::MAX_VALUE - 1024;
+        let mut matched_text = 0;
+        let (paths, walk_truncated) = self.walk(roots, cancel).map_err(|e| e.to_string())?;
+        result.truncated = walk_truncated;
+        for path in paths {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Search cancelled.".into());
+            }
             if !filter.is_empty() && !search::glob(filter, &path.to_string_lossy()) {
                 continue;
             }
@@ -357,56 +377,45 @@ impl Files {
                 }
             };
             let text = open.get(&actual).unwrap_or(&disk);
-            let found = regex.find_iter(text).take(2001).collect::<Vec<_>>();
-            if found.is_empty() {
-                continue;
-            }
-            if found.len() > 2000
-                || result.hits.len() + found.len() > 20000
-                || retained + text.len() > 16 * 1024 * 1024
-            {
+            let search::FileMatches {
+                hits,
+                lines,
+                spans,
+                truncated,
+            } = search::file_matches(
+                &actual,
+                text,
+                &regex,
+                (search::MATCH_LIMIT - result.hits.len()).min(2000),
+                replacement.is_some(),
+            );
+            if truncated {
                 result.truncated = true;
                 break;
             }
-            let lines = text.lines().collect::<Vec<_>>();
-            let mut contexts = std::collections::BTreeMap::new();
-            for matched in &found {
-                let line = text[..matched.start()]
-                    .bytes()
-                    .filter(|b| *b == b'\n')
-                    .count();
-                let offset = text[..matched.start()].rfind('\n').map_or(0, |p| p + 1);
-                let column = text[offset..matched.start()].chars().count();
-                result.hits.push(search::Hit {
-                    path: actual.clone(),
-                    line: line + 1,
-                    column: column + 1,
-                    text: lines.get(line).unwrap_or(&"").chars().take(1000).collect(),
-                });
-                for n in line.saturating_sub(1)..=(line + 1).min(lines.len().saturating_sub(1)) {
-                    contexts.entry(n).or_insert(search::ContextLine {
-                        line: n + 1,
-                        text: lines.get(n).unwrap_or(&"").chars().take(1000).collect(),
-                        column: (n == line).then_some(column + 1),
-                    });
-                }
+            if hits.is_empty() {
+                continue;
             }
-            retained += text.len();
-            result.files.push(search::FileHits {
+            matched_text += text.len();
+            if matched_text > search::FILE_LIMIT as usize {
+                result.truncated = true;
+                break;
+            }
+            let file = search::FileHits {
                 path: actual.clone(),
-                count: found.len(),
-                lines: contexts.into_values().collect(),
-            });
-            if let Some(replacement) = replacement {
-                let after = if options.regex {
-                    regex.replace_all(text, replacement).into_owned()
-                } else {
-                    regex
-                        .replace_all(text, regex::NoExpand(replacement))
-                        .into_owned()
-                };
+                count: hits.len(),
+                lines,
+            };
+            let plan = if let Some(replacement) = replacement {
+                let (after, _) = search::replace_matches(
+                    text,
+                    replacement,
+                    options.regex.then_some(&regex),
+                    &spans,
+                    remaining.saturating_sub(text.len()),
+                )?;
                 let hash: [u8; 32] = hash.try_into().map_err(|_| "Invalid source identity")?;
-                result.plans.push(search::FilePlan {
+                Some(search::FilePlan {
                     path: actual.clone(),
                     open: open.contains_key(&actual),
                     before: text.clone(),
@@ -415,8 +424,18 @@ impl Files {
                     encoding,
                     bom,
                     selected: true,
-                });
-            }
+                })
+            } else {
+                None
+            };
+            let Ok(size) = protocol::encoded_size(&(&hits, &file, &plan), remaining) else {
+                result.truncated = true;
+                break;
+            };
+            remaining -= size;
+            result.hits.extend(hits);
+            result.files.push(file);
+            result.plans.extend(plan);
         }
         Ok(result)
     }

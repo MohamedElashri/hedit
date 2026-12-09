@@ -1,6 +1,7 @@
 //! Shared Unicode search and reviewable, guarded folder replacements.
 use regex::{Regex, RegexBuilder};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -9,6 +10,44 @@ use std::{
 
 pub const MATCH_LIMIT: usize = 20_000;
 pub const FILE_LIMIT: u64 = 16 * 1024 * 1024;
+const REPLACEMENT_LIMIT: usize = 64 * 1024 * 1024;
+/// Memory reserved for one SSH task's immutable open-buffer snapshot.
+#[derive(Default)]
+pub struct RemoteOverlayBudget {
+    bytes: usize,
+    files: usize,
+}
+
+impl RemoteOverlayBudget {
+    pub fn reserve(&mut self, path: &Path, text_bytes: usize) -> Result<(), String> {
+        let bytes = self
+            .bytes
+            .saturating_add(path.as_os_str().len())
+            .saturating_add(text_bytes);
+        if self.files == 128 || bytes > FILE_LIMIT as usize {
+            return Err("The SSH search snapshot exceeds 16 MiB or 128 files. Narrow the folders or save some edits and retry.".into());
+        }
+        self.bytes = bytes;
+        self.files += 1;
+        Ok(())
+    }
+}
+
+pub fn remote_open_buffers<'a>(
+    roots: &[PathBuf],
+    open: impl IntoIterator<Item = (PathBuf, &'a str)>,
+) -> Result<HashMap<PathBuf, String>, String> {
+    let mut budget = RemoteOverlayBudget::default();
+    let mut snapshot = HashMap::new();
+    for (path, text) in open {
+        if roots.iter().any(|root| path.starts_with(root)) {
+            budget.reserve(&path, text.len())?;
+            snapshot.insert(path, text.to_owned());
+        }
+    }
+    Ok(snapshot)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -117,39 +156,78 @@ pub fn replace(
 ) -> Result<(String, usize), String> {
     let re = options.compile(query)?;
     let found = matching_ranges(&re, text, scope)?;
-    replace_matches(text, replacement, options.regex.then_some(&re), &found)
+    replace_matches(
+        text,
+        replacement,
+        options.regex.then_some(&re),
+        &found,
+        REPLACEMENT_LIMIT,
+    )
 }
 
-fn replace_matches(
+pub fn replace_matches(
     text: &str,
     replacement: &str,
     captures: Option<&Regex>,
     found: &[Range<usize>],
+    limit: usize,
 ) -> Result<(String, usize), String> {
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    if let Some(re) = captures {
-        for hit in found {
-            let captures = re.captures_at(text, hit.start).unwrap();
-            out.push_str(&text[at..hit.start]);
-            captures.expand(replacement, &mut out);
-            at = hit.end;
-            if out.len() > 64 * 1024 * 1024 {
-                return Err("Replacement exceeds 64 MiB; narrow the search.".into());
-            }
-        }
-    } else {
-        for hit in found {
-            out.push_str(&text[at..hit.start]);
-            out.push_str(replacement);
-            at = hit.end;
-            if out.len() > 64 * 1024 * 1024 {
-                return Err("Replacement exceeds 64 MiB; narrow the search.".into());
-            }
-        }
+    fn exceeded() -> String {
+        "Replacement exceeds the preview limit. Narrow the search or shorten the replacement."
+            .into()
     }
-    if out.len() + text.len() - at > 64 * 1024 * 1024 {
-        return Err("Replacement exceeds 64 MiB; narrow the search.".into());
+    if replacement.len() > limit {
+        return Err(exceeded());
+    }
+    let indices: HashMap<_, _> = captures
+        .into_iter()
+        .flat_map(Regex::capture_names)
+        .enumerate()
+        .filter_map(|(index, name)| Some((name?, index)))
+        .collect();
+    let mut out = String::with_capacity(text.len().min(limit));
+    let mut at = 0;
+    for hit in found {
+        let preceding = text.get(at..hit.start).ok_or("Invalid search match.")?;
+        if hit.end < hit.start
+            || !text.is_char_boundary(hit.end)
+            || out.len().saturating_add(preceding.len()) > limit
+        {
+            return Err(exceeded());
+        }
+        out.push_str(preceding);
+        if let Some(regex) = captures {
+            let captures = regex
+                .captures_at(text, hit.start)
+                .ok_or("Search match changed.")?;
+            let mut overflow = false;
+            regex_automata::util::interpolate::string(
+                replacement,
+                |index, out| {
+                    if let Some(value) = captures.get(index) {
+                        if out.len() + value.len() > limit {
+                            overflow = true;
+                        } else if !overflow {
+                            out.push_str(value.as_str());
+                        }
+                    }
+                },
+                |name| indices.get(name).copied(),
+                &mut out,
+            );
+            if overflow || out.len() > limit {
+                return Err(exceeded());
+            }
+        } else {
+            if out.len() + replacement.len() > limit {
+                return Err(exceeded());
+            }
+            out.push_str(replacement);
+        }
+        at = hit.end;
+    }
+    if out.len() + text.len() - at > limit {
+        return Err(exceeded());
     }
     out.push_str(&text[at..]);
     Ok((out, found.len()))
@@ -377,33 +455,28 @@ fn glob_matches(pattern: &str, text: &str, backslash_escape: bool) -> bool {
 /// The lines to show for matches on `matched` lines (1-based, with the
 /// column of the first match): each with the line before and after it.
 fn context(text: &str, matched: &[(usize, usize, String)]) -> Vec<ContextLine> {
-    let lines: Vec<&str> = text.split('\n').collect();
     let mut wanted: Vec<usize> = matched
         .iter()
-        .flat_map(|(line, _, _)| line.saturating_sub(1).max(1)..=(line + 1).min(lines.len()))
+        .flat_map(|(line, _, _)| line.saturating_sub(1).max(1)..=line + 1)
         .collect();
     wanted.sort_unstable();
     wanted.dedup();
+    let mut lines = text.split('\n').enumerate();
     wanted
         .into_iter()
-        .map(|line| {
+        .map_while(|line| {
+            let (_, source) = lines.find(|(index, _)| *index + 1 == line)?;
             let hit = matched
                 .binary_search_by_key(&line, |(number, _, _)| *number)
                 .ok();
-            ContextLine {
+            Some(ContextLine {
                 line,
                 text: hit.map_or_else(
-                    || {
-                        lines[line - 1]
-                            .trim_end_matches('\r')
-                            .chars()
-                            .take(240)
-                            .collect()
-                    },
+                    || source.trim_end_matches('\r').chars().take(240).collect(),
                     |index| matched[index].2.clone(),
                 ),
                 column: hit.map(|index| matched[index].1),
-            }
+            })
         })
         .collect()
 }
@@ -420,6 +493,70 @@ fn excerpt(line: &str, match_byte: usize) -> String {
     text.extend(line.chars().skip(skip).take(LIMIT - usize::from(skip > 0)));
     text
 }
+pub struct FileMatches {
+    pub hits: Vec<Hit>,
+    pub lines: Vec<ContextLine>,
+    pub spans: Vec<Range<usize>>,
+    pub truncated: bool,
+}
+
+pub fn file_matches(
+    path: &Path,
+    text: &str,
+    regex: &Regex,
+    limit: usize,
+    for_replacement: bool,
+) -> FileMatches {
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    let mut matched = Vec::new();
+    let mut spans = Vec::new();
+    let mut line = 1;
+    let mut column = 1;
+    let mut previous = 0;
+    let mut line_start = 0;
+    for hit in regex.find_iter(text) {
+        if hits.len() == limit {
+            truncated = true;
+            break;
+        }
+        for newline in memchr::memchr_iter(b'\n', &text.as_bytes()[previous..hit.start()]) {
+            line += 1;
+            line_start = previous + newline + 1;
+            column = 1;
+        }
+        column += text[line_start.max(previous)..hit.start()]
+            .encode_utf16()
+            .count();
+        previous = hit.start();
+        if matched.last().is_none_or(|(number, _, _)| *number != line) {
+            let end = text[hit.start()..]
+                .find('\n')
+                .map_or(text.len(), |i| hit.start() + i);
+            matched.push((
+                line,
+                column,
+                excerpt(&text[line_start..end], hit.start() - line_start),
+            ));
+        }
+        if for_replacement {
+            spans.push(hit.range());
+        }
+        hits.push(Hit {
+            path: path.to_owned(),
+            line,
+            column,
+            text: matched.last().unwrap().2.clone(),
+        });
+    }
+    FileMatches {
+        hits,
+        lines: context(text, &matched),
+        spans,
+        truncated,
+    }
+}
+
 /// Search the files under `roots`, reading files open in the editor from
 /// `open` (their current, possibly unsaved, text) instead of from disk, and
 /// plan replacements when `replacement` is given.
@@ -443,7 +580,11 @@ pub fn folders(
                 query.into(),
                 replacement.map(str::to_owned),
                 options.clone(),
-                open.clone(),
+                remote_open_buffers(
+                    roots,
+                    open.iter()
+                        .map(|(path, text)| (path.clone(), text.as_str())),
+                )?,
             ),
             cancel,
         ) {
@@ -515,64 +656,41 @@ pub fn folders(
             };
             (text, bytes, encoding, bom)
         };
-        let first_hit = result.hits.len();
-        let mut matched = Vec::new();
-        let mut spans = Vec::new();
-        let mut line = 1;
-        let mut column = 1;
-        let mut previous = 0;
-        let mut line_start = 0;
-        for hit in regex.find_iter(&text) {
-            if result.hits.len() == MATCH_LIMIT {
-                result.truncated = true;
-                break;
-            }
-            for newline in memchr::memchr_iter(b'\n', &text.as_bytes()[previous..hit.start()]) {
-                line += 1;
-                line_start = previous + newline + 1;
-                column = 1;
-            }
-            column += text[line_start.max(previous)..hit.start()]
-                .encode_utf16()
-                .count();
-            previous = hit.start();
-            if matched.last().is_none_or(|(number, _, _)| *number != line) {
-                let end = text[hit.start()..]
-                    .find('\n')
-                    .map_or(text.len(), |i| hit.start() + i);
-                matched.push((
-                    line,
-                    column,
-                    excerpt(&text[line_start..end], hit.start() - line_start),
-                ));
-            }
-            if replacement.is_some() {
-                spans.push(hit.range());
-            }
-            result.hits.push(Hit {
+        let FileMatches {
+            hits,
+            lines,
+            spans,
+            truncated,
+        } = file_matches(
+            &path,
+            &text,
+            &regex,
+            MATCH_LIMIT - result.hits.len(),
+            replacement.is_some(),
+        );
+        if !hits.is_empty() {
+            result.files.push(FileHits {
                 path: path.clone(),
-                line,
-                column,
-                text: matched.last().unwrap().2.clone(),
+                count: hits.len(),
+                lines,
             });
+            result.hits.extend(hits);
         }
-        if result.hits.len() == first_hit {
-            if result.truncated {
-                break;
-            }
-            continue;
-        }
-        result.files.push(FileHits {
-            path: path.clone(),
-            count: result.hits.len() - first_hit,
-            lines: context(&text, &matched),
-        });
-        if result.truncated {
+        if truncated {
+            result.truncated = true;
             break;
         }
+        if spans.is_empty() {
+            continue;
+        }
         if let Some(replacement) = replacement {
-            let (after, _) =
-                replace_matches(&text, replacement, options.regex.then_some(&regex), &spans)?;
+            let (after, _) = replace_matches(
+                &text,
+                replacement,
+                options.regex.then_some(&regex),
+                &spans,
+                REPLACEMENT_LIMIT,
+            )?;
             if after == text {
                 continue;
             }
@@ -715,6 +833,37 @@ pub fn diff_with_labels(before: &str, after: &str, left: &str, right: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_budget_accounts_for_expanded_captures() {
+        let regex = Regex::new("(abc)").unwrap();
+        let hits: Vec<_> = regex.find_iter("abc").map(|hit| hit.range()).collect();
+        assert_eq!(
+            replace_matches("abc", "[$1$1]", Some(&regex), &hits, 8)
+                .unwrap()
+                .0,
+            "[abcabc]"
+        );
+        assert!(replace_matches("abc", "[$1$1]", Some(&regex), &hits, 7).is_err());
+    }
+
+    #[test]
+    fn ssh_open_snapshot_budget_is_scoped() {
+        let roots = vec![PathBuf::from("workspace/source")];
+        let open = [
+            (PathBuf::from("workspace/source/file"), "draft"),
+            (
+                PathBuf::from("workspace/source-other/file"),
+                "different scope",
+            ),
+        ];
+        let snapshot = remote_open_buffers(&roots, open).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[Path::new("workspace/source/file")], "draft");
+        assert!(RemoteOverlayBudget::default()
+            .reserve(Path::new("file"), FILE_LIMIT as usize)
+            .is_err());
+    }
 
     fn search_folder(root: &Path, replacement: Option<&str>) -> Result<Results, String> {
         folders(
