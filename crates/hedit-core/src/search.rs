@@ -9,6 +9,7 @@ use std::{
 
 pub const MATCH_LIMIT: usize = 20_000;
 pub const FILE_LIMIT: u64 = 16 * 1024 * 1024;
+pub(crate) const REPLACEMENT_PREVIEW_LIMIT: usize = 128 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -572,7 +573,7 @@ pub fn folders(
                 continue;
             }
             retained += text.len() + after.len();
-            if retained > 128 * 1024 * 1024 {
+            if retained > REPLACEMENT_PREVIEW_LIMIT {
                 return Err("Replacement preview exceeds 128 MiB; narrow the search.".into());
             }
             result.plans.push(FilePlan {
@@ -644,6 +645,7 @@ pub(crate) fn verify_written(path: &Path, written: &[u8; 32]) -> Result<(), Stri
 }
 
 fn has_disk_digest(path: &Path, expected: &[u8; 32]) -> Result<bool, String> {
+    crate::document::Document::recover_reviewed_save(path)?;
     let limit = crate::text_encoding::DECODE_LIMIT;
     let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.len() > limit {

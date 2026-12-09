@@ -54,6 +54,9 @@ pub fn set_excludes(folders: &[String], files: &[String]) -> Result<(), String> 
 
 /// Whether a folder or file with this name is hidden from folder walks.
 pub fn excluded(name: &str, directory: bool) -> bool {
+    if crate::document::Document::reviewed_save_artifact(name) {
+        return true;
+    }
     let current = EXCLUDES.read().unwrap_or_else(|e| e.into_inner()).clone();
     match current {
         Some(excludes) if directory => excludes.folders.is_match(name),
@@ -83,6 +86,9 @@ pub struct FolderListing {
 }
 
 pub fn read_directory(path: PathBuf) -> Result<FolderListing, String> {
+    use crate::document::Document;
+    const RECOVERY_LIMIT: usize = 8;
+
     if let Some(result) = crate::backend::file(path.as_path(), crate::backend::FsQuery::List) {
         return result;
     }
@@ -92,38 +98,64 @@ pub fn read_directory(path: PathBuf) -> Result<FolderListing, String> {
     let mut entries = Vec::new();
     let mut truncated = false;
     let mut unsupported_names = false;
+    let mut recovery_attempts = 0;
+    let mut recovered_file = false;
     for (visited, entry) in fs::read_dir(&path).map_err(|e| e.to_string())?.enumerate() {
         if visited >= 2000 {
             truncated = true;
             break;
         }
         let entry = entry.map_err(|e| e.to_string())?;
+        let mut entry_path = entry.path();
+        let kind = if entry
+            .file_name()
+            .to_str()
+            .is_some_and(Document::reviewed_save_artifact)
+        {
+            if recovery_attempts == RECOVERY_LIMIT {
+                continue;
+            }
+            recovery_attempts += 1;
+            let Ok(Some(recovered)) = Document::recover_reviewed_save_entry(entry_path) else {
+                continue;
+            };
+            let Ok(metadata) = fs::symlink_metadata(&recovered) else {
+                continue;
+            };
+            recovered_file = true;
+            entry_path = recovered;
+            metadata.file_type()
+        } else {
+            entry.file_type().map_err(|e| e.to_string())?
+        };
         // Folder paths are UTF-8. Never expose a lossy path that could name a
         // different file (for example a literal Unicode replacement character).
-        if entry.file_name().to_str().is_none() {
+        let Some(name) = entry_path.file_name().and_then(|name| name.to_str()) else {
             unsupported_names = true;
             continue;
-        }
-        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        };
         // Follow symlinks, but omit broken links and special files such as pipes.
         let (is_directory, is_file) = if kind.is_symlink() {
-            match fs::metadata(entry.path()) {
+            match fs::metadata(&entry_path) {
                 Ok(metadata) => (metadata.is_dir(), metadata.is_file()),
                 Err(_) => continue,
             }
         } else {
             (kind.is_dir(), kind.is_file())
         };
-        if (is_directory || is_file)
-            && !excluded(&entry.file_name().to_string_lossy(), is_directory)
-        {
+        if (is_directory || is_file) && !excluded(name, is_directory) {
             entries.push(FolderEntry {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                path: entry.path().to_string_lossy().into_owned(),
+                name: name.to_owned(),
+                path: entry_path.to_string_lossy().into_owned(),
                 is_directory,
                 is_symlink: kind.is_symlink(),
             });
         }
+    }
+    if recovered_file {
+        // A live directory iterator may also emit a file we just recovered.
+        let mut seen = std::collections::HashSet::new();
+        entries.retain(|entry| seen.insert(entry.path.clone()));
     }
     entries.sort_by_cached_key(|entry| (!entry.is_directory, entry.name.to_lowercase()));
     Ok(FolderListing {
