@@ -1,4 +1,5 @@
 //! Cached native equation and Mermaid rendering, performed off the UI thread.
+use super::markdown::{PixelBudget, PixelReservation, PreviewImageError, PIXEL_LIMIT};
 use super::*;
 use std::{collections::HashMap, sync::Mutex};
 
@@ -33,8 +34,9 @@ pub(super) struct Raster {
 }
 
 struct Entry {
-    result: Option<Result<Arc<Raster>, String>>,
+    result: Option<Result<Arc<Raster>, PreviewImageError>>,
     tiles: Vec<Tile>,
+    reservation: Option<PixelReservation>,
 }
 
 struct Tile {
@@ -49,9 +51,17 @@ pub(super) struct Media {
     entries: Mutex<HashMap<Key, Arc<Mutex<Entry>>>>,
     working: Arc<std::sync::atomic::AtomicUsize>,
     appearance: Mutex<Option<(u32, [u8; 4], bool)>>,
+    pixels: Arc<PixelBudget>,
 }
 
 impl Media {
+    pub(super) fn with_budget(pixels: Arc<PixelBudget>) -> Self {
+        Self {
+            pixels,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn set_appearance(&self, size: f32, color: egui::Color32, dark: bool) {
         let current = (size.to_bits(), color.to_array(), dark);
         let mut appearance = self.appearance.lock().unwrap();
@@ -143,23 +153,42 @@ impl Media {
             dark: ui.visuals().dark_mode,
         };
         let mut entries = self.entries.lock().unwrap();
+        if entries.get(&key).is_some_and(|entry| {
+            matches!(&entry.lock().unwrap().result, Some(Err(error)) if error.can_retry(&self.pixels))
+        }) {
+            entries.remove(&key);
+        }
+        let at_capacity = !entries.contains_key(&key) && entries.len() >= 256;
         let entry = if let Some(entry) = entries.get(&key) {
             Some(entry.clone())
-        } else if self.working.load(Ordering::Relaxed) < 2 {
+        } else if !at_capacity && self.working.load(Ordering::Relaxed) < 2 {
             let entry = Arc::new(Mutex::new(Entry {
                 result: None,
                 tiles: vec![],
+                reservation: None,
             }));
             entries.insert(key.clone(), entry.clone());
             self.working.fetch_add(1, Ordering::Relaxed);
             let output = entry.clone();
+            let pixels = self.pixels.clone();
             let working = self.working.clone();
             let ctx = ui.ctx().clone();
             let request = key.clone();
             thread::spawn(move || {
-                let result = std::panic::catch_unwind(|| render(&request))
-                    .unwrap_or_else(|_| Err("The renderer could not process this input.".into()));
-                output.lock().unwrap().result = Some(result.map(Arc::new));
+                let result = jobs::run(|| render(&request))
+                    .map_err(PreviewImageError::Render)
+                    .and_then(|raster| {
+                        let reservation = pixels
+                            .reserve(raster.image.pixels.len())
+                            .map_err(PreviewImageError::Capacity)?;
+                        Ok((Arc::new(raster), reservation))
+                    });
+                let mut output = output.lock().unwrap();
+                output.result = Some(result.map(|(raster, reservation)| {
+                    output.reservation = Some(reservation);
+                    raster
+                }));
+                drop(output);
                 working.fetch_sub(1, Ordering::Relaxed);
                 ctx.request_repaint();
             });
@@ -170,7 +199,10 @@ impl Media {
         drop(entries);
         let result = entry
             .as_ref()
-            .and_then(|entry| entry.lock().unwrap().result.clone());
+            .and_then(|entry| entry.lock().unwrap().result.clone())
+            .or_else(|| {
+                at_capacity.then(|| Err(PreviewImageError::Render(PIXEL_LIMIT.to_owned())))
+            });
         let wide_inline = !block
             && result
                 .as_ref()
@@ -209,14 +241,14 @@ impl Media {
                             "Math could not be rendered"
                         },
                     )
-                    .on_hover_text(error);
+                    .on_hover_text(error.message());
                 }
                 ui.label(
                     RichText::new(source.trim_end_matches('\n'))
                         .monospace()
                         .text_style(egui::TextStyle::Monospace),
                 )
-                .on_hover_text(error);
+                .on_hover_text(error.message());
             }
             None => {
                 if block {
@@ -534,6 +566,9 @@ fn rasterize_with_fonts(
     }
     let width = (size.x * scale).ceil().max(1.0) as u32;
     let height = (size.y * scale).ceil().max(1.0) as u32;
+    if u64::from(width) * u64::from(height) > 4_020_000 {
+        return Err("The figure is too large.".into());
+    }
     let mut pixels = tiny_skia::Pixmap::new(width, height).ok_or("The figure is too large.")?;
     resvg::render(
         &tree,
@@ -610,6 +645,7 @@ mod tests {
                         baseline: Some(2.0),
                     }))),
                     tiles: vec![],
+                    reservation: None,
                 }));
                 media
                     .entries

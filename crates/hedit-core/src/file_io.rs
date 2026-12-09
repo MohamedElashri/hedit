@@ -6,6 +6,11 @@ use std::{
     path::Path,
 };
 
+#[cfg(windows)]
+mod windows_local;
+#[cfg(windows)]
+pub use windows_local::open_local_regular;
+
 pub fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
