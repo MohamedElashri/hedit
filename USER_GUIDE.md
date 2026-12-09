@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/MohamedElashri/hedit/main/install.s
 ```
 
 The installer authenticates the release checksum before unpacking. It pins the
-v0.8.0 packages and uses `gh attestation verify` for signed releases. It installs
+final legacy release and uses `gh attestation verify` for signed releases. It installs
 under `~/.local` on Linux or `~/Applications` on macOS. Add `~/.local/bin` to
 `PATH` for the `hedit` command. To inspect the script, select a release, or
 change the destination:
