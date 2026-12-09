@@ -65,21 +65,18 @@ fn add_metadata_directory(reply: &mut Reply, path: &Path) {
     }
 }
 fn metadata_directories(git: &hedit::git::Git, root: &Path, reply: &mut Reply) {
-    for args in [
-        ["rev-parse", "--absolute-git-dir"],
-        ["rev-parse", "--git-common-dir"],
-    ] {
-        if let Ok(value) = git.command(root, &args) {
-            let path = git_metadata_path(root, &value);
-            add_metadata_directory(reply, &path);
-            // Git's reftable backend keeps its tables below the metadata root.
-            let reftable = path.join("reftable");
-            if reftable.is_dir() {
-                add_metadata_directory(reply, &reftable);
+    match git.metadata_directories(root) {
+        Ok(directories) => {
+            for path in directories {
+                add_metadata_directory(reply, &path);
+                // Git's reftable backend keeps its tables below the metadata root.
+                let reftable = path.join("reftable");
+                if reftable.is_dir() {
+                    add_metadata_directory(reply, &reftable);
+                }
             }
-        } else {
-            reply.limited = true;
         }
+        Err(_) => reply.limited = true,
     }
     // Loose branch refs are below refs/heads, outside a non-recursive .git watch.
     // --git-path also resolves shared refs correctly for linked worktrees.
@@ -266,7 +263,7 @@ impl HeditApp {
         match thread::Builder::new()
             .name("hedit-explorer-status".into())
             .spawn(move || {
-                let git = hedit::git::Git { cancel: stop };
+                let git = trust.runner(stop);
                 let result = collect(&git, &trust, generation, roots, local);
                 let _ = tx.send(result);
                 wake.request_repaint();
@@ -453,6 +450,7 @@ mod reference_watch_tests {
         let started = Instant::now();
         let mut quiet = None;
         loop {
+            app.poll_source_control(&ctx);
             app.poll_explorer_badges(&ctx);
             app.poll_workspace_watch(&ctx);
             app.project.poll();

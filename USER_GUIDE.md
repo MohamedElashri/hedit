@@ -622,8 +622,9 @@ helpers, SSH agent, signing, and hooks.
 
 Choose **Trust Git Repository** in Source Control to allow status, diffs,
 and Explorer Git badges for a local repository. Git can run programs configured
-by the repository. Trust is specific to the repository and lasts for the current
-window. Mini Diff can read the stored HEAD version before trust is granted.
+by the repository. Trust applies to the current repository and window, and is
+cleared if you detach its folder or replace its Git metadata. Mini Diff can read
+the stored HEAD version before trust is granted.
 
 | Task | Usage |
 | --- | --- |

@@ -151,6 +151,7 @@ mod workbench;
 mod workbench_navigation;
 mod workbench_panel;
 mod workspace_symbols;
+mod workspace_trust;
 mod workspace_undo;
 mod workspace_watch;
 

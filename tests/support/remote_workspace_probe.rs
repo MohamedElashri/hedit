@@ -824,9 +824,7 @@ fn run() -> Result<(), String> {
         doc.history(false, 0, revision)?;
     }
     remote.flush()?;
-    let git = hedit::git::Git {
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
+    let git = hedit::git::Git::default();
     assert!(git.snapshot(&remote.root(), 100).is_err());
     remote.trust(true)?;
     let root = git.discover(&remote.root())?;

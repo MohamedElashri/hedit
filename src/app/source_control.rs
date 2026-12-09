@@ -12,7 +12,10 @@ mod inspect;
 #[cfg(test)]
 #[path = "source_control_tests.rs"]
 mod tests;
+mod trust;
 mod ux;
+pub(super) use trust::GitTrust;
+use trust::Repository;
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum View {
@@ -56,6 +59,10 @@ struct StageRequest {
     message: String,
     after: Option<Operation>,
 }
+type PendingTrust = (
+    PathBuf,
+    Receiver<Result<workspace_trust::Grant<Repository>, String>>,
+);
 struct Reply {
     repositories: Vec<(PathBuf, PathBuf)>,
     explicit_repository: bool,
@@ -119,6 +126,7 @@ pub(super) struct SourceControl {
     removed_folders: BTreeSet<PathBuf>,
     explicit_roots: BTreeSet<PathBuf>,
     trust: GitTrust,
+    trust_pending: Option<PendingTrust>,
     pub view: View,
     pub prompt: Option<Prompt>,
     pub pending: bool,
@@ -155,41 +163,18 @@ pub(super) struct SourceControl {
     tx: Sender<Option<Reply>>,
     rx: Receiver<Option<Reply>>,
 }
-/// Grants apply to a canonical local repository for the lifetime of this window.
-/// The SSH helper enforces its own connection-scoped execution permissions.
-#[derive(Clone, Default)]
-pub(super) struct GitTrust(Arc<BTreeSet<PathBuf>>);
-impl GitTrust {
-    pub(super) fn grant(&mut self, root: PathBuf) {
-        Arc::make_mut(&mut self.0).insert(root);
+fn snapshot(
+    git: &Git,
+    trust: &GitTrust,
+    root: &Path,
+    limit: usize,
+) -> Result<Option<Snapshot>, String> {
+    if !trust.permits(root) {
+        return Ok(None);
     }
-
-    fn permits(&self, root: &Path) -> bool {
-        hedit_core::backend::is_remote(root) || self.0.contains(root)
-    }
-
-    pub(super) fn check(&self, root: &Path) -> Result<(), String> {
-        if !self.permits(root) {
-            return Err("Trust this repository before running Git.".into());
-        }
-        if !hedit_core::backend::is_remote(root)
-            && !root.canonicalize().is_ok_and(|current| current == root)
-        {
-            return Err(
-                "The trusted Git repository moved. Open it again to review its location.".into(),
-            );
-        }
-        Ok(())
-    }
-
-    fn snapshot(&self, git: &Git, root: &Path, limit: usize) -> Result<Option<Snapshot>, String> {
-        if !self.permits(root) {
-            return Ok(None);
-        }
-        self.check(root)?;
-        git.snapshot(root, limit).map(Some)
-    }
+    git.snapshot(root, limit).map(Some)
 }
+
 impl SourceControl {
     pub(super) fn git_trust(&self) -> GitTrust {
         self.trust.clone()
@@ -229,6 +214,7 @@ impl Default for SourceControl {
             removed_folders: BTreeSet::new(),
             explicit_roots: BTreeSet::new(),
             trust: GitTrust::default(),
+            trust_pending: None,
             view: View::default(),
             prompt: None,
             pending: false,
@@ -368,10 +354,8 @@ impl SourceControl {
             self.ux.notice = None;
         }
         self.cancel = Arc::new(AtomicBool::new(false));
-        let git = Git {
-            cancel: self.cancel.clone(),
-        };
         let trust = self.git_trust();
+        let git = trust.runner(self.cancel.clone());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let selection = self.selection.clone();
@@ -385,9 +369,7 @@ impl SourceControl {
         }
         thread::spawn(move || {
             let stage_review = stage_request.map(|request| {
-                let review = trust
-                    .check(&directory)
-                    .and_then(|()| git.stage_review(&directory, &request.paths));
+                let review = git.stage_review(&directory, &request.paths);
                 (request, review)
             });
             let mut committed = match &operation {
@@ -400,23 +382,18 @@ impl SourceControl {
             };
             let outcome = operation.map(|op| {
                 let result = if initializing {
-                    git.execute(&directory, &op)
+                    Git::new(git.cancel.clone()).execute(&directory, &op)
                 } else {
-                    trust
-                        .check(&directory)
-                        .and_then(|()| git.execute(&directory, &op))
+                    git.execute(&directory, &op)
                 };
                 if result.is_err() {
                     committed = None;
                 }
                 let message = result?;
                 if let Some(after) = after {
-                    let next = trust
-                        .check(&directory)
-                        .and_then(|()| git.execute(&directory, &after))
-                        .map_err(|error| {
-                            format!("Commit created. The next Git action failed.\n{error}")
-                        })?;
+                    let next = git.execute(&directory, &after).map_err(|error| {
+                        format!("Commit created. The next Git action failed.\n{error}")
+                    })?;
                     Ok(format!("{message}\n{next}"))
                 } else {
                     Ok(message)
@@ -432,7 +409,7 @@ impl SourceControl {
             let snapshot = discovered
                 .as_ref()
                 .map_err(Clone::clone)
-                .and_then(|root| trust.snapshot(&git, root, limit));
+                .and_then(|root| snapshot(&git, &trust, root, limit));
             let ready = snapshot.as_ref().ok().and_then(Option::as_ref);
             let root = match &snapshot {
                 Ok(Some(state)) => Some(state.root.clone()),
@@ -596,10 +573,40 @@ impl HeditApp {
         let Some(root) = self.source_control.trust_required().map(Path::to_owned) else {
             return;
         };
-        self.source_control.trust.grant(root);
         self.source_control.error = None;
-        self.explorer.badges.invalidate();
-        self.source_control.request(ctx, None);
+        self.source_control.pending = true;
+        let (sender, receiver) = mpsc::channel();
+        self.source_control.trust_pending = Some((root.clone(), receiver));
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = sender.send(Repository::capture(&Git::default(), &root));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_git_trust(&mut self, ctx: &egui::Context) {
+        let Some((root, reply)) = self.source_control.trust_pending.as_ref() else {
+            return;
+        };
+        let result = match reply.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Could not record Git trust.".into()),
+        };
+        let root = root.clone();
+        self.source_control.trust_pending = None;
+        self.source_control.pending = false;
+        if self.source_control.root.as_ref() != Some(&root) || self.closing {
+            return;
+        }
+        match result {
+            Ok(grant) => {
+                self.source_control.trust.insert(root, grant);
+                self.explorer.badges.invalidate();
+                self.source_control.request(ctx, None);
+            }
+            Err(error) => self.source_control.error = Some(error),
+        }
     }
 
     fn git_trust_prompt(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
@@ -682,10 +689,8 @@ impl HeditApp {
         }
         self.source_control.pending = true;
         self.source_control.cancel = Arc::new(AtomicBool::new(false));
-        let git = Git {
-            cancel: self.source_control.cancel.clone(),
-        };
         let trust = self.source_control.git_trust();
+        let git = trust.runner(self.source_control.cancel.clone());
         let tx = self.source_control.tx.clone();
         let ctx = ctx.clone();
         // Use a separate result channel for the directory picker/discovery so
@@ -702,7 +707,7 @@ impl HeditApp {
                 .map(|(_, root)| root.clone())
                 .or_else(|| directories.first().cloned());
             let snapshot = match roots.first() {
-                Some((_, root)) => trust.snapshot(&git, root, 200),
+                Some((_, root)) => snapshot(&git, &trust, root, 200),
                 None => Err(error.unwrap_or_else(|| "Choose a repository folder to begin.".into())),
             };
             let _ = tx.send(Some(Reply {
@@ -754,12 +759,12 @@ impl HeditApp {
                 ctx.request_repaint();
                 return;
             }
-            let git = Git { cancel };
+            let git = trust.runner(cancel);
             let discovered = git.discover(&directory);
             let snapshot = discovered
                 .as_ref()
                 .map_err(Clone::clone)
-                .and_then(|root| trust.snapshot(&git, root, 200));
+                .and_then(|root| snapshot(&git, &trust, root, 200));
             let root = discovered.unwrap_or(directory);
             let _ = tx.send(Some(Reply {
                 repositories: vec![],
@@ -794,9 +799,22 @@ impl HeditApp {
                 .then(|| folder.canonicalize().ok())
                 .flatten();
             let location = canonical.as_deref().unwrap_or(&folder);
-            state
-                .explicit_roots
-                .retain(|root| !root.starts_with(location) && !location.starts_with(root));
+            let discovered = state.discovered_roots.get(&folder).cloned();
+            let affected = |root: &Path| {
+                root.starts_with(location)
+                    || location.starts_with(root)
+                    || discovered.as_deref() == Some(root)
+            };
+            state.explicit_roots.retain(|root| !affected(root));
+            state.trust.retain(|root| !affected(root));
+            if state
+                .trust_pending
+                .as_ref()
+                .is_some_and(|(root, _)| affected(root))
+            {
+                state.trust_pending = None;
+                state.pending = false;
+            }
             state.removed_folders.extend(canonical);
             state.removed_folders.insert(folder);
         }
@@ -848,6 +866,12 @@ impl HeditApp {
             .collect();
         if !removed.is_empty() {
             self.git_folders_removed(removed);
+        }
+        self.poll_git_trust(ctx);
+        if self.source_control.snapshot.is_some() && self.source_control.trust_required().is_some()
+        {
+            self.source_control
+                .set_root(self.source_control.root.clone());
         }
         self.source_control.sidebar_visible = self.git_sidebar_visible();
         self.source_control.status_visible =
@@ -926,7 +950,7 @@ impl HeditApp {
                 continue;
             }
             match reply.snapshot {
-                Ok(Some(snapshot)) => {
+                Ok(Some(snapshot)) if state.trust.permits(&snapshot.root) => {
                     state.snapshot = Some(Arc::new(snapshot));
                     if state.selection == reply.requested_selection {
                         let same_diff = state.selection == reply.selection
@@ -962,7 +986,7 @@ impl HeditApp {
                         }
                     }
                 }
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(error) => {
                     state.snapshot = None;
                     state.change_groups = ChangeGroups::default();
@@ -2775,10 +2799,9 @@ impl HeditApp {
         self.source_control.ux.activity = Some("Cloning repository…");
         self.source_control.ux.completion = Some("Repository cloned");
         self.source_control.cancel = Arc::new(AtomicBool::new(false));
-        let git = Git {
-            cancel: self.source_control.cancel.clone(),
-        };
+        let git = Git::new(self.source_control.cancel.clone());
         let trust = self.source_control.git_trust();
+        let scoped_git = trust.runner(git.cancel.clone());
         let tx = self.source_control.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
@@ -2791,7 +2814,7 @@ impl HeditApp {
                     .map(|r| format!("Cloned repository into {}", r.display()))
                     .map_err(Clone::clone),
             );
-            let snapshot = cloned.and_then(|root| trust.snapshot(&git, &root, 200));
+            let snapshot = cloned.and_then(|root| snapshot(&scoped_git, &trust, &root, 200));
             let _ = tx.send(Some(Reply {
                 repositories: vec![],
                 explicit_repository: true,

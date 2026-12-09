@@ -22,9 +22,12 @@ pub use inspect::{
     BlameLine, Comparison, HistoryScope, Reconciliation, ReflogEntry, StashPreview, Tag,
 };
 
+type Authority = dyn Fn(&Path) -> Result<()> + Send + Sync;
+
 #[derive(Clone, Default)]
 pub struct Git {
     pub cancel: Arc<AtomicBool>,
+    authorize: Option<Arc<Authority>>,
 }
 enum Invocation<'a> {
     Passive,
@@ -75,6 +78,23 @@ fn read_bounded(mut stream: impl Read) -> std::io::Result<Vec<u8>> {
 }
 
 impl Git {
+    pub fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            authorize: None,
+        }
+    }
+
+    /// Validate local repository authority immediately before launching each
+    /// command that can consume repository-controlled execution settings.
+    pub fn with_authority(
+        mut self,
+        authorize: impl Fn(&Path) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.authorize = Some(Arc::new(authorize));
+        self
+    }
+
     fn remote<T: serde::de::DeserializeOwned>(
         &self,
         root: &Path,
@@ -191,6 +211,13 @@ impl Git {
             use std::os::windows::process::CommandExt;
             command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         }
+        if let Some(authorize) = self
+            .authorize
+            .as_ref()
+            .filter(|_| matches!(invocation, Invocation::Repository { .. }))
+        {
+            authorize(root)?;
+        }
         let mut child = command.spawn().map_err(|e| {
             format!("Cannot start Git: {e}. Install Git and make sure it is on PATH.")
         })?;
@@ -300,13 +327,25 @@ impl Git {
             return result;
         }
 
-        let out = self.passive_read(directory, &["rev-parse", "--show-toplevel"])?;
+        self.passive_path(directory, "--show-toplevel")
+    }
+
+    fn passive_path(&self, directory: &Path, flag: &str) -> Result<PathBuf> {
+        let out = self.passive_read(directory, &["rev-parse", flag])?;
         let bytes = out.strip_suffix(b"\n").unwrap_or(&out);
         #[cfg(windows)]
         let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-        PathBuf::from(os_path(bytes)?)
+        directory
+            .join(os_path(bytes)?)
             .canonicalize()
             .map_err(|e| e.to_string())
+    }
+
+    pub fn metadata_directories(&self, root: &Path) -> Result<[PathBuf; 2]> {
+        Ok([
+            self.passive_path(root, "--absolute-git-dir")?,
+            self.passive_path(root, "--git-common-dir")?,
+        ])
     }
     /// Read a stored HEAD blob without attributes, text conversion, or fetching.
     pub fn head_blob(&self, root: &Path, relative: &str) -> Result<String> {

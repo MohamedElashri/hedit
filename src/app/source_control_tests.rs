@@ -148,6 +148,48 @@ fn local_source_control_requires_trust_for_each_repository() {
         .is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn replacing_repository_metadata_revokes_late_git_workers() {
+    let (directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let worker = app
+        .source_control
+        .git_trust()
+        .runner(Arc::new(AtomicBool::new(false)));
+    assert!(worker.status_files(&root).is_ok());
+
+    std::fs::rename(
+        root.join(".git"),
+        directory.path().join("previous-metadata"),
+    )
+    .unwrap();
+    git.command(&root, &["init", "-b", "replacement"]).unwrap();
+    assert!(worker.status_files(&root).is_err());
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.trust_required(), Some(root.as_path()));
+    assert!(app.source_control.snapshot.is_none());
+}
+
+#[test]
+fn reattaching_a_folder_requires_fresh_git_trust() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let worker = app
+        .source_control
+        .git_trust()
+        .runner(Arc::new(AtomicBool::new(false)));
+    app.close_folder();
+    assert!(worker.status_files(&root).is_err());
+    app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.trust_required(), Some(root.as_path()));
+    app.trust_git_repository(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot.is_some());
+    assert!(worker.status_files(&root).is_err());
+}
+
 #[test]
 fn sidebar_navigation_preserves_documents_and_review_is_an_explicit_reusable_tab() {
     let (_directory, ctx, mut app, _git) = fixture();

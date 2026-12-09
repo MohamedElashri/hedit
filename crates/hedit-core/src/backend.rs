@@ -184,7 +184,7 @@ impl Call {
                 }
             },
             Self::Git { path, query } => {
-                let git = git::Git { cancel };
+                let git = git::Git::new(cancel);
                 match query {
                     GitQuery::Command(args) => value(
                         git.command(&path, &args.iter().map(String::as_str).collect::<Vec<_>>())?,
