@@ -17,14 +17,14 @@ pub(super) struct TaskRequest {
     pub(super) epoch: u64,
     pub(super) call: Call,
     pub(super) stop: Arc<AtomicBool>,
-    pub(super) reply: mpsc::SyncSender<Result<Value, String>>,
+    pub(super) reply: mpsc::SyncSender<Result<TaskReply, String>>,
 }
 
 struct RunningTask {
     id: u64,
     read_only: bool,
     stop: Arc<AtomicBool>,
-    reply: mpsc::SyncSender<Result<Value, String>>,
+    reply: mpsc::SyncSender<Result<TaskReply, String>>,
 }
 
 #[derive(Default)]

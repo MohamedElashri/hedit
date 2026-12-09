@@ -62,7 +62,7 @@ fn read_bounded(mut stream: impl Read) -> std::io::Result<Vec<u8>> {
 }
 
 impl Git {
-    fn remote<T: serde::de::DeserializeOwned>(
+    fn remote<T: crate::backend::TaskOutput>(
         &self,
         root: &Path,
         query: crate::backend::GitQuery,

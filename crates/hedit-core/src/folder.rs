@@ -65,19 +65,19 @@ pub fn excluded(name: &str, directory: bool) -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FolderEntry {
+pub struct FolderEntry<P = String> {
     pub name: String,
-    pub path: String,
+    pub path: P,
     pub is_directory: bool,
     pub is_symlink: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FolderListing {
+pub struct FolderListing<P = String> {
     pub name: String,
-    pub path: String,
-    pub entries: Vec<FolderEntry>,
+    pub path: P,
+    pub entries: Vec<FolderEntry<P>>,
     pub truncated: bool,
     pub unsupported_names: bool,
 }
@@ -141,8 +141,8 @@ pub fn read_directory(path: PathBuf) -> Result<FolderListing, String> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QuickOpen {
-    pub entries: Vec<FolderEntry>,
+pub struct QuickOpen<P = String> {
+    pub entries: Vec<FolderEntry<P>>,
     pub truncated: bool,
     pub skipped_directories: u64,
 }
@@ -390,7 +390,7 @@ fn leaf_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-fn path_string(path: &Path) -> Result<String, String> {
+pub(crate) fn path_string(path: &Path) -> Result<String, String> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| "This path is not valid UTF-8. Manage it in the system file manager.".into())
@@ -436,14 +436,14 @@ fn require_absent(path: &Path) -> Result<(), String> {
 
 /// Create an empty file inside `parent`. Fails when the target already exists.
 pub fn create_file(parent: String, name: String) -> Result<String, String> {
-    if let Some(result) = crate::backend::file(
+    if let Some(result) = crate::backend::file::<PathBuf>(
         std::path::Path::new(&parent),
         crate::backend::FsQuery::Create {
             name: name.clone(),
             directory: false,
         },
     ) {
-        return result;
+        return result.and_then(|path| path_string(&path));
     }
 
     let leaf = leaf_name(&name)?.to_owned();
@@ -464,14 +464,14 @@ pub fn create_file(parent: String, name: String) -> Result<String, String> {
 
 /// Create a folder inside `parent`. Fails when the target already exists.
 pub fn create_folder(parent: String, name: String) -> Result<String, String> {
-    if let Some(result) = crate::backend::file(
+    if let Some(result) = crate::backend::file::<PathBuf>(
         std::path::Path::new(&parent),
         crate::backend::FsQuery::Create {
             name: name.clone(),
             directory: true,
         },
     ) {
-        return result;
+        return result.and_then(|path| path_string(&path));
     }
 
     let leaf = leaf_name(&name)?.to_owned();
@@ -488,11 +488,11 @@ pub fn create_folder(parent: String, name: String) -> Result<String, String> {
 
 /// Rename `from` to a sibling leaf `name`. Never overwrites an existing path.
 pub fn rename_path(from: String, name: String) -> Result<String, String> {
-    if let Some(result) = crate::backend::file(
+    if let Some(result) = crate::backend::file::<PathBuf>(
         std::path::Path::new(&from),
         crate::backend::FsQuery::Rename(name.clone()),
     ) {
-        return result;
+        return result.and_then(|path| path_string(&path));
     }
 
     let leaf = leaf_name(&name)?.to_owned();

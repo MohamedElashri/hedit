@@ -791,18 +791,15 @@ fn run() -> Result<(), String> {
         big.clone(),
         format!("BULK_OVERLAY_CANARY\n{}", "x".repeat(2 * 1024 * 1024)),
     )]);
-    let results: hedit::search::Results = serde_json::from_value(remote.request(
-        Call::Search {
-            roots: vec![remote.root()],
-            filter: String::new(),
-            query: "BULK_OVERLAY_CANARY".into(),
-            replacement: None,
-            options: Default::default(),
-            open: overlay,
-        },
+    let results = hedit::search::folders(
+        &[remote.root()],
+        "",
+        "BULK_OVERLAY_CANARY",
+        None,
+        &Default::default(),
+        &overlay,
         &AtomicBool::new(false),
-    )?)
-    .map_err(|e| e.to_string())?;
+    )?;
     assert_eq!(results.hits.len(), 1);
     assert_eq!(results.hits[0].path, big);
     let mut stale = remote.open(51, &path)?;

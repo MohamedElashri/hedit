@@ -4,9 +4,10 @@ use crate::{
     protocol::{Error, Result},
 };
 use hedit_core::{
-    backend::FsQuery,
+    backend::{FsQuery, SourceSnapshot, TaskReply},
     folder::{FolderEntry, FolderListing, QuickOpen},
     search,
+    wire_path::WirePath,
 };
 use rustix::fs::{self as fs, AtFlags, FileType, Mode, OFlags};
 use std::{
@@ -63,12 +64,11 @@ impl Files {
         .map(File::from)
         .map_err(|_| Error::Permission)
     }
-    fn listing(&self, path: &Path) -> Result<FolderListing> {
+    fn listing(&self, path: &Path) -> Result<FolderListing<WirePath>> {
         let dir = self.directory(path)?;
         let mut reader = fs::Dir::read_from(&dir).map_err(|_| Error::Storage)?;
         let mut entries = Vec::new();
         let mut truncated = false;
-        let mut unsupported = false;
         for (index, entry) in reader.by_ref().enumerate() {
             if index >= 2002 {
                 truncated = true;
@@ -79,10 +79,7 @@ impl Files {
             if bytes == b"." || bytes == b".." {
                 continue;
             }
-            let Ok(name) = std::str::from_utf8(bytes) else {
-                unsupported = true;
-                continue;
-            };
+            let name = String::from_utf8_lossy(bytes);
             let stat = fs::statat(&dir, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|_| Error::Storage)?;
             let kind = FileType::from_raw_mode(stat.st_mode);
@@ -90,15 +87,12 @@ impl Files {
                 continue;
             }
             let directory = kind == FileType::Directory;
-            if hedit_core::folder::excluded(name, directory) {
+            if hedit_core::folder::excluded(&name, directory) {
                 continue;
             }
             entries.push(FolderEntry {
-                name: name.into(),
-                path: self
-                    .actual(&path.join(name))?
-                    .to_string_lossy()
-                    .into_owned(),
+                name: name.into_owned(),
+                path: WirePath(self.actual(&path.join(std::ffi::OsStr::from_bytes(bytes)))?),
                 is_directory: directory,
                 is_symlink: false,
             });
@@ -111,10 +105,10 @@ impl Files {
                 .unwrap_or(actual.as_os_str())
                 .to_string_lossy()
                 .into_owned(),
-            path: actual.to_string_lossy().into_owned(),
+            path: WirePath(actual),
             entries,
             truncated,
-            unsupported_names: unsupported,
+            unsupported_names: false,
         })
     }
     fn walk(&self, roots: &[PathBuf], cancel: &AtomicBool) -> Result<Vec<PathBuf>> {
@@ -135,8 +129,9 @@ impl Files {
                 Err(_) => continue,
             };
             for entry in listing.entries {
-                let actual = PathBuf::from(entry.path);
-                let relative = actual
+                let relative = entry
+                    .path
+                    .0
                     .strip_prefix(&self.path)
                     .map_err(|_| Error::Permission)?
                     .to_owned();
@@ -210,15 +205,10 @@ impl Files {
         path: &Path,
         query: FsQuery,
         cancel: &AtomicBool,
-    ) -> std::result::Result<serde_json::Value, String> {
-        fn value(v: impl serde::Serialize) -> std::result::Result<serde_json::Value, String> {
-            serde_json::to_value(v).map_err(|_| "Cannot encode remote file metadata.".into())
-        }
-        let run = (|| -> Result<serde_json::Value> {
+    ) -> std::result::Result<TaskReply, String> {
+        let run = (|| -> Result<TaskReply> {
             Ok(match query {
-                FsQuery::List => {
-                    serde_json::to_value(self.listing(path)?).map_err(|_| Error::Protocol)?
-                }
+                FsQuery::List => TaskReply::FolderListing(self.listing(path)?),
                 FsQuery::QuickOpen { roots, query } => {
                     let mut matches = self
                         .walk(&roots, cancel)?
@@ -236,18 +226,17 @@ impl Files {
                         .map(|(_, p)| {
                             Ok(FolderEntry {
                                 name: p.to_string_lossy().into_owned(),
-                                path: self.actual(&p)?.to_string_lossy().into_owned(),
+                                path: WirePath(self.actual(&p)?),
                                 is_directory: false,
                                 is_symlink: false,
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    serde_json::to_value(QuickOpen {
+                    TaskReply::QuickOpen(QuickOpen {
                         entries,
                         truncated,
                         skipped_directories: 0,
                     })
-                    .map_err(|_| Error::Protocol)?
                 }
                 FsQuery::Entry => {
                     let bytes = Self::relative(path)?;
@@ -264,42 +253,34 @@ impl Files {
                             return Err(Error::Permission);
                         }
                     }
-                    serde_json::to_value(self.actual(path)?).map_err(|_| Error::Protocol)?
+                    TaskReply::Path(self.actual(path)?)
                 }
-                FsQuery::Read { limit } => {
-                    serde_json::to_value(self.read(path, limit)?).map_err(|_| Error::Protocol)?
-                }
+                FsQuery::Read { limit } => TaskReply::Bytes(self.read(path, limit)?),
                 FsQuery::SourceSnapshot => {
                     let (text, _, _, digest) =
                         host::read_encoded(&self.root, &Self::relative(path)?)?;
-                    serde_json::to_value(hedit_core::backend::SourceSnapshot {
+                    TaskReply::SourceSnapshot(SourceSnapshot {
                         text,
                         digest: digest.try_into().map_err(|_| Error::Protocol)?,
                     })
-                    .map_err(|_| Error::Protocol)?
                 }
-                FsQuery::ProjectTasks => {
-                    serde_json::to_value(self.task_catalog(path)?).map_err(|_| Error::Protocol)?
-                }
+                FsQuery::ProjectTasks => TaskReply::ProjectTasks(self.task_catalog(path)?),
                 FsQuery::Create { name, directory } => {
-                    serde_json::to_value(self.create(path, &name, directory)?)
-                        .map_err(|_| Error::Protocol)?
+                    TaskReply::Path(self.create(path, &name, directory)?)
                 }
                 FsQuery::Rename(name) => {
                     if name.contains(['/', '\\', '\0']) || name == "." || name == ".." {
                         return Err(Error::Permission);
                     }
-                    serde_json::to_value(
+                    TaskReply::Path(
                         self.move_entry(path, &path.parent().unwrap_or(Path::new("")).join(name))?,
                     )
-                    .map_err(|_| Error::Protocol)?
                 }
-                FsQuery::Move(target) => serde_json::to_value(self.move_entry(path, &target)?)
-                    .map_err(|_| Error::Protocol)?,
+                FsQuery::Move(target) => TaskReply::Path(self.move_entry(path, &target)?),
                 FsQuery::Duplicate(target) => {
                     let bytes = self.read(path, 32 * 1024 * 1024)?;
                     host::atomic_save(&self.root, &Self::relative(&target)?, &bytes, None)?;
-                    serde_json::Value::Null
+                    TaskReply::Done(())
                 }
                 FsQuery::DuplicateSibling(name) => {
                     if name.contains(['/', '\\', '\0']) || name == "." || name == ".." {
@@ -308,7 +289,7 @@ impl Files {
                     let target = path.parent().unwrap_or(Path::new("")).join(name);
                     let bytes = self.read(path, 32 * 1024 * 1024)?;
                     host::atomic_save(&self.root, &Self::relative(&target)?, &bytes, None)?;
-                    serde_json::to_value(self.actual(&target)?).map_err(|_| Error::Protocol)?
+                    TaskReply::Path(self.actual(&target)?)
                 }
                 FsQuery::Trash => {
                     let (parent, name) = host::parent(&self.root, &Self::relative(path)?)?;
@@ -321,7 +302,7 @@ impl Files {
                     )?;
                     parent.sync_all().map_err(|_| Error::Storage)?;
                     trash.sync_all().map_err(|_| Error::Storage)?;
-                    serde_json::Value::Null
+                    TaskReply::Done(())
                 }
                 FsQuery::Delete => {
                     let target = self.actual(path)?;
@@ -339,12 +320,11 @@ impl Files {
                         return Err(Error::Permission);
                     }
                     dir.into_std_file().sync_all().map_err(|_| Error::Storage)?;
-                    serde_json::Value::Null
+                    TaskReply::Done(())
                 }
             })
         })();
         run.map_err(|e| format!("Remote filesystem operation: {e}"))
-            .and_then(value)
     }
     #[allow(clippy::too_many_arguments)] // Mirrors the shared search engine API.
     pub fn search(

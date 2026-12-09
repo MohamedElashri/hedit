@@ -1,6 +1,6 @@
 //! Explicit routing for remote locations. Missing providers fail closed.
-use crate::{build, git, search};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use crate::{build, folder, git, project_tasks, search, wire_path::WirePath};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -46,21 +46,30 @@ pub enum GitQuery {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FsQuery {
     List,
-    QuickOpen { roots: Vec<PathBuf>, query: String },
+    QuickOpen {
+        #[serde(with = "crate::wire_path::vec")]
+        roots: Vec<PathBuf>,
+        query: String,
+    },
     Entry,
-    Create { name: String, directory: bool },
+    Create {
+        name: String,
+        directory: bool,
+    },
     Rename(String),
-    Move(PathBuf),
-    Duplicate(PathBuf),
+    Move(#[serde(with = "crate::wire_path")] PathBuf),
+    Duplicate(#[serde(with = "crate::wire_path")] PathBuf),
     DuplicateSibling(String),
     Trash,
     Delete,
-    Read { limit: u64 },
+    Read {
+        limit: u64,
+    },
     SourceSnapshot,
     ProjectTasks,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceSnapshot {
     pub text: String,
     pub digest: [u8; 32],
@@ -73,23 +82,28 @@ pub enum DiskCheck<'a> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Call {
     File {
+        #[serde(with = "crate::wire_path")]
         path: PathBuf,
         query: FsQuery,
     },
     Git {
+        #[serde(with = "crate::wire_path")]
         path: PathBuf,
         query: GitQuery,
     },
     Search {
+        #[serde(with = "crate::wire_path::vec")]
         roots: Vec<PathBuf>,
         filter: String,
         query: String,
         replacement: Option<String>,
         options: search::Options,
+        #[serde(with = "crate::wire_path::map")]
         open: HashMap<PathBuf, String>,
     },
     Replace(search::FilePlan),
     VerifyRestore {
+        #[serde(with = "crate::wire_path")]
         path: PathBuf,
         written: [u8; 32],
     },
@@ -118,10 +132,11 @@ impl Call {
                 for p in roots {
                     *p = map(p)?
                 }
-                *open = std::mem::take(open)
-                    .into_iter()
-                    .map(|(p, t)| Ok((map(&p)?, t)))
-                    .collect::<Result<_, String>>()?;
+                for (path, text) in std::mem::take(open) {
+                    if open.insert(map(&path)?, text).is_some() {
+                        return Err("Duplicate workspace path.".into());
+                    }
+                }
             }
             Self::Replace(plan) => plan.path = map(&plan.path)?,
             Self::VerifyRestore { path, .. } => *path = map(path)?,
@@ -129,124 +144,207 @@ impl Call {
         }
         Ok(())
     }
-    pub fn local(self, cancel: Arc<AtomicBool>) -> Result<serde_json::Value, String> {
-        fn value(v: impl Serialize) -> Result<serde_json::Value, String> {
-            serde_json::to_value(v).map_err(|_| "Cannot encode workspace result.".into())
-        }
-        match self {
-            Self::File { path, query } => match query {
-                FsQuery::List => value(crate::folder::read_directory(path)?),
-                FsQuery::QuickOpen { roots, query } => {
-                    value(crate::folder::quick_open_roots(&roots, &query)?)
-                }
-                FsQuery::Entry => value(crate::folder::entry_path(&path)?),
-                FsQuery::Create { name, directory } => value(if directory {
-                    crate::folder::create_folder(path.to_string_lossy().into_owned(), name)?
-                } else {
-                    crate::folder::create_file(path.to_string_lossy().into_owned(), name)?
-                }),
-                FsQuery::Rename(name) => value(crate::folder::rename_path(
-                    path.to_string_lossy().into_owned(),
-                    name,
-                )?),
-                FsQuery::Move(target) => value(crate::folder::move_path(&path, &target)?),
-                FsQuery::Duplicate(target) => value(crate::folder::duplicate_path(&path, &target)?),
-                FsQuery::DuplicateSibling(name) => {
-                    value(crate::folder::duplicate_sibling(&path, &name)?)
-                }
-                FsQuery::Trash => value(crate::folder::trash_path(&path)?),
-                FsQuery::Delete => value(crate::folder::delete_path(&path)?),
-                FsQuery::Read { limit } => value(
-                    crate::file_io::read_bounded(
-                        crate::file_io::open_regular(&path).map_err(|e| e.to_string())?,
-                        limit,
-                    )
-                    .map_err(|e| e.to_string())?,
-                ),
-                FsQuery::SourceSnapshot => {
-                    use sha2::{Digest, Sha256};
-                    let file = crate::file_io::open_regular(&path).map_err(|e| e.to_string())?;
-                    let bytes = crate::file_io::read_bounded(file, 32 * 1024 * 1024)
-                        .map_err(|e| e.to_string())?;
-                    let encoding = crate::text_encoding::detect(&bytes);
-                    let (text, _) = crate::text_encoding::decode(&bytes, encoding)?;
-                    value(SourceSnapshot {
-                        text,
-                        digest: Sha256::digest(&bytes).into(),
-                    })
-                }
-                FsQuery::ProjectTasks => {
-                    let file = crate::file_io::open_regular(&path).map_err(|e| e.to_string())?;
-                    let bytes =
-                        crate::file_io::read_bounded(file, crate::project_tasks::DEFINITION_LIMIT)
-                            .map_err(|e| e.to_string())?;
-                    value(crate::project_tasks::parse_definition(&bytes)?)
-                }
-            },
-            Self::Git { path, query } => {
-                let git = git::Git { cancel };
-                match query {
-                    GitQuery::Command(args) => value(
-                        git.command(&path, &args.iter().map(String::as_str).collect::<Vec<_>>())?,
-                    ),
-                    GitQuery::Discover => value(git.discover(&path)?),
-                    GitQuery::Snapshot(n) => value(git.snapshot(&path, n)?),
-                    GitQuery::StatusFiles => value(git.status_files(&path)?),
-                    GitQuery::History(n) => value(git.history(&path, n)?),
-                    GitQuery::Diff(selection) => value(git.diff(&path, &selection)?),
-                    GitQuery::CommitFiles(oid) => value(git.commit_files(&path, &oid)?),
-                    GitQuery::StageReview(paths) => value(git.stage_review(&path, &paths)?),
-                    GitQuery::CommitMessage(oid) => value(git.commit_message(&path, &oid)?),
-                    GitQuery::Execute(operation) => value(git.execute(&path, &operation)?),
-                    GitQuery::Clone(url) => value(git.clone_repository(&url, &path)?),
-                    GitQuery::Resolve(reference) => value(git.resolve_commit(&path, &reference)?),
-                    GitQuery::ScopedHistory { limit, scope } => {
-                        value(git.scoped_history(&path, limit, &scope)?)
-                    }
-                    GitQuery::Compare {
-                        base,
-                        head,
-                        merge_base,
-                    } => value(git.compare(&path, &base, &head, merge_base)?),
-                    GitQuery::Reconcile { upstream, limit } => {
-                        value(git.reconcile(&path, &upstream, limit)?)
-                    }
-                    GitQuery::StashPreview(oid) => value(git.stash_preview(&path, &oid)?),
-                    GitQuery::Tags => value(git.tags(&path)?),
-                    GitQuery::Reflog(n) => value(git.reflog(&path, n)?),
-                    GitQuery::Blame {
-                        reference,
-                        path: entry,
-                    } => value(git.blame(&path, &reference, &entry)?),
-                }
-            }
-            Self::Search {
-                roots,
-                filter,
-                query,
-                replacement,
-                options,
-                open,
-            } => value(search::folders(
-                &roots,
-                &filter,
-                &query,
-                replacement.as_deref(),
-                &options,
-                &open,
-                &cancel,
-            )?),
-            Self::Replace(plan) => value(search::apply_recorded(&plan)?),
-            Self::VerifyRestore { path, written } => {
-                value(search::verify_written(&path, &written)?)
-            }
-            Self::Restore(record) => value(search::restore(&record)?),
-        }
-    }
     pub fn needs_execution(&self) -> bool {
         matches!(self, Self::Git { .. })
     }
 }
+/// Converts a task reply to the type returned by the corresponding local operation.
+pub trait TaskOutput: Sized {
+    fn from_reply(reply: TaskReply) -> Result<Self, String>;
+}
+
+macro_rules! task_replies {
+    ($( $variant:ident($(#[$attr:meta])* $ty:ty) ),+ $(,)?) => {
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum TaskReply {
+            FolderListing(folder::FolderListing<WirePath>),
+            QuickOpen(folder::QuickOpen<WirePath>),
+            $( $variant($(#[$attr])* $ty), )+
+        }
+
+        $(impl TaskOutput for $ty {
+            fn from_reply(reply: TaskReply) -> Result<Self, String> {
+                match reply {
+                    TaskReply::$variant(value) => Ok(value),
+                    _ => Err("Unexpected SSH workspace reply.".into()),
+                }
+            }
+        })+
+    };
+}
+
+task_replies!(
+    Path(
+        #[serde(with = "crate::wire_path")]
+        PathBuf
+    ),
+    Bytes(Vec<u8>),
+    Text(String),
+    Done(()),
+    SourceSnapshot(SourceSnapshot),
+    ProjectTasks(project_tasks::Catalog),
+    Search(search::Results),
+    Restored(search::Restore),
+    GitSnapshot(Box<git::Snapshot>),
+    GitFiles(Vec<git::FileStatus>),
+    GitCommits(Vec<git::Commit>),
+    GitDiff(git::Diff),
+    GitStageReview(git::StageReview),
+    GitComparison(git::Comparison),
+    GitReconciliation(git::Reconciliation),
+    GitStashPreview(git::StashPreview),
+    GitTags(Vec<git::Tag>),
+    GitReflog(Vec<git::ReflogEntry>),
+    GitBlame(Vec<git::BlameLine>),
+);
+
+impl TaskReply {
+    /// Convert absolute host paths without reinterpreting Git's repo-relative entries.
+    pub fn map_workspace_paths(
+        &mut self,
+        mut map: impl FnMut(&Path) -> Result<PathBuf, String>,
+    ) -> Result<(), String> {
+        fn map_entries(
+            entries: &mut [folder::FolderEntry<WirePath>],
+            map: &mut impl FnMut(&Path) -> Result<PathBuf, String>,
+        ) -> Result<(), String> {
+            for entry in entries {
+                entry.path.0 = map(&entry.path.0)?;
+            }
+            Ok(())
+        }
+
+        match self {
+            Self::FolderListing(listing) => {
+                listing.path.0 = map(&listing.path.0)?;
+                map_entries(&mut listing.entries, &mut map)?;
+            }
+            Self::QuickOpen(results) => map_entries(&mut results.entries, &mut map)?,
+            Self::Path(path) => *path = map(path)?,
+            Self::Restored(record) => record.path = map(&record.path)?,
+            Self::GitSnapshot(snapshot) => snapshot.root = map(&snapshot.root)?,
+            Self::Search(results) => {
+                for path in results
+                    .hits
+                    .iter_mut()
+                    .map(|hit| &mut hit.path)
+                    .chain(results.files.iter_mut().map(|file| &mut file.path))
+                    .chain(results.plans.iter_mut().map(|plan| &mut plan.path))
+                {
+                    *path = map(path)?;
+                }
+            }
+            Self::Bytes(_)
+            | Self::Text(_)
+            | Self::Done(_)
+            | Self::SourceSnapshot(_)
+            | Self::ProjectTasks(_)
+            | Self::GitFiles(_)
+            | Self::GitCommits(_)
+            | Self::GitDiff(_)
+            | Self::GitStageReview(_)
+            | Self::GitComparison(_)
+            | Self::GitReconciliation(_)
+            | Self::GitStashPreview(_)
+            | Self::GitTags(_)
+            | Self::GitReflog(_)
+            | Self::GitBlame(_) => {}
+        }
+        Ok(())
+    }
+}
+
+impl TaskOutput for git::Snapshot {
+    fn from_reply(reply: TaskReply) -> Result<Self, String> {
+        Box::<Self>::from_reply(reply).map(|snapshot| *snapshot)
+    }
+}
+
+fn display_entries(
+    entries: Vec<folder::FolderEntry<WirePath>>,
+) -> Result<Vec<folder::FolderEntry>, String> {
+    entries
+        .into_iter()
+        .map(|entry| {
+            Ok(folder::FolderEntry {
+                name: entry.name,
+                path: folder::path_string(&entry.path.0)?,
+                is_directory: entry.is_directory,
+                is_symlink: entry.is_symlink,
+            })
+        })
+        .collect()
+}
+
+impl TaskOutput for folder::FolderListing {
+    fn from_reply(reply: TaskReply) -> Result<Self, String> {
+        let TaskReply::FolderListing(listing) = reply else {
+            return Err("Unexpected SSH workspace reply.".into());
+        };
+        Ok(Self {
+            name: listing.name,
+            path: folder::path_string(&listing.path.0)?,
+            entries: display_entries(listing.entries)?,
+            truncated: listing.truncated,
+            unsupported_names: listing.unsupported_names,
+        })
+    }
+}
+
+impl TaskOutput for folder::QuickOpen {
+    fn from_reply(reply: TaskReply) -> Result<Self, String> {
+        let TaskReply::QuickOpen(results) = reply else {
+            return Err("Unexpected SSH workspace reply.".into());
+        };
+        Ok(Self {
+            entries: display_entries(results.entries)?,
+            truncated: results.truncated,
+            skipped_directories: results.skipped_directories,
+        })
+    }
+}
+
+impl GitQuery {
+    pub fn run(self, path: &Path, cancel: Arc<AtomicBool>) -> Result<TaskReply, String> {
+        let git = git::Git { cancel };
+        Ok(match self {
+            Self::Command(args) => TaskReply::Text(
+                git.command(path, &args.iter().map(String::as_str).collect::<Vec<_>>())?,
+            ),
+            Self::Discover => TaskReply::Path(git.discover(path)?),
+            Self::Snapshot(n) => TaskReply::GitSnapshot(Box::new(git.snapshot(path, n)?)),
+            Self::StatusFiles => TaskReply::GitFiles(git.status_files(path)?),
+            Self::History(n) => TaskReply::GitCommits(git.history(path, n)?),
+            Self::Diff(selection) => TaskReply::GitDiff(git.diff(path, &selection)?),
+            Self::CommitFiles(oid) => TaskReply::GitFiles(git.commit_files(path, &oid)?),
+            Self::StageReview(paths) => TaskReply::GitStageReview(git.stage_review(path, &paths)?),
+            Self::CommitMessage(oid) => TaskReply::Text(git.commit_message(path, &oid)?),
+            Self::Execute(operation) => TaskReply::Text(git.execute(path, &operation)?),
+            Self::Clone(url) => TaskReply::Path(git.clone_repository(&url, path)?),
+            Self::Resolve(reference) => TaskReply::Text(git.resolve_commit(path, &reference)?),
+            Self::ScopedHistory { limit, scope } => {
+                TaskReply::GitCommits(git.scoped_history(path, limit, &scope)?)
+            }
+            Self::Compare {
+                base,
+                head,
+                merge_base,
+            } => TaskReply::GitComparison(git.compare(path, &base, &head, merge_base)?),
+            Self::Reconcile { upstream, limit } => {
+                TaskReply::GitReconciliation(git.reconcile(path, &upstream, limit)?)
+            }
+            Self::StashPreview(oid) => TaskReply::GitStashPreview(git.stash_preview(path, &oid)?),
+            Self::Tags => TaskReply::GitTags(git.tags(path)?),
+            Self::Reflog(n) => TaskReply::GitReflog(git.reflog(path, n)?),
+            Self::Blame {
+                reference,
+                path: entry,
+            } => TaskReply::GitBlame(git.blame(path, &reference, &entry)?),
+        })
+    }
+}
+
 pub struct RemoteBuild {
     pub events: mpsc::Receiver<build::Event>,
     pub cancel: Arc<dyn Fn() + Send + Sync>,
@@ -284,7 +382,7 @@ pub struct RemoteBuffer {
     pub bom: bool,
 }
 pub trait Backend: Send + Sync {
-    fn request(&self, call: Call, cancel: &AtomicBool) -> Result<serde_json::Value, String>;
+    fn request(&self, call: Call, cancel: &AtomicBool) -> Result<TaskReply, String>;
     fn build(
         &self,
         dir: &Path,
@@ -349,7 +447,7 @@ pub fn lookup(path: &Path) -> Result<Option<Arc<dyn Backend>>, String> {
         .map(Some)
         .ok_or_else(|| "The remote workspace is disconnected.".into())
 }
-pub fn route<T: DeserializeOwned>(
+pub fn route<T: TaskOutput>(
     path: &Path,
     call: Call,
     cancel: &AtomicBool,
@@ -357,14 +455,10 @@ pub fn route<T: DeserializeOwned>(
     match lookup(path) {
         Ok(None) => None,
         Err(error) => Some(Err(error)),
-        Ok(Some(provider)) => {
-            Some(provider.request(call, cancel).and_then(|v| {
-                serde_json::from_value(v).map_err(|_| "Invalid remote result.".into())
-            }))
-        }
+        Ok(Some(provider)) => Some(provider.request(call, cancel).and_then(T::from_reply)),
     }
 }
-pub fn file<T: DeserializeOwned>(path: &Path, query: FsQuery) -> Option<Result<T, String>> {
+pub fn file<T: TaskOutput>(path: &Path, query: FsQuery) -> Option<Result<T, String>> {
     route(
         path,
         Call::File {

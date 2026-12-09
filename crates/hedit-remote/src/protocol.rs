@@ -2,7 +2,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
@@ -294,7 +294,7 @@ pub enum Response {
     },
     Pending {},
     TaskResult {
-        result: std::result::Result<serde_json::Value, String>,
+        result: std::result::Result<hedit_core::backend::TaskReply, String>,
     },
     Process {
         bytes: Vec<u8>,

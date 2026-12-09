@@ -5,7 +5,7 @@ use crate::{
     journal::Journal,
     protocol::{self, Error, Request, Response, Result},
 };
-use hedit_core::backend::{Call, FsQuery, GitQuery};
+use hedit_core::backend::{Call, FsQuery, GitQuery, TaskReply};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use std::{
     collections::HashMap,
@@ -21,7 +21,7 @@ struct Job {
     connection: u64,
     epoch: u64,
     cancel: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<std::result::Result<serde_json::Value, String>>>>,
+    result: Arc<Mutex<Option<std::result::Result<TaskReply, String>>>>,
     retarget: Option<String>,
     published: bool,
     abandoned: bool,
@@ -566,9 +566,9 @@ impl Runtime {
                 let call = call.clone();
                 let git_lock = self.git_lock.clone();
                 std::thread::spawn(move || {
-                    let value = execute(files, call, open, stop, git_lock);
+                    let reply = execute(files, call, open, stop, git_lock);
                     if let Ok(mut slot) = output.lock() {
-                        *slot = Some(value);
+                        *slot = Some(reply);
                     }
                 });
                 self.jobs.insert(
@@ -930,11 +930,11 @@ fn restore_format(
 
 fn execute(
     files: Files,
-    mut call: Call,
+    call: Call,
     open: HashMap<PathBuf, String>,
     cancel: Arc<AtomicBool>,
     git_lock: Arc<Mutex<()>>,
-) -> std::result::Result<serde_json::Value, String> {
+) -> std::result::Result<TaskReply, String> {
     match call {
         Call::File { path, query } => files.call(&path, query, &cancel),
         Call::Search {
@@ -950,7 +950,7 @@ fn execute(
                 let actual = files.actual(&path).map_err(|e| e.to_string())?;
                 merged.entry(actual).or_insert(text);
             }
-            serde_json::to_value(files.search(
+            Ok(TaskReply::Search(files.search(
                 &roots,
                 &filter,
                 &query,
@@ -958,8 +958,7 @@ fn execute(
                 &options,
                 &merged,
                 &cancel,
-            )?)
-            .map_err(|_| "Cannot encode search results.".into())
+            )?))
         }
         Call::Replace(plan) => {
             let path = Files::relative(&plan.path).map_err(|e| e.to_string())?;
@@ -972,17 +971,16 @@ fn execute(
             host::atomic_save(&files.root, &path, &bytes, Some(&hash))
                 .map_err(|e| e.to_string())?;
             use sha2::Digest;
-            serde_json::to_value(hedit_core::search::Restore {
+            Ok(TaskReply::Restored(hedit_core::search::Restore {
                 path: files.actual(&plan.path).map_err(|e| e.to_string())?,
                 before: plan.before,
                 written: sha2::Sha256::digest(&bytes).into(),
-            })
-            .map_err(|_| "Cannot encode replacement result.".into())
+            }))
         }
         Call::VerifyRestore { path, written } => {
             let path = Files::relative(&path).map_err(|e| e.to_string())?;
             restore_format(&files, &path, &written)?;
-            Ok(serde_json::Value::Null)
+            Ok(TaskReply::Done(()))
         }
         Call::Restore(record) => {
             let path = Files::relative(&record.path).map_err(|e| e.to_string())?;
@@ -990,29 +988,23 @@ fn execute(
             let bytes = hedit_core::text_encoding::encode(&record.before, &encoding, bom)?;
             host::atomic_save(&files.root, &path, &bytes, Some(&record.written))
                 .map_err(|e| e.to_string())?;
-            Ok(serde_json::Value::Null)
+            Ok(TaskReply::Done(()))
         }
-        Call::Git { .. } => {
+        Call::Git { path, mut query } => {
             let _guard = git_lock
                 .lock()
                 .map_err(|_| "Repository worker unavailable.")?;
-            call.map_paths(|path| files.actual(path).map_err(|e| e.to_string()))?;
-            if let Call::Git { path, query } = &mut call {
-                if !matches!(query, GitQuery::Clone(_)) {
-                    let relative = path
-                        .strip_prefix(&files.path)
-                        .map_err(|_| "Repository outside workspace.")?;
-                    let _ = files.directory(relative).map_err(|e| e.to_string())?;
-                }
-                if let GitQuery::Execute(
-                    hedit_core::git::Operation::Discard { backup, .. }
-                    | hedit_core::git::Operation::Resolve { backup, .. },
-                ) = query
-                {
-                    *backup = files.state.join("git-backups");
-                }
+            if !matches!(query, GitQuery::Clone(_)) {
+                let _ = files.directory(&path).map_err(|e| e.to_string())?;
             }
-            call.local(cancel)
+            if let GitQuery::Execute(
+                hedit_core::git::Operation::Discard { backup, .. }
+                | hedit_core::git::Operation::Resolve { backup, .. },
+            ) = &mut query
+            {
+                *backup = files.state.join("git-backups");
+            }
+            query.run(&files.actual(&path).map_err(|e| e.to_string())?, cancel)
         }
     }
 }

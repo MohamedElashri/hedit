@@ -2,7 +2,7 @@
 use hedit_core::{
     backend::{
         self, Backend, Call, DiskCheck, DocumentChange, PtyEvent, RemoteBuffer, RemoteBuild,
-        RemotePty,
+        RemotePty, TaskReply,
     },
     wire_path,
 };
@@ -647,20 +647,31 @@ impl Connection {
             self.relative(&path)?;
             return Ok(path);
         }
-        let relative = if text.starts_with('/') {
-            let root = self.config.root.trim_end_matches('/');
-            if text.trim_end_matches('/') == root {
-                ""
-            } else {
-                text.strip_prefix(root)
-                    .filter(|tail| tail.starts_with('/'))
-                    .ok_or("The path is outside this SSH workspace.")?
-                    .trim_start_matches('/')
-            }
+        if text.starts_with('/') {
+            self.file_uri(&self.host_relative(text.as_bytes())?)
         } else {
-            text
-        };
-        let path = self.uri(relative.as_bytes());
+            self.file_uri(text.as_bytes())
+        }
+    }
+    fn host_relative(&self, absolute: &[u8]) -> Result<Vec<u8>, String> {
+        fn parts(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+            path.split(|&byte| byte == b'/')
+                .filter(|part| !part.is_empty() && *part != b".")
+        }
+        // The helper uses Unix paths even when the editor runs on Windows.
+        let mut names = parts(absolute);
+        if !absolute.starts_with(b"/")
+            || !parts(self.config.root.as_bytes()).all(|part| names.next() == Some(part))
+        {
+            return Err("The path is outside this SSH workspace.".into());
+        }
+        Ok(names.collect::<Vec<_>>().join(&b'/'))
+    }
+    fn file_uri(&self, relative: &[u8]) -> Result<PathBuf, String> {
+        if relative.contains(&0) {
+            return Err("Invalid remote file path.".into());
+        }
+        let path = self.uri(relative);
         self.relative(&path)?;
         Ok(path)
     }
@@ -692,7 +703,7 @@ impl Connection {
             .map_err(|_| "Remote request timed out; its outcome may be uncertain.")?
     }
 
-    fn workspace_task(&self, call: Call, cancel: &AtomicBool) -> Result<Value, String> {
+    fn workspace_task(&self, call: Call, cancel: &AtomicBool) -> Result<TaskReply, String> {
         self.wait_for_flush(Some(cancel))?;
         if cancel.load(Ordering::Acquire) {
             return Err(TASK_CANCELLED_BEFORE_DISPATCH.into());
@@ -1078,51 +1089,8 @@ impl Connection {
         drop(s);
         Ok(())
     }
-    fn map_host_path(&self, value: &mut Value) -> Result<(), String> {
-        let text = value.as_str().ok_or("Invalid remote filesystem path.")?;
-        let actual = Path::new(text);
-        let root = Path::new(&self.config.root);
-        let relative = actual
-            .strip_prefix(root)
-            .map_err(|_| "The host returned a path outside the SSH workspace.")?;
-        let uri = self.uri(&wire_path::bytes(relative));
-        self.relative(&uri)?;
-        *value = Value::String(uri.to_string_lossy().into_owned());
-        Ok(())
-    }
-    fn map_result(&self, value: &mut Value) -> Result<(), String> {
-        match value {
-            Value::Array(items) => {
-                for value in items {
-                    self.map_result(value)?;
-                }
-            }
-            Value::Object(items) => {
-                for (key, value) in items {
-                    if matches!(key.as_str(), "root" | "path") && value.is_string() {
-                        self.map_host_path(value)?;
-                    } else if key == "root" && value.is_array() {
-                        let bytes: Vec<u8> = serde_json::from_value(value.clone())
-                            .map_err(|_| "Invalid Git root.")?;
-                        let actual = wire_path::from_bytes(bytes);
-                        let relative = actual
-                            .strip_prefix(&self.config.root)
-                            .map_err(|_| "Git repository is outside the SSH workspace.")?;
-                        let uri = self.uri(&wire_path::bytes(relative));
-                        self.relative(&uri)?;
-                        *value = serde_json::to_value(wire_path::bytes(&uri))
-                            .map_err(|e| e.to_string())?;
-                    } else if matches!(
-                        key.as_str(),
-                        "entries" | "hits" | "files" | "plans" | "restore"
-                    ) {
-                        self.map_result(value)?;
-                    }
-                }
-            }
-            _ => (),
-        }
-        Ok(())
+    fn map_host_path(&self, path: &Path) -> Result<PathBuf, String> {
+        self.file_uri(&self.host_relative(&wire_path::bytes(path))?)
     }
     fn process_request(
         &self,
@@ -1286,33 +1254,14 @@ fn stream_build(
 }
 
 impl Backend for Connection {
-    fn request(&self, mut call: Call, cancel: &AtomicBool) -> Result<Value, String> {
+    fn request(&self, mut call: Call, cancel: &AtomicBool) -> Result<TaskReply, String> {
         if call.needs_execution() && !self.state.lock().unwrap().trusted {
             return Err("Trust this SSH workspace before running Git, builds, or a shell.".into());
         }
-        let path_result = matches!(
-            &call,
-            Call::File {
-                query: hedit_core::backend::FsQuery::Entry
-                    | hedit_core::backend::FsQuery::Create { .. }
-                    | hedit_core::backend::FsQuery::Rename(_)
-                    | hedit_core::backend::FsQuery::Move(_)
-                    | hedit_core::backend::FsQuery::DuplicateSibling(_),
-                ..
-            } | Call::Git {
-                query: hedit_core::backend::GitQuery::Discover
-                    | hedit_core::backend::GitQuery::Clone(_),
-                ..
-            }
-        );
         call.map_paths(|path| self.relative(path).map(wire_path::from_bytes))?;
-        let mut value = self.workspace_task(call, cancel)?;
-        if path_result {
-            self.map_host_path(&mut value)?;
-        } else {
-            self.map_result(&mut value)?;
-        }
-        Ok(value)
+        let mut reply = self.workspace_task(call, cancel)?;
+        reply.map_workspace_paths(|path| self.map_host_path(path))?;
+        Ok(reply)
     }
 
     fn document(&self, path: &Path, change: DocumentChange) -> Result<(), String> {
@@ -2183,32 +2132,56 @@ pub(crate) mod tests {
     }
     #[test]
     fn host_paths_cannot_become_local_filesystem_capabilities() {
+        use hedit_core::{backend::TaskOutput, folder, wire_path::WirePath};
+
         let remote = disconnected();
         for path in [
             "/Users/client/private",
             "/srv/work-other/file",
             "../../private",
             "/srv/work/../private",
+            "/srv/work/\0scratch",
             "hedit-ssh://other/file",
         ] {
-            let mut value = serde_json::json!({"path":path,"entries":[]});
-            assert!(remote.map_result(&mut value).is_err(), "{path}");
+            let mut reply = TaskReply::Path(PathBuf::from(path));
+            assert!(
+                reply
+                    .map_workspace_paths(|path| remote.map_host_path(path))
+                    .is_err(),
+                "{path}"
+            );
         }
-        let mut value = serde_json::json!({"path":"/srv/work","entries":[{"path":"/srv/work/a %41.rs","name":"a %41.rs"}]});
-        remote.map_result(&mut value).unwrap();
-        assert_eq!(value["entries"][0]["path"], "hedit-ssh://test/a%20%2541.rs");
-        let mut message = Value::String("/srv/work is text in a Git commit message".into());
-        remote.map_result(&mut message).unwrap();
+        let mut reply = TaskReply::FolderListing(folder::FolderListing {
+            name: "work".into(),
+            path: WirePath("/srv/work".into()),
+            entries: vec![folder::FolderEntry {
+                path: WirePath(wire_path::from_bytes(b"/srv/work/a %41\xff.rs".to_vec())),
+                name: "a %41�.rs".into(),
+                is_directory: false,
+                is_symlink: false,
+            }],
+            truncated: false,
+            unsupported_names: false,
+        });
+        reply
+            .map_workspace_paths(|path| remote.map_host_path(path))
+            .unwrap();
+        let listing = folder::FolderListing::from_reply(reply).unwrap();
+        assert_eq!(listing.entries[0].path, "hedit-ssh://test/a%20%2541%FF.rs");
+        let mut message = TaskReply::Text("/srv/work is text in a Git commit message".into());
+        message
+            .map_workspace_paths(|path| remote.map_host_path(path))
+            .unwrap();
         assert_eq!(
-            message.as_str(),
-            Some("/srv/work is text in a Git commit message")
+            String::from_reply(message).unwrap(),
+            "/srv/work is text in a Git commit message"
         );
     }
 
     #[test]
     fn absolute_ssh_root_and_relative_paths_resolve_to_the_same_workspace() {
         let mut remote = disconnected();
-        for root in ["/srv/work", "/srv/work/", "/"] {
+        for root in ["/srv/work", "/srv/work/", "/srv//work/./", "/"] {
             remote.config.root = root.into();
             let absolute = format!("{}/src/main.rs", root.trim_end_matches('/'));
             assert_eq!(remote.path(root).unwrap(), remote.root());

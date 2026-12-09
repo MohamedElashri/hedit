@@ -156,6 +156,7 @@ fn replace_matches(
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Hit {
+    #[serde(with = "crate::wire_path")]
     pub path: PathBuf,
     pub line: usize,
     pub column: usize,
@@ -172,12 +173,14 @@ pub struct ContextLine {
 /// One file's matches, with a line of context around each.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FileHits {
+    #[serde(with = "crate::wire_path")]
     pub path: PathBuf,
     pub count: usize,
     pub lines: Vec<ContextLine>,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FilePlan {
+    #[serde(with = "crate::wire_path")]
     pub path: PathBuf,
     /// The text came from a file open in the editor rather than from disk.
     pub open: bool,
@@ -188,7 +191,7 @@ pub struct FilePlan {
     pub bom: bool,
     pub selected: bool,
 }
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Results {
     pub hits: Vec<Hit>,
     pub files: Vec<FileHits>,
@@ -592,6 +595,7 @@ pub fn folders(
 /// What a replacement wrote to disk, to put the file back.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Restore {
+    #[serde(with = "crate::wire_path")]
     pub path: PathBuf,
     pub before: String,
     /// The file's bytes after the replacement, to tell whether it changed since.
@@ -767,9 +771,7 @@ mod tests {
     fn regression_folder_search_reports_a_missing_root() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
-        let error = search_folder(&missing, None)
-            .err()
-            .expect("missing folder looked empty");
+        let error = search_folder(&missing, None).expect_err("missing folder looked empty");
         assert!(error.contains("missing"));
     }
 

@@ -1,4 +1,8 @@
 #![cfg(unix)]
+use hedit_core::{
+    backend::{Call, FsQuery, TaskReply},
+    wire_path,
+};
 use hedit_remote::{
     client::Client,
     protocol::{Error, Request, Response, MAX_DOCUMENT},
@@ -24,7 +28,7 @@ fn private_fixture() -> tempfile::TempDir {
         .unwrap()
 }
 
-fn connect(state: &Path) -> (Worker, Client) {
+fn connect(state: &Path) -> (Worker, Client, String) {
     let executable = env!("CARGO_BIN_EXE_hedit-remote");
     let mut worker = Worker(
         Command::new(executable)
@@ -49,7 +53,8 @@ fn connect(state: &Path) -> (Worker, Client) {
     }
     let mut bridge = Command::new(executable);
     bridge.arg("bridge").arg("--state").arg(state);
-    (worker, Client::spawn(bridge).unwrap())
+    let (client, session) = Client::spawn_with_session(bridge, Duration::from_secs(10)).unwrap();
+    (worker, client, session)
 }
 
 #[test]
@@ -61,7 +66,7 @@ fn bridges_connect_with_state_paths_longer_than_a_unix_socket_address() {
         .unwrap()
         .join("long-directory-".repeat(12));
     assert!(state.as_os_str().len() > 108);
-    let (_worker, mut client) = connect(&state);
+    let (_worker, mut client, _) = connect(&state);
     assert!(
         matches!(client.call(Request::List{}).unwrap(),Response::Documents{items} if items.is_empty())
     );
@@ -83,7 +88,7 @@ fn content_transfer_preserves_text_at_the_decoded_limit() {
     std::fs::write(root.join("over.txt"), &text).unwrap();
     text.pop();
 
-    let (_worker, mut client) = connect(&base.join("state"));
+    let (_worker, mut client, _) = connect(&base.join("state"));
     client
         .call(Request::Workspace {
             path: root.as_os_str().as_bytes().to_vec(),
@@ -123,4 +128,89 @@ fn content_transfer_preserves_text_at_the_decoded_limit() {
         }),
         Err(Error::Limit)
     ));
+}
+
+#[test]
+fn workspace_tasks_preserve_distinct_file_bytes_across_the_wire() {
+    let directory = private_fixture();
+    let base = directory.path().canonicalize().unwrap();
+    let root = base.join("project");
+    std::fs::create_dir(&root).unwrap();
+    let raw = wire_path::from_bytes(b"notes-\xff.txt".to_vec());
+    let similarly_named = Path::new("notes-�.txt");
+    std::fs::write(root.join(&raw), "byte path").unwrap();
+    std::fs::write(root.join(similarly_named), "UTF-8 path").unwrap();
+
+    let (_worker, mut client, session) = connect(&base.join("state"));
+    client
+        .call(Request::Workspace {
+            path: wire_path::bytes(&root),
+        })
+        .unwrap();
+    let Response::Owner { epoch, .. } = client.call(Request::Acquire { takeover: false }).unwrap()
+    else {
+        panic!("missing workspace writer");
+    };
+    let mut run = |call| {
+        let Response::Started { id } = client
+            .call(Request::TaskStart {
+                session: session.clone(),
+                epoch,
+                call,
+            })
+            .unwrap()
+        else {
+            panic!("missing workspace task");
+        };
+        let started = Instant::now();
+        loop {
+            match client.call(Request::TaskPoll { id }).unwrap() {
+                Response::Pending {} => {
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Response::TaskResult { result } => break result.unwrap(),
+                response => panic!("unexpected workspace response: {response:?}"),
+            }
+        }
+    };
+
+    let TaskReply::FolderListing(listing) = run(Call::File {
+        path: Default::default(),
+        query: FsQuery::List,
+    }) else {
+        panic!("missing folder listing");
+    };
+    assert_eq!(listing.entries.len(), 2);
+    assert_eq!(listing.entries[0].name, listing.entries[1].name);
+    assert!(listing
+        .entries
+        .iter()
+        .any(|entry| entry.path.0 == root.join(&raw)));
+    assert!(listing
+        .entries
+        .iter()
+        .any(|entry| entry.path.0 == root.join(similarly_named)));
+
+    let TaskReply::Bytes(bytes) = run(Call::File {
+        path: raw.clone(),
+        query: FsQuery::Read { limit: 32 },
+    }) else {
+        panic!("missing file content");
+    };
+    assert_eq!(bytes, b"byte path");
+
+    let TaskReply::Search(results) = run(Call::Search {
+        roots: vec![Default::default()],
+        filter: String::new(),
+        query: "unsaved".into(),
+        replacement: Some("reviewed".into()),
+        options: Default::default(),
+        open: [(raw.clone(), "unsaved text".into())].into(),
+    }) else {
+        panic!("missing search results");
+    };
+    assert_eq!(results.hits[0].path, root.join(&raw));
+    assert_eq!(results.files[0].path, root.join(&raw));
+    assert_eq!(results.plans[0].path, root.join(&raw));
 }
