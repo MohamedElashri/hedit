@@ -447,7 +447,7 @@ pub fn git_base(path: &Path) -> Result<String, String> {
     let relative = resolved.strip_prefix(&root).map_err(|e| e.to_string())?;
     let relative = relative.to_str().ok_or("Git paths must be UTF-8.")?;
     #[cfg(windows)]
-    let relative = relative.replace('\\', "/");
+    let relative = &relative.replace('\\', "/");
     let base = git.head_blob(&root, relative)?;
     Ok(base.strip_prefix('\u{feff}').unwrap_or(&base).to_owned())
 }
