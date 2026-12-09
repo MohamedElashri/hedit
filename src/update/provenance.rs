@@ -1,7 +1,7 @@
 //! Verify the exact named release checksum before using it as a trust anchor.
 use super::{error, run_tool_cancellable, Client, PROVENANCE_LIMIT, RELEASES_URL, REPOSITORY};
 use std::{
-    fs::{self, File},
+    fs::File,
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::AtomicBool,
@@ -141,7 +141,7 @@ impl Verifier {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).map_err(error)?;
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).map_err(error)?;
         }
         Ok(gh)
     }
