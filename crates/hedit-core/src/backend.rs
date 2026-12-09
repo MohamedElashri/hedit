@@ -431,6 +431,37 @@ pub fn register(prefix: String, provider: Arc<dyn Backend>) {
 pub fn is_remote(path: &Path) -> bool {
     path.to_string_lossy().starts_with("hedit-ssh:")
 }
+pub fn remote_relative_bytes(root: &str, path: &Path) -> Result<Vec<u8>, String> {
+    let value = path
+        .to_str()
+        .ok_or("Invalid remote path.")?
+        .replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let tail = if value == root {
+        ""
+    } else {
+        value
+            .strip_prefix(root)
+            .and_then(|tail| tail.strip_prefix('/'))
+            .ok_or("The path belongs to another workspace.")?
+    };
+    if let Some(id) = tail.strip_prefix("~scratch/") {
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(id.as_bytes());
+        return Ok(bytes);
+    }
+    let decoded = percent_encoding::percent_decode_str(tail).collect::<Vec<_>>();
+    if decoded.starts_with(b"/")
+        || decoded.contains(&0)
+        || decoded
+            .split(|b| *b == b'/')
+            .any(|p| p == b".." || p == b".")
+    {
+        return Err("Invalid remote path.".into());
+    }
+    Ok(decoded)
+}
+
 pub fn lookup(path: &Path) -> Result<Option<Arc<dyn Backend>>, String> {
     if !is_remote(path) {
         return Ok(None);

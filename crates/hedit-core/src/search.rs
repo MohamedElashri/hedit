@@ -35,12 +35,31 @@ impl RemoteOverlayBudget {
 
 pub fn remote_open_buffers<'a>(
     roots: &[PathBuf],
+    filter: &str,
     open: impl IntoIterator<Item = (PathBuf, &'a str)>,
 ) -> Result<HashMap<PathBuf, String>, String> {
+    let Some(root) = roots.first() else {
+        return Ok(HashMap::new());
+    };
+    let remote = root
+        .to_str()
+        .ok_or("Invalid remote path.")?
+        .replace('\\', "/");
+    let workspace = remote
+        .strip_prefix("hedit-ssh://")
+        .ok_or("Invalid remote path.")?;
+    let session = workspace.split('/').next().unwrap_or_default();
+    let prefix = format!("hedit-ssh://{session}");
+    let relative = |path: &Path| crate::backend::remote_relative_bytes(&prefix, path);
+    let roots = roots
+        .iter()
+        .map(|root| relative(root))
+        .collect::<Result<_, _>>()?;
+    let filter = RemoteFilenameFilter::compile(roots, filter)?;
     let mut budget = RemoteOverlayBudget::default();
     let mut snapshot = HashMap::new();
     for (path, text) in open {
-        if roots.iter().any(|root| path.starts_with(root)) {
+        if relative(&path).is_ok_and(|bytes| filter.matches(&bytes)) {
             budget.reserve(&path, text.len())?;
             snapshot.insert(path, text.to_owned());
         }
@@ -311,9 +330,6 @@ fn walk_counting_skips(
             (directory || !name.ends_with(".hedit-workspace"))
                 && !crate::folder::excluded(&name, directory)
         });
-    if filter.len() > 4096 {
-        return Err("Filename filters are limited to 4096 bytes.".into());
-    }
     let patterns = filename_patterns(filter)?;
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -348,7 +364,10 @@ fn walk_counting_skips(
     Ok((out, skipped))
 }
 
-fn filename_patterns(filter: &str) -> Result<Vec<globset::GlobMatcher>, String> {
+fn filename_globs(filter: &str, remote: bool) -> Result<Vec<globset::Glob>, String> {
+    if filter.len() > 4096 {
+        return Err("Filename filters are limited to 4096 bytes.".into());
+    }
     let mut start = 0;
     let mut braces = 0usize;
     let mut class = false;
@@ -372,14 +391,69 @@ fn filename_patterns(filter: &str) -> Result<Vec<globset::GlobMatcher>, String> 
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(|pattern| {
+            let remote_pattern;
+            let pattern = if remote {
+                remote_pattern = pattern.replace('\\', "\\\\");
+                remote_pattern.as_str()
+            } else {
+                pattern
+            };
             globset::GlobBuilder::new(pattern)
                 .literal_separator(true)
-                .backslash_escape(false)
+                .backslash_escape(remote)
                 .build()
-                .map(|g| g.compile_matcher())
                 .map_err(|e| e.to_string())
         })
         .collect()
+}
+
+fn filename_patterns(filter: &str) -> Result<Vec<globset::GlobMatcher>, String> {
+    Ok(filename_globs(filter, false)?
+        .iter()
+        .map(globset::Glob::compile_matcher)
+        .collect())
+}
+
+/// Match workspace-relative Unix path bytes on both the editor and SSH host.
+pub struct RemoteFilenameFilter {
+    roots: Vec<Vec<u8>>,
+    patterns: regex::bytes::RegexSet,
+}
+
+impl RemoteFilenameFilter {
+    pub fn compile(roots: Vec<Vec<u8>>, filter: &str) -> Result<Self, String> {
+        let globs = filename_globs(filter, true)?;
+        // GlobMatcher normalizes native separators. An SSH path always has
+        // Unix separators, even when the editor runs on Windows.
+        let patterns = regex::bytes::RegexSetBuilder::new(globs.iter().map(globset::Glob::regex))
+            .dot_matches_new_line(true)
+            .build()
+            .map_err(|error| error.to_string())?;
+        Ok(Self { roots, patterns })
+    }
+
+    pub fn matches(&self, path: &[u8]) -> bool {
+        if path.is_empty() || path.starts_with(&[0]) {
+            return false;
+        }
+        let mut relative = self.roots.iter().filter_map(|root| {
+            if root.is_empty() {
+                Some(path)
+            } else {
+                path.strip_prefix(root.as_slice())?.strip_prefix(b"/")
+            }
+        });
+        let Some(first) = relative.next() else {
+            return false;
+        };
+        self.patterns.is_empty()
+            || self.patterns.is_match(path)
+            || self
+                .patterns
+                .is_match(path.rsplit(|byte| *byte == b'/').next().unwrap_or(path))
+            || self.patterns.is_match(first)
+            || relative.any(|path| self.patterns.is_match(path))
+    }
 }
 
 fn filename_matches(path: &Path, roots: &[PathBuf], patterns: &[globset::GlobMatcher]) -> bool {
@@ -582,6 +656,7 @@ pub fn folders(
                 options.clone(),
                 remote_open_buffers(
                     roots,
+                    filter,
                     open.iter()
                         .map(|(path, text)| (path.clone(), text.as_str())),
                 )?,
@@ -848,18 +923,26 @@ mod tests {
     }
 
     #[test]
-    fn ssh_open_snapshot_budget_is_scoped() {
-        let roots = vec![PathBuf::from("workspace/source")];
+    fn ssh_open_snapshot_budget_is_scoped_and_filtered() {
+        let roots = vec![PathBuf::from("hedit-ssh://session/source")];
+        let oversized = "x".repeat(FILE_LIMIT as usize);
         let open = [
-            (PathBuf::from("workspace/source/file"), "draft"),
+            (PathBuf::from("hedit-ssh://session/source/%FF.rs"), "draft"),
             (
-                PathBuf::from("workspace/source-other/file"),
-                "different scope",
+                PathBuf::from("hedit-ssh://session/source/other.txt"),
+                oversized.as_str(),
+            ),
+            (
+                PathBuf::from("hedit-ssh://session/source-other/file.rs"),
+                oversized.as_str(),
             ),
         ];
-        let snapshot = remote_open_buffers(&roots, open).unwrap();
+        let snapshot = remote_open_buffers(&roots, "*.rs,*.toml", open).unwrap();
         assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot[Path::new("workspace/source/file")], "draft");
+        assert_eq!(
+            snapshot[Path::new("hedit-ssh://session/source/%FF.rs")],
+            "draft"
+        );
         assert!(RemoteOverlayBudget::default()
             .reserve(Path::new("file"), FILE_LIMIT as usize)
             .is_err());

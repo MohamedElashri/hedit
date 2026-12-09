@@ -1058,7 +1058,7 @@ impl HeditApp {
                 Some((search_path(path), b.page.text.as_str()))
             });
         let open = if self.workspace.remote.is_some() {
-            match search::remote_open_buffers(&roots, buffers) {
+            match search::remote_open_buffers(&roots, &filter, buffers) {
                 Ok(open) => open,
                 Err(error) => {
                     self.quality.folder_state = folder_search::State::Failed(error);

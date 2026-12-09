@@ -11,12 +11,16 @@ use hedit_core::{
 };
 use rustix::fs::{self as fs, AtFlags, FileType, Mode, OFlags};
 use std::{
+    ffi::OsString,
     fs::File,
-    os::unix::ffi::OsStrExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+
+const PATH_LIMIT: usize = 4096;
+const LISTING_LIMIT: usize = 2002;
 
 pub struct Files {
     pub root: File,
@@ -41,7 +45,7 @@ impl Files {
                 _ => return Err(Error::Permission),
             }
         }
-        if out.len() > 4096 || out.contains(&0) {
+        if out.len() > PATH_LIMIT || out.contains(&0) {
             return Err(Error::Permission);
         }
         Ok(out)
@@ -64,35 +68,45 @@ impl Files {
         .map(File::from)
         .map_err(|_| Error::Permission)
     }
-    fn listing(&self, path: &Path) -> Result<FolderListing<WirePath>> {
+    fn directory_entries(
+        &self,
+        path: &Path,
+    ) -> Result<impl Iterator<Item = Result<Option<(OsString, bool)>>>> {
         let dir = self.directory(path)?;
-        let mut reader = fs::Dir::read_from(&dir).map_err(|_| Error::Storage)?;
-        let mut entries = Vec::new();
-        let mut truncated = false;
-        for (index, entry) in reader.by_ref().enumerate() {
-            if index >= 2002 {
-                truncated = true;
-                break;
-            }
+        let reader = fs::Dir::read_from(&dir).map_err(|_| Error::Storage)?;
+        Ok(reader.map(move |entry| {
             let entry = entry.map_err(|_| Error::Storage)?;
             let bytes = entry.file_name().to_bytes();
             if bytes == b"." || bytes == b".." {
-                continue;
+                return Ok(None);
             }
-            let name = String::from_utf8_lossy(bytes);
             let stat = fs::statat(&dir, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|_| Error::Storage)?;
             let kind = FileType::from_raw_mode(stat.st_mode);
             if !matches!(kind, FileType::RegularFile | FileType::Directory) {
-                continue;
+                return Ok(None);
             }
             let directory = kind == FileType::Directory;
-            if hedit_core::folder::excluded(&name, directory) {
-                continue;
+            if hedit_core::folder::excluded(&String::from_utf8_lossy(bytes), directory) {
+                return Ok(None);
             }
+            Ok(Some((OsString::from_vec(bytes.to_vec()), directory)))
+        }))
+    }
+    fn listing(&self, path: &Path) -> Result<FolderListing<WirePath>> {
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        for (index, entry) in self.directory_entries(path)?.enumerate() {
+            if index >= LISTING_LIMIT {
+                truncated = true;
+                break;
+            }
+            let Some((name, directory)) = entry? else {
+                continue;
+            };
             entries.push(FolderEntry {
-                name: name.into_owned(),
-                path: WirePath(self.actual(&path.join(std::ffi::OsStr::from_bytes(bytes)))?),
+                name: name.to_string_lossy().into_owned(),
+                path: WirePath(self.actual(&path.join(name))?),
                 is_directory: directory,
                 is_symlink: false,
             });
@@ -111,7 +125,12 @@ impl Files {
             unsupported_names: false,
         })
     }
-    fn walk(&self, roots: &[PathBuf], cancel: &AtomicBool) -> Result<(Vec<PathBuf>, bool)> {
+    fn walk(
+        &self,
+        roots: &[PathBuf],
+        filter: Option<&search::RemoteFilenameFilter>,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<PathBuf>, bool)> {
         let mut queue = roots.to_vec();
         let mut files = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -125,35 +144,53 @@ impl Files {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Unavailable);
             }
-            if visited >= 60000 || files.len() >= 30000 || Instant::now() > deadline {
+            if visited >= 60000 || Instant::now() > deadline {
                 truncated = true;
                 break;
             }
             visited += 1;
-            let listing = match self.listing(&path) {
+            let entries = match self.directory_entries(&path) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            truncated |= listing.truncated;
-            for entry in listing.entries {
-                let relative = entry
-                    .path
-                    .0
-                    .strip_prefix(&self.path)
-                    .map_err(|_| Error::Permission)?
-                    .to_owned();
-                path_bytes = path_bytes.saturating_add(relative.as_os_str().len());
+            for (index, entry) in entries.enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::Unavailable);
+                }
+                if filter.is_none() && index >= LISTING_LIMIT {
+                    truncated = true;
+                    break;
+                }
+                if visited >= 60000 || Instant::now() > deadline {
+                    truncated = true;
+                    break 'walk;
+                }
+                visited += usize::from(filter.is_some());
+                let Ok(Some((name, is_directory))) = entry else {
+                    continue;
+                };
+                let relative = path.join(name);
+                let bytes = relative.as_os_str().as_bytes();
+                if bytes.len() > PATH_LIMIT {
+                    truncated = true;
+                    continue;
+                }
+                if !is_directory && filter.is_some_and(|filter| !filter.matches(bytes)) {
+                    continue;
+                }
+                path_bytes = path_bytes.saturating_add(bytes.len());
                 if path_bytes > 8 * 1024 * 1024 || files.len() >= 30000 {
                     truncated = true;
                     break 'walk;
                 }
-                if entry.is_directory {
+                if is_directory {
                     queue.push(relative)
                 } else {
                     files.push(relative)
                 }
             }
         }
+        files.sort();
         Ok((files, truncated))
     }
     fn read(&self, path: &Path, limit: u64) -> Result<Vec<u8>> {
@@ -222,7 +259,7 @@ impl Files {
             Ok(match query {
                 FsQuery::List => TaskReply::FolderListing(self.listing(path)?),
                 FsQuery::QuickOpen { roots, query } => {
-                    let (paths, walk_truncated) = self.walk(&roots, cancel)?;
+                    let (paths, walk_truncated) = self.walk(&roots, None, cancel)?;
                     let mut matches = paths
                         .into_iter()
                         .filter_map(|p| {
@@ -342,7 +379,7 @@ impl Files {
     pub fn search(
         &self,
         roots: &[PathBuf],
-        filter: &str,
+        filter: &search::RemoteFilenameFilter,
         query: &str,
         replacement: Option<&str>,
         options: &search::Options,
@@ -355,14 +392,13 @@ impl Files {
         // file with the actual wire codec before adding it to the response.
         let mut remaining = protocol::MAX_VALUE - 1024;
         let mut matched_text = 0;
-        let (paths, walk_truncated) = self.walk(roots, cancel).map_err(|e| e.to_string())?;
+        let (paths, walk_truncated) = self
+            .walk(roots, Some(filter), cancel)
+            .map_err(|e| e.to_string())?;
         result.truncated = walk_truncated;
         for path in paths {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Search cancelled.".into());
-            }
-            if !filter.is_empty() && !search::glob(filter, &path.to_string_lossy()) {
-                continue;
             }
             let actual = self.actual(&path).map_err(|e| e.to_string())?;
             let loaded = host::read_encoded(
@@ -376,7 +412,7 @@ impl Files {
                     continue;
                 }
             };
-            let text = open.get(&actual).unwrap_or(&disk);
+            let text = open.get(&path).unwrap_or(&disk);
             let search::FileMatches {
                 hits,
                 lines,
@@ -417,7 +453,7 @@ impl Files {
                 let hash: [u8; 32] = hash.try_into().map_err(|_| "Invalid source identity")?;
                 Some(search::FilePlan {
                     path: actual.clone(),
-                    open: open.contains_key(&actual),
+                    open: open.contains_key(&path),
                     before: text.clone(),
                     after,
                     hash,

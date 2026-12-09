@@ -617,7 +617,7 @@ impl Connection {
         remote_uri(&self.prefix, relative)
     }
     pub fn relative(&self, path: &Path) -> Result<Vec<u8>, String> {
-        relative_bytes(&self.prefix, path)
+        backend::remote_relative_bytes(&self.prefix, path)
     }
     pub fn path(&self, text: &str) -> Result<PathBuf, String> {
         if text.starts_with("hedit-ssh:") {
@@ -1529,43 +1529,12 @@ pub fn relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
         return path.strip_prefix(root).ok().map(Path::to_path_buf);
     }
     let root = root.to_str()?.replace('\\', "/");
-    let bytes = relative_bytes(&root, path).ok()?;
+    let bytes = backend::remote_relative_bytes(&root, path).ok()?;
     if bytes.starts_with(&[0]) {
         // Scratchpads have no path in a Git repository.
         return None;
     }
     Some(wire_path::from_bytes(bytes))
-}
-
-fn relative_bytes(root: &str, path: &Path) -> Result<Vec<u8>, String> {
-    let value = path
-        .to_str()
-        .ok_or("Invalid remote path.")?
-        .replace('\\', "/");
-    let root = root.trim_end_matches('/');
-    let tail = if value == root {
-        ""
-    } else {
-        value
-            .strip_prefix(root)
-            .and_then(|tail| tail.strip_prefix('/'))
-            .ok_or("The path belongs to another workspace.")?
-    };
-    if let Some(id) = tail.strip_prefix("~scratch/") {
-        let mut bytes = vec![0];
-        bytes.extend_from_slice(id.as_bytes());
-        return Ok(bytes);
-    }
-    let decoded = percent_encoding::percent_decode_str(tail).collect::<Vec<_>>();
-    if decoded.starts_with(b"/")
-        || decoded.contains(&0)
-        || decoded
-            .split(|b| *b == b'/')
-            .any(|p| p == b".." || p == b".")
-    {
-        return Err("Invalid remote path.".into());
-    }
-    Ok(decoded)
 }
 
 struct LanguageStream {
