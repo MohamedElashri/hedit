@@ -1064,6 +1064,15 @@ impl HeditApp {
         }
     }
     fn save_to_path(&mut self, ctx: &egui::Context, id: u64, target: Option<PathBuf>) {
+        self.save_to_path_then(ctx, id, target, false);
+    }
+    fn save_to_path_then(
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        target: Option<PathBuf>,
+        build_after: bool,
+    ) {
         if self.jobs.is_running() {
             return;
         }
@@ -1107,6 +1116,10 @@ impl HeditApp {
                 self.notify(notifications::Kind::Error, error, Some(retry));
             }
             return;
+        }
+        if build_after {
+            self.build
+                .wait_for_save(&self.workspace.open[index].page.info);
         }
         self.notifications.pending_save = Some(retry);
         let editor = Arc::clone(&self.workspace.editor);
@@ -1292,9 +1305,6 @@ impl HeditApp {
                 if self.workspace.open.iter().any(|buffer| {
                     buffer.page.info.id == *id && buffer.page.info.revision > info.revision
                 }) {
-                    if !self.jobs.is_running() {
-                        self.build_after_save(ctx);
-                    }
                     continue;
                 }
             }
@@ -1549,6 +1559,7 @@ impl HeditApp {
                     self.changed();
                 }
                 Ok(Action::Saved(id, info)) => {
+                    self.build.saved(&info);
                     self.notify(
                         notifications::Kind::Success,
                         format!("Saved {}.", info.name),
@@ -1585,9 +1596,6 @@ impl HeditApp {
                     self.changed();
                     if settings_file {
                         self.reload_settings(ctx);
-                    }
-                    if !self.jobs.is_running() {
-                        self.build_after_save(ctx);
                     }
                 }
                 Ok(Action::ThemeImported(theme)) => self.add_imported_theme(ctx, theme),
@@ -1673,6 +1681,11 @@ impl HeditApp {
                     } else {
                         None
                     };
+                    if self.workspace.remote.is_none() {
+                        if let Some(notifications::Action::RetrySave { view, .. }) = &action {
+                            self.build.cancel_save(*view);
+                        }
+                    }
                     self.notifications.seen_error_record(&error);
                     self.notify(notifications::Kind::Error, error.clone(), action);
                     if foreground || request.is_some() {
@@ -1723,6 +1736,7 @@ impl HeditApp {
         }
         self.expire_error(Instant::now());
         self.advance_close();
+        self.run_saved_build(ctx);
         if !self.jobs.is_running() && !self.closing && self.opens.room() {
             if let Some(path) = self.pending_paths.pop_front() {
                 self.open(ctx, Some(path));
