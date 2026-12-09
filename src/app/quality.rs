@@ -1347,6 +1347,7 @@ impl HeditApp {
                         view: id,
                         source_revision: revision,
                         info: file_history::save(&mut doc, None, history)?,
+                        operation: None,
                     })
                 }
                 DiskVersion::Host { path, digest } => {
@@ -1360,6 +1361,7 @@ impl HeditApp {
                             view: id,
                             source_revision: revision,
                             info: doc.save_over_host_disk_version(digest)?,
+                            operation: None,
                         })
                     }
                 }

@@ -38,6 +38,7 @@ pub(super) struct BuildState {
 }
 
 struct PendingBuild {
+    operation: hedit::remote::SaveId,
     document: u64,
     revision: u64,
     path: Option<String>,
@@ -49,8 +50,13 @@ impl BuildState {
         self.running.is_some()
     }
 
-    pub(super) fn wait_for_save(&mut self, info: &hedit::document::Info) {
+    pub(super) fn wait_for_save(
+        &mut self,
+        info: &hedit::document::Info,
+        operation: hedit::remote::SaveId,
+    ) {
         self.pending = Some(PendingBuild {
+            operation,
             document: info.id,
             revision: info.revision,
             path: info.path.clone(),
@@ -58,9 +64,15 @@ impl BuildState {
         });
     }
 
-    pub(super) fn saved(&mut self, source_revision: u64, info: &hedit::document::Info) {
+    pub(super) fn saved(
+        &mut self,
+        operation: Option<&hedit::remote::SaveId>,
+        source_revision: u64,
+        info: &hedit::document::Info,
+    ) {
         if let Some(pending) = self.pending.as_mut().filter(|pending| {
-            pending.document == info.id
+            operation == Some(&pending.operation)
+                && pending.document == info.id
                 && pending.revision == source_revision
                 && pending.path == info.path
         }) {
@@ -69,11 +81,11 @@ impl BuildState {
         }
     }
 
-    pub(super) fn cancel_save(&mut self, document: u64) {
+    pub(super) fn cancel_save(&mut self, operation: &hedit::remote::SaveId) {
         if self
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.document == document)
+            .is_some_and(|pending| &pending.operation == operation)
         {
             self.pending = None;
         }

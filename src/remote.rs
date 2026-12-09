@@ -73,7 +73,7 @@ enum Work {
         epoch: u64,
         request: Request,
     },
-    Save(SaveAttempt, mpsc::SyncSender<Result<PathBuf, String>>),
+    Save(SaveAttempt, mpsc::SyncSender<Result<PathBuf, SaveFailure>>),
     Edit(Request, String),
     Barrier(Vec<(u64, u64)>, mpsc::SyncSender<Result<(), String>>),
     Reconnect(Reply),
@@ -138,7 +138,7 @@ struct State {
     pending_bytes: usize,
     save_pending: bool,
     recovered_save: Option<RecoveredSave>,
-    save_notice: Option<String>,
+    save_notice: Option<(SaveId, String)>,
     infos: HashMap<String, DocumentInfo>,
     changed: HashMap<u64, bool>,
     source_change_generation: u64,
@@ -158,15 +158,52 @@ struct SaveAttempt {
     session: String,
     document: u64,
     sequence: u64,
-    operation: String,
+    operation: SaveId,
     from: PathBuf,
     path: Vec<u8>,
     target: Option<Vec<u8>>,
     expected_source: Option<SourceIdentity>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveId(String);
+
+impl SaveId {
+    pub fn new() -> Result<Self, String> {
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce).map_err(|_| "Cannot generate save identity.")?;
+        Ok(Self(
+            nonce.iter().map(|byte| format!("{byte:02x}")).collect(),
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub enum SaveFailure {
+    Definitive(String),
+    Unconfirmed,
+}
+
+impl From<String> for SaveFailure {
+    fn from(error: String) -> Self {
+        Self::Definitive(error)
+    }
+}
+
+impl std::fmt::Display for SaveFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Definitive(error) => formatter.write_str(error),
+            Self::Unconfirmed => {
+                formatter.write_str("Save remains unconfirmed. Reconnect to check its outcome.")
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RecoveredSave {
+    pub operation: SaveId,
     pub sequence: u64,
     pub from: PathBuf,
     pub target: PathBuf,
@@ -891,8 +928,56 @@ impl Connection {
     pub fn acknowledge_recovered_save(&self) {
         self.state.lock().unwrap().recovered_save = None;
     }
-    pub fn take_save_notice(&self) -> Option<String> {
+    pub fn take_save_notice(&self) -> Option<(SaveId, String)> {
         self.state.lock().unwrap().save_notice.take()
+    }
+    pub fn save_with_id(
+        &self,
+        path: &Path,
+        target: Option<&Path>,
+        expected_revision: u64,
+        expected_digest: Option<[u8; 32]>,
+        operation: SaveId,
+    ) -> Result<PathBuf, SaveFailure> {
+        self.flush()?;
+        let target = target.map(|p| self.relative(p)).transpose()?;
+        let (reply, result) = mpsc::sync_channel(1);
+        {
+            let mut s = self.state.lock().unwrap();
+            if !s.connected || s.save_pending || s.recovered_save.is_some() {
+                return Err(
+                    "The SSH session has an unresolved operation. Reconnect before saving."
+                        .to_owned()
+                        .into(),
+                );
+            }
+            let info = s
+                .infos
+                .get(path.to_string_lossy().as_ref())
+                .filter(|info| info.revision == expected_revision)
+                .ok_or_else(|| "This remote view is stale. Reopen it before saving.".to_owned())?;
+            let attempt = SaveAttempt {
+                session: s.session.clone(),
+                epoch: s.epoch,
+                document: info.document,
+                sequence: info.revision,
+                operation,
+                from: path.to_owned(),
+                path: target.clone().unwrap_or_else(|| info.path.clone()),
+                target,
+                expected_source: expected_digest.map(|digest| SourceIdentity {
+                    path: info.path.clone(),
+                    digest,
+                }),
+            };
+            self.tx
+                .try_send(Work::Save(attempt, reply))
+                .map_err(|_| "Remote request queue is full.".to_owned())?;
+            s.save_pending = true;
+        }
+        result
+            .recv()
+            .map_err(|_| "The SSH session ended before confirming Save.".to_owned())?
     }
     pub fn metadata(&self, value: Option<Value>) -> Result<Value, String> {
         self.flush()?;
@@ -1345,45 +1430,14 @@ impl Backend for Connection {
         expected_revision: u64,
         expected_digest: Option<[u8; 32]>,
     ) -> Result<PathBuf, String> {
-        self.flush()?;
-        let mut nonce = [0u8; 32];
-        getrandom::fill(&mut nonce).map_err(|_| "Cannot generate save identity.")?;
-        let target = target.map(|p| self.relative(p)).transpose()?;
-        let (reply, result) = mpsc::sync_channel(1);
-        {
-            let mut s = self.state.lock().unwrap();
-            if !s.connected || s.save_pending || s.recovered_save.is_some() {
-                return Err(
-                    "The SSH session has an unresolved operation. Reconnect before saving.".into(),
-                );
-            }
-            let info = s
-                .infos
-                .get(path.to_string_lossy().as_ref())
-                .filter(|info| info.revision == expected_revision)
-                .ok_or("This remote view is stale. Reopen it before saving.")?;
-            let attempt = SaveAttempt {
-                session: s.session.clone(),
-                epoch: s.epoch,
-                document: info.document,
-                sequence: info.revision,
-                operation: nonce.iter().map(|b| format!("{b:02x}")).collect(),
-                from: path.to_owned(),
-                path: target.clone().unwrap_or_else(|| info.path.clone()),
-                target,
-                expected_source: expected_digest.map(|digest| SourceIdentity {
-                    path: info.path.clone(),
-                    digest,
-                }),
-            };
-            self.tx
-                .try_send(Work::Save(attempt, reply))
-                .map_err(|_| "Remote request queue is full.")?;
-            s.save_pending = true;
-        }
-        result
-            .recv()
-            .map_err(|_| "The SSH session ended before confirming Save.")?
+        self.save_with_id(
+            path,
+            target,
+            expected_revision,
+            expected_digest,
+            SaveId::new()?,
+        )
+        .map_err(|error| error.to_string())
     }
     fn history(
         &self,

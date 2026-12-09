@@ -1102,7 +1102,8 @@ impl HeditApp {
             for event in remote.take_diagnostics() {
                 self.remote_ui.diagnostics.record(event);
             }
-            if let Some(error) = remote.take_save_notice() {
+            if let Some((operation, error)) = remote.take_save_notice() {
+                self.build.cancel_save(&operation);
                 self.error = Some(error);
             }
             if !self.jobs.is_running() {
@@ -1547,6 +1548,7 @@ impl HeditApp {
                 view: id,
                 source_revision: info.revision,
                 info,
+                operation: Some(save.operation),
             }));
             return;
         }

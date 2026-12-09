@@ -33,12 +33,40 @@ fn a_recovered_save_builds_its_document_after_the_foreground_job_finishes() {
     let other = other.canonicalize().unwrap();
     let requested_info = info_for(&app, &requested);
     let other_info = info_for(&app, &other);
-    app.build.wait_for_save(&requested_info);
+    let failed = hedit::remote::SaveId::new().unwrap();
+    app.build.wait_for_save(&requested_info, failed.clone());
+    app.start_test_job(None);
+    app.send_test_job_result(Ok(Action::BuildSaveFailed {
+        operation: failed,
+        failure: hedit::remote::SaveFailure::Definitive("Save rejected.".into()),
+    }));
+    app.receive(&ctx);
+    assert!(app.build.pending.is_none());
+
+    let operation = hedit::remote::SaveId::new().unwrap();
+    app.build.wait_for_save(&requested_info, operation.clone());
+    app.start_test_job(None);
+    app.send_test_job_result(Ok(Action::BuildSaveFailed {
+        operation: operation.clone(),
+        failure: hedit::remote::SaveFailure::Unconfirmed,
+    }));
+    app.receive(&ctx);
+    assert!(app.build.pending.is_some());
+
     app.tx
         .send(Ok(Action::Saved {
             view: other_info.id,
             source_revision: other_info.revision,
             info: other_info.clone(),
+            operation: None,
+        }))
+        .unwrap();
+    app.tx
+        .send(Ok(Action::Saved {
+            view: requested_info.id,
+            source_revision: requested_info.revision,
+            info: requested_info.clone(),
+            operation: Some(hedit::remote::SaveId::new().unwrap()),
         }))
         .unwrap();
     app.receive(&ctx);
@@ -50,6 +78,7 @@ fn a_recovered_save_builds_its_document_after_the_foreground_job_finishes() {
             view: requested_info.id,
             source_revision: requested_info.revision,
             info: requested_info,
+            operation: Some(operation),
         }))
         .unwrap();
     app.receive(&ctx);

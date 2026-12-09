@@ -97,6 +97,7 @@ fn stale_pages_and_save_replies_cannot_roll_back_reconciled_buffers_or_leave_job
             view: id,
             source_revision: old.info.revision,
             info: old.info.clone(),
+            operation: None,
         },
         Action::Discarded(id, Some(old.clone())),
     ] {

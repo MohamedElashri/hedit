@@ -208,6 +208,11 @@ enum Action {
         view: u64,
         source_revision: u64,
         info: Info,
+        operation: Option<hedit::remote::SaveId>,
+    },
+    BuildSaveFailed {
+        operation: hedit::remote::SaveId,
+        failure: hedit::remote::SaveFailure,
     },
     SaveTo(u64, PathBuf),
     SaveCancelled,
@@ -1121,23 +1126,51 @@ impl HeditApp {
             }
             return;
         }
-        if build_after {
+        let operation = if build_after {
+            let operation = match hedit::remote::SaveId::new() {
+                Ok(operation) => operation,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            };
             self.build
-                .wait_for_save(&self.workspace.open[index].page.info);
-        }
+                .wait_for_save(&self.workspace.open[index].page.info, operation.clone());
+            Some(operation)
+        } else {
+            None
+        };
         self.notifications.pending_save = Some(retry);
         let editor = Arc::clone(&self.workspace.editor);
         let history = self.file_history_root();
+        let remote = self.workspace.remote.clone();
         self.job(ctx, move || {
-            let shared = editor.get(id)?;
-            let mut doc = shared.lock().map_err(|error| error.to_string())?;
-            let source_revision = doc.info().revision;
-            let info = file_history::save(&mut doc, target, history)?;
-            Ok(Action::Saved {
-                view: id,
-                source_revision,
-                info,
-            })
+            let result = (|| {
+                let shared = editor.get(id)?;
+                let mut doc = shared.lock().map_err(|error| error.to_string())?;
+                let source_revision = doc.info().revision;
+                let info = match (&remote, &operation) {
+                    (Some(remote), Some(operation)) => {
+                        doc.save_remote_via(target.as_deref(), |path, target, sequence| {
+                            remote.save_with_id(path, target, sequence, None, operation.clone())
+                        })
+                    }
+                    _ => file_history::save(&mut doc, target, history).map_err(Into::into),
+                }?;
+                Ok::<_, hedit::remote::SaveFailure>((source_revision, info))
+            })();
+            match (result, operation) {
+                (Ok((source_revision, info)), operation) => Ok(Action::Saved {
+                    view: id,
+                    source_revision,
+                    info,
+                    operation,
+                }),
+                (Err(failure), Some(operation)) => {
+                    Ok(Action::BuildSaveFailed { operation, failure })
+                }
+                (Err(failure), None) => Err(failure.to_string()),
+            }
         });
     }
     fn history(&mut self, ctx: &egui::Context, redo: bool) {
@@ -1571,8 +1604,9 @@ impl HeditApp {
                     view: id,
                     source_revision,
                     info,
+                    operation,
                 }) => {
-                    self.build.saved(source_revision, &info);
+                    self.build.saved(operation.as_ref(), source_revision, &info);
                     self.notify(
                         notifications::Kind::Success,
                         format!("Saved {}.", info.name),
@@ -1688,27 +1722,13 @@ impl HeditApp {
                     self.quality.match_status = error.trim_end_matches('.').into();
                     self.notice = error;
                 }
-                Err(error) => {
-                    let action = if foreground {
-                        self.notifications.pending_save.take()
-                    } else {
-                        None
-                    };
-                    if self.workspace.remote.is_none() {
-                        if let Some(notifications::Action::RetrySave { view, .. }) = &action {
-                            self.build.cancel_save(*view);
-                        }
+                Ok(Action::BuildSaveFailed { operation, failure }) => {
+                    if matches!(failure, hedit::remote::SaveFailure::Definitive(_)) {
+                        self.build.cancel_save(&operation);
                     }
-                    self.notifications.seen_error_record(&error);
-                    self.notify(notifications::Kind::Error, error.clone(), action);
-                    if foreground || request.is_some() {
-                        if self.quality.incoming.is_some() {
-                            self.quality.incoming_error = Some(error.clone());
-                        }
-                        self.cancel_close();
-                    }
-                    self.error = Some(error);
+                    self.report_worker_error(failure.to_string(), foreground, request.is_some());
                 }
+                Err(error) => self.report_worker_error(error, foreground, request.is_some()),
             }
             if (foreground || request.is_some()) && !self.jobs.is_running() && !background {
                 self.finish_markdown_link(ctx, opened);
@@ -1773,6 +1793,23 @@ impl HeditApp {
             self.checkpoint(ctx);
         }
     }
+    fn report_worker_error(&mut self, error: String, foreground: bool, open_request: bool) {
+        let action = if foreground {
+            self.notifications.pending_save.take()
+        } else {
+            None
+        };
+        self.notifications.seen_error_record(&error);
+        self.notify(notifications::Kind::Error, error.clone(), action);
+        if foreground || open_request {
+            if self.quality.incoming.is_some() {
+                self.quality.incoming_error = Some(error.clone());
+            }
+            self.cancel_close();
+        }
+        self.error = Some(error);
+    }
+
     fn expire_error(&mut self, now: Instant) {
         if let Some((message, shown)) = &self.transient_error {
             if self.error.as_ref() != Some(message) {
