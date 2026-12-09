@@ -15,6 +15,7 @@ const GH_VERSION: &str = "2.106.1";
 
 pub(super) struct Verifier {
     work: tempfile::TempDir,
+    executable_dir: Option<tempfile::TempDir>,
     gh: PathBuf,
 }
 
@@ -22,6 +23,7 @@ impl Verifier {
     pub(super) fn prepare(client: &Client, cancel: Option<&AtomicBool>) -> Result<Self, String> {
         let mut verifier = Self {
             work: tempfile::tempdir().map_err(error)?,
+            executable_dir: None,
             gh: client.gh.clone(),
         };
         let output = tempfile::tempfile().map_err(error)?;
@@ -115,13 +117,18 @@ impl Verifier {
     }
 
     fn fetch_pinned_cli(
-        &self,
+        &mut self,
         client: &Client,
         cancel: Option<&AtomicBool>,
     ) -> Result<PathBuf, String> {
         let (platform, extension, digest) = pinned_package().ok_or(
             "There is no bundled verifier download for this platform. Install a recent GitHub CLI.",
         )?;
+        self.executable_dir = executable_directory(self.work.path()).map_err(error)?;
+        let executable_dir = self.executable_dir.as_ref().unwrap_or(&self.work);
+        let gh = executable_dir
+            .path()
+            .join(if cfg!(windows) { "gh.exe" } else { "gh" });
         let name = format!("gh_{GH_VERSION}_{platform}.{extension}");
         let package = self.path(&name);
         let file = File::create(&package).map_err(error)?;
@@ -136,7 +143,6 @@ impl Verifier {
         drop(file);
         super::verify_checksum(&package, &format!("{digest}  {name}"), &name)
             .map_err(|e| format!("The pinned GitHub CLI package did not verify.\n{e}"))?;
-        let gh = self.path(if cfg!(windows) { "gh.exe" } else { "gh" });
         extract_cli(client, &package, &gh, platform, cancel)?;
         #[cfg(unix)]
         {
@@ -145,6 +151,77 @@ impl Verifier {
         }
         Ok(gh)
     }
+}
+
+#[cfg(unix)]
+fn executable_directory(work: &Path) -> std::io::Result<Option<tempfile::TempDir>> {
+    if allows_execution(work)? {
+        return Ok(None);
+    }
+
+    // Keep downloaded data in the original temporary directory. Only the
+    // verified executable goes into an owner-controlled location.
+    let home = directories::BaseDirs::new().ok_or_else(|| {
+        std::io::Error::other(
+            "The temporary directory disallows execution and no home directory is available.",
+        )
+    })?;
+    let home = std::fs::canonicalize(home.home_dir())?;
+    check_executable_parent(&home)?;
+    if !allows_execution(&home)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "The temporary and home directories both disallow execution. Install a compatible GitHub CLI on an executable volume.",
+        ));
+    }
+    let directory = tempfile::Builder::new()
+        .prefix(".hedit-release-verifier-")
+        .tempdir_in(home)?;
+    hedit_core::private_io::verify(&File::open(directory.path())?)?;
+    Ok(Some(directory))
+}
+
+#[cfg(windows)]
+fn executable_directory(_work: &Path) -> std::io::Result<Option<tempfile::TempDir>> {
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn check_executable_parent(home: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let uid = rustix::process::geteuid().as_raw();
+    for ancestor in home.ancestors() {
+        let entry = std::fs::symlink_metadata(ancestor)?;
+        if !entry.is_dir() || (entry.uid() != uid && entry.uid() != 0) || entry.mode() & 0o022 != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "The temporary directory disallows execution and the home directory path is not private enough for the verifier.",
+            ));
+        }
+        hedit_core::file_io::reject_extended_acl_grants(&File::open(ancestor)?)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn allows_execution(path: &Path) -> std::io::Result<bool> {
+    let mount = rustix::fs::statvfs(path)?;
+    Ok(!mount.f_flag.contains(rustix::fs::StatVfsMountFlags::NOEXEC))
+}
+
+#[cfg(target_os = "macos")]
+fn allows_execution(path: &Path) -> std::io::Result<bool> {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut mount = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is terminated and mount points to writable statfs storage.
+    if unsafe { libc::statfs(path.as_ptr(), mount.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: statfs initialized the structure on success.
+    Ok(unsafe { mount.assume_init() }.f_flags & libc::MNT_NOEXEC == 0)
 }
 
 // Digests are pinned to the upstream GitHub CLI release and are independent of
