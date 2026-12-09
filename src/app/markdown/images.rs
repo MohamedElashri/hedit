@@ -196,7 +196,12 @@ impl Images {
 }
 
 fn read_image(path: &Path) -> Result<Vec<u8>, String> {
-    let file = hedit_core::file_io::open_regular(path).map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    use hedit_core::file_io::open_local_regular as open;
+    #[cfg(not(windows))]
+    use hedit_core::file_io::open_regular as open;
+
+    let file = open(path).map_err(|error| error.to_string())?;
     hedit_core::file_io::read_bounded(file, MAX_FILE_BYTES).map_err(|error| {
         if error.kind() == std::io::ErrorKind::InvalidData {
             "The image exceeds 32 MiB.".into()
