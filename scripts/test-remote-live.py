@@ -255,6 +255,10 @@ class Wire:
             raise AssertionError(f"unexpected helper error: {result['Err']}")
         return result["Ok"]
 
+    def start_root_listing(self, session, epoch):
+        return self.call(op="task_start", session=session, epoch=epoch,
+                         call={"File": {"path": [], "query": "List"}})["id"]
+
     def close(self):
         if self.proc.poll() is None:
             self.proc.kill()
@@ -604,8 +608,7 @@ class LiveTests(unittest.TestCase):
         wire = self.wire()
         epoch, _ = self.document(wire)
         for _ in range(10):
-            task = wire.call(op="task_start", session=wire.session, epoch=epoch,
-                             call={"File": {"path": "", "query": "List"}})["id"]
+            task = wire.start_root_listing(wire.session, epoch)
             wire.call(op="task_cancel", id=task)
 
             def released():
@@ -734,8 +737,7 @@ class LiveTests(unittest.TestCase):
         for _ in range(12):
             peer = self.wire()
             peer.call(op="bind", session=wire.session, epoch=epoch, token=token)
-            peer.call(op="task_start", session=wire.session, epoch=epoch,
-                      call={"File": {"path": "", "query": "List"}})
+            peer.start_root_listing(wire.session, epoch)
             peer.close()
             time.sleep(0.02)
         wire.call(op="ping")
