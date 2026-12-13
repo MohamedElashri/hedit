@@ -267,6 +267,14 @@ impl DraftSnapshot {
     pub fn text(&self, info: DocumentInfo) -> Result<String> {
         Ok(Journal::replay_document(&self.0, info)?.0.text)
     }
+
+    pub fn text_at(&self, id: u64, path: &[u8], revision: u64) -> Result<String> {
+        let info = Journal::document_info(&self.0, id)?;
+        if info.path != path || info.revision != revision {
+            return Err(Error::Conflict);
+        }
+        self.text(info)
+    }
 }
 
 fn validate_sidecars(state: &Path, startup_directory: Option<&File>) -> Result<()> {
@@ -566,7 +574,8 @@ impl Journal {
             SaveOutcome::Unresolved {} => return Err(Error::Conflict),
             SaveOutcome::Absent {} => (),
         }
-        let doc = self.load(id)?.clone();
+        let doc = self.load(id)?;
+        let logical = doc.logical;
         let bytes = hedit_core::text_encoding::encode(&doc.text, &info.encoding, info.bom)
             .map_err(|_| Error::Unsupported)?;
         let digest = Sha256::digest(&bytes);
@@ -602,7 +611,7 @@ impl Journal {
                 proof.extend_from_slice(temporary.as_bytes());
                 self.db.execute(
                     "INSERT INTO operations(id,document,sequence,path,digest,logical) VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![operation, sql(id)?, sql(sequence)?, path, proof, sql(doc.logical)?],
+                    params![operation, sql(id)?, sql(sequence)?, path, proof, sql(logical)?],
                 ).map_err(storage)?;
                 #[cfg(feature = "test-faults")]
                 fault_gate("save_before_publish");
@@ -624,7 +633,7 @@ impl Journal {
         }
         #[cfg(feature = "test-faults")]
         fault_gate("save_after_publish");
-        self.finish_save(id, sequence, doc.logical, &path, &digest, operation)?;
+        self.finish_save(id, sequence, logical, &path, &digest, operation)?;
         self.info(id)
     }
 
@@ -964,6 +973,11 @@ impl Journal {
         }
         let (text, encoding, bom, source_digest) =
             host::read_encoded(self.root.as_ref().ok_or(Error::Missing)?, path)?;
+        let baseline_digest = if encoding == "UTF-8" && !bom {
+            std::borrow::Cow::Borrowed(source_digest.as_slice())
+        } else {
+            std::borrow::Cow::Owned(Sha256::digest(text.as_bytes()).to_vec())
+        };
         let used = self.used()?;
         let cost = text.len() as u64 + path.len() as u64 + 512;
         if used.saturating_add(cost) > MAX_JOURNAL {
@@ -975,7 +989,7 @@ impl Journal {
             params![
                 path,
                 text,
-                Sha256::digest(text.as_bytes()).as_slice(),
+                baseline_digest.as_ref(),
                 text.len() as i64,encoding,bom,source_digest
             ],
         )
@@ -1425,6 +1439,60 @@ mod tests {
         j.db.execute_batch("DROP TRIGGER fail_update").unwrap();
         j.apply(id, 1, 0, &edit()).unwrap();
         assert_eq!(j.read(id, 0).unwrap().1, "newbase");
+    }
+
+    #[test]
+    fn notebook_edit_receipt_recovery_replays_once_and_preserves_outputs() {
+        use hedit_core::notebook::{Notebook, MAX_BYTES};
+        let (temp, mut journal, _) = setup();
+        let path = temp.path().canonicalize().unwrap();
+        let root = path.join("project");
+        let name = b"plot.ipynb";
+        let fixture = serde_json::json!({"nbformat":4,"nbformat_minor":5,"metadata":{},"cells":[
+            {"id":"plot","cell_type":"code","metadata":{},"source":["before\n"],"execution_count":1,
+             "outputs":[{"output_type":"display_data","metadata":{},"data":{"image/png":"a".repeat(6 * 1024 * 1024)}}]}
+        ]}).to_string();
+        let source = root.join("plot.ipynb");
+        std::fs::write(&source, &fixture).unwrap();
+        let doc = journal.open_document(name).unwrap().document;
+        let model = Notebook::parse(&fixture).unwrap();
+        let edit = model
+            .edit_source(0, &fixture[model.source_range(0).unwrap()], "after\n")
+            .unwrap();
+        let action = Action::EditBytes {
+            start: edit.range.start as u64,
+            end: edit.range.end as u64,
+            text: edit.text,
+        };
+        assert!(
+            crate::protocol::encode_limit(&action, MAX_BYTES)
+                .unwrap()
+                .len()
+                < 4 * 1024
+        );
+        journal.db.execute_batch("CREATE TRIGGER notebook_edit_fail BEFORE UPDATE ON documents BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
+        assert_eq!(journal.apply(doc, 1, 0, &action), Err(Error::Storage));
+        assert_eq!(journal.load(doc).unwrap().text, fixture);
+        journal
+            .db
+            .execute_batch("DROP TRIGGER notebook_edit_fail")
+            .unwrap();
+        journal.apply(doc, 1, 0, &action).unwrap();
+        // Drop the worker state before handing the receipt to the client.
+        drop(journal);
+        let mut journal = Journal::open(&path.join("state")).unwrap();
+        journal.workspace(root.as_os_str().as_bytes()).unwrap();
+        assert_eq!(journal.apply(doc, 1, 0, &action).unwrap().revision, 1);
+        assert_eq!(journal.load(doc).unwrap().undo.len(), 1);
+        journal
+            .save_document(doc, 1, &"a".repeat(64), None, None)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(source).unwrap(),
+            fixture.replacen("before", "after", 1)
+        );
+        journal.apply(doc, 2, 1, &Action::Undo {}).unwrap();
+        assert_eq!(journal.load(doc).unwrap().text, fixture);
     }
 
     #[test]

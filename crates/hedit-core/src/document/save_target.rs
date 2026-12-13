@@ -11,6 +11,23 @@ pub(super) mod review;
 
 const CONFLICT: &str = "The destination changed while saving. Your edits are still available.";
 
+pub(super) fn create(staged: NamedTempFile, target: &Path) -> Result<File, String> {
+    // Acquire the directory before publishing so a permissions failure
+    // cannot leave a new file behind with no confirmed save.
+    #[cfg(unix)]
+    let parent = File::open(target.parent().ok_or("Invalid save directory.")?).map_err(err)?;
+    let file = staged.persist_noclobber(target).map_err(|failure| {
+        if failure.error.kind() == io::ErrorKind::AlreadyExists {
+            "A file now exists at the destination. Your edits are still available; choose another path.".into()
+        } else {
+            err(failure)
+        }
+    })?;
+    #[cfg(unix)]
+    parent.sync_all().map_err(err)?;
+    Ok(file)
+}
+
 pub(super) fn staging_directory(parent: &Path) -> io::Result<TempDir> {
     staging_directory_with_prefix(parent, ".hedit-save-")
 }

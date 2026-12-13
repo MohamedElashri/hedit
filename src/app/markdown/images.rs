@@ -212,6 +212,14 @@ fn read_image(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn decode(bytes: &[u8], side: u32) -> Result<egui::ColorImage, String> {
+    decode_with(bytes, side, |_| Ok(())).map(|(image, ())| image)
+}
+
+pub(crate) fn decode_with<T>(
+    bytes: &[u8],
+    side: u32,
+    reserve: impl FnOnce(usize) -> Result<T, String>,
+) -> Result<(egui::ColorImage, T), String> {
     let error = |error: image::ImageError| error.to_string();
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -228,14 +236,15 @@ fn decode(bytes: &[u8], side: u32) -> Result<egui::ColorImage, String> {
     }
     limits.reserve(decoder.total_bytes()).map_err(error)?;
     decoder.set_limits(limits).map_err(error)?;
+    let reservation = reserve(width as usize * height as usize)?;
     let orientation = decoder.orientation().map_err(error)?;
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
     image.apply_orientation(orientation);
     let image = image.into_rgba8();
     let dimensions = [image.width() as usize, image.height() as usize];
-    Ok(egui::ColorImage::from_rgba_unmultiplied(
-        dimensions,
-        image.as_raw(),
+    Ok((
+        egui::ColorImage::from_rgba_unmultiplied(dimensions, image.as_raw()),
+        reservation,
     ))
 }
 

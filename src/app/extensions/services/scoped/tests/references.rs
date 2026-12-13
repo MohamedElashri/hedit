@@ -24,7 +24,7 @@ fn installed_json_reference_formats_and_keeps_lsp_alive_until_native_revocation(
     let id = app.workspace.editor.id();
     let mut document = hedit::document::Document::open(id, &active).unwrap();
     let page = document.page(0).unwrap();
-    app.finish_opened_document(document, page, 0, None, false, None);
+    app.finish_opened_document(document, page, None, None, false, None);
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
     app.settings.extensions.preview_edits = false;
@@ -239,7 +239,7 @@ fn profile_case(text: &str, native: bool) -> ProfileCase {
     let (session, ctx, mut app) = app_with("neutral", Some(config.path()));
     let mut document = hedit::document::Document::open(app.workspace.editor.id(), &active).unwrap();
     let page = document.page(0).unwrap();
-    app.finish_opened_document(document, page, 0, None, false, None);
+    app.finish_opened_document(document, page, None, None, false, None);
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
     if native {

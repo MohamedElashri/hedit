@@ -8,3 +8,8 @@ __pycache__/
 .agents/
 .codex/
 .aws/
+
+# Local planning documents
+plan.md
+*-plan.md
+*_plan.md

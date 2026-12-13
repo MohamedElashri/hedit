@@ -16,6 +16,7 @@ pub enum GitQuery {
     StatusFiles,
     History(usize),
     Diff(git::Selection),
+    NotebookReview(git::NotebookSelection),
     CommitFiles(String),
     StageReview(#[serde(with = "crate::wire_path::vec")] Vec<PathBuf>),
     CommitMessage(String),
@@ -67,6 +68,19 @@ pub enum FsQuery {
         limit: u64,
     },
     SourceSnapshot,
+    NotebookOutline {
+        revision: u64,
+    },
+    NotebookProjection {
+        document: u64,
+        revision: u64,
+    },
+    NotebookRange {
+        document: u64,
+        revision: u64,
+        start: u64,
+        end: u64,
+    },
     ProjectTasks,
 }
 
@@ -184,6 +198,8 @@ task_replies!(
     Text(String),
     Done(()),
     SourceSnapshot(SourceSnapshot),
+    NotebookOutline(crate::notebook::Outline),
+    NotebookProjection(Box<crate::notebook::Notebook>),
     ProjectTasks(project_tasks::Catalog),
     Search(search::Results),
     Restored(search::Restore),
@@ -191,6 +207,7 @@ task_replies!(
     GitFiles(Vec<git::FileStatus>),
     GitCommits(Vec<git::Commit>),
     GitDiff(git::Diff),
+    GitNotebookReview(git::NotebookReview),
     GitStageReview(git::StageReview),
     GitComparison(git::Comparison),
     GitReconciliation(git::Reconciliation),
@@ -240,10 +257,13 @@ impl TaskReply {
             | Self::Text(_)
             | Self::Done(_)
             | Self::SourceSnapshot(_)
+            | Self::NotebookOutline(_)
+            | Self::NotebookProjection(_)
             | Self::ProjectTasks(_)
             | Self::GitFiles(_)
             | Self::GitCommits(_)
             | Self::GitDiff(_)
+            | Self::GitNotebookReview(_)
             | Self::GitStageReview(_)
             | Self::GitComparison(_)
             | Self::GitReconciliation(_)
@@ -318,6 +338,9 @@ impl GitQuery {
             Self::StatusFiles => TaskReply::GitFiles(git.status_files(path)?),
             Self::History(n) => TaskReply::GitCommits(git.history(path, n)?),
             Self::Diff(selection) => TaskReply::GitDiff(git.diff(path, &selection)?),
+            Self::NotebookReview(selection) => {
+                TaskReply::GitNotebookReview(git.notebook_review(path, selection)?)
+            }
             Self::CommitFiles(oid) => TaskReply::GitFiles(git.commit_files(path, &oid)?),
             Self::StageReview(paths) => TaskReply::GitStageReview(git.stage_review(path, &paths)?),
             Self::CommitMessage(oid) => TaskReply::Text(git.commit_message(path, &oid)?),
@@ -382,6 +405,13 @@ pub struct RemoteBuffer {
     pub encoding: String,
     pub bom: bool,
 }
+pub struct RemoteManifest {
+    pub bytes: u64,
+    pub revision: u64,
+    pub dirty: bool,
+    pub encoding: String,
+    pub bom: bool,
+}
 pub trait Backend: Send + Sync {
     fn request(&self, call: Call, cancel: &AtomicBool) -> Result<TaskReply, String>;
     fn build(
@@ -408,6 +438,12 @@ pub trait Backend: Send + Sync {
         redo: bool,
         expected_revision: u64,
     ) -> Result<RemoteBuffer, String>;
+    fn history_manifest(
+        &self,
+        path: &Path,
+        redo: bool,
+        expected_revision: u64,
+    ) -> Result<RemoteManifest, String>;
     fn reload(
         &self,
         path: &Path,
@@ -415,6 +451,13 @@ pub trait Backend: Send + Sync {
         expected: Option<DiskCheck<'_>>,
         expected_revision: u64,
     ) -> Result<RemoteBuffer, String>;
+    fn reload_manifest(
+        &self,
+        path: &Path,
+        discard: bool,
+        expected: Option<DiskCheck<'_>>,
+        expected_revision: u64,
+    ) -> Result<RemoteManifest, String>;
     fn changed(&self, path: &Path) -> (bool, String);
 }
 type Registry = RwLock<HashMap<String, Weak<dyn Backend>>>;
@@ -543,6 +586,9 @@ pub mod task {
             trash() -> () = FsQuery::Trash;
             delete() -> () = FsQuery::Delete;
             source_snapshot() -> SourceSnapshot = FsQuery::SourceSnapshot;
+            notebook_outline(revision: u64) -> crate::notebook::Outline = FsQuery::NotebookOutline { revision };
+            notebook_projection(revision: u64) -> Box<crate::notebook::Notebook> = FsQuery::NotebookProjection { document: 0, revision };
+            notebook_range(revision: u64, start: u64, end: u64) -> String = FsQuery::NotebookRange { document: 0, revision, start, end };
             project_tasks() -> project_tasks::Catalog = FsQuery::ProjectTasks;
         );
     }
@@ -557,6 +603,7 @@ pub mod task {
             status_files() -> Vec<repository::FileStatus> = GitQuery::StatusFiles;
             history(limit: usize) -> Vec<repository::Commit> = GitQuery::History(limit);
             diff(selection: repository::Selection) -> repository::Diff = GitQuery::Diff(selection);
+            notebook_review(selection: repository::NotebookSelection) -> repository::NotebookReview = GitQuery::NotebookReview(selection);
             commit_files(oid: String) -> Vec<repository::FileStatus> = GitQuery::CommitFiles(oid);
             stage_review(paths: Vec<PathBuf>) -> repository::StageReview = GitQuery::StageReview(paths);
             commit_message(oid: String) -> String = GitQuery::CommitMessage(oid);

@@ -40,6 +40,22 @@ struct Stamp {
     identity: Option<(u64, u64)>,
 }
 
+/// A local file change check that can run without locking its document.
+pub struct DiskChangeProbe {
+    path: PathBuf,
+    stamp: Stamp,
+}
+
+impl DiskChangeProbe {
+    pub fn changed(&self) -> bool {
+        !Stamp::read(&self.path).is_ok_and(|current| self.stamp.matches(&current))
+    }
+
+    pub fn is_current(&self, document: &Document) -> bool {
+        document.path.as_ref() == Some(&self.path) && document.stamp.as_ref() == Some(&self.stamp)
+    }
+}
+
 struct SaveReview<'a> {
     path: &'a Path,
     expected: &'a [u8; 32],
@@ -626,9 +642,13 @@ impl Document {
     ) -> Result<Page, String> {
         let path = self.path.clone().ok_or("Remote location missing.")?;
         let backend = crate::backend::lookup(&path)?.ok_or("Remote workspace unavailable.")?;
+        if self.remote_unloaded && offset == 0 {
+            let info = backend.reload_manifest(&path, discard, expected, self.remote_sequence)?;
+            return self.install_remote_manifest(path, info);
+        }
         let buffer = backend.reload(&path, discard, expected, self.remote_sequence)?;
         let next = self.revision.wrapping_add(1);
-        *self = Self::remote_memory(
+        let mut replacement = Self::remote_memory(
             self.id,
             path,
             buffer.text,
@@ -637,8 +657,36 @@ impl Document {
             buffer.encoding,
             buffer.bom,
         )?;
-        self.remote_sequence = buffer.revision;
-        self.page(offset)
+        replacement.remote_sequence = buffer.revision;
+        let start = if offset == u64::MAX {
+            replacement.size.saturating_sub(PAGE_SIZE)
+        } else {
+            offset
+        };
+        let page = replacement.page(start)?;
+        *self = replacement;
+        Ok(page)
+    }
+    fn install_remote_manifest(
+        &mut self,
+        path: PathBuf,
+        info: crate::backend::RemoteManifest,
+    ) -> Result<Page, String> {
+        let mut document = Self::remote_manifest(
+            self.id,
+            path,
+            info.bytes,
+            self.revision.wrapping_add(1),
+            info.dirty,
+            info.encoding,
+            info.bom,
+        )?;
+        document.remote_sequence = info.revision;
+        let page = document
+            .unloaded_page()
+            .map_or_else(|| document.page(0), Ok)?;
+        *self = document;
+        Ok(page)
     }
     pub fn remote_location(&self) -> Option<&std::path::Path> {
         if self.ephemeral {
@@ -695,7 +743,7 @@ impl Document {
         doc.pieces.clear();
         doc.size = size;
         doc.paged = size > SMALL_LIMIT;
-        doc.remote_unloaded = true;
+        doc.remote_unloaded = size != 0;
         Ok(doc)
     }
 
@@ -706,6 +754,14 @@ impl Document {
         let path = self.path.clone().ok_or("Remote location missing.")?;
         let backend = crate::backend::lookup(&path)?.ok_or("Remote workspace unavailable.")?;
         let buffer = backend.load(&path, self.remote_sequence)?;
+        if buffer.revision != self.remote_sequence
+            || buffer.text.len() as u64 != self.size
+            || buffer.encoding != self.encoding
+            || buffer.bom != self.bom
+            || buffer.dirty != self.dirty
+        {
+            return Err("The SSH document changed before its contents were loaded.".into());
+        }
         let loaded = Self::remote_memory(
             self.id,
             path,
@@ -720,6 +776,108 @@ impl Document {
         self.dirty = loaded.dirty;
         self.saved_version = (!self.dirty).then_some(self.version);
         self.remote_unloaded = false;
+        Ok(())
+    }
+
+    pub fn unloaded_page(&self) -> Option<Page> {
+        self.remote_unloaded.then(|| Page {
+            text: String::new(),
+            start: 0,
+            end: 0,
+            info: self.info(),
+        })
+    }
+
+    pub fn notebook_projection_task(
+        &self,
+    ) -> Option<crate::backend::Task<Box<crate::notebook::Notebook>>> {
+        let path = self.path.as_deref()?;
+        (self.remote_unloaded && crate::notebook::is_notebook(path))
+            .then(|| crate::backend::task::file::notebook_projection(path, self.remote_sequence))
+    }
+
+    pub fn notebook_range_task(
+        &self,
+        range: std::ops::Range<u64>,
+        limit: usize,
+        revision: u64,
+    ) -> Result<Option<crate::backend::Task<String>>, String> {
+        if revision != self.revision
+            || range.end > self.size
+            || !range
+                .end
+                .checked_sub(range.start)
+                .is_some_and(|len| len <= limit as u64)
+        {
+            return Err("The notebook range changed or exceeds the preview limit.".into());
+        }
+        let Some(path) = self
+            .path
+            .as_deref()
+            .filter(|path| crate::notebook::is_notebook(path))
+        else {
+            return Ok(None);
+        };
+        Ok(self.remote_unloaded.then(|| {
+            crate::backend::task::file::notebook_range(
+                path,
+                self.remote_sequence,
+                range.start,
+                range.end,
+            )
+        }))
+    }
+
+    /// Apply a splice from a revision-bound projection. The SSH journal
+    /// validates the byte boundaries against the original UTF-8 document.
+    pub fn replace_projected_notebook(
+        &mut self,
+        edit: &crate::notebook::Edit,
+        revision: u64,
+    ) -> Result<Info, String> {
+        let start = edit.range.start as u64;
+        let end = edit.range.end as u64;
+        if !self.remote_unloaded {
+            return self.replace(start, end, edit.text.clone(), revision);
+        }
+        self.ensure_workspace_writable()?;
+        if self.notebook_projection_task().is_none()
+            || revision != self.revision
+            || start > end
+            || end > self.size
+            || edit.text.contains('\0')
+        {
+            return Err("The notebook changed before this edit could be applied.".into());
+        }
+        self.send_remote_edit(start, end, &edit.text)?;
+        self.size = self.size - (end - start) + edit.text.len() as u64;
+        self.paged |= self.size > SMALL_LIMIT;
+        self.finish_edit();
+        Ok(self.info())
+    }
+
+    /// Install a worker-hydrated snapshot without holding the editor's
+    /// document lock during the SSH transfer.
+    pub fn finish_hydration(&mut self, loaded: Self) -> Result<(), String> {
+        if loaded.remote_unloaded
+            || !self.ephemeral
+            || !loaded.ephemeral
+            || self.id != loaded.id
+            || self.path != loaded.path
+            || self.revision != loaded.revision
+            || self.remote_sequence != loaded.remote_sequence
+            || self.size != loaded.size
+            || self.encoding != loaded.encoding
+            || self.bom != loaded.bom
+            || self.dirty != loaded.dirty
+        {
+            return Err("The SSH document changed while loading its contents.".into());
+        }
+        if self.remote_unloaded {
+            self.pieces = loaded.pieces;
+            self.remote_unloaded = false;
+            self.eol = loaded.eol;
+        }
         Ok(())
     }
 
@@ -1414,6 +1572,16 @@ impl Document {
         }
         Ok(())
     }
+    pub fn disk_change_probe(&self) -> Option<DiskChangeProbe> {
+        if self.ephemeral {
+            return None;
+        }
+        Some(DiskChangeProbe {
+            path: self.path.clone()?,
+            stamp: self.stamp.clone()?,
+        })
+    }
+
     pub fn external_change(&self) -> (bool, String) {
         if self.ephemeral {
             return self
@@ -1509,6 +1677,10 @@ impl Document {
             }
             let path = self.path.clone().ok_or("Remote location missing.")?;
             let backend = crate::backend::lookup(&path)?.ok_or("Remote workspace unavailable.")?;
+            if self.remote_unloaded {
+                let info = backend.history_manifest(&path, redo, self.remote_sequence)?;
+                return self.install_remote_manifest(path, info);
+            }
             let buffer = backend.history(&path, redo, self.remote_sequence)?;
             let next = self.revision.wrapping_add(1);
             *self = Self::remote_memory(
@@ -1559,6 +1731,33 @@ impl Document {
         }
         self.page(offset)
     }
+    /// Read a bounded projection from a worker. Check disk-backed pieces on
+    /// both sides of the read so callers can bind spans to this revision.
+    pub fn projection_text(
+        &mut self,
+        range: std::ops::Range<u64>,
+        limit: usize,
+        revision: u64,
+    ) -> Result<String, String> {
+        let len = range
+            .end
+            .checked_sub(range.start)
+            .ok_or("Invalid document range.")?;
+        if revision != self.revision {
+            return Err("The document changed before the content could be read.".into());
+        }
+        if len > limit as u64 {
+            return Err(format!(
+                "This content exceeds the {limit}-byte preview limit."
+            ));
+        }
+        self.load_remote_content()?;
+        self.check_source()?;
+        let bytes = self.read_range(range.start, len)?;
+        self.check_source()?;
+        String::from_utf8(bytes).map_err(err)
+    }
+
     fn read_range(&self, start: u64, len: u64) -> Result<Vec<u8>, String> {
         if self.remote_unloaded {
             return Err("Open the SSH document to load its text.".into());
@@ -1728,6 +1927,7 @@ impl Document {
         if line == 0 || col == 0 {
             return Err("Line and column must be positive.".into());
         }
+        self.load_remote_content()?;
         self.check_source()?;
         let mut cursor = 0;
         let mut current_line = 1;
@@ -1813,6 +2013,9 @@ impl Document {
         revision: u64,
     ) -> Result<Info, String> {
         self.ensure_workspace_writable()?;
+        if self.remote_unloaded {
+            return Err("Wait for the SSH document to finish loading before editing.".into());
+        }
         if text.contains('\0') {
             return Err("Text files cannot contain NUL characters.".into());
         }
@@ -1832,21 +2035,7 @@ impl Document {
             }
         }
         if self.ephemeral {
-            if self.size - (end - start) + text.len() as u64 > 8 * 1024 * 1024 {
-                return Err("Remote files are limited to 8 MiB of decoded text.".into());
-            }
-            let path = self.path.as_ref().ok_or("Remote location missing.")?;
-            let backend = crate::backend::lookup(path)?.ok_or("Remote workspace unavailable.")?;
-            backend.document(
-                path,
-                crate::backend::DocumentChange::Edit {
-                    expected_revision: self.remote_sequence,
-                    start,
-                    end,
-                    text: text.clone(),
-                },
-            )?;
-            self.remote_sequence += 1;
+            self.send_remote_edit(start, end, &text)?;
         }
         let replacement_len = text.len() as u64;
         if self.eol == "Unknown" {
@@ -1907,6 +2096,25 @@ impl Document {
         self.size = self.size - (end - start) + replacement_len;
         self.finish_edit();
         Ok(self.info())
+    }
+
+    fn send_remote_edit(&mut self, start: u64, end: u64, text: &str) -> Result<(), String> {
+        if self.size - (end - start) + text.len() as u64 > crate::notebook::MAX_BYTES as u64 {
+            return Err("Remote files are limited to 8 MiB of decoded text.".into());
+        }
+        let path = self.path.as_ref().ok_or("Remote location missing.")?;
+        let backend = crate::backend::lookup(path)?.ok_or("Remote workspace unavailable.")?;
+        backend.document(
+            path,
+            crate::backend::DocumentChange::Edit {
+                expected_revision: self.remote_sequence,
+                start,
+                end,
+                text: text.to_owned(),
+            },
+        )?;
+        self.remote_sequence += 1;
+        Ok(())
     }
     /// Commit text and its explicit newline policy as one undoable edit.
     pub fn replace_with_line_ending(
@@ -2314,13 +2522,7 @@ impl Document {
             }
             .map_err(|error| format!("Could not publish the saved file: {error}"))?
         } else {
-            temp.persist_noclobber(&target).map_err(|failure| {
-                if failure.error.kind() == io::ErrorKind::AlreadyExists {
-                    "A file now exists at the destination. Your edits are still available; choose another path.".into()
-                } else {
-                    err(failure)
-                }
-            })?
+            save_target::create(temp, &target)?
         };
         self.stamp = Some(Stamp::from_metadata(&file.metadata().map_err(err)?)?);
         self.path = Some(target);

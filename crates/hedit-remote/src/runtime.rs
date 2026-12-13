@@ -236,8 +236,17 @@ impl Runtime {
     }
     pub fn reply(&mut self, connection: u64, response: Result<Response>) -> Result<Response> {
         let response = response?;
+        // Download slices already fit a reply even after base64 encoding.
+        // The socket writer still enforces the frame limit.
+        if matches!(&response, Response::Bytes { bytes, .. } if bytes.len() <= protocol::CHUNK_BYTES)
+        {
+            return Ok(response);
+        }
         // Reserve the outer Reply envelope as well as the response payload.
-        if protocol::encode(&response).is_ok_and(|bytes| bytes.len() <= protocol::MAX_FRAME - 512) {
+        let budget = protocol::MAX_FRAME - 512;
+        if !matches!(&response, Response::Buffer { text, .. } if text.len() > budget)
+            && protocol::encode(&response).is_ok_and(|bytes| bytes.len() <= budget)
+        {
             return Ok(response);
         }
         if let Response::Buffer { info, text } = response {
@@ -358,9 +367,18 @@ impl Runtime {
         let result = Arc::new(Mutex::new(None));
         let output = result.clone();
         let stop = cancel.clone();
-        let drafts = matches!(call, Call::Search { .. })
-            .then(|| journal.draft_reader(epoch))
-            .transpose()?;
+        let drafts = matches!(
+            call,
+            Call::Search { .. }
+                | Call::File {
+                    query: FsQuery::NotebookOutline { .. }
+                        | FsQuery::NotebookProjection { .. }
+                        | FsQuery::NotebookRange { .. },
+                    ..
+                }
+        )
+        .then(|| journal.draft_reader(epoch))
+        .transpose()?;
         let git_lock = self.git_lock.clone();
         std::thread::spawn(move || {
             let reply = execute(files, call, drafts, stop, git_lock);
@@ -420,6 +438,7 @@ impl Runtime {
                     watch: self.watch.as_ref().map(crate::watch::Watch::status),
                 })
             })()),
+            Request::Content { document: 0 } => Some(Ok(Response::Pong {})),
             Request::Content { document } => Some((|| {
                 Ok(Response::Buffer {
                     info: journal.info(*document)?,
@@ -980,6 +999,62 @@ fn execute(
     git_lock: Arc<Mutex<()>>,
 ) -> std::result::Result<TaskReply, String> {
     match call {
+        Call::File {
+            path,
+            query:
+                query @ (FsQuery::NotebookProjection { document, revision }
+                | FsQuery::NotebookRange {
+                    document, revision, ..
+                }),
+        } => {
+            if !hedit_core::notebook::is_notebook(&path) {
+                return Err(Error::Unsupported.to_string());
+            }
+            let path = Files::relative(&path).map_err(|error| error.to_string())?;
+            let text = drafts
+                .ok_or_else(|| Error::Unavailable.to_string())?
+                .snapshot()
+                .and_then(|snapshot| snapshot.text_at(document, &path, revision))
+                .map_err(|error| error.to_string())?;
+            match query {
+                FsQuery::NotebookProjection { .. } => Ok(TaskReply::NotebookProjection(Box::new(
+                    hedit_core::notebook::Notebook::project(&text, &cancel)?,
+                ))),
+                FsQuery::NotebookRange { start, end, .. } => {
+                    let start = usize::try_from(start).map_err(|_| Error::Limit.to_string())?;
+                    let end = usize::try_from(end).map_err(|_| Error::Limit.to_string())?;
+                    Ok(TaskReply::Text(
+                        text.get(start..end)
+                            .ok_or_else(|| Error::Conflict.to_string())?
+                            .to_owned(),
+                    ))
+                }
+                _ => unreachable!(),
+            }
+        }
+        Call::File {
+            path,
+            query: FsQuery::NotebookOutline { revision },
+        } => {
+            if !hedit_core::notebook::is_notebook(&path) {
+                return Err(Error::Unsupported.to_string());
+            }
+            let path = Files::relative(&path).map_err(|error| error.to_string())?;
+            let snapshot = drafts
+                .ok_or_else(|| Error::Unavailable.to_string())?
+                .snapshot()
+                .map_err(|error| error.to_string())?;
+            let info = snapshot
+                .documents()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|info| info.path == path && info.revision == revision)
+                .ok_or_else(|| Error::Conflict.to_string())?;
+            let text = snapshot.text(info).map_err(|error| error.to_string())?;
+            Ok(TaskReply::NotebookOutline(hedit_core::notebook::outline(
+                &text,
+            )?))
+        }
         Call::File { path, query } => files.call(&path, query, &cancel),
         Call::Search {
             roots,
@@ -1053,6 +1128,32 @@ fn execute(
                 &record.written,
             )?;
             Ok(TaskReply::Done(()))
+        }
+        Call::Git {
+            path,
+            query: GitQuery::NotebookReview(request),
+        } => {
+            let inputs = {
+                let _guard = git_lock
+                    .lock()
+                    .map_err(|_| "Repository worker unavailable.")?;
+                let directory = files.directory(&path).map_err(|error| error.to_string())?;
+                let root = files.actual(&path).map_err(|error| error.to_string())?;
+                hedit_core::git::Git::new(cancel.clone()).notebook_inputs(
+                    &root,
+                    &request.selection,
+                    |path| {
+                        let name = Files::relative(path).map_err(|error| error.to_string())?;
+                        host::open_optional_source(&directory, &name)
+                            .map_err(|error| error.to_string())?
+                            .map(hedit_core::git::read_worktree_notebook)
+                            .transpose()
+                    },
+                )?
+            };
+            Ok(TaskReply::GitNotebookReview(
+                inputs.review(&request, &cancel)?,
+            ))
         }
         Call::Git { path, mut query } => {
             let _guard = git_lock

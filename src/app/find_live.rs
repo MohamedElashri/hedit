@@ -292,7 +292,8 @@ impl HeditApp {
             || self
                 .quality
                 .scope
-                .is_some_and(|(id, start, end)| id == self.active().view.id && start < end)
+                .as_ref()
+                .is_some_and(|scope| scope.for_buffer(self.active()).is_some())
     }
 
     fn live_key(&self, query: &str, options: Options) -> Key {
@@ -312,16 +313,22 @@ impl HeditApp {
     }
     fn find_key(&self) -> Key {
         let mut key = self.live_key(&self.query, self.quality.options.clone());
-        if let Some((_, start, end)) = self
+        if let Some(scope) = self
             .quality
             .scope
-            .filter(|(id, _, _)| self.quality.selection_only && *id == key.doc.view)
+            .as_ref()
+            .filter(|_| self.quality.selection_only)
+            .and_then(|scope| scope.for_buffer(self.active()))
         {
             let page = &self.active().page;
-            key.scope = start
+            key.scope = scope
+                .start
                 .saturating_sub(page.start as usize)
                 .min(page.text.len())
-                ..end.saturating_sub(page.start as usize).min(page.text.len());
+                ..scope
+                    .end
+                    .saturating_sub(page.start as usize)
+                    .min(page.text.len());
         }
         key
     }
@@ -500,7 +507,7 @@ impl HeditApp {
         }
     }
     pub(super) fn poll_live_find(&mut self, ctx: &egui::Context) {
-        if self.find_open && !self.find_scope_available() {
+        if (self.find_open || self.live_find.pending.is_some()) && !self.find_scope_available() {
             if let Some(pending) = self.live_find.pending.take() {
                 self.live_find.caches[pending.pane].cancel();
             }
@@ -1042,7 +1049,7 @@ mod tests {
                 }
                 "scope" => {
                     app.quality.selection_only = true;
-                    app.quality.scope = Some((app.active().view.id, 0, 4));
+                    app.quality.scope = Some(quality::FindScope::new(app.active(), 0..4));
                     app.poll_live_find(&ctx);
                 }
                 "revision" => {

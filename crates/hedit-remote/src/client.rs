@@ -3,6 +3,7 @@ use crate::protocol::{self, Envelope, Error, Reply, Request, Response, Result, V
 mod routing;
 pub use routing::Routing;
 use std::{
+    collections::VecDeque,
     ops::Range,
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -42,6 +43,10 @@ pub struct SetupInfo {
 pub const SETUP_VERSION: u32 = 11;
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+// At 20 Mbps the 100 ms bandwidth-delay product is about 250 kB. Six
+// base64-encoded chunks keep that link busy while bounding the bytes that
+// can be ahead of an edit or terminal reply.
+const NOTEBOOK_DOWNLOAD_WINDOW: usize = 6;
 
 fn quote(s: &str) -> Result<String> {
     if s.contains(['\0', '\n', '\r']) || !s.starts_with('/') {
@@ -234,6 +239,31 @@ struct Job {
     reply: SyncSender<Result<Response>>,
 }
 
+struct Replies {
+    rx: mpsc::Receiver<Result<Response>>,
+    sent_at: Instant,
+}
+
+impl Replies {
+    fn recv(&self, deadline: Duration) -> Result<Result<Response>> {
+        let reply = self
+            .rx
+            .recv_timeout(deadline.saturating_sub(self.sent_at.elapsed()))
+            .map_err(|_| Error::Unavailable)?;
+        match reply {
+            Err(error @ (Error::Protocol | Error::Unavailable | Error::IncompatibleVersion(_))) => {
+                Err(error)
+            }
+            reply => Ok(reply),
+        }
+    }
+}
+
+enum DownloadReply {
+    Chunk(Replies),
+    Controls(Replies, usize),
+}
+
 /// Up to two small, ordered requests can share a bulk download window.
 pub trait DownloadSchedule {
     fn take_controls(&mut self) -> Vec<Request>;
@@ -247,6 +277,7 @@ pub struct Client {
     next: u64,
     deadline: Duration,
     failed: bool,
+    notebook_projection: Option<bool>,
     diagnostics: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 impl Client {
@@ -337,29 +368,25 @@ impl Client {
                 bytes.drain(..remove);
             }
         });
-        let (tx, rx) = mpsc::sync_channel::<Job>(1);
-        // Consume replies while writing the window. Both pipes can fill if a
-        // process returns output before the next request has been written.
-        let (write, writes) = mpsc::sync_channel::<Vec<Envelope>>(1);
+        let (tx, rx) = mpsc::sync_channel::<Job>(NOTEBOOK_DOWNLOAD_WINDOW + 1);
+        let (read, reads) = mpsc::sync_channel(NOTEBOOK_DOWNLOAD_WINDOW + 1);
+        // Register each batch's expected replies before writing. A bulk
+        // reader can send the next request while earlier replies are in flight.
         thread::spawn(move || {
-            for envelopes in writes {
-                if envelopes
-                    .iter()
-                    .any(|envelope| protocol::write_frame(&mut input, envelope).is_err())
+            for Job { envelopes, reply } in rx {
+                let ids: Vec<_> = envelopes.iter().map(|envelope| envelope.id).collect();
+                if read.send((ids, reply)).is_err()
+                    || envelopes
+                        .iter()
+                        .any(|envelope| protocol::write_frame(&mut input, envelope).is_err())
                 {
                     break;
                 }
             }
         });
         let worker = thread::spawn(move || {
-            for job in rx {
+            for (ids, responses) in reads {
                 let result = (|| {
-                    let ids = job
-                        .envelopes
-                        .iter()
-                        .map(|envelope| envelope.id)
-                        .collect::<Vec<_>>();
-                    write.send(job.envelopes).map_err(|_| Error::Unavailable)?;
                     for id in ids {
                         let reply: Reply = protocol::read_frame(&mut output)
                             .map_err(|_| Error::Protocol)?
@@ -370,14 +397,14 @@ impl Client {
                         if reply.version != VERSION {
                             return Err(Error::IncompatibleVersion(reply.version));
                         }
-                        if job.reply.send(reply.result).is_err() {
+                        if responses.send(reply.result).is_err() {
                             return Err(Error::Unavailable);
                         }
                     }
                     Ok(())
                 })();
                 if let Err(error) = result {
-                    let _ = job.reply.send(Err(error));
+                    let _ = responses.send(Err(error));
                     break;
                 }
             }
@@ -390,6 +417,7 @@ impl Client {
             next: 0,
             deadline: RPC_TIMEOUT,
             failed: false,
+            notebook_projection: None,
             diagnostics,
         })
     }
@@ -430,6 +458,22 @@ impl Client {
     }
     pub fn call(&mut self, request: Request) -> Result<Response> {
         self.call_scheduled(request, None)
+    }
+
+    pub fn supports_notebook_projection(&mut self) -> Result<bool> {
+        if let Some(supported) = self.notebook_projection {
+            return Ok(supported);
+        }
+        // Document IDs start at one. Old helpers safely report Missing for
+        // the reserved zero ID without encountering an unknown request.
+        let supported = match self.call(Request::Content { document: 0 }) {
+            Ok(Response::Pong {}) => true,
+            Err(Error::Missing) => false,
+            Err(error) => return Err(error),
+            Ok(_) => return Err(Error::Protocol),
+        };
+        self.notebook_projection = Some(supported);
+        Ok(supported)
     }
 
     /// Share a read-only request and its download windows with small controls.
@@ -487,12 +531,20 @@ impl Client {
                 if Some(info.document) != content {
                     return Err(Error::Protocol);
                 }
-                let bytes = self.download(id, info.bytes, protocol::MAX_DOCUMENT, &mut schedule)?;
+                let notebook =
+                    info.is_notebook() && info.bytes > (4 * protocol::CHUNK_BYTES) as u64;
+                let bytes = if notebook {
+                    self.download_notebook(id, info.bytes, &mut schedule)?
+                } else {
+                    self.download(id, info.bytes, protocol::MAX_DOCUMENT, 4, &mut schedule)?
+                };
                 let text = String::from_utf8(bytes).map_err(|_| Error::Protocol)?;
                 Ok(Response::Buffer { info, text })
             }
             Response::Transfer { id, length } => {
-                let bytes = self.download(id, length, protocol::MAX_VALUE, &mut schedule)?;
+                let window = if schedule.is_some() { 3 } else { 4 };
+                let bytes =
+                    self.download(id, length, protocol::MAX_VALUE, window, &mut schedule)?;
                 let result = serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)?;
                 if matches!(
                     result,
@@ -517,19 +569,19 @@ impl Client {
         id: u64,
         length: u64,
         limit: usize,
+        window: usize,
         schedule: &mut Option<&mut dyn DownloadSchedule>,
     ) -> Result<Vec<u8>> {
         let length = usize::try_from(length).map_err(|_| Error::Limit)?;
         if length == 0 || length > limit {
             return Err(Error::Limit);
         }
-        // Keep the queued bulk data bounded while sharing the connection with
-        // edits. Three slots still leave room for data when two controls run.
-        let window: usize = if schedule.is_some() { 3 } else { 4 };
         let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(|_| Error::Limit)?;
         while bytes.len() < length {
             let mut requests = Self::controls(schedule);
             let controls = requests.len();
+            // Controls precede data and share the same bounded batch.
             requests.extend(
                 (bytes.len()..length)
                     .step_by(protocol::CHUNK_BYTES)
@@ -540,19 +592,78 @@ impl Client {
                     }),
             );
             for response in self.exchange(requests, 0..controls, schedule)? {
-                let Response::Bytes { bytes: chunk, done } = response? else {
-                    return Err(Error::Protocol);
-                };
-                let remaining = length - bytes.len();
-                if chunk.len() != remaining.min(protocol::CHUNK_BYTES)
-                    || done != (chunk.len() == remaining)
-                {
-                    return Err(Error::Protocol);
-                }
-                bytes.extend_from_slice(&chunk);
+                append_chunk(&mut bytes, length, response?)?;
             }
         }
         Ok(bytes)
+    }
+
+    fn download_notebook(
+        &mut self,
+        id: u64,
+        length: u64,
+        schedule: &mut Option<&mut dyn DownloadSchedule>,
+    ) -> Result<Vec<u8>> {
+        let length = usize::try_from(length).map_err(|_| Error::Limit)?;
+        if length == 0 || length > protocol::MAX_DOCUMENT {
+            return Err(Error::Limit);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(|_| Error::Limit)?;
+        let mut pending = VecDeque::new();
+        let mut next = 0;
+        let mut chunks = 0;
+        let mut controls = 0;
+        let result = (|| {
+            while bytes.len() < length || !pending.is_empty() {
+                if controls == 0 && next < length {
+                    let requests = Self::controls(schedule);
+                    controls = requests.len();
+                    if controls > 2 {
+                        return Err(Error::Limit);
+                    }
+                    if controls != 0 {
+                        pending.push_back(DownloadReply::Controls(self.queue(requests)?, controls));
+                    }
+                }
+                while chunks < NOTEBOOK_DOWNLOAD_WINDOW && next < length {
+                    let replies = self.queue(vec![Request::Download {
+                        id,
+                        offset: next as u64,
+                    }])?;
+                    pending.push_back(DownloadReply::Chunk(replies));
+                    next += protocol::CHUNK_BYTES;
+                    chunks += 1;
+                }
+                match pending.pop_front().ok_or(Error::Protocol)? {
+                    DownloadReply::Chunk(replies) => {
+                        append_chunk(&mut bytes, length, replies.recv(self.deadline)??)?;
+                        chunks -= 1;
+                    }
+                    DownloadReply::Controls(replies, count) => {
+                        let replies = (0..count)
+                            .map(|_| replies.recv(self.deadline))
+                            .collect::<Result<Vec<_>>>()?;
+                        schedule.as_deref_mut().unwrap().complete_controls(replies);
+                        controls = 0;
+                    }
+                }
+            }
+            Ok(bytes)
+        })();
+        if let Err(error) = result {
+            // Unread replies belong to this window. Closing the transport
+            // also leaves unconfirmed edits eligible for journal replay.
+            self.failed = true;
+            let _ = self.child.kill();
+            if controls != 0 {
+                schedule
+                    .as_deref_mut()
+                    .unwrap()
+                    .complete_controls(vec![Err(error); controls]);
+            }
+        }
+        result
     }
     fn frame(&mut self, request: Request) -> Result<Response> {
         self.frames(vec![request])?.pop().ok_or(Error::Protocol)
@@ -563,7 +674,7 @@ impl Client {
             .collect()
     }
 
-    fn queue(&mut self, requests: Vec<Request>) -> Result<mpsc::Receiver<Result<Response>>> {
+    fn queue(&mut self, requests: Vec<Request>) -> Result<Replies> {
         if self.failed {
             return Err(Error::Unavailable);
         }
@@ -591,7 +702,10 @@ impl Client {
                 reply: tx,
             })
             .map_err(|_| Error::Busy)?;
-        Ok(rx)
+        Ok(Replies {
+            rx,
+            sent_at: Instant::now(),
+        })
     }
 
     fn exchange(
@@ -607,19 +721,10 @@ impl Client {
                 return Err(Error::Limit);
             }
             let replies = self.queue(requests)?;
-            let start = Instant::now();
             let mut responses = Vec::new();
             let mut control_replies = Vec::new();
             for index in 0..total {
-                let reply = replies
-                    .recv_timeout(self.deadline.saturating_sub(start.elapsed()))
-                    .map_err(|_| Error::Unavailable)?;
-                if let Err(
-                    error @ (Error::Protocol | Error::Unavailable | Error::IncompatibleVersion(_)),
-                ) = reply
-                {
-                    return Err(error);
-                }
+                let reply = replies.recv(self.deadline)?;
                 if control_range.contains(&index) {
                     control_replies.push(reply);
                     // Report receipts before the rest of the window arrives.
@@ -654,6 +759,22 @@ impl Client {
         result
     }
 }
+
+fn append_chunk(bytes: &mut Vec<u8>, length: usize, reply: Response) -> Result<()> {
+    let Response::Bytes { bytes: chunk, done } = reply else {
+        return Err(Error::Protocol);
+    };
+    let remaining = length.checked_sub(bytes.len()).ok_or(Error::Protocol)?;
+    if remaining == 0
+        || chunk.len() != remaining.min(protocol::CHUNK_BYTES)
+        || done != (chunk.len() == remaining)
+    {
+        return Err(Error::Protocol);
+    }
+    bytes.extend_from_slice(&chunk);
+    Ok(())
+}
+
 impl Drop for Client {
     fn drop(&mut self) {
         self.tx.take();
@@ -692,6 +813,17 @@ if mode=='hello_once':
     assert r['id']==1 and r['request']['op']=='ping'
     reply(r['id'],dict(kind='pong'))
     sys.exit(0)
+if mode in ('compact_notebook', 'legacy_notebook'):
+    assert r['request'] == dict(op='content',document=0)
+    if mode=='compact_notebook':
+        reply(r['id'],dict(kind='pong'))
+    else:
+        body=json.dumps(dict(version=wire_version,id=r['id'],result=dict(Err='missing'))).encode()
+        sys.stdout.buffer.write(struct.pack('>I',len(body))+body);sys.stdout.buffer.flush()
+    r=request()
+    assert r['request'] == dict(op='ping')
+    reply(r['id'],dict(kind='pong'))
+    sys.exit(0)
 if mode=='ordered_replies':
     from pathlib import Path
     marker = Path(sys.argv[2])
@@ -703,6 +835,43 @@ if mode=='ordered_replies':
     second = request()
     assert second['request']['op'] == 'process_input'
     reply(second['id'],dict(kind='pong'))
+    sys.exit(0)
+if mode in ('notebook_pipeline', 'truncated_notebook_reply'):
+    import base64
+    from pathlib import Path
+    chunk,window = map(int,sys.argv[3:5])
+    length = chunk*window + 7
+    info = dict(document=1,revision=3,bytes=length,path=list(b'data.IPYNB'),
+                saved_revision=2,encoding='UTF-8',bom=False,dirty=True)
+    assert r['request'] == dict(op='content',document=1)
+    reply(r['id'],dict(kind='content_transfer',info=info,id=99))
+
+    def download(req,offset):
+        assert req['request'] == dict(op='download',id=99,offset=offset)
+
+    def send_chunk(req,offset,size,done=False):
+        download(req,offset)
+        bytes = base64.b64encode(bytes_for(offset,size)).decode()
+        reply(req['id'],dict(kind='bytes',bytes=bytes,done=done))
+
+    def bytes_for(offset,size):
+        return bytes([65 + offset//chunk])*size
+
+    pending = [request() for _ in range(window)]
+    Path(sys.argv[2]).touch()
+    send_chunk(pending[0],0,chunk)
+    control=request()
+    assert control['request'] == dict(op='ping')
+    tail=request()
+    for i, req in enumerate(pending[1:],1):
+        send_chunk(req,i*chunk,chunk)
+    if mode=='truncated_notebook_reply':
+        # A truncated frame after an edit was queued must fail its waiter.
+        sys.stdout.buffer.write(struct.pack('>I',20)+b'{')
+        sys.stdout.buffer.flush()
+    else:
+        reply(control['id'],dict(kind='pong'))
+        send_chunk(tail,window*chunk,7,done=True)
     sys.exit(0)
 if mode=='wrong_id':reply(r['id']+1,dict(kind='pong'))
 time.sleep(10)
@@ -737,6 +906,19 @@ time.sleep(10)
             Client::spawn(fake_command("old_wire")),
             Err(Error::IncompatibleVersion(version)) if version == VERSION - 1
         ));
+    }
+
+    #[test]
+    fn compact_notebook_capability_is_cached_and_old_helpers_remain_connected() {
+        for (mode, supported) in [("compact_notebook", true), ("legacy_notebook", false)] {
+            let mut client = fake(mode);
+            assert_eq!(client.supports_notebook_projection(), Ok(supported));
+            assert_eq!(client.supports_notebook_projection(), Ok(supported));
+            assert!(matches!(
+                client.call(Request::Ping {}),
+                Ok(Response::Pong {})
+            ));
+        }
     }
 
     #[test]
@@ -798,5 +980,69 @@ time.sleep(10)
             ),
             Ok(replies) if matches!(replies.as_slice(), [Ok(Response::Pong {})])
         ));
+    }
+
+    #[test]
+    fn notebook_download_refills_its_window_and_fails_unconfirmed_controls() {
+        struct Schedule {
+            ready: PathBuf,
+            sent: bool,
+            replies: Vec<Result<Response>>,
+        }
+        impl DownloadSchedule for Schedule {
+            fn take_controls(&mut self) -> Vec<Request> {
+                if !self.sent && self.ready.exists() {
+                    self.sent = true;
+                    vec![Request::Ping {}]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn complete_controls(&mut self, replies: Vec<Result<Response>>) {
+                self.replies.extend(replies);
+            }
+        }
+
+        for mode in ["notebook_pipeline", "truncated_notebook_reply"] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut schedule = Schedule {
+                ready: directory.path().join("window-received"),
+                sent: false,
+                replies: vec![],
+            };
+            let mut command = fake_command(mode);
+            command
+                .arg(&schedule.ready)
+                .arg(protocol::CHUNK_BYTES.to_string())
+                .arg(NOTEBOOK_DOWNLOAD_WINDOW.to_string());
+            let mut client = Client::spawn(command).unwrap();
+            client.deadline = Duration::from_secs(3);
+            let result =
+                client.call_scheduled(Request::Content { document: 1 }, Some(&mut schedule));
+            if mode == "truncated_notebook_reply" {
+                assert!(matches!(result, Err(Error::Protocol)));
+                assert!(matches!(
+                    schedule.replies.as_slice(),
+                    [Err(Error::Protocol)]
+                ));
+                assert!(client.is_failed());
+                continue;
+            }
+            let Response::Buffer { info, text } = result.unwrap() else {
+                panic!("expected notebook content");
+            };
+            assert_eq!(info.revision, 3);
+            assert_eq!(
+                text.len(),
+                NOTEBOOK_DOWNLOAD_WINDOW * protocol::CHUNK_BYTES + 7
+            );
+            for (index, chunk) in text.as_bytes().chunks(protocol::CHUNK_BYTES).enumerate() {
+                assert!(chunk.iter().all(|&byte| byte == b'A' + index as u8));
+            }
+            assert!(matches!(
+                schedule.replies.as_slice(),
+                [Ok(Response::Pong {})]
+            ));
+        }
     }
 }

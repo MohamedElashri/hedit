@@ -9,6 +9,7 @@ use std::{
 mod diff_view;
 mod file_tree;
 mod inspect;
+mod notebooks;
 #[cfg(test)]
 #[path = "source_control_tests.rs"]
 mod tests;
@@ -134,6 +135,8 @@ pub(super) struct SourceControl {
     change_groups: ChangeGroups,
     selection: Option<Selection>,
     diff: Option<Arc<Diff>>,
+    notebook_review: notebooks::Review,
+    raw_notebook: Option<Selection>,
     commit: Option<String>,
     files: Vec<FileStatus>,
     body: String,
@@ -222,6 +225,8 @@ impl Default for SourceControl {
             change_groups: ChangeGroups::default(),
             selection: None,
             diff: None,
+            notebook_review: Default::default(),
+            raw_notebook: None,
             commit: None,
             files: vec![],
             body: String::new(),
@@ -355,6 +360,7 @@ impl SourceControl {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let selection = self.selection.clone();
+        let raw_notebook = self.raw_notebook.clone();
         let commit = self.commit.clone();
         let limit = self.limit;
         let query = self.inspection_query();
@@ -462,7 +468,10 @@ impl SourceControl {
                 },
                 None => (vec![], String::new(), None),
             };
-            let diff = selection.as_ref().map(|s| git.diff(&directory, s));
+            let diff = selection
+                .as_ref()
+                .filter(|s| !notebooks::is_candidate(s) || raw_notebook.as_ref() == Some(*s))
+                .map(|s| git.diff(&directory, s));
             let (repositories, _) = discover_git_roots(&git, &directories);
             let _ = tx.send(Some(Reply {
                 repositories,
@@ -512,6 +521,8 @@ impl SourceControl {
         self.change_groups = ChangeGroups::default();
         self.selection = None;
         self.diff = None;
+        self.notebook_review.invalidate();
+        self.raw_notebook = None;
         self.commit = None;
         self.files.clear();
         self.body.clear();
@@ -523,10 +534,15 @@ impl SourceControl {
     fn select(&mut self, ctx: &egui::Context, selection: Selection) {
         self.show_review();
         if self.selection.as_ref() != Some(&selection) {
+            let structured = notebooks::is_candidate(&selection);
             self.selection = Some(selection);
             self.diff = None;
+            self.notebook_review.invalidate();
+            self.raw_notebook = None;
             self.clear_line_selection();
-            self.request(ctx, None);
+            if !structured || self.snapshot.is_none() {
+                self.request(ctx, None);
+            }
         }
     }
     fn log(&mut self, message: String) {
@@ -542,6 +558,18 @@ impl SourceControl {
 }
 
 impl HeditApp {
+    pub(super) fn invalidate_notebook_review(&mut self) {
+        if self
+            .source_control
+            .selection
+            .as_ref()
+            .is_some_and(|selection| {
+                notebooks::is_candidate(selection) && !selection.kind.read_only()
+            })
+        {
+            self.source_control.notebook_review.invalidate();
+        }
+    }
     #[cfg(test)]
     pub(super) fn open_source_control(&mut self, ctx: &egui::Context) {
         self.close_transient(ctx);
@@ -918,6 +946,7 @@ impl HeditApp {
                 }
             }
             if let Some(outcome) = reply.outcome {
+                state.notebook_review.invalidate();
                 match outcome {
                     Ok(message) => {
                         state.ux.notice = completion;
@@ -1065,7 +1094,7 @@ impl HeditApp {
         self.workspace
             .open
             .iter()
-            .filter(|b| b.page.info.dirty)
+            .filter(|b| b.page.info.dirty || self.notebooks.dirty(b.view.id))
             .filter_map(|b| {
                 let path = b.page.info.path.as_ref()?;
                 let relative = hedit::remote::relative_path(root, Path::new(path))?;
@@ -2169,6 +2198,17 @@ impl HeditApp {
             if ui.small_button("Open file").clicked() {
                 self.git_open_file(ctx, &selection.path);
             }
+            if notebooks::is_candidate(&selection) {
+                let raw = self.source_control.raw_notebook.as_ref() == Some(&selection);
+                if ui.selectable_label(!raw, "Notebook diff").clicked() && raw {
+                    self.source_control.raw_notebook = None;
+                }
+                if ui.selectable_label(raw, "Raw diff").clicked() && !raw {
+                    self.source_control.raw_notebook = Some(selection.clone());
+                    self.source_control.notebook_review.invalidate();
+                    self.source_control.request(ctx, None);
+                }
+            }
         });
         if let Some(kind) = next {
             if let Some(file) = self.source_control.snapshot.as_ref().and_then(|snapshot| {
@@ -2183,6 +2223,12 @@ impl HeditApp {
             }) {
                 self.source_control.select(ctx, file.selection(kind));
             }
+            return;
+        }
+        if notebooks::is_candidate(&selection)
+            && self.source_control.raw_notebook.as_ref() != Some(&selection)
+        {
+            self.notebook_diff_canvas(ui, ctx, &selection, pending);
             return;
         }
         let Some(diff) = self.source_control.diff.clone() else {

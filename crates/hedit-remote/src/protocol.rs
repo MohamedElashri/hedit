@@ -2,7 +2,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
@@ -313,6 +313,20 @@ pub enum Response {
         bytes: Vec<u8>,
         done: bool,
     },
+}
+
+impl DocumentInfo {
+    pub fn is_notebook(&self) -> bool {
+        self.path
+            .rsplit(|&byte| byte == b'/')
+            .next()
+            .is_some_and(|name| {
+                name.len() > b".ipynb".len()
+                    && name
+                        .last_chunk::<6>()
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".ipynb"))
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

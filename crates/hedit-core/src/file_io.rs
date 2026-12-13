@@ -41,7 +41,7 @@ pub fn read_bounded(file: File, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn sha256(input: impl Read, limit: u64) -> io::Result<[u8; 32]> {
+pub fn sha256(input: impl Read, limit: u64) -> io::Result<[u8; 32]> {
     let mut input = input.take(limit.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut buffer = [0; 32 * 1024];

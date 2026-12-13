@@ -91,10 +91,19 @@ pub struct PreparedMarkdown {
 
 impl PreparedMarkdown {
     pub fn new(source: &str, math: bool) -> Self {
+        Self::filtered(source, math, Some)
+    }
+
+    /// Filter or rewrite parsed events before building the renderer's document.
+    pub fn filtered(
+        source: &str,
+        math: bool,
+        mut filter: impl FnMut(pulldown_cmark::Event<'static>) -> Option<pulldown_cmark::Event<'static>>,
+    ) -> Self {
         let events: Vec<_> =
             pulldown_cmark::Parser::new_ext(source, parsers::document::parser_options_math(math))
                 .into_offset_iter()
-                .map(|(event, span)| (event.into_static(), span))
+                .filter_map(|(event, span)| Some((filter(event.into_static())?, span)))
                 .collect();
         Self {
             document: parsers::document::Document::new(&events),

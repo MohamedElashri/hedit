@@ -465,6 +465,7 @@ impl HeditApp {
             self.project.invalidate();
         }
         if changed || refocused {
+            self.invalidate_notebook_review();
             self.workspace_symbols = Default::default();
             self.explorer.badges.invalidate();
             self.poll_at = Instant::now() - Duration::from_secs(1);
@@ -486,6 +487,7 @@ impl HeditApp {
                 *seen = Some(current);
                 self.project.invalidate();
                 self.explorer.badges.invalidate();
+                self.invalidate_notebook_review();
             }
             self.workspace_watch.status = match status.mode {
                 WatchMode::Starting => "Starting automatic SSH refresh…",
@@ -510,6 +512,7 @@ impl HeditApp {
         let sources = remote.source_change_generation();
         if sources != self.workspace_watch.remote_sources {
             self.workspace_watch.remote_sources = sources;
+            self.invalidate_notebook_review();
             self.poll_at = Instant::now() - Duration::from_secs(1);
         }
     }
@@ -686,7 +689,10 @@ mod tests {
             app.poll_workspace_watch(&ctx);
             app.project.search.is_none()
         });
-        app.poll_external(&ctx);
+        wait(|| {
+            app.poll_external(&ctx);
+            app.active().external
+        });
         assert!(app.active().external && app.active().page.info.dirty);
         assert_eq!(app.active().page.text, "unsaved\n");
         app.project.search(&ctx, &roots, "new");
@@ -707,6 +713,66 @@ mod tests {
         app.settings.auto_refresh_workspace = false;
         app.poll_workspace_watch(&ctx);
         assert!(app.workspace_watch.worker.is_none());
+    }
+
+    #[test]
+    fn followed_log_reloads_at_the_tail_after_a_disk_check() {
+        let (dir, ctx, mut app) = fixture();
+        let path = dir.path().join("active.log");
+        let original = "line of log output\n".repeat(130_000);
+        std::fs::write(&path, &original).unwrap();
+        app.open(&ctx, Some(path.clone()));
+        finish_app_job(&mut app, &ctx);
+        app.execute(&ctx, Command::Follow);
+        finish_app_job(&mut app, &ctx);
+        assert!(app.active().follow);
+        assert!(app.active().page.start > 0);
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        std::io::Write::write_all(&mut file, b"latest line\n").unwrap();
+        app.poll_at = Instant::now() - Duration::from_secs(1);
+        wait(|| {
+            app.poll_external(&ctx);
+            app.receive(&ctx);
+            app.active().page.text.ends_with("latest line\n")
+        });
+        assert!(app.active().page.start > 0);
+        assert!(!app.active().external);
+    }
+
+    #[test]
+    fn stale_disk_change_checks_are_discarded_after_an_edit() {
+        let (dir, ctx, mut app) = fixture();
+        let path = dir.path().join("active.txt");
+        std::fs::write(&path, "original\n").unwrap();
+        app.open(&ctx, Some(path));
+        finish_app_job(&mut app, &ctx);
+        let (send, result) = mpsc::sync_channel(1);
+        let info = &app.active().page.info;
+        let check = app
+            .workspace
+            .editor
+            .get(info.id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .disk_change_probe()
+            .unwrap();
+        app.external_probe = Some(ExternalProbe {
+            editor: Arc::downgrade(&app.workspace.editor),
+            id: info.id,
+            revision: info.revision,
+            result,
+        });
+        let active = app.workspace.active;
+        app.workspace.open[active].page.text = "unsaved\n".into();
+        app.workspace.edit(active, "original\n").unwrap();
+        send.send((check, true)).unwrap();
+
+        app.poll_external(&ctx);
+        assert!(!app.active().external);
+        assert_eq!(app.active().page.text, "unsaved\n");
+        assert!(!app.jobs.is_running());
     }
     #[test]
     fn reloads_preserve_the_cursor_of_the_current_group_in_a_shared_file() {

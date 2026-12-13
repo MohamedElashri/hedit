@@ -1995,6 +1995,7 @@ version = "0.8.1"
 dependencies = [
  "ab_glyph",
  "accesskit_consumer",
+ "base64 0.22.1",
  "directories",
  "ed25519-dalek",
  "eframe",

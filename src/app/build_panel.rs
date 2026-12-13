@@ -10,6 +10,7 @@ mod literal_path_tests;
 /// Output beyond this is dropped, with a note, so a runaway build cannot
 /// exhaust memory.
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+const EVENTS_PER_FRAME: usize = 32;
 
 #[derive(Clone, Debug)]
 pub(super) struct RemoteTaskReview {
@@ -25,14 +26,17 @@ pub(super) struct BuildState {
     pending: Option<PendingBuild>,
     pub name: String,
     pub output: String,
-    output_rows: Option<(usize, Vec<std::ops::Range<usize>>)>,
+    output_truncated: bool,
+    /// Append-only byte offset and row ranges for the running build.
+    indexed_output: usize,
+    output_rows: Vec<std::ops::Range<usize>>,
     /// Bytes of `output` already searched for locations.
     parsed: usize,
     parsed_lines: usize,
     pub locations: Vec<Location>,
     pub problems_revision: u64,
     pub current: Option<usize>,
-    regex: String,
+    regex: Option<regex::Regex>,
     dir: PathBuf,
     pub status: String,
 }
@@ -90,24 +94,69 @@ impl BuildState {
             self.pending = None;
         }
     }
-    /// Find locations in the complete lines received so far.
-    fn parse(&mut self, all: bool) {
+    fn append_output(&mut self, text: &str) {
+        if self.output_truncated {
+            return;
+        }
+        let remaining = OUTPUT_LIMIT.saturating_sub(self.output.len());
+        if text.len() <= remaining {
+            self.output.push_str(text);
+        } else {
+            self.output
+                .push_str(&text[..text.floor_char_boundary(remaining)]);
+            self.output.push_str("\n[Output truncated]\n");
+            self.output_truncated = true;
+        }
+    }
+
+    fn index_output(&mut self) {
+        if self.indexed_output >= self.output.len() {
+            return;
+        }
+        let mut offset = self.indexed_output;
+        let mut start = offset;
+        if offset > 0 && self.output.as_bytes()[offset - 1] != b'\n' {
+            start = self.output_rows.pop().unwrap().start;
+        }
+        for line in self.output[offset..].split_inclusive('\n') {
+            offset += line.len();
+            let end = start
+                + self.output[start..offset]
+                    .trim_end_matches(['\r', '\n'])
+                    .len();
+            self.output_rows.push(start..end);
+            start = offset;
+        }
+        self.indexed_output = offset;
+    }
+
+    /// Find locations in newly completed lines.
+    fn parse(&mut self, appended_at: usize, all: bool) {
+        let Some(regex) = &self.regex else {
+            return;
+        };
         let end = if all {
             self.output.len()
         } else {
-            self.output.rfind('\n').map_or(0, |n| n + 1)
+            let Some(newline) = self.output[appended_at..].rfind('\n') else {
+                return;
+            };
+            appended_at + newline + 1
         };
         if end <= self.parsed {
             return;
         }
         let text = &self.output[self.parsed..end];
-        self.locations.extend(build::locations(
+        let previous_locations = self.locations.len();
+        self.locations.extend(build::locations_with_regex(
             text,
-            &self.regex,
+            regex,
             &self.dir,
             self.parsed_lines,
         ));
-        self.problems_revision = self.problems_revision.wrapping_add(1);
+        if self.locations.len() != previous_locations {
+            self.problems_revision = self.problems_revision.wrapping_add(1);
+        }
         self.parsed_lines += text.lines().count();
         self.parsed = end;
     }
@@ -423,7 +472,9 @@ impl HeditApp {
             open: true,
             running: Some(running),
             name: name.to_owned(),
-            regex: regex.to_owned(),
+            regex: regex::Regex::new(regex)
+                .ok()
+                .filter(|regex| regex.captures_len() >= 3),
             dir,
             status,
             ..Default::default()
@@ -459,27 +510,33 @@ impl HeditApp {
         }
     }
     /// Take new output and the result of a running build.
-    pub(super) fn poll_build(&mut self) {
-        let Some(running) = &self.build.running else {
+    pub(super) fn poll_build(&mut self, ctx: &egui::Context) {
+        if self.build.running.is_none() {
             return;
-        };
+        }
+        let appended_at = self.build.output.len();
         let mut finished = None;
-        while let Ok(event) = running.events.try_recv() {
+        let mut drained = 0;
+        for _ in 0..EVENTS_PER_FRAME {
+            let Ok(event) = self.build.running.as_ref().unwrap().events.try_recv() else {
+                break;
+            };
+            drained += 1;
             match event {
-                Event::Output(text) => {
-                    if self.build.output.len() < OUTPUT_LIMIT {
-                        self.build.output.push_str(&text);
-                        if self.build.output.len() >= OUTPUT_LIMIT {
-                            self.build.output.push_str("\n[Output truncated]\n");
-                        }
-                    }
+                Event::Output(text) => self.build.append_output(&text),
+                Event::Finished(code, elapsed) => {
+                    finished = Some((code, elapsed));
+                    break;
                 }
-                Event::Finished(code, elapsed) => finished = Some((code, elapsed)),
             }
         }
-        self.build.parse(false);
+        if finished.is_none() && drained == EVENTS_PER_FRAME {
+            ctx.request_repaint();
+        }
+        let added = self.build.locations.len();
+        self.build.parse(appended_at, finished.is_some());
         if let Some(remote) = &self.workspace.remote {
-            for location in &mut self.build.locations {
+            for location in &mut self.build.locations[added..] {
                 if !hedit_core::backend::is_remote(&location.file) {
                     if let Ok(path) = remote.path(&location.file.to_string_lossy()) {
                         location.file = path;
@@ -489,7 +546,6 @@ impl HeditApp {
         }
         if let Some((code, elapsed)) = finished {
             self.build.running = None;
-            self.build.parse(true);
             let time = format!("{:.1}s", elapsed.as_secs_f32());
             let summary = match code {
                 Some(0) => format!("[Finished in {time}]"),
@@ -546,20 +602,22 @@ impl HeditApp {
             (Some(i), true) => (i + 1) % count,
             (Some(i), false) => (i + count - 1) % count,
         };
-        self.go_to_location(next);
+        self.go_to_location(ctx, next);
     }
-    pub(super) fn go_to_location(&mut self, index: usize) {
+    fn go_to_location(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(location) = self.build.locations.get(index).cloned() else {
+            return;
+        };
         self.build.current = Some(index);
         self.show_build_output();
-        let location = &self.build.locations[index];
-        let column = location.column.map_or(String::new(), |c| format!(":{c}"));
-        self.pending_paths.push_back(PathBuf::from(format!(
-            "{}:{}{column}",
-            location.file.display(),
-            location.line
-        )));
+        self.open_existing_location(
+            ctx,
+            location.file,
+            location.line as u64,
+            location.column.unwrap_or(1) as u64,
+        );
         if !location.message.is_empty() {
-            self.notice = location.message.clone();
+            self.notice = location.message;
         }
     }
     /// Only the selected output tab is laid out; jobs are polled separately.
@@ -578,26 +636,8 @@ impl HeditApp {
                 }
             });
         });
-        if self
-            .build
-            .output_rows
-            .as_ref()
-            .is_none_or(|(len, _)| *len != self.build.output.len())
-        {
-            let mut offset = 0;
-            let rows = self
-                .build
-                .output
-                .split_inclusive('\n')
-                .map(|line| {
-                    let start = offset;
-                    offset += line.len();
-                    start..start + line.trim_end_matches(['\r', '\n']).len()
-                })
-                .collect();
-            self.build.output_rows = Some((self.build.output.len(), rows));
-        }
-        let rows = &self.build.output_rows.as_ref().unwrap().1;
+        self.build.index_output();
+        let rows = &self.build.output_rows;
         let current_line = self
             .build
             .current
@@ -609,7 +649,11 @@ impl HeditApp {
             .stick_to_bottom(self.build.running())
             .show_rows(ui, row, rows.len(), |ui, range| {
                 for n in range {
-                    let location = self.build.locations.iter().position(|l| l.output_line == n);
+                    let location = self
+                        .build
+                        .locations
+                        .binary_search_by_key(&n, |l| l.output_line)
+                        .ok();
                     let backdrop = ui.painter().add(egui::Shape::Noop);
                     let mut text = RichText::new(&self.build.output[rows[n].clone()]).monospace();
                     if location.is_some() {
@@ -648,7 +692,7 @@ impl HeditApp {
             self.cancel_build();
         }
         if let Some(index) = jump {
-            self.go_to_location(index);
+            self.go_to_location(ui.ctx(), index);
         }
     }
 }
@@ -656,6 +700,93 @@ impl HeditApp {
 #[cfg(test)]
 mod nested_root_tests {
     use super::*;
+
+    #[test]
+    fn streaming_build_indexes_split_lines_and_bounds_work_per_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let (send, events) = mpsc::channel();
+        app.present_build(
+            Running::from_remote(hedit_core::backend::RemoteBuild {
+                events,
+                cancel: Arc::new(|| {}),
+            }),
+            "Test",
+            r"^([^:]+):(\d+): (.*)$",
+            directory.path().into(),
+            "Running".into(),
+        );
+        for _ in 1..EVENTS_PER_FRAME {
+            send.send(Event::Output("log\n".into())).unwrap();
+        }
+        send.send(Event::Output("file:1: first\r".into())).unwrap();
+        send.send(Event::Output("\nfile:2: é".into())).unwrap();
+        send.send(Event::Finished(Some(0), Duration::ZERO)).unwrap();
+
+        app.poll_build(&ctx);
+        assert!(app.build.running());
+        assert!(app.build.locations.is_empty());
+        app.build.index_output();
+        assert_eq!(app.build.output_rows.len(), EVENTS_PER_FRAME);
+        assert_eq!(
+            &app.build.output[app.build.output_rows.last().unwrap().clone()],
+            "file:1: first"
+        );
+
+        app.poll_build(&ctx);
+        assert!(!app.build.running());
+        app.build.index_output();
+        assert_eq!(app.build.output_rows.len(), EVENTS_PER_FRAME + 2);
+        for (index, message) in ["first", "é"].into_iter().enumerate() {
+            let line = EVENTS_PER_FRAME - 1 + index;
+            let location = &app.build.locations[index];
+            assert_eq!(location.output_line, line);
+            assert_eq!(location.message, message);
+            assert_eq!(
+                &app.build.output[app.build.output_rows[line].clone()],
+                format!("file:{}: {message}", index + 1)
+            );
+        }
+    }
+
+    #[test]
+    fn output_limit_does_not_split_a_utf8_character_or_repeat_the_notice() {
+        let mut build = BuildState {
+            output: "a".repeat(OUTPUT_LIMIT - 1),
+            ..Default::default()
+        };
+        build.append_output("é");
+        build.append_output("discarded");
+        assert_eq!(&build.output[OUTPUT_LIMIT - 1..], "\n[Output truncated]\n");
+    }
+
+    #[test]
+    fn a_deleted_diagnostic_target_does_not_open_an_unsaved_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let id = app.active().view.id;
+        app.build.locations.push(build::Location {
+            output_line: 0,
+            file: directory.path().join("deleted.rs"),
+            line: 2,
+            column: Some(3),
+            message: "problem".into(),
+        });
+
+        app.next_result(&ctx, true);
+        let started = Instant::now();
+        while app.opens.pending() || !app.pending_paths.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            app.receive(&ctx);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.workspace.open.len(), 1);
+        assert_eq!(app.active().view.id, id);
+    }
 
     #[test]
     #[ignore = "requires the disposable SSH fixture from make test-remote-live"]
@@ -679,7 +810,7 @@ mod nested_root_tests {
         let wait = |app: &mut HeditApp, ready: fn(&HeditApp) -> bool| {
             let started = Instant::now();
             while !ready(app) {
-                app.poll_build();
+                app.poll_build(&ctx);
                 assert!(
                     started.elapsed() < Duration::from_secs(8),
                     "{}",
@@ -688,7 +819,9 @@ mod nested_root_tests {
                 thread::sleep(Duration::from_millis(10));
             }
         };
-        write_task("printf '%s\n' 'main.rs:2: problem'; pwd");
+        write_task(
+            r#"printf '%s' 'main.rs:2: problem '; printf '\303'; sleep 0.25; printf '\251\n'; pwd; printf '%s' "$PWD/main.rs:3: final diagnostic""#,
+        );
         assert!(app.command_enabled(Command::RunProjectTask));
         app.load_remote_project_tasks(&ctx, project.clone(), Some("Check".into()));
         finish_app_job(&mut app, &ctx);
@@ -708,6 +841,12 @@ mod nested_root_tests {
             app.build.locations[0].file,
             remote.path("nested/src/main.rs").unwrap()
         );
+        assert_eq!(app.build.locations[0].message, "problem é");
+        assert_eq!(
+            app.build.locations[1].file,
+            remote.path("nested/src/main.rs").unwrap()
+        );
+        assert_eq!(app.build.locations[1].line, 3);
 
         write_task("printf '%s\\n' TASK_READY; sleep 40");
         app.start_remote_project_task(&ctx, review.clone());
@@ -755,7 +894,7 @@ mod nested_root_tests {
             let started = Instant::now();
             while app.build.running() {
                 assert!(started.elapsed() < Duration::from_secs(5));
-                app.poll_build();
+                app.poll_build(&ctx);
                 thread::sleep(Duration::from_millis(5));
             }
             let reported = PathBuf::from(app.build.output.lines().next().unwrap());
@@ -793,7 +932,7 @@ mod project_task_tests {
         for invocation in 1..=2 {
             let started = Instant::now();
             while app.build.running.is_some() {
-                app.poll_build();
+                app.poll_build(&ctx);
                 assert!(started.elapsed() < Duration::from_secs(5));
                 std::thread::sleep(Duration::from_millis(5));
             }

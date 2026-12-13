@@ -140,8 +140,7 @@ pub(super) struct Origin {
 impl HeditApp {
     /// Move the cursor to a 1-based line and column in the active file.
     pub(super) fn jump_to_line(&mut self, ctx: &egui::Context, line: usize, column: Option<usize>) {
-        if self.active().page.info.paged {
-            self.reveal_markdown_source(ctx);
+        if self.active().page.info.paged || self.unloaded_remote_buffer() {
             self.goto = line.to_string();
             self.goto_location(ctx, line.max(1) as u64, column.unwrap_or(1).max(1) as u64);
             return;
@@ -150,7 +149,7 @@ impl HeditApp {
     }
 
     fn jump_to_page_line(&mut self, ctx: &egui::Context, line: usize, column: Option<usize>) {
-        self.reveal_markdown_source(ctx);
+        self.reveal_source_location(ctx);
         let index = self.workspace.active;
         let b = &mut self.workspace.open[index];
         let text = &b.page.text;
@@ -361,9 +360,7 @@ impl HeditApp {
             return;
         };
         if let Target::Line(Some(line), column) = target {
-            let suffix = column.map_or(String::new(), |c| format!(":{c}"));
-            self.pending_paths
-                .push_back(PathBuf::from(format!("{path}:{line}{suffix}")));
+            self.open_existing_location(ctx, path.into(), line as u64, column.unwrap_or(1) as u64);
             return;
         }
         let label = Path::new(&path)
@@ -378,13 +375,22 @@ impl HeditApp {
             let mut doc = if let Some(remote) = remote {
                 remote.open(editor.id(), &file)?
             } else {
-                Document::open_or_new(editor.id(), &file)?
+                Document::open(editor.id(), &file)?
             };
             let text = doc.text(32 * 1024 * 1024).unwrap_or_default();
             let (line, column) = resolve(&text, &file, &target).unwrap_or((1, None));
-            let (page, cursor) =
-                opening::page_at_location(&mut doc, line as u64, column.unwrap_or(1) as u64)?;
-            Ok(Action::Add(Box::new(doc), page, cursor))
+            let line = line as u64;
+            let column = column.unwrap_or(1) as u64;
+            let (page, cursor) = opening::page_at_location(&mut doc, line, column)?;
+            Ok(Action::Add(
+                Box::new(doc),
+                page,
+                Some(opening::Position {
+                    line,
+                    column,
+                    cursor,
+                }),
+            ))
         });
     }
 }

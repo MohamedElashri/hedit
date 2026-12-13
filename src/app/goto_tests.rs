@@ -594,6 +594,23 @@ fn file_symbol_navigation_reads_decoded_utf16_documents() {
     assert_eq!(line_of(&app), 4);
 }
 
+#[cfg(unix)]
+#[test]
+fn navigation_does_not_confuse_coordinates_with_a_literal_filename() {
+    let (directory, ctx, mut app) = app_with("");
+    let path = directory.path().canonicalize().unwrap().join("notes.txt");
+    std::fs::write(&path, "first\nsecond\n").unwrap();
+    std::fs::write(directory.path().join("notes.txt:2"), "another file\n").unwrap();
+    app.go_to_target(
+        &ctx,
+        Some(path.to_str().unwrap().into()),
+        Target::Line(Some(2), None),
+    );
+    finish_app_job(&mut app, &ctx);
+    assert_eq!(app.active().page.info.path.as_deref(), path.to_str());
+    assert_eq!(line_of(&app), 2);
+}
+
 fn app_with(text: &str) -> (tempfile::TempDir, egui::Context, HeditApp) {
     let directory = tempfile::tempdir().unwrap();
     let (mut workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
@@ -613,7 +630,7 @@ fn selection_only_skips_a_different_tab() {
     let (_directory, ctx, mut app) = app_with("needle needle");
     let original = app.active().view.id;
     app.quality.selection_only = true;
-    app.quality.scope = Some((original, 0, 6));
+    app.quality.scope = Some(quality::FindScope::new(app.active(), 0..6));
     app.query = "needle".into();
     app.replacement = "changed".into();
     app.execute(&ctx, Command::New);
@@ -635,24 +652,70 @@ fn selection_only_skips_a_different_tab() {
 #[test]
 fn scoped_replace_keeps_the_adjusted_scope_after_one_replacement() {
     let (_directory, _ctx, mut app) = app_with("foo foo\nfoo foo");
-    let id = app.active().view.id;
     app.quality.selection_only = true;
-    app.quality.scope = Some((id, 0, 7));
+    app.quality.scope = Some(quality::FindScope::new(app.active(), 0..7));
     app.query = "foo".into();
     app.replacement = "wider".into();
     app.set_selections(vec![hedit::advanced::Selection { anchor: 0, head: 3 }]);
     app.replace_advanced(false);
     assert!(app.quality.selection_only);
-    assert_eq!(app.quality.scope, Some((id, 0, 9)));
+    assert_eq!(
+        app.quality.scope,
+        Some(quality::FindScope::new(app.active(), 0..9))
+    );
     app.replace_advanced(true);
     assert_eq!(app.active().page.text, "wider wider\nfoo foo");
+}
+
+#[test]
+fn scoped_replace_rejects_a_selection_captured_before_an_edit() {
+    let (_directory, ctx, mut app) = app_with("foo foo\nfoo foo");
+    app.set_selections(vec![hedit::advanced::Selection { anchor: 0, head: 7 }]);
+    app.execute(&ctx, Command::Replace);
+    app.quality.selection_only = true;
+    app.query = "foo".into();
+    app.replacement = "changed".into();
+    let shifted = "foo\nfoo foo\nfoo foo";
+    assert!(app.apply_edit(
+        hedit::editing::Edit {
+            text: shifted.into(),
+            anchor: 0,
+            head: 0
+        },
+        None,
+    ));
+    app.replace_advanced(true);
+    assert_eq!(app.active().page.text, shifted);
+    assert!(app.notice.contains("Select text"));
+}
+
+#[test]
+fn scoped_find_with_the_panel_closed_cannot_search_another_tab() {
+    let (_directory, ctx, mut app) = app_with("needle here");
+    app.set_selections(vec![hedit::advanced::Selection { anchor: 0, head: 6 }]);
+    app.execute(&ctx, Command::Find);
+    app.quality.selection_only = true;
+    app.query = "needle".into();
+    app.find_open = false;
+    app.execute(&ctx, Command::New);
+    assert!(app.apply_edit(
+        hedit::editing::Edit {
+            text: "needle elsewhere".into(),
+            anchor: 0,
+            head: 0
+        },
+        None,
+    ));
+    app.find(&ctx);
+    assert_eq!((app.active().view.anchor, app.active().view.head), (0, 0));
+    assert!(app.quality.match_status.contains("this tab"));
 }
 
 #[test]
 fn scoped_find_keeps_a_different_paged_tab_out_of_scope() {
     let (directory, ctx, mut app) = app_with("needle here");
     app.quality.selection_only = true;
-    app.quality.scope = Some((app.active().view.id, 0, 6));
+    app.quality.scope = Some(quality::FindScope::new(app.active(), 0..6));
     app.query = "needle".into();
     let path = directory.path().join("paged.txt");
     std::fs::write(&path, "needle in a different file\n".repeat(90_000)).unwrap();

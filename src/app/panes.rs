@@ -9,6 +9,9 @@ pub(super) struct CursorView {
     scroll_left: f64,
     selections: Vec<hedit::advanced::Selection>,
     folds: Vec<hedit::advanced::Fold>,
+    notebook_cell: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notebook_cell_id: Option<String>,
 }
 impl CursorView {
     pub(super) fn get(b: &Buffer) -> Self {
@@ -19,17 +22,26 @@ impl CursorView {
             scroll_left: b.view.scroll_left,
             selections: b.view.selections.clone(),
             folds: b.view.folds.clone(),
+            notebook_cell: b.view.notebook_cell,
+            notebook_cell_id: b.view.notebook_cell_id.clone(),
         }
     }
     pub(super) fn put(&self, b: &mut Buffer) {
         // Split views restore every frame; scan only up to the furthest offset.
-        let characters = b.page.text.chars().take(self.anchor.max(self.head)).count();
+        let farthest = self.anchor.max(self.head);
+        let characters = if b.source_pending() {
+            farthest
+        } else {
+            b.page.text.chars().take(farthest).count()
+        };
         b.view.anchor = self.anchor.min(characters);
         b.view.head = self.head.min(characters);
         b.view.scroll_top = self.scroll_top;
         b.view.scroll_left = self.scroll_left;
         b.view.selections.clone_from(&self.selections);
         b.view.folds.clone_from(&self.folds);
+        b.view.notebook_cell = self.notebook_cell;
+        b.view.notebook_cell_id.clone_from(&self.notebook_cell_id);
         b.restore_cursor = true;
     }
 }
@@ -77,6 +89,8 @@ impl Pane {
             && self.cursor.scroll_left == b.view.scroll_left
             && self.cursor.selections == b.view.selections
             && self.cursor.folds == b.view.folds
+            && self.cursor.notebook_cell == b.view.notebook_cell
+            && self.cursor.notebook_cell_id == b.view.notebook_cell_id
             && self.tabs.iter().any(|t| t.id == b.view.id)
         {
             return;

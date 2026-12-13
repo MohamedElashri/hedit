@@ -6,6 +6,24 @@ use hedit::{
 };
 use std::{fs, io::Write};
 
+#[test]
+fn an_empty_ssh_manifest_has_no_content_to_hydrate() {
+    let mut document = Document::remote_manifest(
+        1,
+        "hedit-ssh://empty-manifest/empty.ipynb".into(),
+        0,
+        7,
+        false,
+        "UTF-8".into(),
+        false,
+    )
+    .unwrap();
+    assert!(document.unloaded_page().is_none());
+    let page = document.page(0).unwrap();
+    assert_eq!(page.info.revision, 7);
+    assert!(page.text.is_empty());
+}
+
 fn edit(workspace: &mut Workspace, text: &str) {
     let index = workspace.active;
     let old = workspace.open[index].page.text.clone();

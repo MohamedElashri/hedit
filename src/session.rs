@@ -50,6 +50,12 @@ pub struct TabView {
     pub bookmarks: Vec<Bookmark>,
     #[serde(default)]
     pub markdown_view: MarkdownView,
+    #[serde(default)]
+    pub notebook_source: bool,
+    #[serde(default)]
+    pub notebook_cell: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notebook_cell_id: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Bookmark {

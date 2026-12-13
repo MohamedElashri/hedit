@@ -18,8 +18,12 @@ use std::{
 const OUTPUT_LIMIT: usize = 24 * 1024 * 1024;
 pub type Result<T> = std::result::Result<T, String>;
 mod inspect;
+mod notebooks;
 pub use inspect::{
     BlameLine, Comparison, HistoryScope, Reconciliation, ReflogEntry, StashPreview, Tag,
+};
+pub use notebooks::{
+    read_worktree_notebook, NotebookInputs, NotebookReview, NotebookSelection, WorktreeNotebook,
 };
 
 type Authority = dyn Fn(&Path) -> Result<()> + Send + Sync;
@@ -147,6 +151,8 @@ impl Git {
                 "show",
                 "restore",
                 "diff-tree",
+                "ls-tree",
+                "ls-files",
                 "checkout",
                 "log",
                 "blame",

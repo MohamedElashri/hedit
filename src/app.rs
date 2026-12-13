@@ -80,6 +80,7 @@ mod minimap;
 mod native_perf;
 #[cfg(test)]
 mod navigation_bug_tests;
+mod notebooks;
 mod notifications;
 mod opening;
 #[cfg(test)]
@@ -160,7 +161,7 @@ use eframe::egui::{self, FontId, Key, Modifiers, RichText};
 use hedit::{
     brand,
     debugger::{DebugSession, State},
-    document::{Document, Info, Page, PAGE_SIZE},
+    document::{DiskChangeProbe, Document, Info, Page, PAGE_SIZE},
     session::SessionStore,
     syntax,
     theme::{Rgb, Role, Theme},
@@ -181,14 +182,15 @@ use std::{
 
 enum Action {
     JobCompleted(Box<jobs::Completion>),
+    NotebookEdit(Box<notebooks::Completion>),
     ExtensionDeferred(Box<extensions::DeferredEvent>),
     ExtensionWorkspace(extensions::WorkspaceRefresh),
     ExtensionSave(extensions::SaveResult),
     Quality(Box<quality::Event>),
-    Add(Box<Document>, Page, usize),
+    Add(Box<Document>, Page, Option<opening::Position>),
     AddTemplate(Box<Document>, Page, extensions::Template),
-    Activate(u64),
-    ReopenRead(u64, Page, Option<usize>),
+    Activate(u64, Option<opening::Position>),
+    ReopenRead(u64, Page, Option<opening::Position>),
     Folder(hedit::folder::FolderListing),
     Folders(Vec<hedit::folder::FolderListing>),
     Created(String, bool),
@@ -269,6 +271,13 @@ impl Drop for RequestWatch {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }
+}
+
+struct ExternalProbe {
+    editor: std::sync::Weak<hedit::Editor>,
+    id: u64,
+    revision: u64,
+    result: Receiver<(DiskChangeProbe, bool)>,
 }
 
 pub struct HeditApp {
@@ -364,6 +373,7 @@ pub struct HeditApp {
     minimaps: [minimap::Cache; panes::MAX_GROUPS],
     sticky_scopes: [sticky_scope::Cache; panes::MAX_GROUPS],
     markdown: markdown::Markdown,
+    notebooks: notebooks::Workbench,
     tables: table_preview::Previews,
     /// Where the cursor was before Go to Anything previewed a result.
     goto_origin: Option<goto_anything::Origin>,
@@ -432,6 +442,7 @@ pub struct HeditApp {
     console: String,
     sanitizer: String,
     poll_at: Instant,
+    external_probe: Option<ExternalProbe>,
     focus_editor: bool,
     theme: Theme,
     preferences_open: bool,
@@ -595,6 +606,7 @@ impl HeditApp {
             sticky_scopes: Default::default(),
             minimaps: Default::default(),
             markdown: Default::default(),
+            notebooks: Default::default(),
             tables: Default::default(),
             goto_origin: None,
             workspace_symbols: Default::default(),
@@ -651,6 +663,7 @@ impl HeditApp {
             console: String::new(),
             sanitizer: "memcheck".into(),
             poll_at: Instant::now(),
+            external_probe: None,
             focus_editor: true,
             syntax_query: String::new(),
             syntax_focus: true,
@@ -713,7 +726,7 @@ impl HeditApp {
         &mut self,
         doc: Document,
         page: Page,
-        cursor: usize,
+        cursor: Option<usize>,
         group: Option<u64>,
         background: bool,
         template: Option<extensions::Template>,
@@ -724,9 +737,12 @@ impl HeditApp {
                 self.leave_review();
             }
             let buffer = &mut self.workspace.open[self.workspace.active];
-            buffer.view.anchor = cursor;
-            buffer.view.head = cursor;
-            buffer.reveal_cursor = cursor > 0;
+            if let Some(cursor) = cursor {
+                buffer.view.anchor = cursor;
+                buffer.view.head = cursor;
+                buffer.reveal_cursor = true;
+                buffer.view.notebook_source = notebooks::is_notebook(&buffer.page.info);
+            }
             self.attach_open_tab(group, self.active().view.id);
             if let Some(template) = template {
                 self.fill_extension_template(template);
@@ -744,6 +760,9 @@ impl HeditApp {
     }
     fn checkpoint(&mut self, ctx: &egui::Context) {
         if self.checkpoint_pending {
+            return;
+        }
+        if self.notebooks.has_draft() {
             return;
         }
         // A save/reload job can hold a remote document lock while waiting for
@@ -853,35 +872,29 @@ impl HeditApp {
                 }
                 return;
             }
-            if let Some(view) = self.workspace.closed.iter().find(|view| {
-                self.workspace
-                    .editor
-                    .get(view.id)
-                    .ok()
-                    .and_then(|doc| {
-                        doc.lock()
-                            .ok()
-                            .map(|doc| doc.remote_location() == Some(path.as_path()))
-                    })
-                    .unwrap_or(false)
-            }) {
-                let (id, start) = (view.id, view.page_start);
+            if let Some((index, view)) =
+                self.workspace.closed.iter().enumerate().find(|(_, view)| {
+                    self.workspace
+                        .editor
+                        .get(view.id)
+                        .ok()
+                        .and_then(|doc| {
+                            doc.lock()
+                                .ok()
+                                .map(|doc| doc.remote_location() == Some(path.as_path()))
+                        })
+                        .unwrap_or(false)
+                })
+            {
+                let Some((line, column)) = location else {
+                    self.reopen_closed(ctx, index);
+                    return;
+                };
+                let id = view.id;
                 let editor = self.workspace.editor.clone();
                 let label = view.name.clone();
                 self.read_open(ctx, label, move || {
-                    let mut doc = {
-                        let shared = editor.get(id)?;
-                        let mut doc = shared.lock().map_err(|e| e.to_string())?;
-                        doc.load_remote_content()?;
-                        doc.clone()
-                    };
-                    let (page, cursor) = if let Some((line, column)) = location {
-                        let (page, cursor) = opening::page_at_location(&mut doc, line, column)?;
-                        (page, Some(cursor))
-                    } else {
-                        (doc.page(start)?, None)
-                    };
-                    Ok(Action::ReopenRead(id, page, cursor))
+                    opening::read_reopened(&editor, id, 0, Some((line, column)))
                 });
                 return;
             }
@@ -892,10 +905,22 @@ impl HeditApp {
                 .to_string_lossy()
                 .into_owned();
             self.read_open(ctx, label, move || {
-                let mut doc = remote.open(editor.id(), &path)?;
+                let mut doc = if location.is_none() && hedit::notebook::is_notebook(&path) {
+                    remote.open_notebook(editor.id(), &path)?
+                } else {
+                    remote.open(editor.id(), &path)?
+                };
+                if let Some(page) = doc.unloaded_page() {
+                    return Ok(Action::Add(Box::new(doc), page, None));
+                }
                 let (line, column) = location.unwrap_or((1, 1));
                 let (page, cursor) = opening::page_at_location(&mut doc, line, column)?;
-                Ok(Action::Add(Box::new(doc), page, cursor))
+                let position = location.map(|(line, column)| opening::Position {
+                    line,
+                    column,
+                    cursor,
+                });
+                Ok(Action::Add(Box::new(doc), page, position))
             });
             return;
         }
@@ -965,7 +990,7 @@ impl HeditApp {
                 .find(|(p, _)| p.as_deref() == Some(&canonical))
             {
                 if plain_path {
-                    return Ok(Action::Activate(*id));
+                    return Ok(Action::Activate(*id, None));
                 }
                 let shared = editor.get(*id)?;
                 let mut doc = shared.lock().map_err(|e| e.to_string())?.clone();
@@ -973,15 +998,8 @@ impl HeditApp {
                 return Ok(Action::Page(*id, page, Some((cursor, cursor))));
             }
             if let Some((_, id, start)) = closed_paths.iter().find(|(p, _, _)| p == &canonical) {
-                let shared = editor.get(*id)?;
-                let mut doc = shared.lock().map_err(|e| e.to_string())?.clone();
-                let (page, cursor) = if plain_path {
-                    (doc.page(*start)?, None)
-                } else {
-                    let (page, cursor) = opening::page_at_location(&mut doc, line, col)?;
-                    (page, Some(cursor))
-                };
-                return Ok(Action::ReopenRead(*id, page, cursor));
+                let location = (!plain_path).then_some((line, col));
+                return opening::read_reopened(&editor, *id, *start, location);
             }
             let mut doc = if allow_new {
                 Document::open_or_new(editor.id(), &path)?
@@ -989,7 +1007,15 @@ impl HeditApp {
                 Document::open(editor.id(), &path)?
             };
             let (page, cursor) = opening::page_at_location(&mut doc, line, col)?;
-            Ok(Action::Add(Box::new(doc), page, cursor))
+            Ok(Action::Add(
+                Box::new(doc),
+                page,
+                (!plain_path).then_some(opening::Position {
+                    line,
+                    column: col,
+                    cursor,
+                }),
+            ))
         };
         self.read_open(ctx, label, move || {
             Ok(open().unwrap_or_else(Action::OpenFailed))
@@ -999,7 +1025,7 @@ impl HeditApp {
         let editor = Arc::clone(&self.workspace.editor);
         let id = self.active().page.info.id;
         let selection = (self.active().view.anchor, self.active().view.head);
-        if reload && self.active().page.info.dirty {
+        if reload && (self.active().page.info.dirty || self.notebooks.dirty(id)) {
             self.error = Some(
                 "This file has unsaved changes. Use Save As to keep them before reloading.".into(),
             );
@@ -1032,6 +1058,17 @@ impl HeditApp {
     }
     fn save_file(&mut self, ctx: &egui::Context, save_as: bool) {
         let id = self.active().view.id;
+        if self.notebooks.dirty(id) {
+            self.defer_notebook_command(
+                ctx,
+                if save_as {
+                    Command::SaveAs
+                } else {
+                    Command::Save
+                },
+            );
+            return;
+        }
         if self.workspace.remote.is_some() && (save_as || self.active().page.info.path.is_none()) {
             self.remote_ui.picker = Some(remote::Picker::Save(id));
             self.remote_ui.path.clear();
@@ -1089,6 +1126,10 @@ impl HeditApp {
         let Some(index) = self.workspace.open.iter().position(|b| b.view.id == id) else {
             return;
         };
+        if self.notebooks.dirty(id) {
+            self.notice = "Apply or copy the pending notebook cell edit before saving.".into();
+            return;
+        }
         let target = match target
             .map(|path| hedit::document::save_destination(&path))
             .transpose()
@@ -1120,7 +1161,11 @@ impl HeditApp {
             save_as: target.is_some(),
         };
         self.workspace.active = index;
-        if !self.format_before_save_for(target.as_deref()) {
+        if !self.notebook_visible() && self.unloaded_remote_buffer() {
+            self.notice = "Wait for the SSH source to load before saving.".into();
+            return;
+        }
+        if !self.notebook_visible() && !self.format_before_save_for(target.as_deref()) {
             if let Some(error) = self.error.clone() {
                 self.notifications.seen_error_record(&error);
                 self.notify(notifications::Kind::Error, error, Some(retry));
@@ -1176,6 +1221,11 @@ impl HeditApp {
     }
     fn history(&mut self, ctx: &egui::Context, redo: bool) {
         let id = self.active().page.info.id;
+        if self.notebooks.dirty(id) {
+            self.notice =
+                "Apply or discard the pending notebook cell edit before using history.".into();
+            return;
+        }
         let offset = self.active().page.start;
         let revision = self.active().page.info.revision;
         let cursors = self.selections();
@@ -1382,17 +1432,17 @@ impl HeditApp {
             } else {
                 event
             };
-            if background && matches!(&event, Ok(Action::Activate(_) | Action::Page(..))) {
+            if background && matches!(&event, Ok(Action::Activate(..) | Action::Page(..))) {
                 continue;
             }
             if let Some(request) = &request {
                 self.quality.preview_request = request.preview
                     && !background
-                    && !matches!(&event,Ok(Action::Activate(id)|Action::Page(id,..)) if self.group_contains(request.group(),*id))
+                    && !matches!(&event,Ok(Action::Activate(id,..)|Action::Page(id,..)) if self.group_contains(request.group(),*id))
                     && matches!(
                         &event,
                         Ok(Action::Add(..)
-                            | Action::Activate(_)
+                            | Action::Activate(..)
                             | Action::ReopenRead(..)
                             | Action::Page(..))
                     );
@@ -1417,7 +1467,7 @@ impl HeditApp {
                 }
                 Ok(Action::Quality(event)) => self.quality_event(ctx, *event),
                 Ok(Action::GotoPreview(epoch, result)) => self.finish_goto_preview(epoch, result),
-                Ok(Action::Activate(id)) => {
+                Ok(Action::Activate(id, position)) => {
                     if let Some(index) = self
                         .workspace
                         .open
@@ -1426,14 +1476,27 @@ impl HeditApp {
                     {
                         self.leave_review();
                         self.workspace.active = index;
+                        if let Some(position) = position {
+                            self.jump_to_line(
+                                ctx,
+                                position.line as usize,
+                                Some(position.column as usize),
+                            );
+                        }
                         self.changed();
                         self.focus_editor = true;
                         self.finish_preview();
                         self.navigation_mark();
                     }
                 }
-                Ok(Action::ReopenRead(id, page, cursor)) => {
-                    self.apply_reopen_read(ctx, id, page, cursor, !background);
+                Ok(Action::ReopenRead(id, page, position)) => {
+                    self.apply_reopen_read(
+                        ctx,
+                        id,
+                        page,
+                        position.map(|position| position.cursor),
+                        !background,
+                    );
                     if self.active().view.id == id {
                         self.attach_open_tab(request.as_ref().map(opening::Request::group), id);
                     }
@@ -1454,18 +1517,18 @@ impl HeditApp {
                         self.pending_paths.push_back(path.into());
                     }
                 }
-                Ok(Action::Add(doc, page, cursor)) => {
+                Ok(Action::Add(doc, page, position)) => {
                     self.finish_opened_document(
                         *doc,
                         page,
-                        cursor,
+                        position.map(|position| position.cursor),
                         request.as_ref().map(opening::Request::group),
                         background,
                         None,
                     );
                 }
                 Ok(Action::AddTemplate(doc, page, template)) => {
-                    self.finish_opened_document(*doc, page, 0, None, false, Some(template));
+                    self.finish_opened_document(*doc, page, None, None, false, Some(template));
                 }
                 Ok(Action::History(id, page, redo, current, splice)) => {
                     if let Some(index) = self
@@ -1535,7 +1598,7 @@ impl HeditApp {
                         };
                         self.workspace.active = index;
                         if !reloaded && selection.is_some() {
-                            self.reveal_markdown_source(ctx);
+                            self.reveal_source_location(ctx);
                         }
                         let buffer = &mut self.workspace.open[index];
                         if reloaded {
@@ -1565,6 +1628,7 @@ impl HeditApp {
                         }
                     }
                 }
+                Ok(Action::NotebookEdit(result)) => self.finish_notebook_edit(*result),
                 Ok(Action::ExtensionSave(result)) => self.complete_extension_save(ctx, result),
                 Ok(Action::SaveTo(id, path)) if foreground => {
                     self.save_to_path(ctx, id, Some(path));
@@ -1607,6 +1671,12 @@ impl HeditApp {
                     info,
                     operation,
                 }) => {
+                    if notebooks::is_notebook(&info) {
+                        self.invalidate_notebook_review();
+                    }
+                    if let Some(scope) = &mut self.quality.scope {
+                        scope.saved(id, source_revision, info.revision);
+                    }
                     self.build.saved(operation.as_ref(), source_revision, &info);
                     self.notify(
                         notifications::Kind::Success,
@@ -1769,6 +1839,12 @@ impl HeditApp {
             }
         }
         self.expire_error(Instant::now());
+        self.pump_notebooks(ctx);
+        if self.closing && self.notebooks.draft_failed() {
+            self.cancel_close();
+            self.error =
+                Some("Apply or copy the pending notebook cell edit before closing.".into());
+        }
         self.advance_close();
         self.run_saved_build(ctx);
         if !self.jobs.is_running() && !self.closing && self.opens.room() {
@@ -1780,6 +1856,7 @@ impl HeditApp {
             && self.close_flow.is_none()
             && !self.jobs.is_running()
             && !self.checkpoint_pending
+            && !self.notebooks.has_draft()
             && !self.updates.installing()
         {
             if self.generation == self.persisted {
@@ -1795,6 +1872,9 @@ impl HeditApp {
         }
     }
     fn report_worker_error(&mut self, error: String, foreground: bool, open_request: bool) {
+        if foreground {
+            self.notebooks.worker_failed(&error);
+        }
         let action = if foreground {
             self.notifications.pending_save.take()
         } else {
@@ -1848,11 +1928,13 @@ impl HeditApp {
             self.transient_error
                 .as_ref()
                 .map(|(_, shown)| due(*shown, FILE_ERROR_TIME)),
-            (self.generation != self.persisted)
+            (self.generation != self.persisted && !self.notebooks.has_draft())
                 .then(|| due(self.checkpoint_at, Duration::from_secs(2))),
             // Followed logs and files on disk are checked once a second.
-            self.active()
-                .follow
+            (self.active().follow
+                && self.external_probe.is_none()
+                && !self.jobs.is_running()
+                && !self.closing)
                 .then(|| due(self.poll_at, Duration::from_secs(1))),
             self.settings_due(),
             self.wait_due(),
@@ -1863,31 +1945,76 @@ impl HeditApp {
         .min()
     }
     fn poll_external(&mut self, ctx: &egui::Context) {
-        if self.jobs.is_running()
-            || (self.poll_at.elapsed() < Duration::from_secs(1) && !quality::refocused(ctx))
-        {
+        if self.jobs.is_running() || self.closing {
+            return;
+        }
+        if let Some(probe) = &self.external_probe {
+            let result = match probe.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => None,
+                Err(mpsc::TryRecvError::Empty) => return,
+            };
+            let active = &self.active().page.info;
+            let same_revision =
+                std::ptr::eq(probe.editor.as_ptr(), Arc::as_ptr(&self.workspace.editor))
+                    && probe.id == active.id
+                    && probe.revision == active.revision;
+            self.external_probe = None;
+            if same_revision
+                && result.is_some_and(|(check, changed)| {
+                    changed
+                        && self
+                            .workspace
+                            .editor
+                            .get(self.active().page.info.id)
+                            .is_ok_and(|doc| doc.try_lock().is_ok_and(|doc| check.is_current(&doc)))
+                })
+            {
+                self.external_file_changed(ctx);
+                return;
+            }
+        }
+        if self.poll_at.elapsed() < Duration::from_secs(1) && !quality::refocused(ctx) {
             return;
         }
         self.poll_at = Instant::now();
-        let id = self.active().page.info.id;
-        let changed = self
-            .workspace
-            .editor
-            .get(id)
-            .ok()
-            .and_then(|d| d.try_lock().ok().map(|d| d.external_change().0))
-            .unwrap_or(false);
-        if changed {
-            let buffer = &mut self.workspace.open[self.workspace.active];
-            buffer.external = true;
-            if !buffer.page.info.dirty {
-                let offset = if buffer.follow {
-                    u64::MAX
-                } else {
-                    buffer.page.start
-                };
-                self.load_page(ctx, offset, true);
-            }
+        let info = &self.active().page.info;
+        let Ok(document) = self.workspace.editor.get(info.id) else {
+            return;
+        };
+        let Ok(doc) = document.try_lock() else {
+            return;
+        };
+        if let Some(check) = doc.disk_change_probe() {
+            drop(doc);
+            let (send, result) = mpsc::sync_channel(1);
+            self.external_probe = Some(ExternalProbe {
+                editor: Arc::downgrade(&self.workspace.editor),
+                id: info.id,
+                revision: info.revision,
+                result,
+            });
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let changed = check.changed();
+                let _ = send.send((check, changed));
+                ctx.request_repaint();
+            });
+        } else if doc.external_change().0 {
+            self.external_file_changed(ctx);
+        }
+    }
+
+    fn external_file_changed(&mut self, ctx: &egui::Context) {
+        let buffer = &mut self.workspace.open[self.workspace.active];
+        buffer.external = true;
+        if !buffer.page.info.dirty && !self.notebooks.dirty(buffer.page.info.id) {
+            let offset = if buffer.follow {
+                u64::MAX
+            } else {
+                buffer.page.start
+            };
+            self.load_page(ctx, offset, true);
         }
     }
     /// Keyboard layouts such as Arabic on GNOME commit each letter through the
@@ -1963,6 +2090,9 @@ impl HeditApp {
         }
         // Escape still closes windows while a background job runs.
         self.escape(ctx);
+        if self.notebook_shortcuts(ctx) {
+            return;
+        }
         if self.jobs.is_running() || self.closing {
             return;
         }
@@ -2160,6 +2290,7 @@ impl HeditApp {
         let editor_id = self.editor_id();
         if self.focus_editor
             && !self.source_control.open
+            && !self.notebook_visible()
             && self.panes.mode != 0
             && !self.markdown_preview_only()
             && !self.preferences_open
@@ -2171,6 +2302,8 @@ impl HeditApp {
             ctx.memory_mut(|m| m.request_focus(editor_id));
         }
         if !self.source_control.open
+            && !self.notebook_visible()
+            && !self.notebooks.dirty(self.active().view.id)
             && !self.markdown_preview_only()
             && ctx.memory(|m| m.has_focus(editor_id))
         {
@@ -2366,7 +2499,12 @@ impl HeditApp {
         ui.add_space(6.0);
     }
     fn editor_pane(&mut self, ui: &mut egui::Ui, pane_id: usize) {
-        if !self.table_pane(ui, pane_id) {
+        if self.notebook_pane(ui, pane_id) {
+            return;
+        }
+        if self.unloaded_remote_buffer() {
+            self.show_unloaded_source(ui);
+        } else if !self.table_pane(ui, pane_id) {
             self.markdown_pane(ui, pane_id);
         }
     }
@@ -2389,24 +2527,46 @@ impl HeditApp {
             self.editor_surface(ui, pane_id);
         }
     }
-    fn editor_surface(&mut self, ui: &mut egui::Ui, pane_id: usize) {
+    fn editor_input_enabled(&self) -> bool {
+        !self.closing
+            && self
+                .workspace
+                .remote
+                .as_ref()
+                .is_none_or(|remote| remote.writable())
+            && !self.active().follow
+            && !self
+                .workspace
+                .editor
+                .workspace_document_frozen(self.active().view.id)
+            && !self.preferences_open
+            && !self.palette
+            && !self.plugin_services.open
+            && self.rename_target.is_none()
+            && !self.shelf_open
+            && !self.bookmarks_open
+            && !self.goto_open
+            && !self.about_open
+            && !self.guide.open
+            && !self.updates.open
+            && self.project.create.is_none()
+            && self.quality.file_action.is_none()
+    }
+
+    fn external_file_banner(&mut self, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
         let ctx = &context;
-        let theme = self.theme.clone();
-        let markdown_split = self.markdown_available()
-            && self.active().view.markdown_view == hedit::session::MarkdownView::Split;
-        let find_matches = self.find_highlights_in(ctx, pane_id);
-        let word_matches = self.selection_highlights_in(ctx, pane_id);
-
         if self.active().external {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
-                    theme.warning.color(),
+                    self.theme.warning.color(),
                     "File changed outside hedit. Your open text has been kept.",
                 );
                 if ui
                     .add_enabled(
-                        !self.jobs.is_running() && !self.active().page.info.dirty,
+                        !self.jobs.is_running()
+                            && !self.active().page.info.dirty
+                            && !self.notebooks.dirty(self.active().view.id),
                         egui::Button::new("Reload file"),
                     )
                     .clicked()
@@ -2430,6 +2590,18 @@ impl HeditApp {
                 }
             });
         }
+    }
+
+    fn editor_surface(&mut self, ui: &mut egui::Ui, pane_id: usize) {
+        let context = ui.ctx().clone();
+        let ctx = &context;
+        let theme = self.theme.clone();
+        let markdown_split = self.markdown_available()
+            && self.active().view.markdown_view == hedit::session::MarkdownView::Split;
+        let find_matches = self.find_highlights_in(ctx, pane_id);
+        let word_matches = self.selection_highlights_in(ctx, pane_id);
+
+        self.external_file_banner(ui);
         if self.active().page.info.paged {
             ui.add_enabled_ui(!self.jobs.is_running() && !self.closing, |ui| {
                 ui.horizontal(|ui| {
@@ -2497,6 +2669,9 @@ impl HeditApp {
             vec![]
         };
         let mut word_menu_at = None;
+        let editable = !self.jobs.is_running()
+            && !self.notebooks.dirty(active_view)
+            && self.editor_input_enabled();
         let index = self.workspace.active;
         let buffer = &mut self.workspace.open[index];
         let base_id = egui::Id::unique(("editor", buffer.page.info.id, buffer.page.start));
@@ -2807,28 +2982,7 @@ impl HeditApp {
                                 f32::INFINITY
                             })
                             .layouter(&mut layouter)
-                            .interactive(
-                                !self.jobs.is_running()
-                                    && !self.closing
-                                    && self.workspace.remote.as_ref().is_none_or(|r| r.writable())
-                                    && !buffer.follow
-                                    && !self
-                                        .workspace
-                                        .editor
-                                        .workspace_document_frozen(buffer.page.info.id)
-                                    && !self.preferences_open
-                                    && !self.palette
-                                    && !self.plugin_services.open
-                                    && self.rename_target.is_none()
-                                    && !self.shelf_open
-                                    && !self.bookmarks_open
-                                    && !self.goto_open
-                                    && !self.about_open
-                                    && !self.guide.open
-                                    && !self.updates.open
-                                    && self.project.create.is_none()
-                                    && self.quality.file_action.is_none(),
-                            );
+                            .interactive(editable);
                         // Asking again resets egui's key filter, and the next
                         // arrow or Tab press would move focus out of the editor.
                         if self.focus_editor && !ctx.memory(|m| m.has_focus(id)) {
@@ -4233,7 +4387,7 @@ impl HeditApp {
             self.workspace
                 .open
                 .iter()
-                .any(|b| b.view.id == id && b.page.info.dirty)
+                .any(|b| b.view.id == id && (b.page.info.dirty || self.notebooks.dirty(id)))
         }) {
             self.quality.preview = None;
         }
@@ -4244,9 +4398,11 @@ impl HeditApp {
         self.poll_git(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.exit_ready {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.request_quit();
+            if !self.defer_notebook_command(ctx, Command::Quit) {
+                self.request_quit();
+            }
         }
-        self.poll_build();
+        self.poll_build(ctx);
         self.poll_terminal(ctx);
         self.track_waits();
         self.persist_settings();
@@ -4291,7 +4447,7 @@ impl eframe::App for HeditApp {
         let title = format!(
             "{}{}{}{} — hedit",
             self.active().view.name,
-            if self.active().page.info.dirty {
+            if self.active().page.info.dirty || self.notebooks.dirty(self.active().view.id) {
                 " •"
             } else {
                 ""
@@ -4334,6 +4490,7 @@ impl eframe::App for HeditApp {
         self.search_panel(root);
         self.workbench_panel(root);
         self.editor(root);
+        self.finish_notebook_frame();
         if !self.jobs.is_running() && !self.closing {
             self.command_palette(ctx);
         }
@@ -4499,6 +4656,9 @@ mod tests {
         };
         let output = ctx.run_pass(input, |ctx| {
             app.note_open_input(ctx);
+            if app.remote_ui.picker.is_some() {
+                app.remote_controls(ctx);
+            }
             app.poll_source_control(ctx);
             if app.languages.service.is_some()
                 || app.languages.info.is_some()
@@ -4511,7 +4671,7 @@ mod tests {
             ctx.root_ui(|root| app.chrome(root));
             ctx.root_ui(|root| app.gpu(root));
             ctx.root_ui(|root| app.search_panel(root));
-            app.poll_build();
+            app.poll_build(ctx);
             ctx.root_ui(|root| app.workbench_panel(root));
             ctx.root_ui(|root| app.editor(root));
             app.command_palette(ctx);

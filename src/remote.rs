@@ -1022,6 +1022,97 @@ impl Connection {
             bom: info.bom,
         })
     }
+    fn history_info(
+        &self,
+        path: &Path,
+        redo: bool,
+        expected_revision: u64,
+    ) -> Result<DocumentInfo, String> {
+        self.flush()?;
+        let info = self.info(path)?;
+        if info.revision != expected_revision {
+            return Err("This remote view is stale. Its text is preserved; reopen it before changing host state.".into());
+        }
+        let s = self.state.lock().unwrap();
+        let request = Request::Apply {
+            session: s.session.clone(),
+            epoch: s.epoch,
+            document: info.document,
+            sequence: info.revision + 1,
+            base_revision: info.revision,
+            action: if redo {
+                Action::Redo {}
+            } else {
+                Action::Undo {}
+            },
+        };
+        drop(s);
+        let Response::Durable { info, .. } = self.call(request)? else {
+            return Err("Invalid history receipt.".into());
+        };
+        self.state
+            .lock()
+            .unwrap()
+            .infos
+            .insert(path.to_string_lossy().into_owned(), info.clone());
+        Ok(info)
+    }
+
+    fn reload_info(
+        &self,
+        path: &Path,
+        discard: bool,
+        expected: Option<DiskCheck<'_>>,
+        expected_revision: u64,
+    ) -> Result<DocumentInfo, String> {
+        self.flush()?;
+        let info = self.info(path)?;
+        if info.revision != expected_revision {
+            return Err("This remote view is stale. Its text is preserved; reopen it before changing host state.".into());
+        }
+        let s = self.state.lock().unwrap();
+        let (expected, expected_source) = match expected {
+            Some(DiskCheck::Text(text)) => (Some(text.to_owned()), None),
+            Some(DiskCheck::Digest(digest)) => (
+                None,
+                Some(SourceIdentity {
+                    path: info.path,
+                    digest,
+                }),
+            ),
+            None => (None, None),
+        };
+        let request = Request::Reload {
+            session: s.session.clone(),
+            epoch: s.epoch,
+            document: info.document,
+            discard,
+            expected_revision,
+            expected,
+            expected_source,
+        };
+        drop(s);
+        let Response::Document { info } = self.call(request)? else {
+            return Err("Invalid reload reply.".into());
+        };
+        self.state
+            .lock()
+            .unwrap()
+            .infos
+            .insert(path.to_string_lossy().into_owned(), info.clone());
+        Ok(info)
+    }
+
+    fn buffer_manifest(info: DocumentInfo) -> backend::RemoteManifest {
+        backend::RemoteManifest {
+            bytes: info.bytes,
+            revision: info.revision,
+            dirty: info.dirty,
+            encoding: info.encoding,
+            bom: info.bom,
+        }
+    }
+
     fn register_info(&self, info: &DocumentInfo) -> PathBuf {
         let path = self.uri(&info.path);
         let mut state = self.state.lock().unwrap();
@@ -1073,9 +1164,19 @@ impl Connection {
         id: u64,
         info: DocumentInfo,
     ) -> Result<crate::document::Document, String> {
-        self.hydrate(id, info)
+        if info.bytes > 1024 * 1024 && info.is_notebook() {
+            self.shelved(id, info)
+        } else {
+            self.hydrate(id, info)
+        }
     }
     pub fn open(&self, id: u64, path: &Path) -> Result<crate::document::Document, String> {
+        self.hydrate(id, self.open_info(path)?)
+    }
+    pub fn open_notebook(&self, id: u64, path: &Path) -> Result<crate::document::Document, String> {
+        self.recover(id, self.open_info(path)?)
+    }
+    fn open_info(&self, path: &Path) -> Result<DocumentInfo, String> {
         self.flush()?;
         let epoch = self.state.lock().unwrap().epoch;
         let Response::Document { info } = self.call(Request::Open {
@@ -1085,7 +1186,7 @@ impl Connection {
         else {
             return Err("Invalid opened document.".into());
         };
-        self.hydrate(id, info)
+        Ok(info)
     }
     pub fn scratch(&self, id: u64) -> Result<crate::document::Document, String> {
         self.flush()?;
@@ -1253,12 +1354,14 @@ fn stream_build(
     start_process: impl FnOnce() -> Result<SessionProcess, String> + Send + 'static,
     wake: Box<dyn Fn() + Send>,
 ) -> RemoteBuild {
+    use hedit_core::build::{Event, OutputDecoder};
+
     let (tx, events) = mpsc::sync_channel(32);
     let cancelled = Arc::new(AtomicBool::new(false));
     let stop = cancelled.clone();
     std::thread::spawn(move || {
         if stop.load(Ordering::Relaxed) {
-            let _ = tx.send(hedit_core::build::Event::Finished(None, Duration::ZERO));
+            let _ = tx.send(Event::Finished(None, Duration::ZERO));
             wake();
             return;
         }
@@ -1266,49 +1369,53 @@ fn stream_build(
         let mut process = match start_process() {
             Ok(value) => value,
             Err(e) => {
-                let _ = tx.send(hedit_core::build::Event::Output(e));
-                let _ = tx.send(hedit_core::build::Event::Finished(None, start.elapsed()));
+                let _ = tx.send(Event::Output(e));
+                let _ = tx.send(Event::Finished(None, start.elapsed()));
                 wake();
                 return;
             }
         };
-        loop {
+        let mut decoder = OutputDecoder::default();
+        let (exit, interruption) = loop {
             if stop.load(Ordering::Relaxed) {
-                drop(process);
-                let _ = tx.send(hedit_core::build::Event::Finished(None, start.elapsed()));
-                wake();
-                break;
+                break (None, None);
             }
             match process.poll() {
                 Ok(Response::Process { bytes, done, exit }) => {
-                    if !bytes.is_empty()
-                        && tx
-                            .send(hedit_core::build::Event::Output(
-                                String::from_utf8_lossy(&bytes).into_owned(),
-                            ))
-                            .is_err()
-                    {
-                        break;
-                    }
-                    wake();
-                    if done {
-                        let _ = tx.send(hedit_core::build::Event::Finished(exit, start.elapsed()));
+                    let text = decoder.push(&bytes);
+                    if !text.is_empty() {
+                        if tx.send(Event::Output(text)).is_err() {
+                            return;
+                        }
                         wake();
-                        break;
+                    }
+                    if done {
+                        break (exit, None);
                     }
                 }
                 other => {
-                    let _ = tx.send(hedit_core::build::Event::Output(format!(
-                        "Remote stream interrupted: {:?}",
-                        other.err()
-                    )));
-                    let _ = tx.send(hedit_core::build::Event::Finished(None, start.elapsed()));
-                    wake();
-                    break;
+                    break (
+                        None,
+                        Some(format!("Remote stream interrupted: {:?}", other.err())),
+                    );
                 }
             }
             std::thread::sleep(Duration::from_millis(15));
+        };
+        drop(process);
+        let tail = decoder.finish();
+        for text in [Some(tail), interruption]
+            .into_iter()
+            .flatten()
+            .filter(|text| !text.is_empty())
+        {
+            if tx.send(Event::Output(text)).is_err() {
+                return;
+            }
+            wake();
         }
+        let _ = tx.send(Event::Finished(exit, start.elapsed()));
+        wake();
     });
     RemoteBuild {
         events,
@@ -1320,6 +1427,21 @@ impl Backend for Connection {
     fn request(&self, mut call: Call, cancel: &AtomicBool) -> Result<TaskReply, String> {
         if call.needs_execution() && !self.state.lock().unwrap().trusted {
             return Err("Trust this SSH workspace before running Git, builds, or a shell.".into());
+        }
+        if let Call::File {
+            path,
+            query:
+                backend::FsQuery::NotebookProjection { document, revision }
+                | backend::FsQuery::NotebookRange {
+                    document, revision, ..
+                },
+        } = &mut call
+        {
+            let info = self.info(path)?;
+            if info.revision != *revision {
+                return Err("The SSH notebook changed before reading its cells.".into());
+            }
+            *document = info.document;
         }
         call.map_paths(|path| self.relative(path).map(wire_path::from_bytes))?;
         let mut reply = self.workspace_task(call, cancel)?;
@@ -1344,6 +1466,7 @@ impl Backend for Connection {
         self.action(path, action, expected)
     }
     fn load(&self, path: &Path, expected_revision: u64) -> Result<RemoteBuffer, String> {
+        self.flush()?;
         let info = self.info(path)?;
         if info.revision != expected_revision {
             return Err("The SSH document changed before its contents were loaded.".into());
@@ -1372,35 +1495,18 @@ impl Backend for Connection {
         redo: bool,
         expected_revision: u64,
     ) -> Result<RemoteBuffer, String> {
-        self.flush()?;
-        let info = self.info(path)?;
-        if info.revision != expected_revision {
-            return Err("This remote view is stale. Its text is preserved; reopen it before changing host state.".into());
-        }
-        let s = self.state.lock().unwrap();
-        let request = Request::Apply {
-            session: s.session.clone(),
-            epoch: s.epoch,
-            document: info.document,
-            sequence: info.revision + 1,
-            base_revision: info.revision,
-            action: if redo {
-                Action::Redo {}
-            } else {
-                Action::Undo {}
-            },
-        };
-        drop(s);
-        let Response::Durable { info, .. } = self.call(request)? else {
-            return Err("Invalid history receipt.".into());
-        };
-        self.state
-            .lock()
-            .unwrap()
-            .infos
-            .insert(path.to_string_lossy().into_owned(), info.clone());
-        self.read(info)
+        self.read(self.history_info(path, redo, expected_revision)?)
     }
+    fn history_manifest(
+        &self,
+        path: &Path,
+        redo: bool,
+        expected_revision: u64,
+    ) -> Result<backend::RemoteManifest, String> {
+        self.history_info(path, redo, expected_revision)
+            .map(Self::buffer_manifest)
+    }
+
     fn reload(
         &self,
         path: &Path,
@@ -1408,42 +1514,17 @@ impl Backend for Connection {
         expected: Option<DiskCheck<'_>>,
         expected_revision: u64,
     ) -> Result<RemoteBuffer, String> {
-        self.flush()?;
-        let info = self.info(path)?;
-        if info.revision != expected_revision {
-            return Err("This remote view is stale. Its text is preserved; reopen it before changing host state.".into());
-        }
-        let s = self.state.lock().unwrap();
-        let (expected, expected_source) = match expected {
-            Some(DiskCheck::Text(text)) => (Some(text.to_owned()), None),
-            Some(DiskCheck::Digest(digest)) => (
-                None,
-                Some(SourceIdentity {
-                    path: info.path,
-                    digest,
-                }),
-            ),
-            None => (None, None),
-        };
-        let request = Request::Reload {
-            session: s.session.clone(),
-            epoch: s.epoch,
-            document: info.document,
-            discard,
-            expected_revision,
-            expected,
-            expected_source,
-        };
-        drop(s);
-        let Response::Document { info } = self.call(request)? else {
-            return Err("Invalid reload reply.".into());
-        };
-        self.state
-            .lock()
-            .unwrap()
-            .infos
-            .insert(path.to_string_lossy().into_owned(), info.clone());
-        self.read(info)
+        self.read(self.reload_info(path, discard, expected, expected_revision)?)
+    }
+    fn reload_manifest(
+        &self,
+        path: &Path,
+        discard: bool,
+        expected: Option<DiskCheck<'_>>,
+        expected_revision: u64,
+    ) -> Result<backend::RemoteManifest, String> {
+        self.reload_info(path, discard, expected, expected_revision)
+            .map(Self::buffer_manifest)
     }
     fn retarget(&self, from: &Path, to: &Path) -> Result<(), String> {
         self.relative(to)?;
@@ -1512,7 +1593,8 @@ impl Backend for Connection {
                     break;
                 }
                 let result = (|| {
-                    if let Some((cols, rows)) = sizes.lock().unwrap().take() {
+                    let resize = sizes.lock().unwrap().take();
+                    if let Some((cols, rows)) = resize {
                         process.call(Request::ProcessResize {
                             id: process.id,
                             cols,
@@ -2005,6 +2087,153 @@ pub(crate) mod tests {
             }))
             .unwrap();
         assert!(read.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn ssh_build_decodes_utf8_across_process_responses() {
+        use hedit_core::build::Event;
+
+        let mut connection = disconnected();
+        let (tx, rx) = mpsc::sync_channel(4);
+        connection.tx = tx;
+        let build = stream_build(
+            move || {
+                Ok(SessionProcess {
+                    connection,
+                    epoch: 1,
+                    id: 1,
+                    done: false,
+                })
+            },
+            Box::new(|| {}),
+        );
+        for (bytes, done) in [(b"problem \xc3".as_slice(), false), (b"\xa9", true)] {
+            let Work::Call {
+                request: Request::ProcessPoll { id: 1 },
+                reply,
+                ..
+            } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected build output poll");
+            };
+            reply
+                .send(Ok(Response::Process {
+                    bytes: bytes.to_vec(),
+                    done,
+                    exit: done.then_some(0),
+                }))
+                .unwrap();
+        }
+        let mut text = String::new();
+        loop {
+            match build.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::Output(chunk) => text.push_str(&chunk),
+                Event::Finished(exit, _) => {
+                    assert_eq!(exit, Some(0));
+                    break;
+                }
+            }
+        }
+        assert_eq!(text, "problem é");
+    }
+
+    #[test]
+    fn terminal_resize_can_queue_while_the_host_is_acknowledging_a_resize() {
+        let mut connection = disconnected();
+        {
+            let mut state = connection.state.lock().unwrap();
+            state.connected = true;
+            state.trusted = true;
+        }
+        let (tx, rx) = mpsc::sync_channel(4);
+        connection.tx = tx;
+        let terminal = connection.terminal(&connection.root()).unwrap();
+        let receive = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Work::Barrier(_, flushed) = receive() else {
+            panic!("expected terminal start barrier");
+        };
+        flushed.send(Ok(())).unwrap();
+        let Work::Call {
+            request: Request::ProcessStart { .. },
+            reply,
+            ..
+        } = receive()
+        else {
+            panic!("expected terminal start");
+        };
+        (terminal.resize)(100, 40, 0, 0).unwrap();
+        reply.send(Ok(Response::Started { id: 1 })).unwrap();
+        let Work::Call {
+            request:
+                Request::ProcessResize {
+                    cols: 100,
+                    rows: 40,
+                    ..
+                },
+            reply,
+            ..
+        } = receive()
+        else {
+            panic!("expected first resize");
+        };
+
+        let resize = terminal.resize.clone();
+        let (sent, received) = mpsc::sync_channel(1);
+        let next = std::thread::spawn(move || {
+            sent.send(resize(120, 45, 0, 0)).unwrap();
+        });
+        let second_queued = received.recv_timeout(Duration::from_secs(1));
+        reply.send(Ok(Response::Pong {})).unwrap();
+        next.join().unwrap();
+        let Work::Call {
+            request: Request::ProcessPoll { .. },
+            reply,
+            ..
+        } = receive()
+        else {
+            panic!("expected terminal poll");
+        };
+        reply
+            .send(Ok(Response::Process {
+                bytes: Vec::new(),
+                done: false,
+                exit: None,
+            }))
+            .unwrap();
+        let Work::Call {
+            request:
+                Request::ProcessResize {
+                    cols: 120,
+                    rows: 45,
+                    ..
+                },
+            reply,
+            ..
+        } = receive()
+        else {
+            panic!("expected the queued resize");
+        };
+        reply.send(Ok(Response::Pong {})).unwrap();
+        let Work::Call {
+            request: Request::ProcessPoll { .. },
+            reply,
+            ..
+        } = receive()
+        else {
+            panic!("expected terminal exit poll");
+        };
+        reply
+            .send(Ok(Response::Process {
+                bytes: Vec::new(),
+                done: true,
+                exit: Some(0),
+            }))
+            .unwrap();
+        assert!(matches!(
+            terminal.output.recv_timeout(Duration::from_secs(5)),
+            Ok(PtyEvent::Exit)
+        ));
+        assert_eq!(second_queued.unwrap(), Ok(()));
     }
 
     #[test]

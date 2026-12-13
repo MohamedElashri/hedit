@@ -1083,6 +1083,34 @@ impl Command {
             _ => return None,
         })
     }
+
+    fn requires_text_view(self) -> bool {
+        self.operation().is_some()
+            || matches!(
+                self,
+                Self::Cut
+                    | Self::Copy
+                    | Self::Paste
+                    | Self::PasteHistory
+                    | Self::PasteIndent
+                    | Self::SelectAll
+                    | Self::Replace
+                    | Self::ReplaceAll
+                    | Self::ToggleBlockComment
+                    | Self::WrapLines
+                    | Self::Transpose
+                    | Self::TitleCase
+                    | Self::SwapCase
+                    | Self::DeleteToLineStart
+                    | Self::DeleteToLineEnd
+                    | Self::Reindent
+                    | Self::LanguageFormat
+                    | Self::LanguageRename
+                    | Self::LanguageQuickFix
+                    | Self::RevertChange
+                    | Self::Follow
+            )
+    }
 }
 /// A label with the letters matching `filter` drawn in `color`. Text that is
 /// reordered for right-to-left display is shown without highlights.
@@ -1180,6 +1208,11 @@ impl HeditApp {
         }
         if self.preferences_open && matches!(command, Command::Save | Command::Close) {
             return true;
+        }
+        if (self.notebook_visible() || self.notebooks.dirty(self.active().view.id))
+            && command.requires_text_view()
+        {
+            return false;
         }
         if self.workspace.remote.is_some() && command.requires_local() {
             return false;
@@ -1495,6 +1528,13 @@ impl HeditApp {
                     Some("Save the settings draft before saving the project file.".into());
                 return;
             }
+        }
+        if self.notebook_visible() && command.requires_text_view() {
+            self.notice = "Switch to JSON Source to use this command.".into();
+            return;
+        }
+        if self.notebook_has_focus() && self.defer_notebook_command(ctx, command) {
+            return;
         }
         if self.workspace.remote.is_some() {
             match command {
@@ -2035,14 +2075,18 @@ impl HeditApp {
                 self.changed();
             }
             Command::Find | Command::Replace => {
+                if self.notebook_visible() {
+                    self.open_notebook_find(ctx);
+                    return;
+                }
                 let b = self.active();
                 self.quality.scope = (b.view.anchor != b.view.head).then(|| {
-                    (
-                        b.view.id,
-                        b.page.start as usize
-                            + hedit::advanced::byte(&b.page.text, b.view.anchor.min(b.view.head)),
-                        b.page.start as usize
-                            + hedit::advanced::byte(&b.page.text, b.view.anchor.max(b.view.head)),
+                    let offset =
+                        |index| b.page.start as usize + hedit::advanced::byte(&b.page.text, index);
+                    quality::FindScope::new(
+                        b,
+                        offset(b.view.anchor.min(b.view.head))
+                            ..offset(b.view.anchor.max(b.view.head)),
                     )
                 });
                 self.quality.selection_only = false;
@@ -2201,8 +2245,8 @@ impl HeditApp {
                 }
             }
             Command::LanguageProblems => self.toggle_panel(workbench_panel::Panel::Problems),
-            Command::NextProblem => self.next_problem(true),
-            Command::PreviousProblem => self.next_problem(false),
+            Command::NextProblem => self.next_problem(ctx, true),
+            Command::PreviousProblem => self.next_problem(ctx, false),
             Command::LanguageRestart => self.restart_language_servers(),
             Command::Checkpoint => self.checkpoint(ctx),
             Command::UserGuide => {

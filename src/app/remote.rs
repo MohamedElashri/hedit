@@ -889,7 +889,7 @@ impl HeditApp {
             self.job(ctx, move || {
                 let mut doc = remote.scratch(id)?;
                 let page = doc.page(0)?;
-                Ok(Action::Add(Box::new(doc), page, 0))
+                Ok(Action::Add(Box::new(doc), page, None))
             });
         }
     }
@@ -1246,17 +1246,28 @@ impl HeditApp {
                 submit = ui.button("Continue").clicked()
                     || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             });
-            if !open {
+            let cancelled = !open
+                || matches!(picker, Picker::Save(_))
+                    && self.close_flow.is_some()
+                    && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+            if cancelled {
                 self.remote_ui.picker = None;
-            }
-            if submit {
+                if matches!(picker, Picker::Save(_)) && self.close_flow.is_some() {
+                    self.cancel_close();
+                }
+            } else if submit {
                 if let Some(remote) = remote {
                     match remote.path(&self.remote_ui.path) {
                         Ok(path) => {
                             self.remote_ui.picker = None;
                             match picker {
                                 Picker::Open => self.open(ctx, Some(path)),
-                                Picker::Save(id) => self.save_to_path(ctx, id, Some(path)),
+                                Picker::Save(id) => {
+                                    self.save_to_path(ctx, id, Some(path));
+                                    if !self.jobs.is_running() && self.close_flow.is_some() {
+                                        self.cancel_close();
+                                    }
+                                }
                                 Picker::ProjectTasks => {
                                     self.load_remote_project_tasks(ctx, path, None)
                                 }

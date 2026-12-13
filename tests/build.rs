@@ -227,6 +227,15 @@ fn build_output_keeps_an_incomplete_utf8_tail_visible() {
     assert_eq!(output, "\u{fffd}");
 }
 
+#[test]
+fn build_output_decodes_split_characters_after_invalid_bytes() {
+    let mut decoder = hedit::build::OutputDecoder::default();
+    assert_eq!(decoder.push(b"prefix:\xff\xc3"), "prefix:�");
+    assert_eq!(decoder.push(b"\xa9\xf0\x9f"), "é");
+    assert_eq!(decoder.push(b"\xa6\x80\xe2"), "🦀");
+    assert_eq!(decoder.finish(), "�");
+}
+
 fn slow_build(late: bool) -> &'static str {
     match (cfg!(windows), late) {
         (true, true) => "echo started& ping -n 31 127.0.0.1 >nul& echo late",

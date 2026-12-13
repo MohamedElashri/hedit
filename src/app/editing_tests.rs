@@ -373,7 +373,7 @@ fn ctrl_b_saves_builds_and_f4_visits_errors() {
     while app.build.running() {
         assert!(started.elapsed() < Duration::from_secs(10));
         thread::sleep(Duration::from_millis(10));
-        app.poll_build();
+        app.poll_build(&ctx);
     }
     assert!(
         app.languages.problems && !app.build.open,

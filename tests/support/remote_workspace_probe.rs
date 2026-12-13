@@ -50,6 +50,9 @@ fn run() -> Result<(), String> {
         return warm_workspace_timings(settings, mode == "mixed_workspace_timings");
     }
     let remote = Connection::connect(settings)?;
+    if args.get(5).is_some_and(|mode| mode == "notebook_timings") {
+        return notebook_timings(remote);
+    }
     let connected = started.elapsed();
     let wakes = Arc::new(AtomicUsize::new(0));
     let counter = wakes.clone();
@@ -785,8 +788,10 @@ fn run() -> Result<(), String> {
     assert_eq!(results.hits[0].path, PathBuf::from(&created));
     let big = remote.path("large.txt")?;
     let large = remote.open(50, &big)?;
-    assert_eq!(large.info().size, 2 * 1024 * 1024);
-    assert_eq!(large.text(4 * 1024 * 1024)?.len(), 2 * 1024 * 1024);
+    let large_size = 2 * 1024 * 1024 + 1;
+    assert_eq!(large.info().size, large_size as u64);
+    assert!(large.info().paged);
+    assert_eq!(large.text(4 * 1024 * 1024)?.len(), large_size);
     let overlay = std::collections::HashMap::from([(
         big.clone(),
         format!("BULK_OVERLAY_CANARY\n{}", "x".repeat(2 * 1024 * 1024)),
@@ -899,7 +904,7 @@ fn run() -> Result<(), String> {
         .is_err());
     let metadata = serde_json::json!({"bulk_view_state":"x".repeat(100_000)});
     assert_eq!(remote.metadata(Some(metadata.clone()))?, metadata);
-    let expected = "x".repeat(2 * 1024 * 1024);
+    let expected = "x".repeat(large_size);
     let reloaded = remote.reload(
         &big,
         false,
@@ -907,8 +912,90 @@ fn run() -> Result<(), String> {
         0,
     )?;
     assert_eq!(reloaded.text, expected);
+    let tail = remote.open(5, &big)?.reload(u64::MAX)?;
+    assert_eq!(tail.end, expected.len() as u64);
+    assert!(!tail.text.is_empty() && tail.start > 0);
     println!("EDITOR_REMOTE_OK: edit/save/undo/redo/privacy/files/search/Git/build/PTY/scratch/reconnect");
     Ok(())
+}
+
+fn notebook_timings(remote: Arc<Connection>) -> Result<(), String> {
+    use hedit::git::{DiffKind, Git, NotebookSelection, Selection};
+    let mut other = remote.open(3, &remote.path("while-loading.txt")?)?;
+    let path = remote.path("plot.ipynb")?;
+    let start = Instant::now();
+    let mut document = remote.open_notebook(1, &path)?;
+    assert!(document.unloaded_page().is_some());
+    let info = document.info();
+    let task = document
+        .notebook_projection_task()
+        .ok_or("Notebook was already hydrated.")?;
+    let notebook =
+        hedit_core::backend::file(task).ok_or("Notebook projection did not route to SSH.")??;
+    notebook.validate_projection(info.size)?;
+    let raw = notebook
+        .projected_source(0)
+        .ok_or("Notebook source was missing.")?;
+    assert_eq!(notebook.cells[0].source, "before\n");
+    let editable = start.elapsed().as_millis();
+    let edit = notebook.edit_source(0, raw, "after\n")?;
+    let started = Instant::now();
+    document.replace_projected_notebook(&edit, info.revision)?;
+    assert!(document.unloaded_page().is_some());
+    remote.flush()?;
+    let durable = started.elapsed().as_millis();
+    let started = Instant::now();
+    document.save(None)?;
+    let saved = started.elapsed().as_millis();
+    remote.trust(true)?;
+    let started = Instant::now();
+    let review = Git::default().notebook_review(
+        &remote.root(),
+        NotebookSelection {
+            selection: Selection {
+                path: "plot.ipynb".into(),
+                original: None,
+                kind: DiffKind::Working,
+            },
+            offset: 0,
+            identity: None,
+        },
+    )?;
+    let reviewed = started.elapsed().as_millis();
+    assert_eq!(review.page.total, 1);
+    assert_eq!(review.page.changes[0].after, "after\n");
+    assert!(!review.page.changes[0].outputs);
+    let restored = remote
+        .manifest()?
+        .0
+        .into_iter()
+        .find(|info| info.path == b"plot.ipynb")
+        .ok_or("The saved notebook was missing from the SSH manifest.")?;
+    assert!(remote.recover(2, restored)?.unloaded_page().is_some());
+    let (mixed_durable, mixed_edits) = std::thread::scope(|scope| {
+        let load = scope.spawn(|| document.load_remote_content());
+        std::thread::sleep(Duration::from_millis(220));
+        let mut worst_receipt = 0;
+        let mut confirmed = 0;
+        for index in 0..6 {
+            if load.is_finished() {
+                break;
+            }
+            let began = Instant::now();
+            other.replace(0, 0, "queued ".into(), other.info().revision)?;
+            remote.flush()?;
+            if !load.is_finished() {
+                worst_receipt = worst_receipt.max(began.elapsed().as_millis());
+                confirmed += 1;
+            }
+            std::thread::sleep(Duration::from_millis(55 + index * 19));
+        }
+        load.join().map_err(|_| "The notebook loader stopped.")??;
+        Ok::<_, String>((worst_receipt, confirmed))
+    })?;
+    let overlap = u8::from(mixed_edits != 0);
+    println!("SSH notebook ms: editable={editable} durable_edit={durable} save={saved} review={reviewed} mixed_durable={mixed_durable} mixed_edits={mixed_edits} overlap={overlap}");
+    remote.disconnect()
 }
 
 fn warm_workspace_timings(config: Config, mixed: bool) -> Result<(), String> {

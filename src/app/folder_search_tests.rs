@@ -374,6 +374,8 @@ fn search_completion_cannot_unlock_a_mutation_and_cancel_is_scoped() {
 #[test]
 fn changed_open_buffers_and_roots_invalidate_replacement_snapshots() {
     let (_directory, ctx, mut app) = fixture(2);
+    let path = PathBuf::from(&app.workspace.folders[0].path).join("src/processor.rs");
+    open(&mut app, &ctx, &path);
     app.folder_search(&ctx, true);
     finish_app_job(&mut app, &ctx);
     assert!(app.folder_preview_valid());
@@ -384,6 +386,24 @@ fn changed_open_buffers_and_roots_invalidate_replacement_snapshots() {
         .text
         .push_str("new unsaved text");
     app.workspace.edit(index, &old).unwrap();
+    assert!(!app.folder_preview_valid());
+    app.folder_search(&ctx, true);
+    finish_app_job(&mut app, &ctx);
+    assert!(app.folder_preview_valid());
+    let moved = path.with_extension("txt");
+    fs::rename(&path, &moved).unwrap();
+    let info = &mut app.workspace.open[index].page.info;
+    let revision = info.revision;
+    *info = app
+        .workspace
+        .editor
+        .get(info.id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retarget(moved)
+        .unwrap();
+    assert_eq!(info.revision, revision);
     assert!(!app.folder_preview_valid());
     app.folder_search(&ctx, true);
     finish_app_job(&mut app, &ctx);

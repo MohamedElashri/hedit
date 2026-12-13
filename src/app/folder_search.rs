@@ -408,13 +408,16 @@ impl HeditApp {
     }
     pub(super) fn folder_preview_valid(&self) -> bool {
         self.quality.folder_task.is_none()
-            && self.quality.folder_revisions
-                == self
+            && self
+                .quality
+                .folder_revisions
+                .iter()
+                .map(|(id, revision, path)| (*id, *revision, path.as_deref()))
+                .eq(self
                     .workspace
                     .open
                     .iter()
-                    .map(|b| (b.view.id, b.page.info.revision))
-                    .collect::<Vec<_>>()
+                    .map(|b| (b.view.id, b.page.info.revision, b.page.info.path.as_deref())))
             && self.quality.folder_roots == self.folder_search_roots()
             && self
                 .quality

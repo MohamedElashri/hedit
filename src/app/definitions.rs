@@ -216,9 +216,7 @@ impl HeditApp {
             self.jump_to_line(ctx, line, Some(location.column16));
             self.focus_editor = true;
         } else if let Some(path) = location.path {
-            let column = location.column16;
-            self.pending_paths
-                .push_back(PathBuf::from(format!("{}:{line}:{column}", path.display())));
+            self.open_existing_location(ctx, path, line as u64, location.column16 as u64);
         }
     }
 }

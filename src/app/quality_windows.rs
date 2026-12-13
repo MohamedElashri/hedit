@@ -134,8 +134,7 @@ impl HeditApp {
                     self.goto = line.to_string();
                     self.goto_line(ctx);
                 } else {
-                    self.pending_paths
-                        .push_back(PathBuf::from(format!("{}:{line}", path.display())));
+                    self.open_existing_location(ctx, path, line as u64, 1);
                 }
             }
         } else if (self.quality.folders_open
@@ -232,12 +231,12 @@ impl HeditApp {
             .unwrap_or(self.panes.focused_id());
         if let Some(previous) = self.quality.preview.take() {
             if previous != current {
-                if let Some(index) = self
-                    .workspace
-                    .open
-                    .iter()
-                    .position(|b| b.view.id == previous && !b.page.info.dirty && !b.view.pinned)
-                {
+                if let Some(index) = self.workspace.open.iter().position(|b| {
+                    b.view.id == previous
+                        && !b.page.info.dirty
+                        && !b.view.pinned
+                        && !self.notebooks.dirty(previous)
+                }) {
                     if !self.detach_shared_preview(owner, previous) {
                         let result = self.workspace.close(index);
                         self.report(result);
@@ -245,7 +244,10 @@ impl HeditApp {
                 }
             }
         }
-        if !self.active().view.pinned && !self.active().page.info.dirty {
+        if !self.active().view.pinned
+            && !self.active().page.info.dirty
+            && !self.notebooks.dirty(current)
+        {
             self.quality.preview = Some(current);
             self.quality.preview_group = Some(self.panes.focused_id());
         }
@@ -328,8 +330,7 @@ impl HeditApp {
                 self.goto = line.to_string();
                 self.goto_line(ctx);
             } else {
-                self.pending_paths
-                    .push_back(PathBuf::from(format!("{}:{line}", path.display())));
+                self.open_existing_location(ctx, path, line as u64, 1);
             }
         }
     }
@@ -526,7 +527,7 @@ impl HeditApp {
                 )?;
                 let page = doc.page(0)?;
                 if choose {
-                    Ok(Action::Add(Box::new(doc), page, 0))
+                    Ok(Action::Add(Box::new(doc), page, None))
                 } else {
                     *editor.get(id)?.lock().map_err(|e| e.to_string())? = doc;
                     Ok(Action::Page(id, page, None))

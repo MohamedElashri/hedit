@@ -21,6 +21,7 @@ default = ["terminal"]
 terminal = ["dep:libghostty-vt", "dep:portable-pty", "dep:rustybuzz"]
 
 [dependencies]
+base64 = "0.22"
 getrandom = "0.4"
 hedit-core = { path = "crates/hedit-core" }
 hedit-plugin = { path = "crates/hedit-plugin" }

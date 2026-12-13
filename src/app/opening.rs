@@ -5,6 +5,13 @@ use std::collections::HashMap;
 const WORKERS: usize = 2;
 const LIMIT: usize = 16;
 
+/// The request coordinates and the cursor computed for the returned page.
+pub(super) struct Position {
+    pub line: u64,
+    pub column: u64,
+    pub cursor: usize,
+}
+
 /// Convert a document byte offset only when it is present in this UTF-8 page.
 pub(super) fn page_cursor(page: &Page, offset: u64) -> Result<usize, String> {
     offset
@@ -24,6 +31,52 @@ pub(super) fn page_at_location(
     let page = document.page(offset.saturating_sub(4096))?;
     let cursor = page_cursor(&page, offset)?;
     Ok((page, cursor))
+}
+
+pub(super) fn read_reopened(
+    editor: &hedit::Editor,
+    id: u64,
+    start: u64,
+    location: Option<(u64, u64)>,
+) -> Result<Action, String> {
+    let shared = editor.get(id)?;
+    let (mut doc, unloaded) = {
+        let doc = shared.lock().map_err(|error| error.to_string())?;
+        if let Some(page) = doc.unloaded_page() {
+            if location.is_none()
+                && page.info.size > 1024 * 1024
+                && super::notebooks::is_notebook(&page.info)
+            {
+                return Ok(Action::ReopenRead(id, page, None));
+            }
+            (doc.clone(), true)
+        } else {
+            (doc.clone(), false)
+        }
+    };
+    if unloaded {
+        doc.load_remote_content()?;
+    }
+    let (page, position) = if let Some((line, column)) = location {
+        let (page, cursor) = page_at_location(&mut doc, line, column)?;
+        (
+            page,
+            Some(Position {
+                line,
+                column,
+                cursor,
+            }),
+        )
+    } else {
+        (doc.page(start)?, None)
+    };
+    if unloaded {
+        shared
+            .lock()
+            .map_err(|error| error.to_string())?
+            .finish_hydration(doc)?;
+    }
+    Ok(Action::ReopenRead(id, page, position))
 }
 
 /// Navigation adds literal suffixes to an encoded remote URI. Colons in host
@@ -229,15 +282,7 @@ impl HeditApp {
             return false;
         }
         let editor = self.workspace.editor.clone();
-        self.read_open(ctx, label, move || {
-            let mut doc = {
-                let shared = editor.get(id)?;
-                let mut doc = shared.lock().map_err(|e| e.to_string())?;
-                doc.load_remote_content()?;
-                doc.clone()
-            };
-            Ok(Action::ReopenRead(id, doc.page(start)?, None))
-        });
+        self.read_open(ctx, label, move || read_reopened(&editor, id, start, None));
         self.opens.reopening.insert(self.opens.latest, id);
         true
     }
@@ -362,6 +407,7 @@ impl HeditApp {
                 b.view.anchor = cursor;
                 b.view.head = cursor;
                 b.reveal_cursor = true;
+                b.view.notebook_source = notebooks::is_notebook(&b.page.info);
             }
             self.changed();
             if focus {
@@ -379,7 +425,7 @@ impl HeditApp {
     /// A concurrent read may find a file which another request already opened.
     /// Keep the existing document and its unsaved text, not the duplicate disk snapshot.
     pub(super) fn reconcile_open(&self, action: Action) -> Action {
-        if let Action::Add(doc, page, cursor) = action {
+        if let Action::Add(doc, page, position) = action {
             if let Some(path) = page.info.path.as_deref() {
                 if let Some(buffer) = self
                     .workspace
@@ -387,7 +433,7 @@ impl HeditApp {
                     .iter()
                     .find(|b| b.page.info.path.as_deref() == Some(path))
                 {
-                    return Action::Activate(buffer.view.id);
+                    return Action::Activate(buffer.view.id, position);
                 }
             }
             if let Some(path) = page.info.path.as_deref() {
@@ -406,9 +452,20 @@ impl HeditApp {
                     return Action::Nothing;
                 }
             }
-            Action::Add(doc, page, cursor)
+            Action::Add(doc, page, position)
         } else {
-            action
+            match action {
+                Action::ReopenRead(id, _, position)
+                    if self
+                        .workspace
+                        .open
+                        .iter()
+                        .any(|buffer| buffer.view.id == id) =>
+                {
+                    Action::Activate(id, position)
+                }
+                action => action,
+            }
         }
     }
 }
@@ -417,6 +474,43 @@ impl HeditApp {
 mod tests {
     use super::*;
     use crate::app::tests::{finish_app_job, frame};
+
+    #[test]
+    #[ignore = "requires the disposable SSH fixture from make test-remote-live"]
+    fn ssh_reopens_shelved_edits_at_an_explicit_location() {
+        let session = tempfile::tempdir().unwrap();
+        let mut workspace = remote::live_test_workspace(session.path());
+        let connection = workspace.remote.clone().unwrap();
+        let path = connection.path("file").unwrap();
+        let mut doc = connection.open(workspace.editor.id(), &path).unwrap();
+        let revision = doc.info().revision;
+        doc.replace(0, 8, "unsaved".into(), revision).unwrap();
+        let page = doc.page(0).unwrap();
+        workspace.add(doc, page).unwrap();
+        workspace.close(workspace.active).unwrap();
+        workspace.checkpoint().unwrap();
+        connection.disconnect().unwrap();
+        drop(workspace);
+        drop(connection);
+
+        let workspace = remote::live_test_workspace(session.path());
+        let connection = workspace.remote.clone().unwrap();
+        let id = workspace.closed.last().unwrap().id;
+        let shared = workspace.editor.get(id).unwrap();
+        assert!(shared.lock().unwrap().unloaded_page().is_some());
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.open_existing_location(&ctx, path, 2, 2);
+        finish_app_job(&mut app, &ctx);
+
+        assert_eq!(app.active().view.id, id);
+        assert_eq!(app.active().page.text, "unsaved\nsecond\n");
+        assert_eq!(app.active().view.head, "unsaved\ns".chars().count());
+        assert!(app.active().page.info.dirty);
+        assert!(shared.lock().unwrap().unloaded_page().is_none());
+        connection.disconnect().unwrap();
+    }
+
     fn app() -> (tempfile::TempDir, egui::Context, HeditApp) {
         let dir = tempfile::tempdir().unwrap();
         let (workspace, _) = Workspace::restore(dir.path().join("session")).unwrap();
@@ -429,7 +523,35 @@ mod tests {
     fn added(id: u64) -> Action {
         let mut doc = Document::empty(id);
         let page = doc.page(0).unwrap();
-        Action::Add(Box::new(doc), page, 0)
+        Action::Add(Box::new(doc), page, None)
+    }
+
+    #[test]
+    fn a_concurrent_open_still_jumps_to_the_requested_location_in_the_existing_tab() {
+        let (directory, ctx, mut app) = app();
+        let path = directory.path().canonicalize().unwrap().join("notes.txt");
+        std::fs::write(&path, "first\noriginal\n").unwrap();
+        app.open(&ctx, Some(path.clone()));
+        let until = Instant::now() + Duration::from_secs(5);
+        while app.opens.ready.is_empty() {
+            app.opens.pump(&ctx);
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+        std::fs::write(&path, "replacement length\nchanged\n").unwrap();
+        app.open_existing_location(&ctx, path.clone(), 2, 2);
+        finish_app_job(&mut app, &ctx);
+
+        assert_eq!(app.active().page.text, "first\noriginal\n");
+        assert_eq!(app.active().view.head, 7);
+        assert_eq!(
+            app.workspace
+                .open
+                .iter()
+                .filter(|buffer| { buffer.page.info.path.as_deref() == path.to_str() })
+                .count(),
+            1
+        );
     }
     #[test]
     fn typing_during_a_stalled_open_keeps_focus_and_applies_the_file_in_background() {
@@ -589,7 +711,7 @@ mod tests {
         let mut duplicate = Document::open(app.workspace.editor.id(), &path).unwrap();
         let page = duplicate.page(0).unwrap();
         app.read_open(&ctx, "alias".into(), move || {
-            Ok(Action::Add(Box::new(duplicate), page, 0))
+            Ok(Action::Add(Box::new(duplicate), page, None))
         });
         finish_app_job(&mut app, &ctx);
         assert_eq!(app.active().view.id, id);
@@ -639,7 +761,7 @@ mod ordering_tests {
                 rx.recv().unwrap();
                 let mut doc = Document::empty(id);
                 let page = doc.page(0)?;
-                Ok(Action::Add(Box::new(doc), page, 0))
+                Ok(Action::Add(Box::new(doc), page, None))
             });
         }
         releases[1].send(()).unwrap();

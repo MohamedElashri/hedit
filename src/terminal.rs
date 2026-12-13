@@ -125,9 +125,19 @@ impl Session {
                     hedit_core::backend::PtyEvent::Exit => Output::Exit,
                     hedit_core::backend::PtyEvent::Error(e) => Output::Error(e),
                 };
+                let finished = matches!(&event, Output::Exit | Output::Error(_));
                 if tx.send(event).is_err() {
-                    break;
+                    return;
                 }
+                wake();
+                if finished {
+                    return;
+                }
+            }
+            if tx
+                .send(Output::Error("Remote terminal disconnected.".into()))
+                .is_ok()
+            {
                 wake();
             }
         });
@@ -552,6 +562,33 @@ mod tests {
         session.poll();
         assert!(!session.running);
         assert_eq!(session.status, "Stopped");
+    }
+
+    #[test]
+    fn remote_terminal_reports_a_closed_stream_without_an_exit_event() {
+        let (input, _commands) = mpsc::sync_channel(1);
+        let (events, output) = mpsc::channel();
+        let (wake, ready) = mpsc::channel();
+        let mut session = Session::from_remote(
+            Path::new("/"),
+            hedit_core::backend::RemotePty {
+                input,
+                output,
+                resize: Arc::new(|_, _, _, _| Ok(())),
+                stop: Arc::new(|| {}),
+            },
+            move || {
+                let _ = wake.send(());
+            },
+        )
+        .unwrap();
+        drop(events);
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        session.poll();
+        assert!(!session.running);
+        assert_eq!(session.status, "Remote terminal disconnected.");
     }
 
     #[test]

@@ -13,7 +13,7 @@ says otherwise. Menus show your platform's keys; the command palette
 - [Files and folders](#files-and-folders) · [SSH workspaces](#ssh-remote-workspaces)
 - [Editing](#editing) · [Finding and navigating](#finding-and-navigating)
 - [Writing code](#writing-code) · [Terminal](#integrated-terminal) · [Git](#source-control)
-- [Markdown preview](#markdown-preview) · [Layout](#views-and-layout) · [Large files](#large-files-and-logs)
+- [Jupyter notebooks](#jupyter-notebooks) · [Markdown preview](#markdown-preview) · [Layout](#views-and-layout) · [Large files](#large-files-and-logs)
 - [Settings](#settings) · [Appearance](#appearance) · [CUDA](#cuda-tools)
 - [Command line](#command-line) · [Shortcuts](#keyboard-shortcuts)
 - [Recovery](#recovery) · [Troubleshooting](#troubleshooting)
@@ -664,6 +664,24 @@ changed sides before resolving.
 Git jobs run in the background. Cancel stops work; refresh to check its outcome.
 **Git output** in the repository menu keeps recent results. If a repository moves, reopen it. Offline
 help and editing work without Git installed.
+
+## Jupyter notebooks
+
+Open an `.ipynb` in a local or SSH workspace to edit its cells. Use **Notebook**
+and **JSON Source** to switch views. In Notebook, select a cell from the list,
+find text across cell sources, or add a code, Markdown, or raw cell. Save and
+undo use the file's normal editor history. An empty `.ipynb` offers **Create
+notebook**. Expand **Rendered Markdown** or **Saved outputs** to inspect stored
+content and embedded images.
+
+Select an `.ipynb` in Source Control for **Notebook diff**. It shows cell
+source changes, additions, removals, moves, and changes to stored outputs and
+metadata. Use **Raw diff** for the Git patch, including filtered working files
+and files the notebook view cannot parse. Stage and unstage apply to the file.
+
+The cell view supports UTF-8 nbformat 4 notebooks of up to 8 MiB and 10,000
+cells. SSH workspace limits still apply. Opening, editing, and reviewing a
+notebook require no Jupyter installation. The editor displays existing output.
 
 ## Markdown preview
 

@@ -60,16 +60,17 @@ impl HeditApp {
         }
         // In “selection only” mode, matches inside the captured selection.
         let scope = if self.quality.selection_only {
-            let Some((_, start, end)) = self.quality.scope.filter(|(view, start, end)| {
-                *view == b.view.id
-                    && start < end
-                    && b.page.text.is_char_boundary(*start)
-                    && b.page.text.is_char_boundary(*end)
-            }) else {
+            let Some(scope) = self
+                .quality
+                .scope
+                .as_ref()
+                .and_then(|scope| scope.for_buffer(b))
+                .filter(|scope| b.page.text.get(scope.clone()).is_some())
+            else {
                 self.notice = "Select text in this tab before selecting its matches.".into();
                 return;
             };
-            start..end
+            scope
         } else {
             0..b.page.text.len()
         };

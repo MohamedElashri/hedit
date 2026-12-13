@@ -43,6 +43,33 @@ fn save_as_does_not_replace_an_occupied_new_destination() {
     assert_eq!(fs::read_to_string(missing).unwrap(), "unsaved text");
 }
 
+#[cfg(unix)]
+#[test]
+fn new_save_preserves_the_draft_when_the_parent_cannot_be_synced() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("write-only");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+    if fs::File::open(&parent).is_ok() {
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+
+    let path = parent.join("note.txt");
+    let mut document = Document::empty(1);
+    document.replace(0, 0, "my draft".into(), 0).unwrap();
+    let result = document.save(Some(path.clone()));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.is_err());
+    assert!(document.info().dirty);
+    assert!(!path.exists());
+    assert_eq!(document.text(1024).unwrap(), "my draft");
+    document.save(Some(path.clone())).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "my draft");
+}
+
 fn save_edit(path: &Path) {
     let mut document = Document::open(1, path).unwrap();
     document

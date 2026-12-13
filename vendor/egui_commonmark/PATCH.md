@@ -45,6 +45,8 @@ Navigation callbacks still receive original block source spans and heading
 levels. Parser types are re-exported for shared Contents, links, background
 preparation, and split-scroll indexing. No synthetic markers enter source text.
 The mutable viewer still applies task-checkbox edits to original source spans.
+Notebook previews filter events before layout so embedded images and link
+destinations follow the notebook's attachment and navigation rules.
 
 Regression geometry, interactions, media lifecycle, and visual audit fixtures
 live in hedit's `src/app/markdown_tests.rs`, `markdown_reader_tests.rs`,

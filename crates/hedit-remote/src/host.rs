@@ -149,19 +149,39 @@ pub fn parent(root: &File, bytes: &[u8]) -> Result<(File, OsString)> {
     Ok((directory, parts.last().ok_or(Error::Permission)?.clone()))
 }
 pub fn open_source(root: &File, bytes: &[u8]) -> Result<File> {
-    let (parent, name) = parent(root, bytes)?;
-    let file: File = sys::openat(
+    open_optional_source(root, bytes)?.ok_or(Error::Permission)
+}
+
+pub(crate) fn open_optional_source(root: &File, bytes: &[u8]) -> Result<Option<File>> {
+    let parts = components(&path(bytes)?, false)?;
+    let mut parent = root.try_clone().map_err(|_| Error::Storage)?;
+    for name in &parts[..parts.len() - 1] {
+        match sys::openat(
+            &parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(directory) => parent = File::from(directory),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(_) => return Err(Error::Permission),
+        }
+    }
+    let name = parts.last().ok_or(Error::Permission)?;
+    let file = match sys::openat(
         &parent,
-        &name,
+        name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
         Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(|_| Error::Permission)?;
+    ) {
+        Ok(file) => File::from(file),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(Error::Permission),
+    };
     if !file.metadata().map_err(|_| Error::Storage)?.is_file() {
         return Err(Error::Permission);
     }
-    Ok(file)
+    Ok(Some(file))
 }
 pub fn read_encoded(root: &File, bytes: &[u8]) -> Result<(String, String, bool, Vec<u8>)> {
     use sha2::{Digest, Sha256};
@@ -219,7 +239,6 @@ pub(crate) fn atomic_save_with(
     expected: Option<&[u8]>,
     before_publish: impl FnOnce(&Metadata, &OsStr) -> Result<()>,
 ) -> Result<()> {
-    use sha2::{Digest, Sha256};
     use std::io::Write;
     let (directory, name) = parent(root, path)?;
     let old = match sys::openat(
@@ -232,24 +251,20 @@ pub(crate) fn atomic_save_with(
         Err(rustix::io::Errno::NOENT) => None,
         Err(_) => return Err(Error::Permission),
     };
-    match (&old, expected) {
-        (Some(file), Some(digest)) => {
+    let original = match (&old, expected) {
+        (Some(file), Some(_)) => {
             let metadata = file.metadata().map_err(|_| Error::Storage)?;
             if !metadata.is_file() || metadata.permissions().readonly() {
                 return Err(Error::Permission);
             }
-            let raw = hedit_core::file_io::read_bounded(
-                file.try_clone().map_err(|_| Error::Storage)?,
-                crate::protocol::MAX_DOCUMENT as u64 * 4,
-            )
-            .map_err(|_| Error::Storage)?;
-            if Sha256::digest(&raw).as_slice() != digest {
-                return Err(Error::Conflict);
+            if metadata.len() > ENCODED_DOCUMENT_LIMIT {
+                return Err(Error::Limit);
             }
+            Some(stamp(&metadata))
         }
-        (None, None) => (),
+        (None, None) => None,
         _ => return Err(Error::Conflict),
-    }
+    };
     let temporary = OsString::from(format!(".hedit-{}", random_id()?));
     let mut staged: File = sys::openat(
         &directory,
@@ -266,23 +281,25 @@ pub(crate) fn atomic_save_with(
         }
         staged.write_all(bytes).map_err(|_| Error::Storage)?;
         staged.sync_all().map_err(|_| Error::Storage)?;
-        if let Some(source) = &old {
-            let mut fresh = open_source(root, path)?;
-            if stamp(&source.metadata().map_err(|_| Error::Storage)?)
-                != stamp(&fresh.metadata().map_err(|_| Error::Storage)?)
+        if let Some(original) = original {
+            let fresh = open_source(root, path)?;
+            if stamp(&fresh.metadata().map_err(|_| Error::Storage)?) != original {
+                return Err(Error::Conflict);
+            }
+            // Validate the old payload once, after staging. The recorded
+            // ctime also covers permission changes during the write.
+            let digest =
+                hedit_core::file_io::sha256(&fresh, original.2).map_err(|_| Error::Storage)?;
+            if expected != Some(digest.as_slice())
+                || stamp(&fresh.metadata().map_err(|_| Error::Storage)?) != original
+                || stamp(
+                    &open_source(root, path)?
+                        .metadata()
+                        .map_err(|_| Error::Storage)?,
+                ) != original
             {
                 return Err(Error::Conflict);
             }
-            fresh.rewind().map_err(|_| Error::Storage)?;
-            let raw =
-                hedit_core::file_io::read_bounded(fresh, crate::protocol::MAX_DOCUMENT as u64 * 4)
-                    .map_err(|_| Error::Storage)?;
-            if expected != Some(Sha256::digest(&raw).as_slice()) {
-                return Err(Error::Conflict);
-            }
-            hedit_core::document::copy_permissions(source, &staged)
-                .map_err(|_| Error::Permission)?;
-            staged.sync_all().map_err(|_| Error::Storage)?;
         }
         before_publish(&staged.metadata().map_err(|_| Error::Storage)?, &temporary)?;
         if old.is_some() {

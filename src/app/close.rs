@@ -21,6 +21,15 @@ pub(super) enum Choice {
 }
 
 impl HeditApp {
+    pub(super) fn request_tab_close(&mut self, ctx: &egui::Context, id: u64) {
+        if self.active().view.id != id
+            || !self.notebook_has_focus()
+            || !self.defer_notebook_command(ctx, Command::Close)
+        {
+            self.request_close(vec![id]);
+        }
+    }
+
     pub(super) fn request_close(&mut self, tabs: Vec<u64>) {
         if self.closing {
             return;
@@ -54,7 +63,7 @@ impl HeditApp {
     /// IDs survive index changes as earlier tabs close. Unsaved tabs stay at
     /// the front until the user saves, closes without saving, or cancels.
     pub(super) fn advance_close(&mut self) {
-        if self.jobs.is_running() {
+        if self.jobs.is_running() || self.notebooks.has_draft() {
             return;
         }
         while let Some(flow) = self.close_flow.as_mut() {
@@ -108,8 +117,9 @@ impl HeditApp {
                 };
                 self.workspace.active = index;
                 self.save_file(ctx, false);
-                // Save-time formatting can fail before a worker starts.
-                if !self.jobs.is_running() {
+                if !self.jobs.is_running()
+                    && !matches!(self.remote_ui.picker, Some(remote::Picker::Save(target)) if target == id)
+                {
                     self.cancel_close();
                 }
             }
@@ -139,9 +149,9 @@ impl HeditApp {
                         Err(error) => {
                             // There is no disk copy to put on the shelf when
                             // a named file was never saved or was deleted.
-                            let missing = doc.info().path.is_some_and(|path| {
-                                matches!(std::path::Path::new(&path).try_exists(), Ok(false))
-                            });
+                            let missing = doc
+                                .local_path()
+                                .is_some_and(|path| matches!(path.try_exists(), Ok(false)));
                             if !missing {
                                 return Err(error);
                             }
@@ -163,6 +173,9 @@ impl HeditApp {
         else {
             return;
         };
+        if matches!(self.remote_ui.picker, Some(remote::Picker::Save(target)) if target == id) {
+            return;
+        }
         let Some(buffer) = self.workspace.open.iter().find(|b| b.view.id == id) else {
             return;
         };

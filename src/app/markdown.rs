@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicUsize;
 
 mod images;
+pub(super) use images::decode_with as decode_image_with;
 use images::Images;
 
 // Rendering is deliberately bounded; large and paged files remain editable.
@@ -81,6 +82,7 @@ pub(super) struct Markdown {
     anchor: Option<(u64, String)>,
     pending_link: Option<String>,
     pub(super) media: Arc<Media>,
+    pub(super) pixels: Arc<PixelBudget>,
     pub(super) scroll: markdown_scroll::Sync,
 }
 
@@ -94,7 +96,8 @@ impl Default for Markdown {
             links: HashMap::new(),
             anchor: None,
             pending_link: None,
-            media: Arc::new(Media::with_budget(pixels)),
+            media: Arc::new(Media::with_budget(pixels.clone())),
+            pixels,
             scroll: markdown_scroll::Sync::default(),
         }
     }

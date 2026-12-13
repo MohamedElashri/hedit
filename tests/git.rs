@@ -2603,3 +2603,143 @@ fn undo_availability_uses_head_instead_of_the_first_graph_entry() {
     assert!(snapshot.commits[0].parents.is_empty());
     assert!(snapshot.can_undo);
 }
+
+#[test]
+fn notebook_git_review_uses_index_worktree_commits_and_exact_pages() {
+    use hedit::git::NotebookSelection;
+    use hedit::notebook::ChangeKind;
+    let (directory, git) = repo();
+    let root = directory.path();
+    let file = "data [final].ipynb";
+    let notebook = |source: &str| {
+        serde_json::json!({"nbformat":4,"nbformat_minor":5,"metadata":{},
+        "cells":[{"cell_type":"code","id":"stable","source":[source],"metadata":{},"execution_count":null,"outputs":[]}]}).to_string()
+    };
+    let request = |kind| NotebookSelection {
+        selection: select(file, kind),
+        offset: 0,
+        identity: None,
+    };
+    write(root, file, &notebook("initial\n"));
+    assert_eq!(
+        git.notebook_review(root, request(DiffKind::Untracked))
+            .unwrap()
+            .page
+            .changes[0]
+            .change,
+        ChangeKind::Added
+    );
+    stage(&git, root, file);
+    assert_eq!(
+        git.notebook_review(root, request(DiffKind::Staged))
+            .unwrap()
+            .page
+            .changes[0]
+            .change,
+        ChangeKind::Added
+    );
+    commit(&git, root, "Notebook baseline");
+    let root_commit = git
+        .command(root, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(
+        git.notebook_review(root, request(DiffKind::Commit(root_commit)))
+            .unwrap()
+            .page
+            .changes[0]
+            .change,
+        ChangeKind::Added
+    );
+    write(root, file, &notebook("index\n"));
+    stage(&git, root, file);
+    write(root, file, &notebook("working\n"));
+    let staged = git
+        .notebook_review(root, request(DiffKind::Staged))
+        .unwrap()
+        .page;
+    assert_eq!(
+        (&staged.changes[0].before[..], &staged.changes[0].after[..]),
+        ("initial\n", "index\n")
+    );
+    let working = git
+        .notebook_review(root, request(DiffKind::Working))
+        .unwrap()
+        .page;
+    assert_eq!(
+        (
+            &working.changes[0].before[..],
+            &working.changes[0].after[..]
+        ),
+        ("index\n", "working\n")
+    );
+    let request_next = NotebookSelection {
+        identity: Some(working.identity),
+        ..request(DiffKind::Working)
+    };
+    write(root, file, &notebook("changed again\n"));
+    assert!(git
+        .notebook_review(root, request_next)
+        .unwrap_err()
+        .contains("comparison changed"));
+    write(root, ".gitattributes", "*.ipynb filter=notebook\n");
+    assert!(git
+        .notebook_review(root, request(DiffKind::Working))
+        .unwrap_err()
+        .contains("Git attributes"));
+    assert_eq!(
+        git.notebook_review(root, request(DiffKind::Staged))
+            .unwrap()
+            .page
+            .total,
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn notebook_git_review_tracks_worktree_mode_in_its_page_identity() {
+    use hedit::git::NotebookSelection;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (directory, git) = repo();
+    let root = directory.path();
+    let file = "data.ipynb";
+    write(
+        root,
+        file,
+        r#"{"nbformat":4,"nbformat_minor":5,"metadata":{},"cells":[]}"#,
+    );
+    let path = root.join(file);
+    let mode = path.metadata().unwrap().permissions().mode();
+    git.command(root, &["config", "core.fileMode", "true"])
+        .unwrap();
+    stage(&git, root, file);
+    let request = NotebookSelection {
+        selection: select(file, DiffKind::Working),
+        offset: 0,
+        identity: None,
+    };
+    let before = git.notebook_review(root, request.clone()).unwrap();
+    assert!(!before.mode_changed);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+    let after = git.notebook_review(root, request.clone()).unwrap();
+    assert!(after.mode_changed);
+    assert_eq!(after.page.total, 0);
+    assert!(git
+        .notebook_review(
+            root,
+            NotebookSelection {
+                identity: Some(before.page.identity),
+                ..request.clone()
+            }
+        )
+        .unwrap_err()
+        .contains("comparison changed"));
+    git.command(root, &["config", "core.fileMode", "false"])
+        .unwrap();
+    let ignored = git.notebook_review(root, request).unwrap();
+    assert!(!ignored.mode_changed);
+    assert_eq!(before.page.identity, ignored.page.identity);
+}

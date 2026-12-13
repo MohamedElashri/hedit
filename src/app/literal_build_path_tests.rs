@@ -91,7 +91,7 @@ fn a_recovered_save_builds_its_document_after_the_foreground_job_finishes() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.build.running() {
         assert!(Instant::now() < deadline);
-        app.poll_build();
+        app.poll_build(&ctx);
         thread::sleep(Duration::from_millis(5));
     }
     assert!(app
@@ -127,7 +127,7 @@ fn build_variables_treat_filename_characters_as_data() {
         let started = Instant::now();
         while app.build.running() {
             assert!(started.elapsed() < Duration::from_secs(5));
-            app.poll_build();
+            app.poll_build(&ctx);
             thread::sleep(Duration::from_millis(5));
         }
         let expected = path.canonicalize().unwrap().display().to_string();

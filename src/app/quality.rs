@@ -67,13 +67,43 @@ impl Default for Config {
         }
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FindScope {
+    view: u64,
+    revision: u64,
+    range: std::ops::Range<usize>,
+}
+
+impl FindScope {
+    pub(super) fn new(buffer: &Buffer, range: std::ops::Range<usize>) -> Self {
+        Self {
+            view: buffer.view.id,
+            revision: buffer.page.info.revision,
+            range,
+        }
+    }
+
+    pub(super) fn for_buffer(&self, buffer: &Buffer) -> Option<std::ops::Range<usize>> {
+        (self.view == buffer.view.id
+            && self.revision == buffer.page.info.revision
+            && !self.range.is_empty())
+        .then(|| self.range.clone())
+    }
+
+    pub(super) fn saved(&mut self, view: u64, source_revision: u64, saved_revision: u64) {
+        if self.view == view && self.revision == source_revision {
+            self.revision = saved_revision;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Quality {
     pub conflict_path: Option<(PathBuf, usize)>,
     pub conflict_draft: Option<super::conflict_blocks::Draft>,
     pub options: search::Options,
     pub selection_only: bool,
-    pub scope: Option<(u64, usize, usize)>,
+    pub scope: Option<FindScope>,
     pub match_status: String,
     pub last_find: Option<LastFind>,
     pub folders_open: bool,
@@ -89,7 +119,7 @@ pub(super) struct Quality {
     pub folder_collapsed: std::collections::HashSet<PathBuf>,
     pub folder_state: folder_search::State,
     pub folder_task: Option<folder_search::Task>,
-    pub folder_revisions: Vec<(u64, u64)>,
+    pub folder_revisions: Vec<(u64, u64, Option<String>)>,
     pub folder_scope: Option<PathBuf>,
     pub folder_roots: Vec<PathBuf>,
     pub folder_snapshot: Option<(String, String, search::Options)>,
@@ -886,12 +916,16 @@ impl HeditApp {
         let old_anchor = self.active().page.start
             + hedit::advanced::byte(&self.active().page.text, self.active().view.anchor) as u64;
         let scope = if self.quality.selection_only {
-            let Some((_, start, end)) = self.quality.scope.filter(|(view, _, _)| *view == id)
+            let Some(scope) = self
+                .quality
+                .scope
+                .as_ref()
+                .and_then(|scope| scope.for_buffer(self.active()))
             else {
                 self.quality.match_status = "Select text in this tab to search within it.".into();
                 return;
             };
-            Some(start..end)
+            Some(scope)
         } else {
             None
         };
@@ -932,18 +966,18 @@ impl HeditApp {
             return;
         }
         let text = &self.active().page.text;
-        let id = self.active().view.id;
         let selection_scope = if self.quality.selection_only {
-            let Some((_, start, end)) = self.quality.scope.filter(|(view, start, end)| {
-                *view == id
-                    && start < end
-                    && text.is_char_boundary(*start)
-                    && text.is_char_boundary(*end)
-            }) else {
+            let Some(scope) = self
+                .quality
+                .scope
+                .as_ref()
+                .and_then(|scope| scope.for_buffer(self.active()))
+                .filter(|scope| text.get(scope.clone()).is_some())
+            else {
                 self.notice = "Select text in this tab before replacing in a selection.".into();
                 return;
             };
-            Some(start..end)
+            Some(scope)
         } else {
             None
         };
@@ -979,11 +1013,7 @@ impl HeditApp {
         match result {
             Ok((text, count)) => {
                 let retained_scope = selection_scope.map(|selection| {
-                    (
-                        id,
-                        selection.start,
-                        selection.end + text.len() - self.active().page.text.len(),
-                    )
+                    selection.start..selection.end + text.len() - self.active().page.text.len()
                 });
                 let n = text.chars().count();
                 let cursor = self.active().view.anchor.min(n);
@@ -997,7 +1027,8 @@ impl HeditApp {
                 ) {
                     self.quality.match_status = format!("Replaced {count} matches");
                     if self.quality.selection_only {
-                        self.quality.scope = retained_scope;
+                        self.quality.scope =
+                            retained_scope.map(|range| FindScope::new(self.active(), range));
                     }
                 }
             }
@@ -1074,7 +1105,7 @@ impl HeditApp {
             .workspace
             .open
             .iter()
-            .map(|b| (b.view.id, b.page.info.revision))
+            .map(|b| (b.view.id, b.page.info.revision, b.page.info.path.clone()))
             .collect();
         self.quality.folder_roots = roots.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2009,7 +2040,7 @@ impl HeditApp {
             self.job(ctx, move || {
                 let mut doc = Document::from_stdin(editor.id(), &path)?;
                 let page = doc.page(0)?;
-                Ok(Action::Add(Box::new(doc), page, 0))
+                Ok(Action::Add(Box::new(doc), page, None))
             });
         }
     }

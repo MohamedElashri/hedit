@@ -248,7 +248,7 @@ impl HeditApp {
         }
         self.languages.explorer_badges.as_ref().unwrap().clone()
     }
-    pub(in crate::app) fn next_problem(&mut self, forward: bool) {
+    pub(in crate::app) fn next_problem(&mut self, ctx: &egui::Context, forward: bool) {
         let rows = self.filtered_problems();
         let state = &self.languages.problems_ui;
         if state.indices.is_empty() {
@@ -267,16 +267,13 @@ impl HeditApp {
             (Some(i), false) => (i + count - 1) % count,
         };
         let row = rows[state.indices[next]].clone();
-        self.jump_problem(row);
+        self.jump_problem(ctx, row);
     }
-    fn jump_problem(&mut self, row: ProblemRow) {
+    fn jump_problem(&mut self, ctx: &egui::Context, row: ProblemRow) {
+        let key = row.key();
         match row.position {
             Position::Build(line, column) => {
-                let column = column.map_or(String::new(), |c| format!(":{c}"));
-                self.pending_paths.push_back(PathBuf::from(format!(
-                    "{}:{line}{column}",
-                    row.path.display()
-                )));
+                self.open_existing_location(ctx, row.path, line as u64, column.unwrap_or(1) as u64);
             }
             Position::Language(encoding, position, revision) => {
                 let Some(index) = self.workspace.open.iter().position(|b| {
@@ -301,7 +298,7 @@ impl HeditApp {
                 self.set_selections(vec![hedit::advanced::Selection::caret(scalar)]);
             }
         }
-        self.languages.problems_ui.current = Some(row.key());
+        self.languages.problems_ui.current = Some(key);
         self.set_panel(workbench_panel::Panel::Problems);
         self.focus_editor = true;
     }
@@ -410,9 +407,9 @@ impl HeditApp {
                 },
             );
         if let Some(row) = jump {
-            self.jump_problem(row);
+            self.jump_problem(ui.ctx(), row);
         } else if let Some(forward) = navigate {
-            self.next_problem(forward);
+            self.next_problem(ui.ctx(), forward);
         }
     }
 }
@@ -479,15 +476,15 @@ mod tests {
     }
     #[test]
     fn diagnostic_navigation_wraps_decodes_unicode_and_refuses_stale_positions() {
-        let (_dir, _ctx, mut app, _file) = fixture();
+        let (_dir, ctx, mut app, _file) = fixture();
         app.languages.problems_ui.filter.source = "fixture".into();
-        app.next_problem(true);
+        app.next_problem(&ctx, true);
         assert_eq!(app.active().view.head, 1);
-        app.next_problem(true);
+        app.next_problem(&ctx, true);
         assert_eq!(app.active().view.head, 4);
-        app.next_problem(true);
+        app.next_problem(&ctx, true);
         assert_eq!(app.active().view.head, 1);
-        app.next_problem(false);
+        app.next_problem(&ctx, false);
         assert_eq!(app.active().view.head, 4);
         let row = app.cached_problems()[0].clone();
         let old = app.active().page.text.clone();
@@ -495,7 +492,7 @@ mod tests {
         app.workspace.open[i].page.text.push('!');
         app.workspace.edit(i, &old).unwrap();
         let head = app.active().view.head;
-        app.jump_problem(row);
+        app.jump_problem(&ctx, row);
         assert_eq!(app.active().view.head, head);
         assert!(app.notice.contains("out of date"));
     }

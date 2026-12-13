@@ -198,6 +198,18 @@ pub fn locations(output: &str, file_regex: &str, dir: &Path, first_line: usize) 
     let Ok(regex) = regex::Regex::new(file_regex) else {
         return vec![];
     };
+    locations_with_regex(output, &regex, dir, first_line)
+}
+
+pub fn locations_with_regex(
+    output: &str,
+    regex: &regex::Regex,
+    dir: &Path,
+    first_line: usize,
+) -> Vec<Location> {
+    if regex.captures_len() < 3 {
+        return vec![];
+    }
     output
         .lines()
         .enumerate()
@@ -230,6 +242,43 @@ pub enum Event {
     Output(String),
     /// The exit code (`None` when killed) and how long the build took.
     Finished(Option<i32>, Duration),
+}
+
+/// Decode process output as UTF-8, carrying incomplete characters across reads.
+#[derive(Default)]
+pub struct OutputDecoder {
+    pending: Vec<u8>,
+}
+
+impl OutputDecoder {
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        if self.pending.is_empty() {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                return text.to_owned();
+            }
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut offset = 0;
+        let end = loop {
+            match std::str::from_utf8(&self.pending[offset..]) {
+                Ok(_) => break self.pending.len(),
+                Err(error) => {
+                    offset += error.valid_up_to();
+                    match error.error_len() {
+                        Some(len) => offset += len,
+                        None => break offset,
+                    }
+                }
+            }
+        };
+        let text = String::from_utf8_lossy(&self.pending[..end]).into_owned();
+        self.pending.drain(..end);
+        text
+    }
+
+    pub fn finish(self) -> String {
+        String::from_utf8_lossy(&self.pending).into_owned()
+    }
 }
 
 /// A running build. Dropping it does not stop the process; call [`Self::cancel`].
@@ -348,33 +397,20 @@ impl Running {
         let started = Instant::now();
         std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
-            let mut pending = Vec::new();
+            let mut decoder = OutputDecoder::default();
             loop {
                 match stdout.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        pending.extend_from_slice(&buffer[..n]);
-                        // Send whole UTF-8 sequences; keep a split one for later.
-                        let valid = match std::str::from_utf8(&pending) {
-                            Ok(_) => pending.len(),
-                            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                            Err(_) => pending.len(),
-                        };
-                        let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
-                        pending.drain(..valid);
-                        if tx.send(Event::Output(text)).is_ok() {
+                        let text = decoder.push(&buffer[..n]);
+                        if !text.is_empty() && tx.send(Event::Output(text)).is_ok() {
                             wake();
                         }
                     }
                 }
             }
-            if !pending.is_empty()
-                && tx
-                    .send(Event::Output(
-                        String::from_utf8_lossy(&pending).into_owned(),
-                    ))
-                    .is_ok()
-            {
+            let tail = decoder.finish();
+            if !tail.is_empty() && tx.send(Event::Output(tail)).is_ok() {
                 wake();
             }
             // Keep the child available to Cancel after stdout closes. Taking

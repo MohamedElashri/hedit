@@ -423,14 +423,21 @@ impl HeditApp {
                                                             node.set_selected(active);
                                                             node.set_label(label.clone());
                                                             if buffer.view.pinned
-                                                                && buffer.page.info.dirty
+                                                                && (buffer.page.info.dirty
+                                                                    || self
+                                                                        .notebooks
+                                                                        .dirty(buffer.view.id))
                                                             {
                                                                 node.set_description(
                                                                     "Pinned; unsaved changes",
                                                                 );
                                                             } else if buffer.view.pinned {
                                                                 node.set_description("Pinned");
-                                                            } else if buffer.page.info.dirty {
+                                                            } else if buffer.page.info.dirty
+                                                                || self
+                                                                    .notebooks
+                                                                    .dirty(buffer.view.id)
+                                                            {
                                                                 node.set_description(
                                                                     "Unsaved changes",
                                                                 );
@@ -563,7 +570,10 @@ impl HeditApp {
                                                         let close_response =
                                                             controls::tab_close_button(
                                                                 ui,
-                                                                buffer.page.info.dirty,
+                                                                buffer.page.info.dirty
+                                                                    || self
+                                                                        .notebooks
+                                                                        .dirty(buffer.view.id),
                                                             )
                                                             .on_hover_text(format!(
                                                                 "Close {}",
@@ -655,7 +665,7 @@ impl HeditApp {
                 self.focus_editor = true;
             }
             if let Some(index) = close {
-                self.request_close(vec![self.workspace.open[index].view.id]);
+                self.request_tab_close(ctx, self.workspace.open[index].view.id);
             }
             if let Some(command) = action {
                 self.execute(ctx, command);
@@ -671,6 +681,7 @@ impl HeditApp {
         let font = (self.settings.ui_font_size - 1.0).max(10.0);
         let mut status_action = None;
         let theme = self.theme.clone();
+        let notebook = self.notebook_visible();
         egui::Panel::bottom("status")
             .frame(
                 egui::Frame::new()
@@ -688,55 +699,64 @@ impl HeditApp {
                         |ui| {
                             self.git_status_controls(ui, ctx);
                             let buffer = &self.workspace.open[self.workspace.active];
-                            let source_index = self.projections[self.panes.focused]
-                                .source_index(&buffer.page.text);
-                            let (line, col) = source_index.line_column(
-                                &buffer.page.text,
-                                buffer.view.head,
-                                buffer.view.tab_size.unwrap_or(4) as usize,
-                            );
-                            let (line, col) = (line + 1, col + 1);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}Line {line}, Column {col}",
-                                    if buffer.page.info.paged { "Page " } else { "" }
-                                ))
-                                .size(font),
-                            )
-                            .on_hover_text(format!(
-                                "{} · {}",
-                                buffer.view.name,
-                                format_bytes(buffer.page.info.size)
-                            ));
-                            if let Some((characters, lines)) = source_index.selection_counts(
-                                hedit::advanced::Selection {
-                                    anchor: buffer.view.anchor,
-                                    head: buffer.view.head,
-                                },
-                                &buffer.view.selections,
-                            ) {
-                                let character_label = if characters == 1 {
-                                    "character"
-                                } else {
-                                    "characters"
-                                };
-                                let line_label = if lines == 1 { "line" } else { "lines" };
+                            if notebook {
+                                ui.label(RichText::new("Notebook").size(font))
+                                    .on_hover_text(format!(
+                                        "{} · {}",
+                                        buffer.view.name,
+                                        format_bytes(buffer.page.info.size)
+                                    ));
+                            } else {
+                                let source_index = self.projections[self.panes.focused]
+                                    .source_index(&buffer.page.text);
+                                let (line, col) = source_index.line_column(
+                                    &buffer.page.text,
+                                    buffer.view.head,
+                                    buffer.view.tab_size.unwrap_or(4) as usize,
+                                );
+                                let (line, col) = (line + 1, col + 1);
                                 ui.label(
                                     RichText::new(format!(
-                                        "{characters} {character_label} · {lines} {line_label}"
+                                        "{}Line {line}, Column {col}",
+                                        if buffer.page.info.paged { "Page " } else { "" }
                                     ))
                                     .size(font),
-                                );
-                            }
-                            if !buffer.view.selections.is_empty() {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} cursors",
-                                        buffer.view.selections.len() + 1
-                                    ))
-                                    .size((font - 1.0).max(10.0))
-                                    .color(theme.accent.color()),
-                                );
+                                )
+                                .on_hover_text(format!(
+                                    "{} · {}",
+                                    buffer.view.name,
+                                    format_bytes(buffer.page.info.size)
+                                ));
+                                if let Some((characters, lines)) = source_index.selection_counts(
+                                    hedit::advanced::Selection {
+                                        anchor: buffer.view.anchor,
+                                        head: buffer.view.head,
+                                    },
+                                    &buffer.view.selections,
+                                ) {
+                                    let character_label = if characters == 1 {
+                                        "character"
+                                    } else {
+                                        "characters"
+                                    };
+                                    let line_label = if lines == 1 { "line" } else { "lines" };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{characters} {character_label} · {lines} {line_label}"
+                                        ))
+                                        .size(font),
+                                    );
+                                }
+                                if !buffer.view.selections.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} cursors",
+                                            buffer.view.selections.len() + 1
+                                        ))
+                                        .size((font - 1.0).max(10.0))
+                                        .color(theme.accent.color()),
+                                    );
+                                }
                             }
                             if buffer.follow {
                                 ui.label(
@@ -818,14 +838,18 @@ impl HeditApp {
                             {
                                 self.open_preferences(PreferencesPage::Recovery);
                             }
-                            self.language_menu(ui);
+                            if !notebook {
+                                self.language_menu(ui);
+                            }
                             if let Some(count) = self.plugin_services.summary() {
                                 if ui.small_button(format!("Extensions · {count}")).clicked() {
                                     self.plugin_services.open = true;
                                 }
                             }
-                            self.language_status_button(ui);
-                            self.status_menus(ui, &mut status_action);
+                            if !notebook {
+                                self.language_status_button(ui);
+                                self.status_menus(ui, &mut status_action);
+                            }
                         },
                     );
                 });

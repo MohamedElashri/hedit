@@ -107,7 +107,8 @@ impl HeditApp {
                                     self.quality.preview == Some(id),
                                 );
                                 let path = buffer.page.info.path.clone();
-                                let dirty = buffer.page.info.dirty;
+                                let dirty =
+                                    buffer.page.info.dirty || self.notebooks.dirty(buffer.view.id);
                                 let can_close = self.can_close_group_tab(index);
                                 let menu: Vec<_> = [
                                     Command::PinTab,
@@ -297,7 +298,7 @@ impl HeditApp {
         }
         if let Some(index) = close {
             self.select_tab(index);
-            self.request_close(vec![self.workspace.open[index].view.id]);
+            self.request_tab_close(ui.ctx(), self.workspace.open[index].view.id);
             focus = true;
         }
         if let Some(command) = action {

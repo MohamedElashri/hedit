@@ -49,8 +49,20 @@ impl HeditApp {
                     return;
                 };
                 let reloaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Ok(Action::Add(document, page, _)) = &mut deferred.event {
-                        match document.reload(page.start) {
+                    if let Ok(Action::Add(document, page, position)) = &mut deferred.event {
+                        let refreshed = document.reload(page.start).and_then(|fresh| {
+                            if let Some(position) = position {
+                                let (fresh, cursor) = opening::page_at_location(
+                                    document,
+                                    position.line,
+                                    position.column,
+                                )?;
+                                position.cursor = cursor;
+                                return Ok(fresh);
+                            }
+                            Ok(fresh)
+                        });
+                        match refreshed {
                             Ok(fresh) => *page = fresh,
                             Err(error) => deferred.event = Err(error),
                         }

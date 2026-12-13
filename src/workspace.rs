@@ -52,6 +52,9 @@ fn tab_view(id: u64, page_start: u64, name: String) -> TabView {
         custom_name: None,
         bookmarks: vec![],
         markdown_view: Default::default(),
+        notebook_source: false,
+        notebook_cell: 0,
+        notebook_cell_id: None,
     }
 }
 
@@ -87,9 +90,6 @@ impl Buffer {
             view.tab_size = Some(width);
             view.indent = Some(if tabs { "tabs" } else { "spaces" }.into());
         }
-        view.selections = crate::advanced::normalize(&view.selections, page.text.chars().count());
-        view.selections
-            .truncate(crate::advanced::MAX_SELECTIONS - 1);
         let mut buffer = Self {
             changes: std::collections::VecDeque::new(),
             cursor_undo: vec![],
@@ -105,9 +105,46 @@ impl Buffer {
             restore_cursor: true,
             reveal_cursor: false,
         };
+        if !buffer.source_pending() {
+            Self::clamp_selections(&mut buffer.view, &buffer.page);
+        }
         buffer.refresh_name();
         buffer
     }
+
+    pub fn source_pending(&self) -> bool {
+        self.page.end == 0 && self.page.info.size > 0
+    }
+
+    fn clamp_selections(view: &mut TabView, page: &Page) {
+        view.selections = crate::advanced::normalize(&view.selections, page.text.chars().count());
+        view.selections
+            .truncate(crate::advanced::MAX_SELECTIONS - 1);
+    }
+
+    /// Install text for a restored view. Saving or renaming can change the
+    /// tab's metadata while its content revision stays the same.
+    pub fn install_loaded_source(&mut self, mut page: Page) {
+        page.info.path.clone_from(&self.page.info.path);
+        page.info.name.clone_from(&self.page.info.name);
+        page.info.dirty = self.page.info.dirty;
+        if page.start != self.view.page_start {
+            self.set_page(page);
+            return;
+        }
+        let length = page
+            .text
+            .chars()
+            .take(self.view.anchor.max(self.view.head))
+            .count();
+        self.view.anchor = self.view.anchor.min(length);
+        self.view.head = self.view.head.min(length);
+        Self::clamp_selections(&mut self.view, &page);
+        self.page = page;
+        self.refresh_name();
+        self.restore_cursor = true;
+    }
+
     pub fn set_page(&mut self, page: Page) {
         if !page.info.paged
             && !self.page.info.paged
@@ -290,7 +327,10 @@ impl Workspace {
             let id = workspace.editor.id();
             let offset = view.as_ref().map_or(0, |view| view.page_start);
             match remote.recover(id, info.clone()).and_then(|mut document| {
-                let page = document.page(offset)?;
+                let page = match document.unloaded_page() {
+                    Some(page) => page,
+                    _ => document.page(offset)?,
+                };
                 Ok((document, page))
             }) {
                 Ok((document, page)) => {

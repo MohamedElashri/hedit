@@ -6,11 +6,14 @@ OpenSSH client/server/keygen and a supported host-local recovery filesystem.
 Creates a server bound ONLY to 127.0.0.1 with temporary keys, config, and homes.
 """
 import argparse
+import base64
+import binascii
 import getpass
 import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import select
 import shlex
 import shutil
@@ -23,12 +26,13 @@ import sys
 import tempfile
 import time
 import unittest
+import zlib
 
 from remote_test_network import LoopbackShaper
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FRAME = 65536
-PROTOCOL_VERSION = 14
+PROTOCOL_VERSION = 15
 ARGS = None
 LAB = None
 
@@ -486,6 +490,107 @@ class LiveTests(unittest.TestCase):
                        sequence=2, base_revision=1, action=dict(kind="undo"))
         self.assertEqual(self.text(recovered, doc), "base\r\nب🦀")
 
+    def notebook_fixture(self, image=None):
+        path = self.root / "plot.ipynb"
+        data = {"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [{
+            "id": "plot", "cell_type": "code", "metadata": {}, "source": ["before\n"],
+            "execution_count": 1, "outputs": [{"output_type": "display_data", "metadata": {},
+                                              "data": {"image/png": image or "A" * (6 * 1024 * 1024)}}],
+        }]}
+        original = json.dumps(data).encode()
+        path.write_bytes(original)
+        run("git", "-C", str(self.root), "init", "-q")
+        run("git", "-C", str(self.root), "add", "--", path.name)
+        return path, original
+
+    def test_notebook_lost_receipt_then_save_and_git_review(self):
+        path, original = self.notebook_fixture()
+        worker, marker = self.worker("after_commit")
+        wire = self.wire()
+        wire.call(op="workspace", path=list(os.fsencode(self.root)))
+        epoch = wire.call(op="acquire", takeover=False)["epoch"]
+        name = list(os.fsencode(path.name))
+        doc = wire.call(op="open", epoch=epoch, path=name)["info"]["document"]
+        start = original.index(b'"before\\n"') + 1
+        edit = self.edit(wire, epoch, doc)
+        edit["action"] = dict(kind="edit_bytes", start=start, end=start + 6, text="after")
+        self.assertLess(len(json.dumps(edit)), 4096)
+        wire.send(**edit)
+        wait_for(marker.exists)
+        wire.close()
+        worker.kill()
+        worker.wait(timeout=5)
+
+        self.worker()
+        recovered = self.wire()
+        self.assertEqual(recovered.session, wire.session)
+        recovered.call(op="workspace", path=list(os.fsencode(self.root)))
+        epoch = recovered.call(op="acquire", takeover=True)["epoch"]
+        edit["epoch"] = epoch
+        recovered.call(**edit)
+        recovered.call(op="save", session=recovered.session, epoch=epoch, document=doc,
+                       sequence=1, operation="a" * 64, target=None)
+        self.assertEqual(path.read_bytes(), original[:start] + b"after" + original[start + 6:])
+        recovered.call(op="trust", epoch=epoch, allow=True)
+        task = recovered.call(op="task_start", session=recovered.session, epoch=epoch,
+                              call={"Git": {"path": [], "query": {"NotebookReview": {
+                                  "selection": {"path": name, "kind": "Working", "original": None},
+                                  "offset": 0, "identity": None,
+                              }}}})["id"]
+        responses = []
+
+        def complete():
+            response = recovered.call(op="task_poll", id=task)
+            if response["kind"] == "task_result":
+                responses.append(response["result"])
+                return True
+            return False
+
+        wait_for(complete)
+        review = responses[0]["Ok"]["git_notebook_review"]["page"]
+        self.assertEqual(review["total"], 1)
+        self.assertEqual(review["changes"][0]["after"], "after\n")
+        self.assertFalse(review["changes"][0]["outputs"])
+        recovered.call(op="apply", session=recovered.session, epoch=epoch, document=doc,
+                       sequence=2, base_revision=1, action=dict(kind="undo"))
+        self.assertIn('"before\\n"', recovered.call(op="read", document=doc, offset=0)["text"])
+
+    def test_notebook_client_outline_and_edit_timings(self):
+        if ARGS.test != "test_notebook_client_outline_and_edit_timings":
+            self.skipTest("run explicitly to measure a candidate notebook network profile")
+        # A real, high-entropy PNG measures transfer rather than how well a
+        # repeated character compresses. Its base64 is about 6 MiB.
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(">I", binascii.crc32(tag + data)))
+
+        width, height = 1536, 1024
+        rng = random.Random(42)
+        pixels = b"".join(b"\x00" + rng.randbytes(width * 3) for _ in range(height))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(pixels, 1)) + chunk(b"IEND", b""))
+        notebook, original = self.notebook_fixture(base64.b64encode(png).decode("ascii"))
+        (self.root / "while-loading.txt").write_text("parallel edit\n")
+        result = subprocess.run(
+            [str(ARGS.probe_binary), str(LAB.client_config), str(ARGS.binary), str(self.state),
+             str(self.root), str(LAB.port), "notebook_timings"],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SSH notebook ms", result.stdout)
+        self.assertEqual(notebook.read_bytes(), original.replace(b'before\\n', b'after\\n', 1))
+        if ARGS.rtt_ms >= 50:
+            self.assertIn("overlap=1", result.stdout)
+        if ARGS.require_latency_budget:
+            line = next(line for line in result.stdout.splitlines() if line.startswith("SSH notebook ms: "))
+            metrics = {name: int(value) for name, value in (pair.split("=") for pair in line.split(": ")[1].split())}
+            self.assertLessEqual(metrics["editable"], 2000, "time to edit a notebook with large saved outputs")
+            self.assertLessEqual(metrics["durable_edit"], 350, "durable notebook edit before JSON hydration")
+            self.assertLessEqual(metrics["save"], 1500, "save notebook without fetching JSON")
+            self.assertGreaterEqual(metrics["mixed_edits"], 3)
+            self.assertLessEqual(metrics["mixed_durable"], 350, "durable edit during notebook hydration")
+        print(f"\n{result.stdout.strip()}", flush=True)
+
     def test_client_kill_before_commit_does_not_cancel_accepted_edit(self):
         _, marker = self.worker("before_commit")
         wire = self.wire()
@@ -820,7 +925,7 @@ class LiveTests(unittest.TestCase):
 
     def test_editor_backend_full_workspace(self):
         self.root.joinpath("file").write_text("BASE\n")
-        self.root.joinpath("large.txt").write_text("x" * (2 * 1024 * 1024))
+        self.root.joinpath("large.txt").write_text("x" * (2 * 1024 * 1024 + 1))
         run("git", "init", "-q", str(self.root))
         run("git", "-C", str(self.root), "config", "user.email", "lab@example.invalid")
         run("git", "-C", str(self.root), "config", "user.name", "SSH Test")
@@ -879,6 +984,22 @@ class LiveTests(unittest.TestCase):
     def test_compare_with_host_disk_rechecks_actions_and_preserves_drafts(self):
         self.root.joinpath("file").write_text("original\n")
         self.run_editor_test("app::filesystem_operation_tests::compare_with_host_disk_rechecks_actions_and_preserves_drafts")
+
+    def test_ssh_save_as_keeps_close_pending_until_saved_or_cancelled(self):
+        self.run_editor_test("app::close_tests::ssh_save_as_keeps_close_pending_until_saved_or_cancelled")
+
+    def test_ssh_notebook_cells_edit_save_and_undo_before_opening_json(self):
+        self.notebook_fixture()
+        self.run_editor_test("app::notebooks::tests::ssh_cells_edit_save_and_undo_before_opening_json")
+
+    def test_ssh_restores_json_source_lazily_at_the_saved_page(self):
+        self.notebook_fixture()
+        self.run_editor_test("app::notebooks::tests::ssh_restores_json_source_lazily_at_the_saved_page")
+
+    def test_ssh_reopens_shelved_edits_at_an_explicit_location(self):
+        self.root.joinpath("file").write_text("original\nsecond\n")
+        self.run_editor_test("app::opening::tests::ssh_reopens_shelved_edits_at_an_explicit_location")
+        self.assertEqual(self.root.joinpath("file").read_text(), "original\nsecond\n")
 
     def test_remote_project_tasks_review_rerun_cancel_and_publish_problems(self):
         self.root.joinpath("nested/src").mkdir(parents=True)

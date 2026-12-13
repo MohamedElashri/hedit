@@ -64,12 +64,12 @@ fn quick_find_moves_in_a_dense_document_beyond_the_highlight_limit() {
 #[test]
 fn select_all_find_does_not_use_stale_selection_scope_from_another_tab() {
     let (dir, ctx, mut app) = app_with("item item");
-    let prior = app.active().view.id;
+    let prior = quality::FindScope::new(app.active(), 0..4);
     let path = dir.path().join("named.txt");
     fs::write(&path, "item item").unwrap();
     open(&mut app, &ctx, &path);
     app.quality.selection_only = true;
-    app.quality.scope = Some((prior, 0, 4));
+    app.quality.scope = Some(prior);
     app.query = "item".into();
     app.set_selections(vec![S::caret(1)]);
     app.select_all_matches();

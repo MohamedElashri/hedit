@@ -58,15 +58,43 @@ impl Tasks {
             ));
             return Ok(());
         }
+        if matches!(
+            &call,
+            Call::File {
+                query: FsQuery::NotebookProjection { .. } | FsQuery::NotebookRange { .. },
+                ..
+            }
+        ) {
+            match client.supports_notebook_projection() {
+                Ok(true) => (),
+                Ok(false) => {
+                    let _ = reply.send(Err(
+                        "This SSH helper does not support compact notebook reads.".into(),
+                    ));
+                    return Ok(());
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error.to_string()));
+                    return Err(error.to_string());
+                }
+            }
+        }
         let read_only = matches!(
             &call,
             Call::Search { .. }
+                | Call::Git {
+                    query: hedit_core::backend::GitQuery::NotebookReview(_),
+                    ..
+                }
                 | Call::File {
                     query: FsQuery::List
                         | FsQuery::QuickOpen { .. }
                         | FsQuery::Entry
                         | FsQuery::Read { .. }
                         | FsQuery::SourceSnapshot
+                        | FsQuery::NotebookOutline { .. }
+                        | FsQuery::NotebookProjection { .. }
+                        | FsQuery::NotebookRange { .. }
                         | FsQuery::ProjectTasks,
                     ..
                 }
@@ -375,7 +403,17 @@ fn control_call(
             Request::Trust { allow, .. } => Some(*allow),
             _ => None,
         };
-        let schedule = process_control(&request).then_some(schedule);
+        let notebook_content = if let Request::Content { document } = &request {
+            shared
+                .lock()
+                .unwrap()
+                .infos
+                .values()
+                .any(|info| info.document == *document && info.is_notebook())
+        } else {
+            false
+        };
+        let schedule = (process_control(&request) || notebook_content).then_some(schedule);
         let result = rpc_scheduled(client, request, schedule);
         if client.is_failed() {
             shared

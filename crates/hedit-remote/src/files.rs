@@ -314,6 +314,9 @@ impl Files {
                     })
                 }
                 FsQuery::ProjectTasks => TaskReply::ProjectTasks(self.task_catalog(path)?),
+                FsQuery::NotebookOutline { .. }
+                | FsQuery::NotebookProjection { .. }
+                | FsQuery::NotebookRange { .. } => return Err(Error::Unsupported),
                 FsQuery::Create { name, directory } => {
                     TaskReply::Path(self.create(path, &name, directory)?)
                 }

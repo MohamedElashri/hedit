@@ -17,7 +17,7 @@ fn pending_opens_wait_for_commit_and_reopen_the_current_disk_copy() {
         .freeze_workspace(generation, 7, &[])
         .unwrap();
     app.start_test_job(None);
-    app.send_test_job_result(Ok(Action::Add(Box::new(document), page, 0)));
+    app.send_test_job_result(Ok(Action::Add(Box::new(document), page, None)));
     app.receive(&ctx);
     assert_eq!(app.broker_deferred.len(), 1);
     assert!(app.jobs.is_running());

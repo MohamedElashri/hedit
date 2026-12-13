@@ -190,6 +190,88 @@ fn dont_save_discards_from_shelf_undo_and_recovery_without_writing() {
 }
 
 #[test]
+fn failed_ssh_discard_keeps_the_tab_and_its_draft() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+    let id = workspace.editor.id();
+    let mut document = Document::remote_memory(
+        id,
+        "hedit-ssh://disconnected-discard/notes.txt".into(),
+        "unsaved remotely\n".into(),
+        1,
+        true,
+        "UTF-8".into(),
+        false,
+    )
+    .unwrap();
+    let page = document.page(0).unwrap();
+    workspace.add(document, page).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    app.request_close(vec![id]);
+    app.choose_close(&ctx, Choice::Discard);
+    let started = Instant::now();
+    while app.jobs.is_running() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        app.receive(&ctx);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let kept = app
+        .workspace
+        .open
+        .iter()
+        .find(|buffer| buffer.view.id == id)
+        .unwrap();
+    assert!(kept.page.info.dirty);
+    assert_eq!(kept.page.text, "unsaved remotely\n");
+    assert!(app
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("disconnected")));
+    assert!(!app.closing);
+}
+
+#[test]
+#[ignore = "requires the disposable SSH fixture from make test-remote-live"]
+fn ssh_save_as_keeps_close_pending_until_saved_or_cancelled() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = remote::live_test_workspace(directory.path());
+    let remote = workspace.remote.clone().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    app.remote_new(&ctx);
+    finish_app_job(&mut app, &ctx);
+    let id = app.active().view.id;
+    assert!(app.active().page.info.path.is_none());
+    edit(&mut app, "kept remotely\n");
+
+    app.request_close(vec![id]);
+    app.choose_close(&ctx, Choice::Save);
+    assert!(app.close_flow.is_some());
+    assert!(matches!(app.remote_ui.picker, Some(remote::Picker::Save(target)) if target == id));
+    frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+    assert!(app.close_flow.is_none());
+    assert!(app.remote_ui.picker.is_none());
+    assert_eq!(app.active().page.text, "kept remotely\n");
+    assert!(app.active().page.info.dirty);
+
+    app.request_close(vec![id]);
+    app.choose_close(&ctx, Choice::Save);
+    app.remote_ui.path = "saved-note.txt".into();
+    frame(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "Continue");
+    finish_app_job(&mut app, &ctx);
+    assert!(app.remote_ui.picker.is_none());
+    assert!(app.close_flow.is_none());
+    assert!(!app.workspace.open.iter().any(|buffer| buffer.view.id == id));
+    assert_eq!(
+        std::fs::read_to_string(PathBuf::from(&remote.config.root).join("saved-note.txt")).unwrap(),
+        "kept remotely\n"
+    );
+    remote.disconnect().unwrap();
+}
+
+#[test]
 fn escape_cancels_tab_close_and_shortcuts_cannot_edit_behind_prompt() {
     let (_directory, ctx, mut app, path, id) = disk_app();
     app.execute(&ctx, Command::Close);
@@ -414,7 +496,7 @@ fn quitting_waits_for_inflight_buffers_and_checkpoints_them() {
     let (release, wait) = mpsc::channel();
     app.job(&ctx, move || {
         wait.recv().map_err(|e| e.to_string())?;
-        Ok(Action::Add(Box::new(doc), page, 0))
+        Ok(Action::Add(Box::new(doc), page, None))
     });
     app.request_quit();
     app.receive(&ctx);

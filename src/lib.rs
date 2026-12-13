@@ -29,7 +29,7 @@ pub mod workspace;
 
 use hedit_core::file_io;
 pub use hedit_core::{
-    build, document, folder, git, language_server, lifetime, search, text_encoding,
+    build, document, folder, git, language_server, lifetime, notebook, search, text_encoding,
 };
 
 use document::Document;
