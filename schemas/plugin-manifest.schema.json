@@ -897,9 +897,163 @@
         }
       ],
       "x-maxUtf8Bytes": 131072
+    },
+    {
+      "type": "object",
+      "required": [
+        "api_version",
+        "id",
+        "viewer"
+      ],
+      "properties": {
+        "api_version": {
+          "const": 6
+        },
+        "id": {
+          "const": "hedit.pdf"
+        },
+        "viewer": {
+          "type": "object",
+          "required": [
+            "id",
+            "title",
+            "extensions",
+            "media_type",
+            "presentation",
+            "protocol_version",
+            "permissions",
+            "artifacts"
+          ],
+          "properties": {
+            "id": {
+              "const": "pdf"
+            },
+            "title": {
+              "$ref": "#/$defs/label"
+            },
+            "extensions": {
+              "const": [
+                "pdf"
+              ]
+            },
+            "media_type": {
+              "const": "application/pdf"
+            },
+            "presentation": {
+              "const": "paged_raster_v1"
+            },
+            "protocol_version": {
+              "const": 1
+            },
+            "permissions": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "viewer.document.read",
+                  "viewer.render"
+                ]
+              }
+            },
+            "artifacts": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "linux-x86_64": {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/viewerArtifact"
+                    },
+                    {
+                      "properties": {
+                        "file_name": {
+                          "const": "hedit-pdf-worker"
+                        }
+                      }
+                    }
+                  ]
+                },
+                "linux-aarch64": {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/viewerArtifact"
+                    },
+                    {
+                      "properties": {
+                        "file_name": {
+                          "const": "hedit-pdf-worker"
+                        }
+                      }
+                    }
+                  ]
+                },
+                "macos-universal": {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/viewerArtifact"
+                    },
+                    {
+                      "properties": {
+                        "file_name": {
+                          "const": "hedit-pdf-worker"
+                        }
+                      }
+                    }
+                  ]
+                },
+                "windows-x86_64": {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/viewerArtifact"
+                    },
+                    {
+                      "properties": {
+                        "file_name": {
+                          "const": "hedit-pdf-worker.exe"
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "x-maxUtf8Bytes": 32768
     }
   ],
   "$defs": {
+    "viewerArtifact": {
+      "type": "object",
+      "required": [
+        "file_name",
+        "sha256",
+        "size_bytes"
+      ],
+      "properties": {
+        "file_name": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 32,
+          "maximum": 67108864
+        }
+      },
+      "additionalProperties": false
+    },
     "scalar": {
       "oneOf": [
         {

@@ -9,9 +9,11 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 import xml.etree.ElementTree as ET
 import zipfile
+
+from docs_links import PROSE_LINK, markdown_lines, srcset_candidates
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / 'website'
@@ -96,40 +98,79 @@ def rewrite_target(target, source, routes, anchors, base_path, root=ROOT):
         return '@/' + destination + (f'#{anchor}' if anchor else '')
     if not (root / relative).is_file():
         raise ValueError(f'{source}: missing link {target}')
+    query = f'?{parsed.query}' if parsed.query else ''
+    suffix = query + (f'#{parsed.fragment}' if parsed.fragment else '')
+    path = quote(relative)
     if relative.startswith('docs/images/'):
-        return base_path + '/images/' + relative.removeprefix('docs/images/')
+        return base_path + '/images/' + path.removeprefix('docs/images/') + suffix
     if relative.startswith(('examples/extensions/', 'schemas/')):
-        return base_path + '/downloads/' + relative
-    return REPOSITORY + '/blob/main/' + relative + (f'#{parsed.fragment}' if parsed.fragment else '')
+        return base_path + '/downloads/' + path + suffix
+    return REPOSITORY + '/blob/main/' + path + suffix
+
+
+HTML_ATTRIBUTE = re.compile(r'''\s+([^\s/"'=<>]+)\s*=\s*(["'])((?s:.*?))\2''')
+
+
+def rewrite_prose_links(line, rewrite):
+    def destination(target):
+        if target.startswith('<') and target.endswith('>'):
+            return '<' + rewrite(target[1:-1]) + '>'
+        return rewrite(target)
+
+    def attribute(match):
+        name = match[1].lower()
+        if name not in {'href', 'src', 'srcset'}:
+            return match[0]
+        value = match[3]
+        if name == 'srcset':
+            replacement = ', '.join(
+                f'{rewrite(url)} {descriptor}' if descriptor else rewrite(url)
+                for url, descriptor in srcset_candidates(value)
+            )
+        else:
+            replacement = rewrite(value) if value else value
+        return match[0][:match.start(3) - match.start()] + replacement + match[2]
+
+    def link(match):
+        if match['markdown']:
+            target = match['target']
+            return '](' + destination(target) + match[0][2 + len(target):]
+        if match['ref_target']:
+            return match['label'] + destination(match['ref_target'])
+        if match['tag']:
+            return HTML_ATTRIBUTE.sub(attribute, match[0])
+        return match[0]
+
+    return PROSE_LINK.sub(link, line)
 
 
 def rewrite_links(body, rewrite, base_path):
     """Leave example code intact while remapping prose links and HTML assets."""
-    result, fence = [], None
-    for line in body.splitlines(keepends=True):
-        marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line.rstrip('\n'))
-        if marker:
-            run, tail = marker.groups()
-            if fence is None:
-                fence = (run[0], len(run))
-            elif run[0] == fence[0] and len(run) >= fence[1] and not tail.strip():
-                fence = None
+    result, prose = [], []
+
+    def flush_prose():
+        if prose:
+            result.append(rewrite_prose_links(''.join(prose), rewrite))
+            prose.clear()
+
+    for line, fenced in markdown_lines(body):
+        if fenced:
+            flush_prose()
             result.append(line)
             continue
-        if not fence:
-            image = re.fullmatch(r'<!-- docs-screenshot (\S+) \| (.+) -->\n?', line)
-            if image:
-                target, alt = image.groups()
-                url = rewrite(target)
-                if not url.startswith(base_path + '/images/'):
-                    raise ValueError(f'Screenshot must refer to a local docs image: {target}')
-                file = json.dumps(url.removeprefix(base_path + '/'), ensure_ascii=False)
-                alt = json.dumps(alt, ensure_ascii=False)
-                result.append(f'{{{{< screenshot file={file} alt={alt} >}}}}\n')
-                continue
-            line = re.sub(r'(\]\()([^\s)]+)(\))', lambda m: m[1] + rewrite(m[2]) + m[3], line)
-            line = re.sub(r'((?:href|src|srcset)=")([^"]+)(")', lambda m: m[1] + rewrite(m[2]) + m[3], line)
-        result.append(line)
+        image = re.fullmatch(r'<!-- docs-screenshot (\S+) \| (.+) -->\n?', line)
+        if image:
+            flush_prose()
+            target, alt = image.groups()
+            url = rewrite(target)
+            if not url.startswith(base_path + '/images/'):
+                raise ValueError(f'Screenshot must refer to a local docs image: {target}')
+            file = json.dumps(url.removeprefix(base_path + '/'), ensure_ascii=False)
+            alt = json.dumps(alt, ensure_ascii=False)
+            result.append(f'{{{{< screenshot file={file} alt={alt} >}}}}\n')
+        else:
+            prose.append(line)
+    flush_prose()
     return ''.join(result)
 
 

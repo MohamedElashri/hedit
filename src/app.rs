@@ -88,6 +88,7 @@ mod overlay_tests;
 mod overlays;
 mod panes;
 mod paste_history;
+mod pdf_viewer;
 mod pinned_search;
 mod preferences;
 mod project;
@@ -224,6 +225,10 @@ enum Action {
     DebugProgram(PathBuf),
     OpenFailed(String),
     OpenProject(PathBuf),
+    OpenPdf {
+        path: PathBuf,
+        existing: Option<pdf_viewer::ExistingPdf>,
+    },
     /// A font loaded for the `font_face` setting.
     /// A font for `font_face`: its name, file bytes, and face index.
     Font(String, Vec<u8>, u32),
@@ -333,6 +338,7 @@ pub struct HeditApp {
     soft_history: (Vec<SoftState>, Vec<SoftState>, Option<SoftState>),
     tab_cycle: tab_switch::TabCycle,
     tab_strip: tab_strip::Cache,
+    pdf_tabs: pdf_viewer::Tabs,
     /// Text copied or cut in hedit, newest first.
     paste_history: Vec<String>,
     /// A list shown in the palette instead of files or commands.
@@ -575,6 +581,7 @@ impl HeditApp {
             soft_history: Default::default(),
             tab_cycle: Default::default(),
             tab_strip: Default::default(),
+            pdf_tabs: Default::default(),
             paste_history: Vec::new(),
             pick_list: None,
             extensions,
@@ -856,6 +863,10 @@ impl HeditApp {
             } else {
                 opening::remote_location(&path)
             };
+            if pdf_viewer::is_pdf(&path) {
+                self.error = Some("PDF viewing is available for local files.".into());
+                return;
+            }
             if let Some(buffer) = self
                 .workspace
                 .open
@@ -942,6 +953,22 @@ impl HeditApp {
             .iter()
             .map(|b| (b.page.info.path.clone(), b.page.info.id))
             .collect();
+        let group = self.panes.focused_id();
+        let open_pdfs: Vec<_> = self
+            .pdf_tabs
+            .open_paths()
+            .map(|(id, path)| {
+                let already_in_group = self
+                    .pdf_tabs
+                    .group_targets(group)
+                    .any(|tab| tab == pdf_viewer::TabTarget::Pdf(id));
+                let existing = pdf_viewer::ExistingPdf {
+                    id,
+                    group: already_in_group.then_some(group),
+                };
+                (existing, path.to_owned())
+            })
+            .collect();
         let label = path.as_ref().and_then(|p| p.file_name()).map_or_else(
             || "file picker…".into(),
             |p| p.to_string_lossy().into_owned(),
@@ -981,13 +1008,11 @@ impl HeditApp {
                     .map_err(|e| e.to_string())?
                     .join(path)
             };
-            let canonical = std::fs::canonicalize(&path)
-                .unwrap_or(path.clone())
-                .to_string_lossy()
-                .into_owned();
+            let canonical_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let canonical = canonical_path.to_string_lossy();
             if let Some((_, id)) = open_paths
                 .iter()
-                .find(|(p, _)| p.as_deref() == Some(&canonical))
+                .find(|(p, _)| p.as_deref() == Some(canonical.as_ref()))
             {
                 if plain_path {
                     return Ok(Action::Activate(*id, None));
@@ -997,9 +1022,33 @@ impl HeditApp {
                 let (page, cursor) = opening::page_at_location(&mut doc, line, col)?;
                 return Ok(Action::Page(*id, page, Some((cursor, cursor))));
             }
-            if let Some((_, id, start)) = closed_paths.iter().find(|(p, _, _)| p == &canonical) {
+            if let Some((tab, _)) = open_pdfs.iter().find(|(_, path)| path == &canonical_path) {
+                return Ok(Action::OpenPdf {
+                    path: canonical_path,
+                    existing: Some(*tab),
+                });
+            }
+            if let Some((_, id, start)) = closed_paths
+                .iter()
+                .find(|(p, _, _)| p == canonical.as_ref())
+            {
                 let location = (!plain_path).then_some((line, col));
                 return opening::read_reopened(&editor, *id, *start, location);
+            }
+            if pdf_viewer::is_pdf(&path) {
+                match hedit_broker::viewer::Source::pdf_path(&path) {
+                    Ok(Some(path)) => {
+                        return Ok(Action::OpenPdf {
+                            path,
+                            existing: None,
+                        })
+                    }
+                    Ok(None) => {}
+                    Err(error) if allow_new && error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!("Could not verify the selected PDF: {error}"))
+                    }
+                }
             }
             let mut doc = if allow_new {
                 Document::open_or_new(editor.id(), &path)?
@@ -1456,6 +1505,9 @@ impl HeditApp {
                     | Action::Page(..))
             );
             let reloaded = matches!(&event, Ok(Action::Reloaded(..)));
+            if opened && !background {
+                self.pdf_tabs.select_text(self.panes.focused_id());
+            }
             match event {
                 Ok(Action::JobCompleted(_) | Action::ExtensionDeferred(_)) => {
                     unreachable!("worker results are unwrapped before dispatch")
@@ -1502,6 +1554,17 @@ impl HeditApp {
                     }
                 }
                 Ok(Action::OpenProject(path)) => self.load_project(ctx, Some(path)),
+                Ok(Action::OpenPdf { path, .. }) => {
+                    if self.workspace.remote.is_none() {
+                        self.sync_groups();
+                        let group = request
+                            .as_ref()
+                            .map_or_else(|| self.panes.focused_id(), opening::Request::group);
+                        if self.panes.has_group(group) {
+                            self.opened_pdf(ctx, group, path, !background);
+                        }
+                    }
+                }
                 Ok(Action::Folder(listing)) => self.set_folder(listing),
                 Ok(Action::Folders(listings)) => {
                     for listing in listings {
@@ -2069,6 +2132,10 @@ impl HeditApp {
             }
             return;
         }
+        if self.showing_pdf() {
+            self.pdf_shortcuts(ctx);
+            return;
+        }
         self.plain_ime_commits(ctx);
         if self.explorer_shortcuts(ctx) {
             return;
@@ -2529,6 +2596,8 @@ impl HeditApp {
     }
     fn editor_input_enabled(&self) -> bool {
         !self.closing
+            && !self.pdf_tabs.text_suspended
+            && !self.showing_pdf()
             && self
                 .workspace
                 .remote
@@ -4433,6 +4502,7 @@ impl eframe::App for HeditApp {
             trace.begin_frame(ctx);
         }
         self.opening_bar(root);
+        self.pdf_tick(ctx);
         self.language_information(ctx);
         self.sync_appearance(ctx);
         // Follow full screen changes made outside hedit, such as by the window manager.
@@ -4444,10 +4514,13 @@ impl eframe::App for HeditApp {
             self.refresh_extensions_on_focus(ctx);
         }
         self.shortcuts(ctx);
+        let pdf_title = self.pdf_tabs.title(self.panes.focused_id());
         let title = format!(
             "{}{}{}{} — hedit",
-            self.active().view.name,
-            if self.active().page.info.dirty || self.notebooks.dirty(self.active().view.id) {
+            pdf_title.as_deref().unwrap_or(&self.active().view.name),
+            if pdf_title.is_none()
+                && (self.active().page.info.dirty || self.notebooks.dirty(self.active().view.id))
+            {
                 " •"
             } else {
                 ""
@@ -4547,6 +4620,7 @@ impl eframe::App for HeditApp {
         Duration::from_secs(2)
     }
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.pdf_tabs.stop();
         if let Some(trace) = &mut self.native_perf {
             trace.close(gl);
         }
@@ -4656,6 +4730,7 @@ mod tests {
         };
         let output = ctx.run_pass(input, |ctx| {
             app.note_open_input(ctx);
+            app.pdf_tick(ctx);
             if app.remote_ui.picker.is_some() {
                 app.remote_controls(ctx);
             }

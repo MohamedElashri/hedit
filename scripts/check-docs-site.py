@@ -9,6 +9,8 @@ import sys
 from urllib.parse import unquote, urljoin, urlsplit
 import xml.etree.ElementTree as ET
 
+from docs_links import srcset_candidates
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -28,7 +30,7 @@ class Page(HTMLParser):
                 self.meta[key] = attributes.get('content', '')
             if key in {'og:image', 'twitter:image'}:
                 self.links.append(attributes.get('content', ''))
-        if tag == 'link' and 'canonical' in attributes.get('rel', '').split():
+        if tag == 'link' and 'canonical' in (attributes.get('rel') or '').split():
             self.canonicals.append(attributes.get('href', ''))
         if tag == 'script' and attributes.get('type') == 'application/ld+json':
             self._json = []
@@ -40,7 +42,7 @@ class Page(HTMLParser):
             if name in {'href', 'src', 'data-index'} and value:
                 self.links.append(value)
             if name == 'srcset' and value:
-                self.links.extend(item.strip().split()[0] for item in value.split(','))
+                self.links.extend(url for url, _ in srcset_candidates(value))
 
     def handle_data(self, data):
         if self._json is not None:
@@ -56,6 +58,7 @@ class Page(HTMLParser):
 
 
 def check(public, base_url):
+    public = public.resolve()
     base = urlsplit(base_url)
     prefix = base.path.rstrip('/')
     pages = {p: Page(p.read_text()) for p in public.rglob('*.html')}
@@ -67,14 +70,14 @@ def check(public, base_url):
             errors.append(f'{relative}: duplicate id {identifier}')
         for target in page.links:
             parsed = urlsplit(urljoin(current, target))
-            if parsed.scheme not in {'http', 'https'} or parsed.netloc != base.netloc:
+            if parsed.scheme not in {'http', 'https'} or parsed.netloc.lower() != base.netloc.lower():
                 continue
             decoded = unquote(parsed.path)
             if prefix and not decoded.startswith(prefix + '/'):
                 errors.append(f'{relative}: link escapes the deployment prefix: {target}')
                 continue
             destination = (public / decoded.removeprefix(prefix).lstrip('/')).resolve()
-            if not destination.is_relative_to(public.resolve()):
+            if not destination.is_relative_to(public):
                 errors.append(f'{relative}: link escapes the site: {target}')
                 continue
             if destination.is_dir():
@@ -83,7 +86,11 @@ def check(public, base_url):
                 errors.append(f'{relative}: missing {target}')
             elif parsed.fragment and destination in pages and unquote(parsed.fragment) not in pages[destination].ids:
                 errors.append(f'{relative}: missing fragment {target}')
-    index = (public / 'search-index.js').read_text().strip()
+    try:
+        index = (public / 'search-index.js').read_text().strip()
+    except FileNotFoundError:
+        errors.append('Missing search-index.js')
+        return errors, len(pages)
     assignment = 'window.searchIndex = '
     if not index.startswith(assignment):
         errors.append('Unexpected Nida search index format')

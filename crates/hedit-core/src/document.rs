@@ -1024,17 +1024,15 @@ impl Document {
         self.ensure_workspace_writable()?;
         let label = crate::text_encoding::canonical(label)?;
         let text = self.text(crate::text_encoding::DECODE_LIMIT)?;
-        crate::text_encoding::encode(&text, label, self.bom)?;
+        let bom = if self.encoding == label || label == "UTF-8" {
+            self.bom
+        } else {
+            label.starts_with("UTF-16")
+        };
+        crate::text_encoding::encode(&text, label, bom)?;
         if self.encoding != label {
             if self.ephemeral {
                 let path = self.path.as_ref().ok_or("Remote location missing.")?;
-                let bom = if label.starts_with("UTF-16") {
-                    true
-                } else if label != "UTF-8" {
-                    false
-                } else {
-                    self.bom
-                };
                 crate::backend::lookup(path)?
                     .ok_or("Remote workspace unavailable.")?
                     .document(
@@ -1049,11 +1047,7 @@ impl Document {
             }
             self.remember_edit(0);
             self.encoding = label.into();
-            if label.starts_with("UTF-16") {
-                self.bom = true;
-            } else if label != "UTF-8" {
-                self.bom = false;
-            }
+            self.bom = bom;
             self.finish_edit();
         }
         Ok(())
@@ -1173,6 +1167,13 @@ impl Document {
     }
     fn write_encoded_content(&self, output: &mut File) -> Result<(), String> {
         if self.encoding == "UTF-8" {
+            let marker = crate::text_encoding::UTF8_BOM;
+            if !self.bom
+                && self.size >= marker.len() as u64
+                && self.read_range(0, marker.len() as u64)? == marker
+            {
+                return Err(crate::text_encoding::LEADING_MARK_ERROR.into());
+            }
             return self.write_content(output, true);
         }
         let text = self.text(crate::text_encoding::DECODE_LIMIT)?;

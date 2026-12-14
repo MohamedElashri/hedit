@@ -9,7 +9,7 @@ license = "MIT"
 [workspace]
 members = ["crates/hedit-remote", "crates/hedit-core", "crates/hedit-plugin", "crates/hedit-broker", "crates/hedit-protocol", "crates/hedit-json-tools"]
 default-members = ["."]
-exclude = ["vendor/egui", "vendor/epaint"]
+exclude = ["vendor/egui", "vendor/epaint", "extensions/pdf"]
 resolver = "2"
 
 [[example]]

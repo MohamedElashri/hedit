@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('native_trace', Path(__file__).with_name('summarize-native-trace.py'))
 trace = importlib.util.module_from_spec(spec)
@@ -20,7 +21,7 @@ class NumericTraceTests(unittest.TestCase):
     def read(self, data):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'trace.jsonl'
-            path.write_text(data, encoding='utf-8')
+            path.write_bytes(data.encode('utf-8'))
             return trace.read_samples(path)
 
     def test_64_bit_gpu_times_and_quantiles(self):
@@ -46,6 +47,21 @@ class NumericTraceTests(unittest.TestCase):
     def test_record_limit_bounds_even_incomplete_input(self):
         with self.assertRaisesRegex(ValueError, 'size limit'):
             self.read('x' * (trace.MAX_RECORD_BYTES + 1))
+
+    def test_complete_final_trace_record_is_read_without_a_trailing_newline(self):
+        row = self.sample()
+        self.assertEqual(self.read(json.dumps(row)), [row])
+
+    def test_duplicate_trace_fields_are_rejected(self):
+        line = json.dumps(self.sample()).replace('"keys": 1', '"keys": 10, "keys": 1')
+        with self.assertRaisesRegex(ValueError, 'line 1'):
+            self.read(line + '\n')
+
+    def test_trace_size_limit_uses_physical_bytes_for_crlf(self):
+        line = json.dumps(self.sample()) + '\r\n'
+        with patch.object(trace, 'MAX_TRACE_BYTES', len(line) - 1):
+            with self.assertRaisesRegex(ValueError, 'size limit'):
+                self.read(line)
 
 
 if __name__ == '__main__':

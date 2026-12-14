@@ -126,6 +126,14 @@ fn declaration_end(chars: &[char], mut at: usize) -> usize {
         match (quote, ch) {
             (Some(q), c) if q == c => quote = None,
             (None, '\'' | '"') => quote = Some(ch),
+            (None, '<') if prefix(chars, at, "<!--") => {
+                at = after(chars, at + 4, "-->");
+                continue;
+            }
+            (None, '<') if prefix(chars, at, "<?") => {
+                at = after(chars, at + 2, "?>");
+                continue;
+            }
             (None, '[') => subset += 1,
             (None, ']') => subset = subset.saturating_sub(1),
             (None, '>') if subset == 0 => return at + 1,
@@ -151,7 +159,17 @@ fn elements(chars: &[char], html: bool, cancel: &AtomicBool) -> Result<Vec<Eleme
         // HTML raw-text content must not contribute fake nested tags.
         if html
             && stack.last().is_some_and(|t| {
-                matches!(t.name.as_str(), "script" | "style" | "textarea" | "title")
+                matches!(
+                    t.name.as_str(),
+                    "script"
+                        | "style"
+                        | "textarea"
+                        | "title"
+                        | "iframe"
+                        | "xmp"
+                        | "noembed"
+                        | "noframes"
+                )
             })
         {
             let name = &stack.last().unwrap().name;

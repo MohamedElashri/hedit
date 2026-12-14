@@ -11,8 +11,9 @@ mod options;
 mod presentation;
 mod services;
 mod templates;
+mod viewer;
 
-use super::{snippet_fields, HeditApp};
+use super::{pdf_viewer::StartFailure, snippet_fields, HeditApp};
 use eframe::egui;
 pub(super) use hedit::plugin_options::valid_command_id;
 use hedit::{intelligence, syntax::Language, workspace::Buffer};
@@ -27,6 +28,52 @@ pub(super) use manifest::{load, Contribution};
 pub(super) use options::SaveResult;
 pub(super) use services::Services;
 pub(super) use templates::Template;
+
+pub(super) fn start_pdf(
+    config: std::path::PathBuf,
+    document: u64,
+    generation: u64,
+    source: std::path::PathBuf,
+    ctx: egui::Context,
+    #[cfg(test)] test_publisher: Option<String>,
+) -> Result<hedit_broker::viewer::Viewer, StartFailure> {
+    #[cfg(test)]
+    let status = if let Some(publisher) = test_publisher {
+        catalog::viewer::status_with_trust(&config, Some(&publisher))
+    } else {
+        catalog::viewer::status(&config)
+    };
+    #[cfg(not(test))]
+    let status = catalog::viewer::status(&config);
+    let status = status.map_err(StartFailure::Approval)?.ok_or_else(|| {
+        StartFailure::Approval(
+            "Install and approve the PDF Viewer in Settings → Extensions.".into(),
+        )
+    })?;
+    if status.approved_image().is_none() {
+        return Err(StartFailure::Approval(status.unavailable.unwrap_or_else(
+            || "Enable and approve the PDF Viewer in Settings → Extensions.".into(),
+        )));
+    }
+    status
+        .start_worker(config, document, generation, source, move || {
+            ctx.request_repaint()
+        })
+        .map_err(StartFailure::Worker)
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn approve_fixture_pdf(config: &Path, worker: &Path) -> String {
+    catalog::viewer::approve_fixture_pdf(config, worker)
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn revoke_fixture_pdf(config: &Path, publisher: &str) {
+    let status = catalog::viewer::status_with_trust(config, Some(publisher))
+        .unwrap()
+        .unwrap();
+    catalog::viewer::revoke(config, status.generation, false).unwrap();
+}
 
 const MAX_INDENT_BYTES: usize = 4096;
 const MAX_EXPANSION_BYTES: usize = 128 * 1024;
@@ -86,6 +133,7 @@ impl HeditApp {
                 .any(|selection| selection.anchor != selection.head);
         let one_time = self.extension_manager.one_time_command();
         let available = (!self.extensions.is_empty() || one_time.is_some())
+            && !self.showing_pdf()
             && !self.jobs.is_running()
             && !self.closing
             && !self.preferences_open

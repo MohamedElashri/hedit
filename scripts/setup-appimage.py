@@ -2,6 +2,7 @@
 """Fetch checksum-pinned AppImage tools; packaging never fetches a moving runtime."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import platform
 import tempfile
@@ -19,7 +20,11 @@ TOOLS = {
 
 def download(url, destination, digest):
     if destination.is_file() and hashlib.sha256(destination.read_bytes()).hexdigest() == digest:
-        return
+        if os.access(destination, os.X_OK):
+            return
+        if not destination.is_symlink():
+            destination.chmod(destination.stat().st_mode | 0o100)
+            return
     with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
         path = Path(temporary.name)
         try:

@@ -29,7 +29,7 @@ use windows_sys::{
 fn denied() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "Markdown images must be ordinary files on a local volume without redirected paths.",
+        "Choose an ordinary file on a local volume without redirected paths.",
     )
 }
 

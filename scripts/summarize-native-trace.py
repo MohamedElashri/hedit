@@ -13,21 +13,33 @@ MAX_TRACE_BYTES = 16 * 1024 * 1024
 MAX_RECORD_BYTES = 2048
 
 
+def unique_fields(pairs):
+    row = {}
+    for key, value in pairs:
+        if key in row:
+            raise ValueError()
+        row[key] = value
+    return row
+
+
 def read_samples(path):
     samples = []
     total = 0
-    with path.open(encoding='utf-8') as stream:
+    with path.open('rb') as stream:
         number = 0
         while line := stream.readline(MAX_RECORD_BYTES + 1):
             number += 1
-            total += len(line.encode('utf-8'))
+            total += len(line)
             if len(line) > MAX_RECORD_BYTES or total > MAX_TRACE_BYTES:
                 raise ValueError('numeric trace exceeds its size limit')
-            # A live writer or SIGKILL may leave one incomplete final record.
-            if not line.endswith('\n'):
-                break
             try:
-                row = json.loads(line)
+                try:
+                    row = json.loads(line.decode('utf-8'), object_pairs_hook=unique_fields)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    # A live writer or SIGKILL may leave a partial record.
+                    if not line.endswith(b'\n'):
+                        break
+                    raise
                 if not isinstance(row, dict) or set(row) != FIELDS:
                     raise ValueError()
                 if type(row['gpu_timer_supported']) is not bool:

@@ -100,6 +100,7 @@ def deb(stage, root, version, arch, out):
         ['dpkg-shlibdeps', '--ignore-missing-info', '-O', '-e' + str(root / 'usr/bin/hedit'), '-e' + str(root / 'usr/bin/hedit-remote'), '-e' + str(root / 'usr/bin/hedit-json-tools')],
         cwd=stage, text=True).strip().removeprefix('shlibs:Depends=')
     display = 'libx11-6, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libegl1, libgl1'
+    dependencies = ', '.join(filter(None, (dependencies, display)))
     (control / 'control').write_text(f"""Package: hedit
 Version: {version.replace('-', '~', 1)}
 Architecture: {architecture}
@@ -109,7 +110,7 @@ Priority: optional
 Homepage: https://github.com/MohamedElashri/hedit
 License: MIT
 Installed-Size: {sum(p.stat().st_size for p in (root / 'usr').rglob('*') if p.is_file()) // 1024}
-Depends: {dependencies}, {display}
+Depends: {dependencies}
 Recommends: git (>= 2.30), openssh-client
 Description: Native text editor with durable recovery and SSH workspaces
  Edit code and technical notes with Git, Markdown preview, and host-only SSH recovery.

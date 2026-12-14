@@ -20,6 +20,8 @@ use std::{
 };
 const DIRECTORY: &str = "extensions-broker";
 const FILE: &str = "approvals.json";
+const VIEWER_FILE: &str = "pdf-viewer.json";
+const MAX_VIEWER_BYTES: u64 = 512 * 1024;
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_APPROVALS: usize = 512;
 
@@ -246,6 +248,85 @@ impl State {
         )
         .map(Arc::new)
     }
+    /// The viewer's imports have their own bounded store and cannot become Lua tool images.
+    pub fn viewer_images(&self) -> io::Result<crate::tool::Store> {
+        self.current_viewer_directory()?;
+        self.open_viewer_images(private_child(&self.directory, "viewer-images")?)
+    }
+
+    pub fn existing_viewer_images(&self) -> io::Result<Option<crate::tool::Store>> {
+        self.current_viewer_directory()?;
+        match self.directory.open_dir_nofollow("viewer-images") {
+            Ok(directory) => self.open_viewer_images(directory).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open_viewer_images(&self, directory: Dir) -> io::Result<crate::tool::Store> {
+        crate::tool::Store::open(directory, &self.path.join("viewer-images"), &self.protected)
+    }
+
+    pub fn viewer_present(config: &Path) -> bool {
+        config
+            .join(DIRECTORY)
+            .join(VIEWER_FILE)
+            .symlink_metadata()
+            .err()
+            .is_none_or(|error| error.kind() != io::ErrorKind::NotFound)
+    }
+
+    fn current_viewer_directory(&self) -> io::Result<()> {
+        let config = self.path.parent().ok_or_else(invalid)?;
+        let parent = Dir::open_ambient_dir(config, cap_std::ambient_authority())?;
+        let directory = parent.open_dir_nofollow(DIRECTORY)?;
+        if workspace::identity::directory(&directory)?
+            != workspace::identity::directory(&self.directory)?
+        {
+            return Err(invalid());
+        }
+        hedit_core::private_io::verify(&directory.into_std_file())
+    }
+
+    /// Serializes viewer staging and reclamation without holding the editor policy lock.
+    pub fn lock_viewer_install(&self) -> io::Result<std::fs::File> {
+        self.current_viewer_directory()?;
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .follow(FollowSymlinks::No)
+            .nonblock(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = self.directory.open_with("pdf-viewer.lock", &options)?;
+        workspace::identity::regular(&file)?;
+        let file = file.into_std();
+        hedit_core::private_io::verify(&file)?;
+        hedit_core::file_io::lock_with_timeout(&file, std::time::Duration::from_millis(250))?;
+        Ok(file)
+    }
+
+    pub fn sync_viewer_records(&self) -> io::Result<()> {
+        self.current_viewer_directory()?;
+        native::sync_dir(&self.directory)
+    }
+
+    pub fn viewer_record(&self) -> io::Result<Option<Vec<u8>>> {
+        self.current_viewer_directory()?;
+        self.read_record(VIEWER_FILE, MAX_VIEWER_BYTES)
+    }
+
+    /// Caller holds the extension policy mutation guard.
+    pub fn replace_viewer_record(&self, bytes: &[u8]) -> io::Result<()> {
+        self.current_viewer_directory()?;
+        self.write_record(VIEWER_FILE, bytes, MAX_VIEWER_BYTES)
+    }
+
     pub fn tool_runs(&self) -> io::Result<Arc<crate::tool::Runs>> {
         crate::tool::Runs::open(
             private_child(&self.directory, "tool-runs")?,
@@ -254,28 +335,44 @@ impl State {
         )
         .map(Arc::new)
     }
+    pub fn viewer_runs(&self) -> io::Result<Arc<crate::tool::Runs>> {
+        self.current_viewer_directory()?;
+        crate::tool::Runs::open_viewer(
+            private_child(&self.directory, "viewer-runs")?,
+            &self.path.join("viewer-runs"),
+            &self.protected,
+        )
+        .map(Arc::new)
+    }
+
     pub fn recovery(&self) -> Arc<RecoveryStore> {
         self.recovery.clone()
     }
     pub fn protected(&self) -> Protected {
         self.protected.clone()
     }
-    pub fn approvals(&self) -> io::Result<BTreeMap<String, Approval>> {
+    fn read_record(&self, name: &str, limit: u64) -> io::Result<Option<Vec<u8>>> {
         let file = match self.directory.open_with(
-            FILE,
+            name,
             OpenOptions::new()
                 .read(true)
                 .follow(FollowSymlinks::No)
                 .nonblock(true),
         ) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
         workspace::identity::regular(&file)?;
         let file = file.into_std();
         hedit_core::private_io::verify(&file)?;
-        let bytes = hedit_core::file_io::read_bounded(file, MAX_BYTES)?;
+        hedit_core::file_io::read_bounded(file, limit).map(Some)
+    }
+
+    pub fn approvals(&self) -> io::Result<BTreeMap<String, Approval>> {
+        let Some(bytes) = self.read_record(FILE, MAX_BYTES)? else {
+            return Ok(BTreeMap::new());
+        };
         let document: Document = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         if document.version != 1 || document.approvals.len() > MAX_APPROVALS {
             return Err(invalid());
@@ -355,10 +452,14 @@ impl State {
             approvals: approvals.into_values().collect(),
         })
         .map_err(|_| invalid())?;
-        if bytes.len() as u64 > MAX_BYTES {
+        self.write_record(FILE, &bytes, MAX_BYTES)
+    }
+
+    fn write_record(&self, destination: &str, bytes: &[u8], limit: u64) -> io::Result<()> {
+        if bytes.len() as u64 > limit {
             return Err(invalid());
         }
-        let name = format!(".approvals-{}", Handle::fresh()?);
+        let name = format!(".{destination}-{}", Handle::fresh()?);
         let mut options = OpenOptions::new();
         options
             .write(true)
@@ -372,10 +473,10 @@ impl State {
         let result = (|| {
             let mut file = self.directory.open_with(&name, &options)?;
             hedit_core::private_io::verify(&file.try_clone()?.into_std())?;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            self.directory.rename(&name, &self.directory, FILE)?;
+            self.directory.rename(&name, &self.directory, destination)?;
             native::sync_dir(&self.directory)
         })();
         if result.is_err() {

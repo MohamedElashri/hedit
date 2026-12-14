@@ -31,6 +31,26 @@ class ZigSetupTests(unittest.TestCase):
             with self.subTest(version=version, code=code), patch.object(setup.subprocess, 'run', return_value=subprocess.CompletedProcess([], code, version)):
                 self.assertEqual(setup.matches_version('zig'), expected)
 
+    def test_unresponsive_version_probe_can_fall_back_to_the_cached_compiler(self):
+        cached = setup.compiler_in(self.cache)
+
+        def probe(arguments, **kwargs):
+            if arguments[0] == 'broken-zig':
+                if kwargs.get('timeout') is None:
+                    self.fail('Zig version probe would wait without a timeout')
+                raise subprocess.TimeoutExpired(arguments, kwargs['timeout'])
+            self.assertEqual(arguments[0], str(cached))
+            return subprocess.CompletedProcess(arguments, 0, setup.ZIG_VERSION + '\n')
+
+        with (patch.object(setup.shutil, 'which', return_value='broken-zig'),
+              patch.object(setup.subprocess, 'run', side_effect=probe)):
+            self.assertEqual(setup.ensure_zig(self.cache), cached)
+
+    def test_invalid_version_output_is_treated_as_an_incompatible_compiler(self):
+        invalid = UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid byte')
+        with patch.object(setup.subprocess, 'run', side_effect=invalid):
+            self.assertFalse(setup.matches_version('zig'))
+
     def test_explicit_override_is_authoritative(self):
         executable = Path(self.directory.name) / 'custom-zig'
         with patch.dict(os.environ, {'ZIG': str(executable)}), patch.object(setup, 'matches_version', return_value=True), patch.object(setup.shutil, 'which', return_value=None):

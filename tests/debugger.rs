@@ -6,6 +6,12 @@ use std::time::{Duration, Instant};
 use std::{ffi::OsString, path::Path};
 
 #[test]
+fn mi_quotes_round_trip_control_characters_using_c_escapes() {
+    let input = "π\u{7}\u{b}\u{1}line\n\t";
+    assert_eq!(decode_stream(&quote(input)).as_deref(), Some(input));
+}
+
+#[test]
 fn mi_console_decodes_c_escapes_and_octal_utf8() {
     assert_eq!(
         decode_stream(r#""line\n\t\"quoted\" \\ \316\273""#).unwrap(),
@@ -131,5 +137,19 @@ fn unsupported_platforms_disable_tools_without_disabling_cuda_highlighting() {
     assert_eq!(
         hedit::syntax::Language::detect("kernel.cu"),
         hedit::syntax::Language::Cuda
+    );
+}
+#[test]
+fn session_directory_option_does_not_consume_the_help_flag() {
+    let parse = |value| {
+        hedit::cli::Options::parse([
+            std::ffi::OsString::from("--session-dir"),
+            std::ffi::OsString::from(value),
+        ])
+    };
+    assert!(parse("--help").is_err());
+    assert_eq!(
+        parse("./--help").unwrap().session_dir,
+        Some("./--help".into())
     );
 }

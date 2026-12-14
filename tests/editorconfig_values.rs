@@ -1,6 +1,74 @@
 use hedit::projects::{self, Defaults};
 
 #[test]
+fn the_last_root_property_controls_parent_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("child")).unwrap();
+    std::fs::write(
+        dir.path().join(".editorconfig"),
+        "root = true\n[*]\nindent_size = 7\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("child/.editorconfig"),
+        "root = true\nroot = false\n",
+    )
+    .unwrap();
+    assert_eq!(
+        projects::formatting(
+            &dir.path().join("child/file.txt"),
+            "text",
+            &Defaults::default(),
+            None
+        )
+        .unwrap()
+        .indent_size,
+        Some(7)
+    );
+}
+
+#[test]
+fn utf8_signature_does_not_hide_the_root_property() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("child")).unwrap();
+    std::fs::write(
+        dir.path().join(".editorconfig"),
+        "root = true\n[*]\nindent_size = 7\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("child/.editorconfig"),
+        "\u{feff}root = true\n[*]\nindent_style = space\n",
+    )
+    .unwrap();
+    let format = projects::formatting(
+        &dir.path().join("child/file.txt"),
+        "text",
+        &Defaults::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(format.indent_size, None);
+    assert_eq!(format.indent_style.as_deref(), Some("spaces"));
+}
+
+#[test]
+fn editorconfig_numeric_alternative_does_not_hide_the_literal_alternative() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".editorconfig"),
+        "root = true\n[{main,v{1..9}}.rs]\nindent_size = 6\n",
+    )
+    .unwrap();
+    for (name, width) in [("main.rs", Some(6)), ("v4.rs", Some(6)), ("v12.rs", None)] {
+        let format =
+            projects::formatting(&dir.path().join(name), "rust", &Defaults::default(), None)
+                .unwrap();
+        assert_eq!(format.indent_size, width, "{name}");
+    }
+}
+
+#[test]
 fn tab_indentation_uses_the_cascaded_tab_width() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("src")).unwrap();

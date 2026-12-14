@@ -7,6 +7,7 @@ pub(super) enum Mode {
     Lua,
     Tool,
     ToolService,
+    Viewer,
     #[cfg(test)]
     ToolLow,
     #[cfg(test)]
@@ -15,7 +16,7 @@ pub(super) enum Mode {
 impl Mode {
     fn integrity(self) -> u32 {
         match self {
-            Self::Tool | Self::ToolService => 0,
+            Self::Tool | Self::ToolService | Self::Viewer => 0,
             #[cfg(test)]
             Self::ToolProbe => 0,
             _ => 4096,
@@ -307,6 +308,28 @@ pub(super) fn snapshot_permissions(root: &Path, sid: PSID) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn viewer_permissions(root: &Path, sid: PSID) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let mut entries = std::fs::read_dir(root)?;
+    let document = entries.next().ok_or_else(denied)??;
+    if document.file_name() != crate::tool::VIEWER_DOCUMENT || entries.next().is_some() {
+        return Err(denied());
+    }
+    let path = document.path();
+    let directory = std::fs::symlink_metadata(root)?;
+    let metadata = std::fs::symlink_metadata(&path)?;
+    if !directory.is_dir()
+        || !metadata.is_file()
+        || directory.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.len() > crate::tool::VIEWER_MAX_DOCUMENT
+    {
+        return Err(denied());
+    }
+    image_permissions(root, sid)?;
+    set_private_permissions(&path, private_acl_rights(Some((sid, FILE_GENERIC_READ)))?)
+}
+
 pub(super) fn command_line(executable: &Path, arguments: &[&str]) -> io::Result<Vec<u16>> {
     let mut command = Vec::new();
     for argument in std::iter::once(executable.as_os_str()).chain(arguments.iter().map(OsStr::new))
@@ -351,7 +374,7 @@ pub(super) fn command_line(executable: &Path, arguments: &[&str]) -> io::Result<
     Ok(command)
 }
 
-pub(super) fn require_job(handle: HANDLE) -> io::Result<()> {
+pub(super) fn require_job(handle: HANDLE, memory_bytes: usize) -> io::Result<()> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     check(unsafe {
         QueryInformationJobObject(
@@ -364,7 +387,7 @@ pub(super) fn require_job(handle: HANDLE) -> io::Result<()> {
     })?;
     if limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY == 0
         || limits.JobMemoryLimit == 0
-        || limits.JobMemoryLimit > PROCESS_BYTES
+        || limits.JobMemoryLimit > memory_bytes
         || limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PRIORITY_CLASS == 0
         || limits.BasicLimitInformation.PriorityClass != BELOW_NORMAL_PRIORITY_CLASS
     {

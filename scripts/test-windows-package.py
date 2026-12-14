@@ -158,6 +158,41 @@ class WindowsPackage(unittest.TestCase):
                     packager.smoke(archive)
                 run.assert_not_called()
 
+    def test_smoke_cleanup_retries_a_windows_sharing_violation(self):
+        error = OSError('executable is in use')
+        error.winerror = 32
+        with tempfile.TemporaryDirectory() as work:
+            directory = tempfile.TemporaryDirectory(dir=work)
+            path = Path(directory.name)
+            cleanup = directory.cleanup
+            errors = iter([error])
+
+            def close():
+                if transient := next(errors, None):
+                    raise transient
+                cleanup()
+
+            with patch.object(packager.tempfile, 'TemporaryDirectory', return_value=directory), \
+                    patch.object(directory, 'cleanup', side_effect=close) as remove, \
+                    patch.object(packager.time, 'sleep'):
+                with packager.smoke_directory() as extracted:
+                    self.assertEqual(extracted, path)
+                    self.assertTrue(path.is_dir())
+                self.assertEqual(remove.call_count, 2)
+                self.assertFalse(path.exists())
+
+    def test_smoke_cleanup_preserves_the_original_test_error(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = tempfile.TemporaryDirectory(dir=work)
+            with patch.object(packager.tempfile, 'TemporaryDirectory', return_value=directory), \
+                    patch.object(directory, 'cleanup', side_effect=OSError('cleanup failed')) as remove:
+                with self.assertRaisesRegex(ValueError, 'probe failed') as failure:
+                    with packager.smoke_directory():
+                        raise ValueError('probe failed')
+                self.assertIn('cleanup failed', failure.exception.__notes__[0])
+                remove.assert_called_once()
+            directory.cleanup()
+
 
 if __name__ == '__main__':
     unittest.main()

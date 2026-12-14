@@ -20,6 +20,20 @@ fn selected(text: &str, selection: S) -> &str {
 }
 
 #[test]
+fn xml_doctype_comments_do_not_affect_internal_subset_bracket_matching() {
+    let text = "<!DOCTYPE root [<!-- example [ --> <!ELEMENT root (#PCDATA)>]><root>visible</root>";
+    let result = expand(text, S::caret(span(text, "visible").anchor + 1), false);
+    assert_eq!(selected(text, result), "visible");
+}
+
+#[test]
+fn html_iframe_text_does_not_create_nested_element_selections() {
+    let text = "<iframe><fake>fallback</fake></iframe>";
+    let result = expand(text, S::caret(span(text, "fallback").anchor + 1), true);
+    assert_eq!(selected(text, result), "<fake>fallback</fake>");
+}
+
+#[test]
 fn markup_expands_contents_element_parent_contents_and_parent_element() {
     let text = "<outer> before <inner>مرحبا 🦀</inner> after </outer>";
     let mut selection = S::caret(span(text, "مرحبا").anchor + 2);

@@ -125,7 +125,7 @@ pub fn misspelled(
     let mut position = 0;
     for region in regions {
         let mut region = region.clone();
-        region.end = region.end.min(text.len());
+        region.end = text.floor_char_boundary(region.end.min(text.len()));
         if region.start < position {
             region.start = position;
         }
@@ -138,8 +138,7 @@ pub fn misspelled(
         let mut char_index = chars;
         let mut iter = part.char_indices().peekable();
         while let Some((i, c)) = iter.next() {
-            let inside = c.is_alphanumeric()
-                || c == '_'
+            let inside = crate::completion::is_word_char(c)
                 || ((c == '\'' || c == '’')
                     && word_start.is_some()
                     && iter.peek().is_some_and(|(_, n)| n.is_alphabetic()));

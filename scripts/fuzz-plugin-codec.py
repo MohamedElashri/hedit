@@ -16,7 +16,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seconds', type=int, default=300)
     parser.add_argument('--out-dir', type=Path, default=ROOT / 'target/plugin-fuzz')
-    parser.add_argument('--target', choices=['sdk_protocol', 'lsp_wire'], default='sdk_protocol')
+    parser.add_argument('--target', choices=['sdk_protocol', 'lsp_wire', 'viewer_wire'], default='sdk_protocol')
     parser.add_argument('--sanitizer', choices=['none', 'address'], default='none')
     args = parser.parse_args()
     if not 1 <= args.seconds <= 86400:
@@ -39,9 +39,11 @@ def main():
     env['RUSTFLAGS'] = f'{env.get("RUSTFLAGS", "")} {flags}'.strip()
     # An explicit target keeps host build scripts uninstrumented: they do not
     # link libFuzzer and cannot resolve its coverage callbacks.
+    # Viewer exercise ends at the checked 32-byte descriptor, before pixels.
+    max_length = 65576 if args.target == 'viewer_wire' else 2097152
     command = ['cargo', 'run', '--locked', '--manifest-path', str(ROOT / 'fuzz/Cargo.toml'),
                '--target', target, '--bin', args.target, '--', str(corpus),
-               f'-artifact_prefix={output}{os.sep}', '-max_len=2097152', '-timeout=5',
+               f'-artifact_prefix={output}{os.sep}', f'-max_len={max_length}', '-timeout=5',
                '-rss_limit_mb=1024', f'-max_total_time={args.seconds}']
     sources = [ROOT / 'fuzz/Cargo.toml', ROOT / 'fuzz/Cargo.lock', ROOT / 'crates/hedit-plugin/Cargo.toml']
     sources += sorted((ROOT / 'crates/hedit-plugin/src').rglob('*.rs'))

@@ -312,14 +312,17 @@ fn resolve_formatting(
         }
         let text =
             read_text(&config, 256 * 1024).map_err(|e| format!("{}: {e}", config.display()))?;
+        let text = text
+            .strip_prefix('\u{feff}')
+            .map(str::to_owned)
+            .unwrap_or(text);
         let root = text
             .lines()
             .take_while(|l| !l.trim().starts_with('['))
-            .any(|l| {
-                l.split_once('=').is_some_and(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("root") && v.trim().eq_ignore_ascii_case("true")
-                })
-            });
+            .filter_map(|line| line.split_once('='))
+            .filter(|(key, _)| key.trim().eq_ignore_ascii_case("root"))
+            .last()
+            .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("true"));
         configs.push((parent.to_path_buf(), text));
         if root {
             break;
@@ -515,11 +518,12 @@ fn editor_glob(pattern: &str, text: &str) -> bool {
                 }
             }
         }
-        if choices.is_empty() {
-            return false;
-        }
         rewritten.push_str(&pattern[end..whole.start()]);
-        if choices.len() == 1 {
+        if choices.is_empty() {
+            // This branch cannot match a filename. Preserve other branches
+            // of a surrounding brace alternative.
+            rewritten.push('\0');
+        } else if choices.len() == 1 {
             rewritten.push_str(choices.first().unwrap());
         } else {
             rewritten.push('{');

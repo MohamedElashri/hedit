@@ -1,5 +1,5 @@
 //! Host-owned duplex transport; no framing, method or document authority.
-use super::{Admission, Launch};
+use super::{Admission, Launch, Role};
 use std::{
     io,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -18,6 +18,8 @@ use super::unix::Stream as Native;
 use super::windows::Stream as Native;
 
 static SERVICES: AtomicUsize = AtomicUsize::new(0);
+static VIEWER: AtomicBool = AtomicBool::new(false);
+const VIEWER_OUTPUT: u64 = 64 * 1024 * 1024;
 const BYTES: usize = 8 * 1024 * 1024;
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 const WINDOW: Duration = Duration::from_secs(5);
@@ -61,17 +63,26 @@ impl Rate {
 pub(super) struct Cpu {
     rate: Rate,
     sampled: Duration,
+    lifetime: Duration,
 }
 impl Cpu {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, role: Role) -> Self {
         Self {
-            rate: Rate::new(now, 2_000_000_000),
+            rate: Rate::new(
+                now,
+                if role == Role::Viewer {
+                    8_000_000_000
+                } else {
+                    2_000_000_000
+                },
+            ),
             sampled: Duration::ZERO,
+            lifetime: Duration::from_secs(role.cpu_seconds()),
         }
     }
     fn charge(&mut self, now: Instant, total: Duration) -> io::Result<()> {
         let delta = total.checked_sub(self.sampled).ok_or_else(limit)?;
-        if total >= Duration::from_secs(super::Role::Service.cpu_seconds()) {
+        if total >= self.lifetime {
             return Err(limit());
         }
         self.rate
@@ -86,10 +97,12 @@ pub const CHUNK: usize = 4096;
 pub struct Progress {
     pub written: usize,
     pub read: usize,
+    /// Clean, drained EOF. Only the viewer role can report this.
+    pub eof: bool,
 }
 impl Progress {
     pub fn idle(&self) -> bool {
-        self.written == 0 && self.read == 0
+        self.written == 0 && self.read == 0 && !self.eof
     }
 }
 struct Lease {
@@ -147,8 +160,17 @@ pub struct Stream {
 }
 impl Stream {
     pub fn open(launch: &Launch, cancel: &AtomicBool, deadline: Instant) -> io::Result<Self> {
+        Self::open_role(launch, Role::Service, cancel, deadline).map_err(service_error)
+    }
+
+    fn open_role(
+        launch: &Launch,
+        role: Role,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<Self> {
         let lease = Lease::acquire()?;
-        launch.validate()?;
+        launch.validate_role(role)?;
         check(cancel, deadline)?;
         #[cfg(any(
             windows,
@@ -160,13 +182,20 @@ impl Stream {
         ))]
         {
             let deadline = deadline.min(Instant::now() + Duration::from_secs(10));
-            let native = Native::open(launch, cancel, deadline)?;
+            let native = Native::open(launch, role, cancel, deadline)?;
             Ok(Self {
                 native: Some(native),
                 expires: Instant::now() + LIFETIME,
                 input: Rate::new(Instant::now(), BYTES as u64),
-                output: Rate::new(Instant::now(), BYTES as u64),
-                cpu: Cpu::new(Instant::now()),
+                output: Rate::new(
+                    Instant::now(),
+                    if role == Role::Viewer {
+                        VIEWER_OUTPUT
+                    } else {
+                        BYTES as u64
+                    },
+                ),
+                cpu: Cpu::new(Instant::now(), role),
                 _lease: lease,
             })
         }
@@ -190,6 +219,17 @@ impl Stream {
     /// consume only `output[..read]`; drain framing before another transfer.
     /// Any error permanently closes and reaps this connection.
     pub fn poll(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8; CHUNK],
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<Progress> {
+        self.poll_transport(input, output, cancel, deadline)
+            .map_err(service_error)
+    }
+
+    fn poll_transport(
         &mut self,
         input: &[u8],
         output: &mut [u8; CHUNK],
@@ -280,6 +320,60 @@ impl Stream {
         }
     }
 }
+/// One viewer per editor process shares the persistent-service and global slots.
+pub struct ViewerStream {
+    stream: Stream,
+    _slot: ViewerSlot,
+}
+
+struct ViewerSlot;
+impl Drop for ViewerSlot {
+    fn drop(&mut self) {
+        VIEWER.store(false, Ordering::Release);
+    }
+}
+
+impl ViewerStream {
+    /// Host-only entry point. The executable and fixed projection must be
+    /// backed by a private run lease retained until the stream is dropped.
+    pub fn open(
+        executable: std::path::PathBuf,
+        snapshot: std::path::PathBuf,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        VIEWER
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "Native viewer is busy."))?;
+        let slot = ViewerSlot;
+        let launch = Launch {
+            executable,
+            snapshot,
+            arguments: vec![super::VIEWER_ENTRY.into()],
+        };
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+        let stream = Stream::open_role(&launch, Role::Viewer, cancel, deadline)?;
+        Ok(Self {
+            stream,
+            _slot: slot,
+        })
+    }
+
+    pub fn poll(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8; CHUNK],
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<Progress> {
+        self.stream.poll_transport(input, output, cancel, deadline)
+    }
+
+    pub fn wait(&self, input_pending: bool) -> io::Result<()> {
+        self.stream.wait(input_pending)
+    }
+}
+
 pub(super) fn check(cancel: &AtomicBool, deadline: Instant) -> io::Result<()> {
     if cancel.load(Ordering::Acquire) {
         Err(io::Error::new(
@@ -296,7 +390,18 @@ pub(super) fn check(cancel: &AtomicBool, deadline: Instant) -> io::Result<()> {
     }
 }
 fn limit() -> io::Error {
-    io::Error::other("Native service transport budget exhausted.")
+    io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        "Native service transport budget exhausted.",
+    )
+}
+
+fn service_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        io::Error::other(error)
+    } else {
+        error
+    }
 }
 
 #[cfg(test)]
@@ -337,7 +442,7 @@ mod tests {
     #[test]
     fn cpu_allows_use_beyond_filter_lifetime_but_rejects_bursts_and_rollback() {
         let now = Instant::now();
-        let mut cpu = Cpu::new(now);
+        let mut cpu = Cpu::new(now, Role::Service);
         cpu.charge(now, Duration::from_secs(1)).unwrap();
         cpu.charge(now + WINDOW * 3, Duration::from_secs(3))
             .unwrap();
@@ -347,7 +452,7 @@ mod tests {
         assert!(cpu
             .charge(now + WINDOW * 3, Duration::from_secs(2))
             .is_err());
-        let mut cpu = Cpu::new(now);
+        let mut cpu = Cpu::new(now, Role::Service);
         assert!(cpu.charge(now, Duration::from_secs(60)).is_err());
     }
 }

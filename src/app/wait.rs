@@ -8,7 +8,8 @@ pub(super) struct Wait {
     /// Created to release the terminal.
     file: PathBuf,
     /// IDs of opened files, which stay stable through rename and Save As.
-    documents: std::collections::HashSet<u64>,
+    documents: std::collections::HashSet<super::pdf_viewer::TabTarget>,
+    seen: std::collections::HashSet<PathBuf>,
     since: Instant,
 }
 
@@ -45,6 +46,7 @@ impl HeditApp {
             paths: paths.iter().map(|p| resolve(p)).collect(),
             file,
             documents: Default::default(),
+            seen: Default::default(),
             since: Instant::now(),
         });
     }
@@ -57,17 +59,31 @@ impl HeditApp {
             .workspace
             .open
             .iter()
-            .map(|b| (b.view.id, b.page.info.path.as_deref().map(Path::new)))
+            .map(|b| {
+                (
+                    super::pdf_viewer::TabTarget::Text(b.view.id),
+                    b.page.info.path.as_deref().map(Path::new),
+                )
+            })
+            .chain(
+                self.pdf_tabs
+                    .open_paths()
+                    .filter(|(_, path)| !self.pdf_tabs.refused_path(path))
+                    .map(|(id, path)| (super::pdf_viewer::TabTarget::Pdf(id), Some(path))),
+            )
             .collect();
-        let loading =
-            self.jobs.is_running() || self.opens.pending() || !self.pending_paths.is_empty();
+        let loading = self.jobs.is_running()
+            || self.opens.pending()
+            || !self.pending_paths.is_empty()
+            || self.pdf_tabs.starting();
         self.waits.retain_mut(|wait| {
             if wait.paths.is_empty() {
                 return true; // Released when the window closes.
             }
             for (id, path) in &open {
-                if path.is_some_and(|path| wait.paths.iter().any(|p| p == path)) {
+                if let Some(path) = path.filter(|path| wait.paths.iter().any(|p| p == path)) {
                     wait.documents.insert(*id);
+                    wait.seen.insert(path.to_owned());
                 }
             }
             if open.iter().any(|(id, _)| wait.documents.contains(id)) {
@@ -76,7 +92,11 @@ impl HeditApp {
             // A file that never opened (for example, it was refused) must not
             // keep the terminal waiting forever.
             let gave_up = !loading && wait.since.elapsed() > Duration::from_secs(5);
-            if !loading && (!wait.documents.is_empty() || gave_up) {
+            let resolved = wait
+                .paths
+                .iter()
+                .all(|path| wait.seen.contains(path) || self.pdf_tabs.refused_path(path));
+            if !loading && (resolved || gave_up) {
                 release(&wait.file);
                 return false;
             }
@@ -93,7 +113,7 @@ impl HeditApp {
     pub(super) fn wait_due(&self) -> Option<Duration> {
         self.waits
             .iter()
-            .any(|w| w.documents.is_empty() && !w.paths.is_empty())
+            .any(|w| w.paths.iter().any(|path| !w.seen.contains(path)))
             .then_some(Duration::from_millis(500))
     }
 }
@@ -102,6 +122,38 @@ impl HeditApp {
 mod tests {
     use super::*;
     use crate::app::{close::Choice, tests::finish_app_job};
+
+    #[test]
+    fn closing_one_of_two_waited_files_does_not_release_the_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.txt");
+        let second = directory.path().join("second.txt");
+        let released = directory.path().join("released");
+        std::fs::write(&first, "first").unwrap();
+        std::fs::write(&second, "second").unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.wait_for(&[first.clone(), second.clone()], released.clone());
+
+        app.open_existing(&ctx, first);
+        finish_app_job(&mut app, &ctx);
+        app.track_waits();
+        app.execute(&ctx, Command::Close);
+        finish_app_job(&mut app, &ctx);
+        app.track_waits();
+        assert!(!released.exists());
+        assert!(app.wait_due().is_some());
+
+        app.open_existing(&ctx, second);
+        finish_app_job(&mut app, &ctx);
+        app.track_waits();
+        assert!(!released.exists());
+        app.execute(&ctx, Command::Close);
+        finish_app_job(&mut app, &ctx);
+        app.track_waits();
+        assert!(released.exists());
+    }
 
     #[test]
     fn a_slow_open_does_not_release_a_wait_before_the_result_arrives() {

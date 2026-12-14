@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,15 @@ spec.loader.exec_module(runner)
 
 @unittest.skipUnless(os.name == 'posix', 'macOS SDK overlays require POSIX symlinks')
 class RunZigTests(unittest.TestCase):
+    def test_signal_termination_reports_the_conventional_child_exit_status(self):
+        argv = ['run-zig.py', '--zig', '/compiler/zig', '--sdk-cache', str(self.cache)]
+        with (patch.object(sys, 'argv', argv),
+              patch.object(runner, 'macos_environment', return_value={}),
+              patch.object(runner.subprocess, 'run', return_value=subprocess.CompletedProcess([], -signal.SIGTERM))):
+            with self.assertRaises(SystemExit) as result:
+                runner.main()
+        self.assertEqual(result.exception.code, 128 + signal.SIGTERM)
+
     def setUp(self):
         self.work = tempfile.TemporaryDirectory()
         self.addCleanup(self.work.cleanup)

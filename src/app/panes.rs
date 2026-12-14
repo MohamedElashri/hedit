@@ -189,6 +189,13 @@ impl Panes {
     pub(super) fn focused_id(&self) -> u64 {
         self.views.get(self.focused).map_or(0, |p| p.group_id)
     }
+    pub(super) fn has_group(&self, id: u64) -> bool {
+        self.views.iter().any(|pane| pane.group_id == id)
+    }
+
+    pub(super) fn group_id(&self, index: usize) -> u64 {
+        self.views.get(index).map_or(0, |pane| pane.group_id)
+    }
     pub(super) fn remap(&mut self, ids: &std::collections::HashMap<u64, (u64, u64)>) {
         self.normalize();
         self.known_ids.clear();
@@ -429,6 +436,13 @@ impl HeditApp {
         {
             self.source_control.review_group = Some(self.panes.focused_id());
         }
+        if let Some(group) = self
+            .source_control
+            .review_group
+            .filter(|_| self.source_control.review_selected)
+        {
+            self.pdf_tabs.select_text(group);
+        }
         self.source_control.open = self.review_in_group(self.panes.focused);
     }
     pub(super) fn leave_review(&mut self) {
@@ -442,6 +456,7 @@ impl HeditApp {
     }
     pub(super) fn activate_review(&mut self) {
         self.leave_pinned_search();
+        self.pdf_tabs.select_text(self.panes.focused_id());
         self.source_control.review_selected = true;
         self.source_control.review_group = Some(self.panes.focused_id());
         self.source_control.open = true;
@@ -562,6 +577,7 @@ impl HeditApp {
         if self.panes.views.len() <= 1 || group >= self.panes.views.len() {
             return;
         }
+        let old_group = self.panes.focused_id();
         self.panes.views.remove(group);
         self.release_unused_pane_caches();
         self.panes.focused = self
@@ -577,6 +593,9 @@ impl HeditApp {
             3 => 3,
             _ => 4,
         };
+        let groups: Vec<_> = self.panes.views.iter().map(|pane| pane.group_id).collect();
+        self.pdf_tabs
+            .regroup(&groups, &[], old_group, self.panes.focused_id());
     }
 
     fn release_unused_pane_caches(&mut self) {
@@ -609,6 +628,8 @@ impl HeditApp {
     /// Fewer groups merge their remaining tabs into the first group.
     pub(super) fn split(&mut self, mode: u8) {
         self.sync_groups();
+        let old_group = self.panes.focused_id();
+        let prior_groups: Vec<_> = self.panes.views.iter().map(|pane| pane.group_id).collect();
         self.save_group_cursor();
         let mode = mode.min(LAYOUTS - 1);
         let count = Panes::count(mode);
@@ -630,6 +651,14 @@ impl HeditApp {
         self.panes.focused = self.panes.focused.min(count - 1);
         self.panes.mode = mode;
         self.panes.normalize();
+        let groups: Vec<_> = self.panes.views.iter().map(|pane| pane.group_id).collect();
+        let new_groups: Vec<_> = groups
+            .iter()
+            .copied()
+            .filter(|id| !prior_groups.contains(id))
+            .collect();
+        self.pdf_tabs
+            .regroup(&groups, &new_groups, old_group, self.panes.focused_id());
         self.attach_group_tab(self.panes.focused, current.id);
         self.panes.views[self.panes.focused].save(&self.workspace.open[self.workspace.active]);
         if mode == 0 {
@@ -666,6 +695,15 @@ impl HeditApp {
             return;
         }
         if carry {
+            if self
+                .pdf_tabs
+                .move_active(self.panes.focused_id(), self.panes.group_id(next))
+            {
+                self.save_group_cursor();
+                self.panes.focused = next;
+                self.restore_focused_group();
+                return;
+            }
             let id = self.active().view.id;
             self.move_group_tab(self.panes.focused, next, id, usize::MAX);
             return;
@@ -714,7 +752,7 @@ impl HeditApp {
         self.pinned_search
             .retain_groups(|id| self.panes.views.iter().any(|pane| pane.group_id == id));
         if self.panes.mode == 0 {
-            if !self.pinned_search_pane(ui) {
+            if !self.pdf_pane(ui) && !self.pinned_search_pane(ui) {
                 self.document_breadcrumbs(ui);
                 self.editor_pane(ui, 0);
             }
@@ -762,7 +800,7 @@ impl HeditApp {
                     let before = ui.available_rect_before_wrap();
                     if self.review_in_group(number) {
                         self.source_control_contents(ui);
-                    } else if !self.pinned_search_pane(ui) {
+                    } else if !self.pdf_pane(ui) && !self.pinned_search_pane(ui) {
                         self.document_breadcrumbs(ui);
                         self.editor_pane(ui, number);
                     }

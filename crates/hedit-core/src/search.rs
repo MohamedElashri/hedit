@@ -88,22 +88,35 @@ impl Options {
         if query.is_empty() || query.len() > 4096 {
             return Err("Enter 1–4096 bytes to search.".into());
         }
-        let mut pattern = if self.regex {
+        let pattern = if self.regex {
             query.to_owned()
         } else {
             regex::escape(query)
         };
-        if self.whole_word {
-            pattern = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
-        }
-        RegexBuilder::new(&pattern)
-            .case_insensitive(!self.case_sensitive)
-            .multi_line(true)
-            .crlf(true)
-            .size_limit(2 * 1024 * 1024)
-            .dfa_size_limit(4 * 1024 * 1024)
-            .build()
-            .map_err(|e| e.to_string())
+        let compile = |pattern: &str| {
+            RegexBuilder::new(pattern)
+                .case_insensitive(!self.case_sensitive)
+                .multi_line(true)
+                .crlf(true)
+                .size_limit(2 * 1024 * 1024)
+                .dfa_size_limit(4 * 1024 * 1024)
+                .build()
+        };
+        let wrap = |separator| format!(r"\b{{start-half}}(?:{pattern}{separator})\b{{end-half}}");
+        let result = if self.whole_word {
+            compile(&wrap("")).or_else(|error| {
+                // In verbose mode a trailing comment hides the word-boundary
+                // wrapper. End the comment if the original regex was valid.
+                if self.regex && compile(&pattern).is_ok() {
+                    compile(&wrap("\n"))
+                } else {
+                    Err(error)
+                }
+            })
+        } else {
+            compile(&pattern)
+        };
+        result.map_err(|e| e.to_string())
     }
 }
 pub fn matches(
@@ -218,6 +231,7 @@ pub fn replace_matches(
         if let Some(regex) = captures {
             let captures = regex
                 .captures_at(text, hit.start)
+                .filter(|values| values.get_match().range() == *hit)
                 .ok_or("Search match changed.")?;
             let mut overflow = false;
             regex_automata::util::interpolate::string(

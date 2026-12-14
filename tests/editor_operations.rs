@@ -63,3 +63,24 @@ fn duplicating_multiple_caret_lines_keeps_a_separator_at_eof() {
     );
     assert_eq!(result.text, "first\nfirst\nlast\nlast");
 }
+#[test]
+fn fallback_references_do_not_match_a_prefix_of_an_accented_identifier() {
+    let found = intelligence::references("e\u{301} = 1\ne = 2", "e", 10);
+    assert_eq!(found.iter().map(|p| p.line).collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn snippet_mirrors_use_the_resolved_nested_forward_default() {
+    let expanded = intelligence::expand_fields("$1 ${1:<$2>} $1 ${2:yes}", "");
+    assert_eq!(expanded.text, "<yes> <yes> <yes> yes");
+    assert_eq!(expanded.fields[1], [(7, 10), (18, 21)]);
+    let choice = intelligence::expand_fields("${1|first,second|} ${1:ignored} $1", "");
+    assert_eq!(choice.text, "first first first");
+}
+
+#[test]
+fn unfinished_snippet_field_is_literal() {
+    let expanded = intelligence::expand_fields("before ${1:unfinished", "");
+    assert_eq!(expanded.text, "before ${1:unfinished");
+    assert_eq!(expanded.fields, [vec![(21, 21)]]);
+}

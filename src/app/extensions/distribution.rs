@@ -87,6 +87,9 @@ impl Bundle {
             .map(|signer| signer.verify(&self.release, &self.manifest))
             .transpose()?;
         let manifest = manifest::parse_manifest(&self.manifest)?;
+        if manifest.viewer.is_some() && publisher.is_none() {
+            return Err("Viewer bundles require a publisher signature.".into());
+        }
         Ok((
             manifest,
             Release {
@@ -229,6 +232,12 @@ fn authoring_manifest(path: &Path, original: &str) -> Result<String, String> {
         return Err(format!(
             "Manifest exceeds the {MAX_MANIFEST_BYTES}-byte limit."
         ));
+    }
+    if fields.get("api_version").is_some_and(|value| {
+        serde_json::from_str::<u32>(value.get()).ok() == Some(super::viewer::API_VERSION)
+    }) {
+        manifest::parse_manifest(original)?;
+        return Ok(original.to_owned());
     }
     let directory = path
         .parent()
@@ -422,7 +431,11 @@ fn pack(
     version(release)?;
     let original = open_source(path)?;
     let manifest = authoring_manifest(path, &original)?;
-    let sdk = manifest::parse_manifest(&manifest)?.sdk;
+    let definition = manifest::parse_manifest(&manifest)?;
+    if definition.viewer.is_some() && sign.is_none() {
+        return Err("Viewer bundles require --publisher and --sign-key.".into());
+    }
+    let sdk = definition.sdk;
     let publisher = if let Some((name, keyfile)) = sign {
         validate_name(name)?;
         let secret = Zeroizing::new(read_cli_file(keyfile, 32)?);
@@ -482,11 +495,15 @@ pub(crate) fn run_cli(args: &[OsString]) -> Result<(), String> {
         }
         [verb, path] if verb == "check" => {
             let (manifest, release) = load_cli_manifest(Path::new(path))?;
-            println!(
-                "{} ({} commands)",
-                manifest.id,
-                manifest.command_labels().len()
-            );
+            if let Some(viewer) = &manifest.viewer {
+                println!("{} (document viewer: {})", manifest.id, viewer.title);
+            } else {
+                println!(
+                    "{} ({} commands)",
+                    manifest.id,
+                    manifest.command_labels().len()
+                );
+            }
             if let Some(release) = release {
                 println!("Version {}", release.version);
                 if let Some(publisher) = release.publisher {

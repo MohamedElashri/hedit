@@ -140,8 +140,11 @@ impl Options {
                 Some("--ssh-use-config-jump") => routing.jump = true,
                 Some("--ssh-forward-config-ports") => routing.forwards = true,
                 Some("--session-dir") => {
-                    options.session_dir =
-                        Some(args.next().ok_or("--session-dir needs a directory")?.into())
+                    let directory = args
+                        .next()
+                        .filter(|value| value == "-" || !value.as_encoded_bytes().starts_with(b"-"))
+                        .ok_or("--session-dir needs a directory. Prefix a relative name starting with '-' with ./")?;
+                    options.session_dir = Some(directory.into());
                 }
                 Some("--new") => options.new_buffer = true,
                 Some("--wait" | "-w") => options.wait = true,

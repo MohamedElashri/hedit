@@ -24,6 +24,28 @@ fn location_suffix(suffix: &str) -> Option<&str> {
     .then_some(suffix)
 }
 
+fn escaped(value: &str, at: usize) -> bool {
+    value.as_bytes()[..at]
+        .iter()
+        .rev()
+        .take_while(|&&ch| ch == b'\\')
+        .count()
+        % 2
+        != 0
+}
+
+fn quoted_path(path: &str, quote: char, suffix: &str) -> Option<String> {
+    let mut unescaped = String::new();
+    for (offset, ch) in path.char_indices() {
+        if ch == quote && escaped(path, offset) {
+            unescaped.pop();
+        }
+        unescaped.push(ch);
+    }
+    unescaped.push_str(suffix);
+    clean(&unescaped)
+}
+
 /// A selection takes precedence; otherwise inspect the cursor's line only.
 /// Quoted paths may contain spaces; bare paths stop at common source delimiters.
 pub fn at(text: &str, selection: Selection) -> Option<String> {
@@ -34,11 +56,12 @@ pub fn at(text: &str, selection: Selection) -> Option<String> {
         let unwrapped = ['\'', '"', '`', '<'].into_iter().find_map(|open| {
             let close = if open == '<' { '>' } else { open };
             let (path, suffix) = selected.strip_prefix(open)?.rsplit_once(close)?;
-            if suffix.is_empty() {
-                clean(path)
+            let suffix = if suffix.is_empty() {
+                suffix
             } else {
-                clean(&format!("{path}{}", location_suffix(suffix)?))
-            }
+                location_suffix(suffix)?
+            };
+            quoted_path(path, close, suffix)
         });
         return unwrapped.or_else(|| clean(selected));
     }
@@ -60,7 +83,7 @@ pub fn at(text: &str, selection: Selection) -> Option<String> {
     let mut quoted = None;
     for (offset, ch) in line.char_indices() {
         match quoted {
-            Some((quote, begin)) if ch == quote => {
+            Some((quote, begin)) if ch == quote && (quote == '>' || !escaped(line, offset)) => {
                 let after_quote = offset + ch.len_utf8();
                 let suffix = line[after_quote..]
                     .split(|c: char| c != ':' && !c.is_ascii_digit())
@@ -70,7 +93,7 @@ pub fn at(text: &str, selection: Selection) -> Option<String> {
                 let suffix = location_suffix(suffix).unwrap_or_default();
                 let end = after_quote + suffix.len();
                 if begin - 1 <= position && position <= end {
-                    return clean(&format!("{}{suffix}", &line[begin..offset]));
+                    return quoted_path(&line[begin..offset], quote, suffix);
                 }
                 quoted = None;
             }

@@ -121,6 +121,12 @@ the filter or service role. It rejects scripts, unsafe paths, writable or
 aliased images, and excessive arguments or metadata. The tool gets a read-only
 image and snapshot. The live workspace stays with the host.
 
+The PDF Viewer uses the same process boundary with its own limits. The approved
+worker reads a private, read-only snapshot of the selected PDF. The host checks
+page dimensions, tile lengths and deadlines, and clears cached previews when
+approval is revoked. The wire format and limits live in
+`crates/hedit-protocol/src/viewer.rs` and `crates/hedit-broker/src/viewer.rs`.
+
 | Filter resource | Bound |
 | --- | --- |
 | Admission | Four native processes per editor. Persistent services can occupy three. |

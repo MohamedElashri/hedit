@@ -14,9 +14,14 @@ harness = false
 name = "native_tools"
 harness = false
 
+[[test]]
+name = "native_viewer"
+harness = false
+
 [dependencies]
 hedit-plugin = { path = "../hedit-plugin" }
 hedit-core = { path = "../hedit-core" }
+hedit-protocol = { path = "../hedit-protocol" }
 cap-std = "=4.0.3"
 cap-fs-ext = "=4.0.3"
 serde = { version = "1", features = ["derive"] }

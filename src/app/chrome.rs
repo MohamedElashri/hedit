@@ -321,9 +321,13 @@ impl HeditApp {
                         let total = self.tab_strip.width();
                         let active = self.workspace.active;
                         let origin = ui.cursor().min;
-                        if self
-                            .tab_strip
-                            .reveal(self.active().view.id, active, viewport.width())
+                        let pdf_selected = self.showing_pdf();
+                        if !pdf_selected
+                            && self.tab_strip.reveal(
+                                self.active().view.id,
+                                active,
+                                viewport.width(),
+                            )
                         {
                             ui.scroll_to_rect(
                                 egui::Rect::from_min_max(
@@ -354,6 +358,7 @@ impl HeditApp {
                                 let buffer = &self.workspace.open[index];
                                 let active = index == self.workspace.active
                                     && !self.source_control.open
+                                    && !pdf_selected
                                     && !self.showing_pinned_search();
                                 let can_close = self.workspace.can_close(index);
                                 let button = self.tab_strip.button(
@@ -606,6 +611,7 @@ impl HeditApp {
                                 }
                             }
                             ui.add_space(total - self.tab_strip.offset(visible.end));
+                            self.pdf_tabs(ui, self.panes.focused);
                             self.pinned_search_tab_strip(ui);
                             if self.source_control.review_tab {
                                 ui.horizontal(|ui| {

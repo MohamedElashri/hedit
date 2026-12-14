@@ -43,7 +43,7 @@ fn normalize(name: &str) -> String {
 /// style, and skips bold and italic styles.
 pub fn find(family: &str, dirs: &[PathBuf]) -> Result<PathBuf, String> {
     let path = Path::new(family);
-    if path.is_absolute() {
+    if explicit_path(family) {
         return path
             .is_file()
             .then(|| path.to_owned())
@@ -79,17 +79,27 @@ pub fn find(family: &str, dirs: &[PathBuf]) -> Result<PathBuf, String> {
             if !matches!(extension.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
                 continue;
             }
-            let stem = normalize(&path.file_stem().unwrap_or_default().to_string_lossy());
+            let filename = path.file_stem().unwrap_or_default().to_string_lossy();
+            let stem = normalize(&filename);
             let Some(style) = stem.strip_prefix(&wanted) else {
                 continue;
             };
             let rank = match style {
-                "" | "regular" | "book" => 0,
-                s if s.contains("bold") || s.contains("italic") || s.contains("oblique") => {
-                    continue
+                "" | "regular" | "book" | "normal" | "roman" | "mt" | "psmt" => 0,
+                "vf" | "variable" | "wght" => 1,
+                style if style.starts_with("variablefont") => 1,
+                "thin" | "extralight" | "light" | "medium" => 2,
+                style
+                    if !["bold", "italic", "oblique"]
+                        .iter()
+                        .any(|part| style.contains(part))
+                        && filename
+                            .match_indices(['-', '_', ' '])
+                            .any(|(at, _)| normalize(&filename[..at]) == wanted) =>
+                {
+                    2
                 }
-                s if s.ends_with("regular") => 1,
-                _ => 2,
+                _ => continue,
             };
             if best.as_ref().is_none_or(|(r, p)| (rank, &path) < (*r, p)) {
                 best = Some((rank, path));
@@ -108,17 +118,24 @@ fn readable(path: &str) -> bool {
         .any(|e| lower.ends_with(e))
 }
 
+fn explicit_path(value: &str) -> bool {
+    let path = Path::new(value);
+    path.is_absolute() || (readable(value) && path.is_file())
+}
+
+fn fontconfig_row(line: &str) -> Option<(PathBuf, u32, &str)> {
+    let mut parts = line.rsplitn(3, '|');
+    let (style, index, file) = (parts.next()?, parts.next()?.parse().ok()?, parts.next()?);
+    readable(file).then(|| (PathBuf::from(file), index, style))
+}
+
 /// The best face from `fc-list` lines of `file|index|style`: a readable file,
 /// the regular style first, then other upright styles, then any.
 pub fn pick_face(listing: &str) -> Option<(PathBuf, u32)> {
     listing
         .lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(3, '|');
-            let (file, index, style) = (parts.next()?, parts.next()?, parts.next()?);
-            if !readable(file) {
-                return None;
-            }
+            let (file, index, style) = fontconfig_row(line)?;
             // fontconfig lists other weights with "Regular" as an alias, as in
             // "Black,Regular"; the face's own style is the first name.
             let style = style.to_ascii_lowercase();
@@ -143,7 +160,7 @@ pub fn pick_face(listing: &str) -> Option<(PathBuf, u32)> {
             } else {
                 1
             };
-            Some((rank, PathBuf::from(file), index.parse().unwrap_or(0)))
+            Some((rank, file, index))
         })
         .min_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)))
         .map(|(_, file, index)| (file, index))
@@ -162,7 +179,7 @@ fn fontconfig_face(family: &str) -> Option<(PathBuf, u32)> {
 /// Read the font for `family` (a family name or a font file path) with its
 /// face index, refusing files over 64 MiB.
 pub fn load(family: &str) -> Result<(Vec<u8>, u32), String> {
-    let (path, index) = if Path::new(family).is_absolute() {
+    let (path, index) = if explicit_path(family) {
         (find(family, &[])?, 0)
     } else {
         match fontconfig_face(family) {
@@ -196,7 +213,7 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("he", "Hebrew"),
     ("hi", "Devanagari"),
     ("th", "Thai"),
-    ("zh-cn", "CJK"),
+    ("zh", "CJK"),
     ("ja", "CJK"),
     ("ko", "CJK"),
     ("el", "Greek"),
@@ -224,7 +241,9 @@ pub fn parse_fc_list(output: &str) -> Vec<Family> {
         let langs: Vec<&str> = langs.split('|').collect();
         let mut scripts: Vec<&'static str> = vec![];
         for (lang, script) in LANGUAGES {
-            if langs.contains(lang) && !scripts.contains(script) {
+            if langs.iter().any(|tag| tag.split('-').next() == Some(*lang))
+                && !scripts.contains(script)
+            {
                 scripts.push(script);
             }
         }
@@ -379,11 +398,9 @@ fn candidates(sample: &str) -> Vec<(PathBuf, u32)> {
         .lines()
         .take(12)
         .filter_map(|line| {
-            let mut parts = line.splitn(3, '|');
-            let (file, index, style) = (parts.next()?, parts.next()?, parts.next()?);
+            let (file, index, style) = fontconfig_row(line)?;
             let style = style.to_ascii_lowercase();
-            (style.starts_with("regular") || style.starts_with("book"))
-                .then(|| (PathBuf::from(file), index.parse().unwrap_or(0)))
+            (style.starts_with("regular") || style.starts_with("book")).then_some((file, index))
         })
         .collect();
     // Noto fonts are designed for these scripts; prefer them to broad fonts.

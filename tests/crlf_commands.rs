@@ -20,3 +20,11 @@ fn text_commands_keep_crlf_intact_at_either_end_key_position() {
         "/**/\r\n"
     );
 }
+#[test]
+fn split_into_lines_keeps_a_partial_crlf_out_of_the_selection() {
+    let batch = hedit::advanced::split_into_lines(
+        "ab\r\ncd",
+        &[hedit::advanced::Selection { anchor: 0, head: 3 }],
+    );
+    assert_eq!(batch, [hedit::advanced::Selection { anchor: 0, head: 2 }]);
+}

@@ -38,7 +38,7 @@ mod windows;
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 mod stream;
-pub use stream::{Progress, Stream};
+pub use stream::{Progress, Stream, ViewerStream};
 struct Admission;
 impl Admission {
     fn acquire() -> io::Result<Self> {
@@ -70,24 +70,34 @@ impl Drop for Admission {
 
 const HELPER: &str = "--hedit-tool-worker";
 const SERVICE_HELPER: &str = "--hedit-tool-service";
+const VIEWER_HELPER: &str = "--hedit-viewer-worker";
+pub(crate) const VIEWER_DOCUMENT: &str = "document.pdf";
+pub(crate) const VIEWER_MAX_DOCUMENT: u64 = 128 * 1024 * 1024;
+pub const VIEWER_ENTRY: &str = "--hedit-paged-raster-v1";
 /// Chosen only by trusted host launch paths, never by a Lua message/header.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
     Filter,
     Service,
+    Viewer,
 }
 impl Role {
     pub(crate) fn cpu_seconds(self) -> u64 {
         match self {
             Self::Filter => 2,
-            Self::Service => 60,
+            Self::Service | Self::Viewer => 60,
         }
     }
+    pub(crate) fn memory_bytes(self) -> usize {
+        (if self == Self::Viewer { 512 } else { 256 }) * 1024 * 1024
+    }
+
     #[cfg(unix)]
     fn argument(self) -> &'static str {
         match self {
             Self::Filter => HELPER,
             Self::Service => SERVICE_HELPER,
+            Self::Viewer => VIEWER_HELPER,
         }
     }
 }
@@ -172,6 +182,41 @@ impl Launch {
         }
         Ok(())
     }
+    fn validate_role(&self, role: Role) -> io::Result<()> {
+        self.validate()?;
+        if role != Role::Viewer {
+            return Ok(());
+        }
+        let mut entries = std::fs::read_dir(&self.snapshot)?;
+        let document = entries.next().ok_or_else(invalid)??;
+        if self.arguments != [VIEWER_ENTRY]
+            || document.file_name() != VIEWER_DOCUMENT
+            || entries.next().is_some()
+        {
+            return Err(invalid());
+        }
+        let metadata = std::fs::symlink_metadata(document.path())?;
+        if !metadata.is_file() || metadata.len() > VIEWER_MAX_DOCUMENT {
+            return Err(invalid());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let directory = std::fs::symlink_metadata(&self.snapshot)?;
+            // SAFETY: geteuid has no input and reports the current process owner.
+            let user = unsafe { libc::geteuid() };
+            if metadata.uid() != user
+                || metadata.nlink() != 1
+                || metadata.mode() & 0o377 != 0
+                || directory.uid() != user
+                || directory.mode() & 0o077 != 0
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate_arguments(arguments: &[String]) -> io::Result<()> {
         if arguments.len() > 32
             || arguments.iter().any(|arg| arg.contains('\0'))
@@ -282,6 +327,8 @@ pub fn run_if_requested(args: &[std::ffi::OsString]) -> Option<bool> {
         Role::Filter
     } else if args == [SERVICE_HELPER] {
         Role::Service
+    } else if args == [VIEWER_HELPER] {
+        Role::Viewer
     } else {
         return None;
     };

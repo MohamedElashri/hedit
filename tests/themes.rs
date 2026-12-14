@@ -402,3 +402,40 @@ fn run_test_pass(
     output.textures_delta.clear();
     output
 }
+#[test]
+fn theme_names_are_unique_ignoring_unicode_case() {
+    assert_eq!(
+        hedit::theme::unique_name("Éclipse", ["éclipse", "ÉCLIPSE 2"].into_iter()),
+        "Éclipse 3"
+    );
+}
+
+#[test]
+fn theme_name_collision_suffix_stays_within_the_name_limit() {
+    let name = "a".repeat(80);
+    let mut theme = hedit::theme::Theme::paper();
+    theme.name = hedit::theme::unique_name(&name, [name.as_str()].into_iter());
+    assert!(theme.name.ends_with(" 2"));
+    theme.validate().unwrap();
+}
+
+#[test]
+fn surrounding_spaces_cannot_hide_a_reserved_theme_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut theme = hedit::theme::Theme::paper();
+    theme.name = format!(" {} ", theme.name);
+    assert!(hedit::theme::save_to_library(directory.path(), &theme, None).is_err());
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn themes_with_long_unicode_names_can_be_saved_beside_slug_collisions() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut theme = hedit::theme::Theme::paper();
+    theme.name = "𐐀".repeat(75);
+    let first = hedit::theme::save_to_library(directory.path(), &theme, None).unwrap();
+    theme.name.push('𐐀');
+    let second = hedit::theme::save_to_library(directory.path(), &theme, None).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(hedit::theme::Theme::load(&second).unwrap().name, theme.name);
+}

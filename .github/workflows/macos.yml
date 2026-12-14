@@ -138,7 +138,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [sdk_protocol, lsp_wire]
+        target: [sdk_protocol, lsp_wire, viewer_wire]
     name: AddressSanitizer protocol fuzzing (${{ matrix.target }})
     runs-on: ubuntu-24.04
     timeout-minutes: 25

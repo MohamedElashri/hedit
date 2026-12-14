@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+exclude = ["vendor/hayro-syntax"]
+
+[package]
+name = "hedit-pdf-worker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[dependencies]
+hayro = { version = "=0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+hedit-protocol = { path = "../../crates/hedit-protocol" }
+
+[patch.crates-io]
+hayro-syntax = { path = "vendor/hayro-syntax" }
+
+[profile.release]
+strip = true

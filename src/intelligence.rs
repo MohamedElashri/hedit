@@ -110,7 +110,7 @@ pub fn definitions(text: &str, name: &str, _path: &Path) -> Vec<Place> {
 }
 
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    crate::completion::is_word_char(c)
 }
 
 /// Lines that use `name` as a whole word, with the first use on each line.
@@ -155,7 +155,13 @@ pub struct Expansion {
 /// mirrors the first one's text), `$0`, and `${SELECTION}`. `\$`, `\}`, and
 /// `\\` are literal, as is a `$` that starts none of these.
 pub fn expand_fields(body: &str, selection: &str) -> Expansion {
-    expand_fields_bounded(body, selection, None, usize::MAX).expect("unbounded snippet expansion")
+    expand_fields_bounded(body, selection, None, usize::MAX).unwrap_or_else(|| {
+        let end = body.chars().count();
+        Expansion {
+            text: body.to_owned(),
+            fields: vec![vec![(end, end)]],
+        }
+    })
 }
 
 /// Expand fields and literal variables with an output byte limit. Providing a
@@ -173,6 +179,10 @@ pub fn expand_fields_bounded(
         filename,
         max_bytes,
         defaults: Default::default(),
+        templates: Default::default(),
+        resolving: Default::default(),
+        mode: FieldMode::Discover,
+        depth: 0,
         defined: Default::default(),
         text: String::new(),
         count: 0,
@@ -181,7 +191,7 @@ pub fn expand_fields_bounded(
     first.parse(&mut 0, false)?;
     // A bare `$1` before `${1:text}` still shows `text`.
     let mut parser = FieldParser {
-        defaults: first.defaults,
+        mode: FieldMode::Render,
         defined: Default::default(),
         text: String::new(),
         count: 0,
@@ -205,12 +215,29 @@ pub fn expand_fields_bounded(
     Some(Expansion { text, fields })
 }
 
+#[derive(Clone)]
+enum FieldTemplate {
+    Body(usize),
+    Choice(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldMode {
+    Discover,
+    Render,
+    Mirror,
+}
+
 struct FieldParser<'a> {
     chars: &'a [char],
     selection: &'a str,
     filename: Option<&'a str>,
     max_bytes: usize,
     defaults: std::collections::HashMap<u32, String>,
+    templates: std::collections::HashMap<u32, FieldTemplate>,
+    resolving: BTreeSet<u32>,
+    mode: FieldMode,
+    depth: usize,
     defined: BTreeSet<u32>,
     text: String,
     /// Characters in `text`.
@@ -241,7 +268,35 @@ impl FieldParser<'_> {
         Some(number)
     }
     fn field(&mut self, number: u32, start: usize) {
-        self.fields.push((number, (start, self.count)));
+        if self.mode == FieldMode::Render {
+            self.fields.push((number, (start, self.count)));
+        }
+    }
+
+    fn mirror(&mut self, number: u32) -> Option<()> {
+        if self.mode == FieldMode::Discover {
+            return Some(());
+        }
+        if let Some(value) = self.defaults.get(&number).cloned() {
+            return self.push(&value);
+        }
+        let Some(template) = self.templates.get(&number).cloned() else {
+            return Some(());
+        };
+        if !self.resolving.insert(number) {
+            return Some(());
+        }
+        let byte = self.text.len();
+        let mode = std::mem::replace(&mut self.mode, FieldMode::Mirror);
+        let emitted = match template {
+            FieldTemplate::Body(mut start) => self.parse(&mut start, true),
+            FieldTemplate::Choice(choice) => self.push(&choice),
+        };
+        self.mode = mode;
+        self.resolving.remove(&number);
+        emitted?;
+        self.defaults.insert(number, self.text[byte..].to_owned());
+        Some(())
     }
     // A choice starts with its first value selected for editing.
     fn choice(&self, mut at: usize) -> Option<(usize, String)> {
@@ -265,7 +320,7 @@ impl FieldParser<'_> {
         None
     }
     /// Skip a repeated default and any placeholders inside its unused text.
-    fn skip_default(&self, at: &mut usize) {
+    fn skip_default(&self, at: &mut usize) -> bool {
         let mut depth = 1;
         while let Some(&ch) = self.chars.get(*at) {
             *at += 1;
@@ -304,15 +359,29 @@ impl FieldParser<'_> {
                 '}' => {
                     depth -= 1;
                     if depth == 0 {
-                        return;
+                        return true;
                     }
                 }
                 _ => {}
             }
         }
+        false
     }
     /// Parse until the end, or until an unescaped `}` when `nested`.
     fn parse(&mut self, at: &mut usize, nested: bool) -> Option<()> {
+        // Defaults can reference other defaults, even without lexical nesting.
+        // Bound both kinds of recursion before processing user snippets.
+        const MAX_DEPTH: usize = 64;
+        if self.depth == MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let result = self.parse_fields(at, nested);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_fields(&mut self, at: &mut usize, nested: bool) -> Option<()> {
         let chars = self.chars;
         while *at < chars.len() {
             let c = chars[*at];
@@ -329,9 +398,7 @@ impl FieldParser<'_> {
                     let mut next = *at + 1;
                     if let Some(number) = self.number(&mut next) {
                         let start = self.count;
-                        if let Some(default) = self.defaults.get(&number).cloned() {
-                            self.push(&default)?;
-                        }
+                        self.mirror(number)?;
                         self.field(number, start);
                         *at = next;
                         continue;
@@ -358,38 +425,43 @@ impl FieldParser<'_> {
                             match chars.get(inner) {
                                 Some('}') => {
                                     let start = self.count;
-                                    if let Some(default) = self.defaults.get(&number).cloned() {
-                                        self.push(&default)?;
-                                    }
+                                    self.mirror(number)?;
                                     self.field(number, start);
                                     *at = inner + 1;
                                     continue;
                                 }
                                 Some(':') => {
                                     let start = self.count;
-                                    *at = inner + 1;
-                                    if self.defined.insert(number) {
-                                        let byte = self.text.len();
-                                        self.parse(at, true)?;
-                                        self.defaults
-                                            .entry(number)
-                                            .or_insert_with(|| self.text[byte..].to_owned());
-                                    } else {
-                                        self.skip_default(at);
-                                        if let Some(default) = self.defaults.get(&number).cloned() {
-                                            self.push(&default)?;
+                                    let body = inner + 1;
+                                    let mut after = body;
+                                    if self.skip_default(&mut after) {
+                                        if self.mode != FieldMode::Mirror
+                                            && self.defined.insert(number)
+                                        {
+                                            if self.mode == FieldMode::Discover {
+                                                self.templates
+                                                    .insert(number, FieldTemplate::Body(body));
+                                            }
+                                            *at = body;
+                                            self.parse(at, true)?;
+                                        } else {
+                                            *at = after;
+                                            self.mirror(number)?;
                                         }
+                                        self.field(number, start);
+                                        continue;
                                     }
-                                    self.field(number, start);
-                                    continue;
                                 }
                                 Some('|') => {
                                     if let Some((end, choice)) = self.choice(inner + 1) {
                                         let start = self.count;
-                                        self.defined.insert(number);
-                                        let value =
-                                            self.defaults.entry(number).or_insert(choice).clone();
-                                        self.push(&value)?;
+                                        let first = self.mode != FieldMode::Mirror
+                                            && self.defined.insert(number);
+                                        if first && self.mode == FieldMode::Discover {
+                                            self.templates
+                                                .insert(number, FieldTemplate::Choice(choice));
+                                        }
+                                        self.mirror(number)?;
                                         self.field(number, start);
                                         *at = end;
                                         continue;

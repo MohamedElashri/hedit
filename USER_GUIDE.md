@@ -843,6 +843,21 @@ Signature verification identifies the publisher. Command and resource approval
 remain separate. See the [extension reference](docs/extensions.md) for examples,
 manifest fields, fixture tests, and bundle signing.
 
+### PDF Viewer
+
+The experimental viewer opens local, unencrypted PDFs in read-only tabs.
+Use a Hedit build that trusts the PDF publisher, the signed extension bundle,
+and the worker executable for your platform.
+
+1. In **Settings → Extensions → Install from file…**, select the signed bundle.
+2. Select the matching worker executable in the PDF Viewer entry and approve it.
+3. Open a PDF as you would any local file.
+
+Limits are 128 MiB and 10,000 pages per file. Use **Reload** if a regenerated PDF
+stays stale. Hedit keeps the last preview if a reload fails. Reopen PDF tabs
+after restarting. Approve each replacement worker in Extensions. Revoke
+approval there to clear cached previews.
+
 ## Appearance
 
 **Preferences → Color theme…** previews built-in/custom themes; Enter keeps one,

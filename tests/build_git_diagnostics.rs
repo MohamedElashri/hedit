@@ -77,3 +77,55 @@ fn untracked_text_diff_marks_a_missing_final_newline() {
         diff.patch
     );
 }
+#[test]
+fn nvcc_diagnostics_resolve_paths_containing_parentheses() {
+    let systems = hedit::build::defaults();
+    let system = systems
+        .iter()
+        .find(|system| system.name.starts_with("CUDA"))
+        .unwrap();
+    let rows = hedit::build::locations(
+        "results (draft)/kernel.cu(12): error: expected ;",
+        &system.file_regex,
+        std::path::Path::new("."),
+        0,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].file,
+        std::path::Path::new("./results (draft)/kernel.cu")
+    );
+    assert_eq!(rows[0].line, 12);
+}
+
+#[test]
+fn gcc_diagnostics_without_a_column_keep_the_location_and_message() {
+    let systems = hedit::build::defaults();
+    let system = systems
+        .iter()
+        .find(|system| system.name == "C (gcc)")
+        .unwrap();
+    let rows = hedit::build::locations(
+        "src/main.c:27: warning: missing include",
+        &system.file_regex,
+        std::path::Path::new("."),
+        0,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].line, 27);
+    assert_eq!(rows[0].column, None);
+    assert_eq!(rows[0].message, "warning: missing include");
+}
+
+#[test]
+fn colored_diagnostics_do_not_include_display_codes_in_paths_or_messages() {
+    let rows = hedit::build::locations(
+        "\x1b[01msrc/main.c:2:3:\x1b[m \x1b[31merror:\x1b[m bad",
+        r"^(.+?):(\d+):(\d+): (.*)$",
+        std::path::Path::new("."),
+        0,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].file, std::path::Path::new("./src/main.c"));
+    assert_eq!(rows[0].message, "error: bad");
+}

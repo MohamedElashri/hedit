@@ -55,3 +55,13 @@ not a reason to suppress ABI guards or report coverage-only evidence as sanitize
 codec, fragmented input and encode/decode invariants. It does not launch a server
 or establish broker authority. Retain sanitizer logs and the corpus with the
 source revision when recording a campaign.
+
+## Paged raster framing
+
+`cargo +nightly fuzz run viewer_wire -- -max_len=65576` exercises viewer
+request and reply decoding, correlation checks and the binary tile descriptor
+without allocating a pixel buffer. To use the repository campaign runner:
+
+```sh
+python3 scripts/fuzz-plugin-codec.py --target viewer_wire --sanitizer address --seconds 600
+```

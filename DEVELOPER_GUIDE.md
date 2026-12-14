@@ -144,6 +144,7 @@ and display latency. Keep collection/file I/O off the UI thread.
 | SSH transport, worker, journal, path isolation | `crates/hedit-remote/` |
 | Shared Lua runtime and native sandbox adapters | `crates/hedit-plugin/` |
 | Scoped workspace/service broker and confined native LSP host | `crates/hedit-broker/` and [broker contract](docs/plugin-broker.md) |
+| PDF viewer and worker | `src/app/pdf_viewer.rs`, `extensions/pdf/`, and `crates/hedit-protocol/src/viewer.rs` |
 | Sessions, settings, syntax, editing, updates | `src/` |
 | Native frame loop and feature panels | `src/app.rs`, `src/app/` |
 | Integration tests and SSH workspace driver | `tests/`, `tests/support/` |

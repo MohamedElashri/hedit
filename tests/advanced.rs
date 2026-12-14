@@ -1,4 +1,102 @@
 use hedit::advanced::{self as a, Fold, Projection, Selection as S};
+use hedit::editing::Operation;
+
+#[test]
+fn smart_newline_cannot_split_a_crlf_separator() {
+    let result = a::newline("a\r\nb", S::caret(2), 4, false, true, true);
+    assert_eq!(result.text, "a\r\n\r\nb");
+    assert_eq!(result.selections, [S::caret(3)]);
+}
+
+#[test]
+fn newline_clamps_the_output_caret_when_the_saved_position_is_past_eof() {
+    let result = a::newline("λ", S::caret(99), 4, false, true, false);
+    assert_eq!(result.text, "λ\n");
+    assert_eq!(result.selections, [S::caret(2)]);
+}
+
+#[test]
+fn expanding_a_backward_selection_preserves_the_active_edge() {
+    let backwards = S { anchor: 4, head: 3 };
+    let expected = S { anchor: 5, head: 2 };
+    assert_eq!(a::expand_selection("f(abc)", backwards), expected);
+    assert_eq!(a::expand_to_brackets("f(abc)", backwards), expected);
+}
+
+#[test]
+fn expanding_to_line_content_does_not_select_half_a_separator() {
+    let result = a::expand_selection("one\r\ntwo", S { anchor: 0, head: 1 });
+    assert_eq!(result, S { anchor: 0, head: 3 });
+}
+
+#[test]
+fn matching_brackets_clamps_a_cursor_past_the_buffer() {
+    assert_eq!(a::matching_bracket("(x)", 99, 8), Some((2, 0)));
+}
+
+#[test]
+fn selecting_all_occurrences_retains_the_original_overlapping_match() {
+    let original = S { anchor: 1, head: 3 };
+    assert_eq!(
+        a::occurrences("aaaaa", &[original], true),
+        [original, S { anchor: 3, head: 5 }]
+    );
+    let text = "ab ".repeat(a::MAX_SELECTIONS + 1);
+    let selection = S {
+        anchor: text.len() - 3,
+        head: text.len() - 1,
+    };
+    let matches = a::occurrences(&text, &[selection], true);
+    assert_eq!(matches.len(), a::MAX_SELECTIONS);
+    assert_eq!(matches.last(), Some(&selection));
+}
+
+#[test]
+fn word_motion_crosses_combining_marks_inside_words() {
+    let text = "e\u{301}clair next";
+    assert_eq!(a::word_boundary(text, 7, false), 0);
+    assert_eq!(a::word_boundary(text, 0, true), 8);
+}
+
+#[test]
+fn sorting_line_ranges_preserves_backward_selection() {
+    let batch = a::transform(
+        "z\na\nm\n",
+        &[S { anchor: 4, head: 0 }],
+        Operation::SortLines,
+        4,
+        false,
+        None,
+    );
+    assert_eq!(batch.text, "a\nz\nm\n");
+    assert_eq!(batch.selections, [S { anchor: 4, head: 0 }]);
+}
+
+#[test]
+fn sorting_selected_lines_with_an_eof_caret_leaves_other_lines_alone() {
+    let batch = a::transform(
+        "z\nb\na\nm\n",
+        &[S { anchor: 2, head: 6 }, S::caret(8)],
+        Operation::SortLines,
+        4,
+        false,
+        None,
+    );
+    assert_eq!(batch.text, "z\na\nb\nm\n");
+    assert_eq!(batch.selections, [S { anchor: 2, head: 6 }, S::caret(8)]);
+}
+
+#[test]
+fn converting_line_endings_maps_every_original_selection() {
+    let input = "a\r\nb\r\nc";
+    let ranges = [S::caret(4), S { anchor: 7, head: 6 }];
+    let lf = a::transform(input, &ranges, Operation::ToLf, 4, false, None);
+    assert_eq!(lf.text, "a\nb\nc");
+    assert_eq!(lf.selections, [S::caret(3), S { anchor: 5, head: 4 }]);
+    let crlf = a::transform(&lf.text, &lf.selections, Operation::ToCrlf, 4, false, None);
+    assert_eq!(crlf.text, input);
+    assert_eq!(crlf.selections, ranges);
+}
 
 #[test]
 fn sort_with_a_caret_on_the_empty_final_line_keeps_whole_buffer_behavior() {

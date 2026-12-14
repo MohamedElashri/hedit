@@ -425,6 +425,7 @@ pub fn builtin(name: &str) -> Option<Theme> {
 }
 
 pub const VERSION: u32 = 2;
+const MAX_NAME_CHARS: usize = 80;
 const BLACK: Rgb = Rgb::new(0, 0, 0);
 const ZERO: Theme = Theme {
     version: VERSION,
@@ -467,7 +468,7 @@ impl Theme {
                 self.version
             ));
         }
-        if self.name.trim().is_empty() || self.name.chars().count() > 80 {
+        if self.name.trim().is_empty() || self.name.chars().count() > MAX_NAME_CHARS {
             return Err("Theme name must contain 1–80 characters.".into());
         }
         Ok(())
@@ -671,16 +672,27 @@ pub fn load_library(dir: &Path) -> (Vec<UserTheme>, Vec<String>) {
 /// `name`, or `name 2`, `name 3`, … so it differs from every name in `taken`, ignoring case.
 pub fn unique_name<'a>(name: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
     let name = name.trim();
+    let prefix = |limit| {
+        let end = name
+            .char_indices()
+            .nth(limit)
+            .map_or(name.len(), |(byte, _)| byte);
+        name[..end].trim_end()
+    };
     let free = |candidate: &str| {
+        let candidate = candidate.to_lowercase();
         !taken
             .clone()
-            .any(|other| other.trim().eq_ignore_ascii_case(candidate))
+            .any(|other| other.trim().to_lowercase() == candidate)
     };
-    if free(name) {
-        return name.to_owned();
+    if free(prefix(MAX_NAME_CHARS)) {
+        return prefix(MAX_NAME_CHARS).to_owned();
     }
     (2..)
-        .map(|n| format!("{name} {n}"))
+        .map(|n| {
+            let suffix = format!(" {n}");
+            format!("{}{suffix}", prefix(MAX_NAME_CHARS - suffix.len()))
+        })
         .find(|candidate| free(candidate))
         .expect("a free name exists")
 }
@@ -691,7 +703,7 @@ pub fn save_to_library(
     theme: &Theme,
     existing: Option<&Path>,
 ) -> Result<std::path::PathBuf, String> {
-    if builtin(&theme.name).is_some() {
+    if builtin(theme.name.trim()).is_some() {
         return Err(format!(
             "“{}” is a built-in theme. Choose another name.",
             theme.name.trim()
@@ -702,6 +714,9 @@ pub fn save_to_library(
         Some(path) => path.to_owned(),
         None => {
             let slug = slug(&theme.name);
+            // Leave room for the extension and the collision suffix on
+            // filesystems with a 255-byte component limit.
+            let slug = slug[..slug.floor_char_boundary(224)].trim_end_matches('-');
             (1..)
                 .map(|n| {
                     dir.join(if n == 1 {

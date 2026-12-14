@@ -39,6 +39,7 @@ impl HeditApp {
         let mut action = None;
         let mut drop = None;
         let mut focus = false;
+        let pdf_selected = self.showing_pdf();
         let review_here = self.source_control.review_tab
             && self.source_control.review_group == Some(self.panes.focused_id());
         let mut review = false;
@@ -60,7 +61,7 @@ impl HeditApp {
                         let end = (offsets.partition_point(|x| *x <= viewport.right()) + 1)
                             .min(indices.len());
                         let origin = ui.cursor().min;
-                        if group == focused {
+                        if group == focused && !pdf_selected {
                             if let Some(position) =
                                 indices.iter().position(|i| *i == self.workspace.active)
                             {
@@ -92,6 +93,7 @@ impl HeditApp {
                                 let buffer = &self.workspace.open[index];
                                 let id = buffer.view.id;
                                 let selected = index == self.workspace.active
+                                    && !pdf_selected
                                     && !self.showing_pinned_search()
                                     && !(review_here && self.source_control.review_selected);
                                 let label = self.tab_strip.label(index).to_owned();
@@ -240,6 +242,7 @@ impl HeditApp {
                                 }
                             }
                             ui.add_space(total - offsets[end]);
+                            focus |= self.pdf_tabs(ui, group);
                             focus |= self.pinned_search_tab_strip(ui);
                             if review_here {
                                 ui.horizontal(|ui| {

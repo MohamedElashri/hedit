@@ -1,0 +1,134 @@
+name: PDF Viewer worker
+
+on:
+  pull_request:
+    paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'extensions/pdf/**'
+      - 'crates/hedit-protocol/**'
+      - 'crates/hedit-broker/**'
+      - 'crates/hedit-plugin/**'
+      - 'crates/hedit-core/src/file_io/**'
+      - 'schemas/plugin-manifest.schema.json'
+      - 'src/app.rs'
+      - 'src/app/pdf_viewer.rs'
+      - 'src/app/pdf_viewer/**'
+      - 'src/app/chrome.rs'
+      - 'src/app/commands.rs'
+      - 'src/app/extensions.rs'
+      - 'src/app/extensions/distribution.rs'
+      - 'src/app/extensions/manager.rs'
+      - 'src/app/extensions/manifest.rs'
+      - 'src/app/extensions/viewer.rs'
+      - 'src/app/extensions/catalog/viewer.rs'
+      - 'src/app/extensions/catalog/viewer/**'
+      - 'src/app/group_tabs.rs'
+      - 'src/app/opening.rs'
+      - 'src/app/panes.rs'
+      - 'src/app/pinned_search.rs'
+      - 'src/app/tab_switch.rs'
+      - 'src/app/wait.rs'
+      - 'scripts/package-pdf-viewer.py'
+      - 'scripts/test-package-pdf-viewer.py'
+      - 'scripts/generate-pdf-fixtures.py'
+      - 'tests/fixtures/viewer/**'
+      - '.github/workflows/pdf-viewer.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    name: Worker and boundary (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: linux-x86_64, binary: hedit-pdf-worker}
+          - {runner: ubuntu-24.04-arm, target: linux-aarch64, binary: hedit-pdf-worker}
+          - {runner: macos-15, target: macos-universal, binary: hedit-pdf-worker}
+          - {runner: macos-15-intel, target: macos-universal, binary: hedit-pdf-worker}
+          - {runner: windows-2025, target: windows-x86_64, binary: hedit-pdf-worker.exe}
+    env:
+      CARGO_BUILD_JOBS: 4
+      CARGO_TARGET_DIR: target/pdf-worker-ci
+      RUSTFLAGS: ${{ matrix.target == 'windows-x86_64' && '-C target-feature=+crt-static' || '' }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Test worker geometry and protocol
+        run: cargo test --locked --manifest-path extensions/pdf/Cargo.toml
+      - name: Test artifact validation
+        run: python scripts/test-package-pdf-viewer.py
+      - name: Build a separate renderer
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: |
+          mkdir -p dist/pdf-worker
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+            cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml --target aarch64-apple-darwin
+            cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml --target x86_64-apple-darwin
+            lipo -create "target/pdf-worker-ci/aarch64-apple-darwin/release/$BINARY" "target/pdf-worker-ci/x86_64-apple-darwin/release/$BINARY" -output "dist/pdf-worker/$BINARY"
+            lipo "dist/pdf-worker/$BINARY" -verify_arch arm64 x86_64
+            codesign --force --sign - "dist/pdf-worker/$BINARY"
+            codesign --verify --strict "dist/pdf-worker/$BINARY"
+          else
+            cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml
+            cp "target/pdf-worker-ci/release/$BINARY" "dist/pdf-worker/$BINARY"
+          fi
+      - name: Verify native viewer limits and cancellation
+        run: cargo test --locked -p hedit-broker --test native_viewer
+      - name: Run actual PDF fixtures through the production broker
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: |
+          python scripts/generate-pdf-fixtures.py --out target/pdf-fixtures
+          HEDIT_PDF_TEST_WORKER="$(python -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "dist/pdf-worker/$BINARY")"
+          HEDIT_PDF_GENERATED_FIXTURES="$(python -c 'import pathlib; print(pathlib.Path("target/pdf-fixtures").resolve())')"
+          export HEDIT_PDF_TEST_WORKER HEDIT_PDF_GENERATED_FIXTURES
+          cargo test --locked -p hedit-broker --test native_viewer
+      - name: Check signed import, native tab, automatic reload and revocation
+        if: runner.os == 'Linux'
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: |
+          cargo build --locked --no-default-features --bin hedit
+          export HEDIT_PDF_TEST_WORKER="$PWD/dist/pdf-worker/$BINARY"
+          export HEDIT_PDF_TEST_EDITOR="$PWD/target/pdf-worker-ci/debug/hedit"
+          cargo test --locked --no-default-features --bin hedit signed_worker_renders_and_reloads_read_only_tab -- --ignored
+      - name: Collect exact worker digest and notices
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+        run: python scripts/package-pdf-viewer.py --artifact "$TARGET=dist/pdf-worker/$BINARY" --license-target "$TARGET" --output dist/pdf-worker
+      - name: Verify the development archive after extraction
+        env:
+          BINARY: ${{ matrix.binary }}
+          ARCHIVE: dist/unsigned-pdf-viewer-${{ matrix.target }}-${{ matrix.runner }}.tar.gz
+        run: |
+          tar -czf "$ARCHIVE" -C dist/pdf-worker .
+          mkdir -p target/pdf-worker-extracted
+          tar -xzf "$ARCHIVE" -C target/pdf-worker-extracted
+          cmp "dist/pdf-worker/$BINARY" "target/pdf-worker-extracted/$BINARY"
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            test -x "target/pdf-worker-extracted/$BINARY"
+          fi
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          path: dist/unsigned-pdf-viewer-${{ matrix.target }}-${{ matrix.runner }}.tar.gz
+          archive: false
+          if-no-files-found: error

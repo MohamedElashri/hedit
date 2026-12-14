@@ -79,6 +79,7 @@ impl HeditApp {
         let Some((query, _, _)) = &self.quality.folder_snapshot else {
             return;
         };
+        self.pdf_tabs.select_text(self.panes.focused_id());
         self.pinned_search.pin(
             self.panes.focused_id(),
             query,
@@ -143,6 +144,7 @@ impl HeditApp {
         }
         if let Some(id) = activate.filter(|id| Some(*id) != close) {
             self.leave_review();
+            self.pdf_tabs.select_text(group);
             self.pinned_search.active.insert(group, id);
             self.focus_editor = false;
             true

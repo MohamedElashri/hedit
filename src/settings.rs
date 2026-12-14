@@ -366,6 +366,7 @@ const HEADER: &str = "// hedit settings. Edit them here or in Settings (Ctrl+, /
 impl Settings {
     /// Parse settings text, returning warnings for keys hedit does not know.
     pub fn parse(text: &str) -> Result<(Self, Vec<String>), String> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let value: serde_json::Value = serde_json::from_str(&strip_comments(text))
             .map_err(|e| format!("Invalid settings: {e}"))?;
         let serde_json::Value::Object(map) = &value else {
@@ -474,7 +475,10 @@ impl Settings {
     /// Write atomically so a crash never leaves a half-written file.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         self.validate()?;
-        let parent = path.parent().unwrap_or(Path::new("."));
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
         file.write_all(self.to_json().as_bytes())
@@ -545,17 +549,27 @@ pub fn strip_comments(text: &str) -> String {
                 }
             }
             ('/', Some('*')) => {
+                let start = out.len();
+                let raw_comment = chars.clone();
                 out.push(' ');
                 chars.next();
                 let mut previous = ' ';
+                let mut closed = false;
                 for next in chars.by_ref() {
                     if next == '\n' {
                         out.push('\n');
                     }
                     if previous == '*' && next == '/' {
+                        closed = true;
                         break;
                     }
                     previous = next;
+                }
+                if !closed {
+                    out.truncate(start);
+                    out.push('/');
+                    out.extend(raw_comment);
+                    break;
                 }
             }
             _ => out.push(c),
@@ -577,6 +591,10 @@ pub fn strip_comments(text: &str) -> String {
                 .iter()
                 .find(|c| !c.is_whitespace())
                 .is_some_and(|c| matches!(c, '}' | ']'))
+            && bytes[..i]
+                .iter()
+                .rfind(|c| !c.is_whitespace())
+                .is_some_and(|c| !matches!(c, '{' | '[' | ','))
         {
             continue;
         }

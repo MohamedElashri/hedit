@@ -189,12 +189,16 @@ pub(crate) fn over_memory_limit(child: &Child) -> io::Result<bool> {
     over_memory_limit_pid(child.id())
 }
 pub(crate) fn over_memory_limit_pid(pid: u32) -> io::Result<bool> {
+    over_memory_limit_pid_with_limit(pid, MAX_PROCESS_BYTES)
+}
+
+pub(crate) fn over_memory_limit_pid_with_limit(pid: u32, bytes: u64) -> io::Result<bool> {
     let mut usage = MaybeUninit::<libc::rusage_info_v0>::uninit();
     // SAFETY: proc_pid_rusage initializes the requested v0 structure on success.
     if unsafe { libc::proc_pid_rusage(pid as i32, 0, usage.as_mut_ptr().cast()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { usage.assume_init() }.ri_phys_footprint > MAX_PROCESS_BYTES)
+    Ok(unsafe { usage.assume_init() }.ri_phys_footprint > bytes)
 }
 
 pub(crate) fn enter() -> io::Result<()> {

@@ -212,7 +212,7 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
         build.arg(format!("-Dtarget={zig_target}"));
     }
 
-    run(build, "zig build");
+    run_zig_build(build);
 
     let lib_dir = install_prefix.join("lib");
     let include_dir = install_prefix.join("include");
@@ -469,6 +469,29 @@ fn run(mut command: Command, context: &str) {
         .status()
         .unwrap_or_else(|error| panic!("failed to execute {context}: {error}"));
     assert!(status.success(), "{context} failed with status {status}");
+}
+
+fn run_zig_build(mut command: Command) {
+    for attempt in 0..2 {
+        let output = command
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap_or_else(|error| panic!("failed to execute zig build: {error}"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprint!("{stderr}");
+        if output.status.success() {
+            return;
+        }
+        assert!(
+            attempt == 0
+                && stderr.contains("unable to unpack tarball to temporary directory: ReadFailed"),
+            "zig build failed with status {}",
+            output.status
+        );
+        eprintln!("Retrying zig build after a dependency archive read failed.");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 /// Returns directories to search for the built library artifact.

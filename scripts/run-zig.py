@@ -106,7 +106,8 @@ def main():
         result = subprocess.run([str(args.zig), *arguments], env=env)
     except (RuntimeError, OSError, subprocess.CalledProcessError) as error:
         raise SystemExit(f'Cannot run Ghostty\'s Zig compiler: {error}') from error
-    raise SystemExit(result.returncode)
+    code = result.returncode
+    raise SystemExit(128 - code if os.name == 'posix' and code < 0 else code)
 
 
 if __name__ == '__main__':

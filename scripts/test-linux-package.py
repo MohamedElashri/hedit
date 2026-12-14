@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -27,6 +28,57 @@ smoke = module('package_smoke', 'smoke-package.py')
 
 
 class LinuxRelease(unittest.TestCase):
+    def write_release_assets(self, directory):
+        names = [f'hedit-1.2.3-linux-{arch}.{kind}' for arch in ['x86_64', 'aarch64']
+                 for kind in ['tar.gz', 'deb', 'rpm', 'AppImage']]
+        names += ['hedit-1.2.3-macos-universal.zip', 'hedit-1.2.3-windows-x86_64.zip']
+        names += [f'hedit-remote-1.2.3-{platform}' for platform in ['linux-x86_64', 'linux-aarch64', 'macos-universal']]
+        for name in names:
+            (directory / name).write_bytes(name.encode())
+            digest = hashlib.sha256(name.encode()).hexdigest()
+            (directory / (name + '.sha256')).write_text(f'{digest}  {name}\n')
+
+    def test_release_gate_rejects_empty_artifacts_even_with_matching_hashes(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            self.write_release_assets(directory)
+            name = 'hedit-1.2.3-linux-x86_64.tar.gz'
+            (directory / name).write_bytes(b'')
+            digest = hashlib.sha256(b'').hexdigest()
+            (directory / (name + '.sha256')).write_text(f'{digest}  {name}\n')
+            with self.assertRaisesRegex(ValueError, 'Empty release asset'):
+                assets.validate(directory, '1.2.3')
+
+    def test_cached_appimage_tool_with_matching_bytes_is_executable(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / 'tool'
+            path.write_bytes(b'verified tool')
+            path.chmod(0o644)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            with patch.object(setup.urllib.request, 'urlopen') as request:
+                setup.download('https://example.invalid/tool', path, digest)
+                request.assert_not_called()
+            self.assertTrue(os.access(path, os.X_OK))
+
+    def test_deb_dependency_list_is_valid_without_elf_dependencies(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            stage, package, output = (root / name for name in ('stage', 'package', 'output'))
+            for directory in (stage, package / 'usr', output):
+                directory.mkdir(parents=True)
+            control = ''
+
+            def build(arguments, **kwargs):
+                nonlocal control
+                control = (package / 'DEBIAN/control').read_text()
+                Path(arguments[-1]).write_bytes(b'deb fixture')
+
+            with (patch.object(packager.subprocess, 'check_output', return_value='shlibs:Depends=\n'),
+                  patch.object(packager.subprocess, 'run', side_effect=build),
+                  redirect_stdout(io.StringIO())):
+                packager.deb(stage, package, '1.2.3', 'x86_64', output)
+            self.assertIn('\nDepends: libx11-6,', control)
+
     def test_smoke_tree_runs_its_copied_packager_without_the_checkout(self):
         with tempfile.TemporaryDirectory() as work:
             source = Path(work) / 'source with spaces'
@@ -117,14 +169,7 @@ class LinuxRelease(unittest.TestCase):
     def test_publication_requires_both_linux_architectures_and_every_format(self):
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)
-            names = [f'hedit-1.2.3-linux-{arch}.{kind}' for arch in ['x86_64', 'aarch64']
-                     for kind in ['tar.gz', 'deb', 'rpm', 'AppImage']]
-            names += ['hedit-1.2.3-macos-universal.zip', 'hedit-1.2.3-windows-x86_64.zip']
-            names += [f'hedit-remote-1.2.3-{platform}' for platform in ['linux-x86_64', 'linux-aarch64', 'macos-universal']]
-            for name in names:
-                (directory / name).write_bytes(name.encode())
-                digest = hashlib.sha256(name.encode()).hexdigest()
-                (directory / (name + '.sha256')).write_text(f'{digest}  {name}\n')
+            self.write_release_assets(directory)
             self.assertEqual(assets.validate(directory, '1.2.3'), 13)
             missing = directory / 'hedit-1.2.3-linux-aarch64.AppImage'
             data = missing.read_bytes(); missing.unlink()

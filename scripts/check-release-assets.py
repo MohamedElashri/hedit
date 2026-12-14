@@ -18,7 +18,11 @@ def validate(directory, version):
     if actual != expected:
         raise ValueError(f'Release assets differ: missing={sorted(expected - actual)}, unexpected={sorted(actual - expected)}')
     for name in packages:
-        digest = hashlib.sha256((directory / name).read_bytes()).hexdigest()
+        with (directory / name).open('rb') as asset:
+            if not asset.read(1):
+                raise ValueError(f'Empty release asset: {name}')
+            asset.seek(0)
+            digest = hashlib.file_digest(asset, 'sha256').hexdigest()
         if (directory / (name + '.sha256')).read_text().split() != [digest, name]:
             raise ValueError(f'Invalid checksum: {name}')
     return len(packages)

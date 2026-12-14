@@ -6,6 +6,49 @@ fn range(anchor: usize, head: usize) -> S {
 }
 
 #[test]
+fn title_case_keeps_decomposed_letters_in_the_same_word() {
+    let text = "cafe\u{301}TEST";
+    let batch = t::change_case(text, &[range(0, text.chars().count())], true);
+    assert_eq!(batch.text, "Cafe\u{301}test");
+}
+
+#[test]
+fn wrap_keeps_an_ordered_list_marker_with_the_first_word() {
+    let batch = t::wrap_lines("123. elephant tiny", &[S::caret(5)], 10, 4, &[]);
+    assert_eq!(batch.text, "123. elephant\n     tiny");
+}
+
+#[test]
+fn block_comment_toggle_preserves_markers_inside_single_quoted_strings() {
+    let text = "const first = '/*';\nfocus();\nconst last = '*/';";
+    let selections = [S::caret(text.find("focus").unwrap())];
+    let batch = t::toggle_block_comment_for_language(text, &selections, "javascript").unwrap();
+    assert_eq!(
+        batch.text,
+        "const first = '/*';\n/*focus();*/\nconst last = '*/';"
+    );
+    assert_eq!(
+        t::toggle_block_comment(text, &selections, "/*", "*/").text,
+        batch.text
+    );
+}
+
+#[test]
+fn rust_lifetimes_do_not_hide_a_block_comment() {
+    let text = "fn borrow<'a, /* 'b, */ 'c>() {}";
+    let selections = [S::caret(text.find("'b").unwrap())];
+    let batch = t::toggle_block_comment_for_language(text, &selections, "rust").unwrap();
+    assert_eq!(batch.text, "fn borrow<'a, 'b, 'c>() {}");
+}
+
+#[test]
+fn block_comment_toggle_unwraps_at_the_opening_of_a_multiline_comment() {
+    let batch = t::toggle_block_comment("/*first\nsecond*/", &[S::caret(0)], "/*", "*/");
+    assert_eq!(batch.text, "first\nsecond");
+    assert_eq!(batch.selections, [S::caret(0)]);
+}
+
+#[test]
 fn block_comments_wrap_and_unwrap_selections_and_lines() {
     let (open, close) = t::block_comment("c").unwrap();
     // A selection is wrapped and stays selected inside the markers.

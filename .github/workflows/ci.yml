@@ -77,9 +77,9 @@ jobs:
       - name: Verify process-specific native thread accounting
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: cargo test --locked -p hedit-plugin --lib native_thread_accounting -- --nocapture
-      - name: Verify imported images and private broker run lifecycle
+      - name: Verify private broker tool and viewer runs
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p hedit-broker --test native_tools
+        run: cargo test --locked -p hedit-broker --test native_tools --test native_viewer
       - name: Run the native JSON reference through the production broker
         if: ${{ !cancelled() }}
         run: cargo test --locked -p hedit-json-tools

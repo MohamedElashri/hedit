@@ -160,6 +160,21 @@ Provider API 4 / SDK 2 and declarative language/theme packs are described in the
 [broker validation guide](plugin-broker.md#external-tools-and-validation)
 describes native checks and deliberate capability limits.
 
+### Package the PDF Viewer
+
+API 6 reserves `hedit.pdf` for the first-party viewer. Hedit checks the signed
+bundle against `OFFICIAL_PUBLISHER` in the viewer catalog. Each target in the
+bundle specifies the expected executable's filename, size, and SHA-256 digest.
+
+Build and test the worker from `extensions/pdf/Cargo.toml` with its lockfile.
+Sign the final Windows and universal macOS executables before passing them to
+`scripts/package-pdf-viewer.py`. Keep the script's license files and dependency
+inventory with the worker. Use `hedit plugin check` on the generated manifest,
+then sign the bundle with `hedit plugin pack`. Run the native viewer tests in
+`pdf-viewer.yml` against the extracted worker for each target you ship.
+
+For installation, see the [user guide](../USER_GUIDE.md#pdf-viewer).
+
 ## Native filter approval
 
 For an SDK 3 native profile, open **Review resources…**. Select the executable

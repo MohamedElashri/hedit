@@ -152,7 +152,15 @@ pub(super) fn inspect_manifest<T>(
         identity,
     };
     (
-        manifest.and_then(|(manifest, _)| process(manifest)),
+        manifest.and_then(|(manifest, _)| {
+            if manifest.viewer.is_some() {
+                return Err(
+                    "Install the signed viewer through Extensions to review its native image."
+                        .into(),
+                );
+            }
+            process(manifest)
+        }),
         Some(reviewed),
     )
 }
@@ -168,8 +176,9 @@ pub(in crate::app::extensions) struct ImportPreview {
     pub(in crate::app::extensions) brokers: BTreeMap<String, hedit_broker::declaration::Definition>,
     pub(in crate::app::extensions) digest: String,
     pub(in crate::app::extensions) release: Option<Release>,
+    pub(in crate::app::extensions) viewer: Option<super::super::viewer::Definition>,
     script_digests: BTreeMap<String, String>,
-    text: String,
+    pub(super) text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,11 +227,17 @@ impl ImportPreview {
             release,
             script_digests: manifest.script_digests(),
             id: manifest.id,
+            viewer: manifest.viewer,
             text,
         })
     }
 
     pub(in crate::app::extensions) fn review(self, config: &Path) -> Result<InstallReview, String> {
+        if self.viewer.is_some() {
+            return Err(
+                "Review the signed viewer and its native image before installation.".into(),
+            );
+        }
         let change = self.change(config)?;
         Ok(InstallReview {
             preview: self,

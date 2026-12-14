@@ -47,9 +47,24 @@ pub struct DebugSession {
 }
 
 pub fn quote(value: &str) -> String {
-    // GDB MI accepts C strings; JSON's common escapes are the same. Keep
-    // non-ASCII text literal rather than generating unsupported \u escapes.
-    serde_json::to_string(value).expect("a string is serializable")
+    use std::fmt::Write as _;
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            ch if ch.is_ascii_control() => {
+                write!(quoted, "\\{:03o}", ch as u32).unwrap();
+            }
+            ch => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 impl DebugSession {

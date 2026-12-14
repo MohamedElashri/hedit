@@ -238,12 +238,15 @@ pub fn fuzzy_match(text: &str, query: &str) -> Option<(i64, Vec<usize>)> {
 
 pub fn fuzzy_score(path: &str, query: &str) -> Option<i64> {
     let path = path.to_lowercase().replace('\\', "/");
-    let mut wanted = query.chars().peekable();
+    // Unicode lowercasing can choose the final sigma by word position.
+    // Search prefixes and complete filenames use the same sigma for matching.
+    let fold_sigma = |ch| if ch == 'ς' { 'σ' } else { ch };
+    let mut wanted = query.chars().map(fold_sigma).peekable();
     let mut score = 0;
     let mut run = 0;
     let mut boundary = true;
     for (index, ch) in path.chars().enumerate() {
-        if wanted.peek() == Some(&ch) {
+        if wanted.peek() == Some(&fold_sigma(ch)) {
             wanted.next();
             run += 1;
             score += 20 + run * 8 + if boundary { 30 } else { 0 } - index as i64;

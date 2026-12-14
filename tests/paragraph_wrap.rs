@@ -1,6 +1,13 @@
 use hedit::{advanced::Selection as S, text_commands::wrap_lines};
 
 #[test]
+fn wrapping_one_comment_does_not_flatten_a_separately_indented_comment() {
+    let text = "// alpha beta\n    // gamma delta\n";
+    let batch = wrap_lines(text, &[S::caret(4)], 10, 4, &["//"]);
+    assert_eq!(batch.text, "// alpha\n// beta\n    // gamma delta\n");
+}
+
+#[test]
 fn wrapping_a_selection_preserves_paragraphs_and_list_items() {
     for (text, width, expected) in [
         (

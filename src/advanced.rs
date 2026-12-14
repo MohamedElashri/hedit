@@ -162,7 +162,8 @@ pub fn occurrences(text: &str, selections: &[Selection], all: bool) -> Vec<Selec
             return normalize(&ranges, length);
         }
     }
-    let needle = &text[byte(text, ranges[0].start())..byte(text, ranges[0].end())];
+    let first = byte(text, ranges[0].start());
+    let needle = &text[first..byte(text, ranges[0].end())];
     if needle.is_empty() {
         return ranges;
     }
@@ -170,8 +171,17 @@ pub fn occurrences(text: &str, selections: &[Selection], all: bool) -> Vec<Selec
         let mut previous_byte = 0;
         let mut previous_char = 0;
         let needle_len = needle.chars().count();
-        return text
+        // A non-overlapping scan starting at the beginning can otherwise
+        // skip the user's literal selection when both matches overlap.
+        let pivot = if from_caret { 0 } else { first };
+        return text[..pivot]
             .match_indices(needle)
+            .take(MAX_SELECTIONS - 1)
+            .chain(
+                text[pivot..]
+                    .match_indices(needle)
+                    .map(|(at, value)| (at + pivot, value)),
+            )
             .filter(|&(start, value)| {
                 !from_caret
                     || (!text[..start]
@@ -238,19 +248,18 @@ fn next_unselected(text: &str, needle: &str, ranges: &[Selection]) -> Option<Sel
 pub fn word_boundary(text: &str, position: usize, forward: bool) -> usize {
     let chars: Vec<_> = text.chars().collect();
     let mut n = position.min(chars.len());
-    let word = |c: char| c.is_alphanumeric() || c == '_';
     if forward {
-        while n < chars.len() && word(chars[n]) {
+        while n < chars.len() && word_character(chars[n]) {
             n += 1;
         }
-        while n < chars.len() && !word(chars[n]) {
+        while n < chars.len() && !word_character(chars[n]) {
             n += 1;
         }
     } else {
-        while n > 0 && !word(chars[n - 1]) {
+        while n > 0 && !word_character(chars[n - 1]) {
             n -= 1;
         }
-        while n > 0 && word(chars[n - 1]) {
+        while n > 0 && word_character(chars[n - 1]) {
             n -= 1;
         }
     }
@@ -470,6 +479,11 @@ pub fn inside_empty_pair(text: &str, cursor: usize) -> bool {
 /// Scans at most `limit` characters and ignores brackets of other kinds.
 pub fn matching_bracket(text: &str, cursor: usize, limit: usize) -> Option<(usize, usize)> {
     let at = byte(text, cursor);
+    let cursor = if at == text.len() {
+        text.chars().count()
+    } else {
+        cursor
+    };
     let candidates = [
         text[..at]
             .chars()
@@ -527,13 +541,23 @@ pub fn newline_with_colon(
     crlf: bool,
     indent_after_colon: bool,
 ) -> Batch {
-    let before = &text[..byte(text, selection.start())];
+    let boundary = |position| {
+        let at = byte(text, position);
+        if text[..at].ends_with('\r') && text[at..].starts_with('\n') {
+            at - 1
+        } else {
+            at
+        }
+    };
+    let start = boundary(selection.start());
+    let end = boundary(selection.end());
+    let before = &text[..start];
     let line = before.rsplit('\n').next().unwrap_or("");
     let mut indent: String = line
         .chars()
         .take_while(|c| matches!(c, ' ' | '\t'))
         .collect();
-    let after = &text[byte(text, selection.end())..];
+    let after = &text[end..];
     let unit = if tabs {
         "\t".to_owned()
     } else {
@@ -548,15 +572,17 @@ pub fn newline_with_colon(
     if smart && opens {
         indent.push_str(&unit);
     }
+    let end = text[..end].chars().count();
     let insertion = if smart && opens && closes {
         let base = &indent[..indent.len() - unit.len()];
         format!("{ending}{indent}{ending}{base}")
     } else {
         format!("{ending}{indent}")
     };
-    let mut result = replace(text, &[selection], &insertion);
+    let start = before.chars().count();
+    let mut result = replace(text, &[selection.with_bounds(start, end)], &insertion);
     result.selections = vec![Selection::caret(
-        selection.start() + ending.len() + indent.chars().count(),
+        start + ending.len() + indent.chars().count(),
     )];
     result
 }
@@ -878,6 +904,20 @@ pub fn transform(
     if ranges.is_empty() {
         ranges.push(Selection::caret(0));
     }
+    if matches!(
+        operation,
+        editing::Operation::ToLf | editing::Operation::ToCrlf
+    ) {
+        let mut positions: Vec<_> = ranges.iter().flat_map(|s| [s.anchor, s.head]).collect();
+        let (text, length) = editing::convert_line_endings(text, operation, &mut positions);
+        for (selection, &[anchor, head]) in ranges.iter_mut().zip(positions.as_chunks::<2>().0) {
+            *selection = Selection { anchor, head };
+        }
+        return Batch {
+            text,
+            selections: normalize(&ranges, length),
+        };
+    }
     let global = matches!(
         operation,
         editing::Operation::SortLines
@@ -931,8 +971,7 @@ pub fn transform(
             start_char += text[start_byte..a].chars().count();
             end_char += text[end_byte..b].chars().count();
             (start_byte, end_byte) = (a, b);
-            s.anchor = start_char;
-            s.head = end_char;
+            *s = s.with_bounds(start_char, end_char);
             if operation == editing::Operation::JoinLines && span.is_empty() && b < text.len() {
                 let (_, next_end) = editing::line_range(text, b, b);
                 s.head += text[b..next_end].chars().count();
@@ -957,7 +996,7 @@ pub fn transform(
             let mut blocks: Vec<Selection> = Vec::new();
             for range in ranges {
                 if let Some(previous) = blocks.last_mut().filter(|s| s.end() == range.start()) {
-                    previous.head = range.end();
+                    *previous = previous.with_bounds(previous.start(), range.end());
                 } else {
                     blocks.push(range);
                 }
@@ -965,35 +1004,35 @@ pub fn transform(
             ranges = blocks;
         }
     }
-    // An empty range can make a global command operate on the entire buffer.
-    // Other block-local edits can be assembled against the original text.
-    let local = !global || ranges.iter().all(|range| range.start() < range.end());
-    if local
-        && matches!(
-            operation,
-            editing::Operation::SelectLine
-                | editing::Operation::JoinLines
-                | editing::Operation::Indent
-                | editing::Operation::Unindent
-                | editing::Operation::Uppercase
-                | editing::Operation::Lowercase
-                | editing::Operation::SortLines
-                | editing::Operation::SortLinesIgnoreCase
-                | editing::Operation::ReverseLines
-                | editing::Operation::UniqueLines
-                | editing::Operation::TrimWhitespace
-                | editing::Operation::ToSpaces
-                | editing::Operation::ToTabs
-                | editing::Operation::ToggleComment
-        )
-    {
+    if matches!(
+        operation,
+        editing::Operation::SelectLine
+            | editing::Operation::JoinLines
+            | editing::Operation::Indent
+            | editing::Operation::Unindent
+            | editing::Operation::Uppercase
+            | editing::Operation::Lowercase
+            | editing::Operation::SortLines
+            | editing::Operation::SortLinesIgnoreCase
+            | editing::Operation::ReverseLines
+            | editing::Operation::UniqueLines
+            | editing::Operation::TrimWhitespace
+            | editing::Operation::ToSpaces
+            | editing::Operation::ToTabs
+            | editing::Operation::ToggleComment
+    ) {
         let mut output = String::with_capacity(text.len());
         let mut selections = Vec::with_capacity(ranges.len());
         let mut previous = 0;
         let mut shift = 0isize;
         for (s, bytes) in ranges.iter().zip(byte_ranges(text, &ranges)) {
-            output.push_str(&text[previous..bytes.start]);
             let start = s.start();
+            let base = start.saturating_add_signed(shift);
+            if global && bytes.is_empty() {
+                selections.push(Selection::caret(base));
+                continue;
+            }
+            output.push_str(&text[previous..bytes.start]);
             let edit = editing::apply(
                 &text[bytes.clone()],
                 s.anchor - start,
@@ -1003,7 +1042,6 @@ pub fn transform(
                 tabs,
                 comment,
             );
-            let base = start.saturating_add_signed(shift);
             let delta = edit.text.chars().count() as isize - (s.end() - start) as isize;
             if let Some(carets) = &indent_carets {
                 selections.extend(
@@ -1081,6 +1119,9 @@ fn line_bounds(chars: &[char], selection: Selection) -> (usize, usize) {
     let mut end = selection.end();
     while end < chars.len() && chars[end] != '\n' {
         end += 1;
+    }
+    if end > start && chars.get(end) == Some(&'\n') && chars[end - 1] == '\r' {
+        end -= 1;
     }
     (start, end)
 }
@@ -1165,20 +1206,14 @@ pub fn expand_to_brackets(text: &str, selection: Selection) -> Selection {
         let Some((open, close)) = enclosing_brackets(&chars, current, 1_000_000) else {
             return selection;
         };
-        let inside = Selection {
-            anchor: open + 1,
-            head: close,
-        };
+        let inside = selection.with_bounds(open + 1, close);
         if (inside.start(), inside.end()) != (selection.start(), selection.end())
             && inside.start() <= selection.start()
             && inside.end() >= selection.end()
         {
             return inside;
         }
-        let whole = Selection {
-            anchor: open,
-            head: close + 1,
-        };
+        let whole = selection.with_bounds(open, close + 1);
         if (whole.start(), whole.end()) != (selection.start(), selection.end()) {
             return whole;
         }
@@ -1216,10 +1251,10 @@ pub fn expand_to_indentation(text: &str, selection: Selection) -> Selection {
     while bottom + 1 < lines.len() && inside(bottom + 1) {
         bottom += 1;
     }
-    Selection {
-        anchor: starts[top],
-        head: (starts[bottom] + lines[bottom].chars().count()).max(selection.end()),
-    }
+    selection.with_bounds(
+        starts[top],
+        (starts[bottom] + lines[bottom].chars().count()).max(selection.end()),
+    )
 }
 
 /// Like Sublime's Expand Selection: the smallest of the word, quoted text,
@@ -1248,7 +1283,7 @@ pub fn expand_selection(text: &str, selection: Selection) -> Selection {
         .into_iter()
         .filter(|&c| c.0 <= current.0 && c.1 >= current.1 && size(c) > size(current))
         .min_by_key(|&c| size(c))
-        .map_or(selection, |(a, b)| Selection { anchor: a, head: b })
+        .map_or(selection, |(a, b)| selection.with_bounds(a, b))
 }
 
 /// Move the cursor to the bracket matching the one beside it: just inside the
@@ -1283,7 +1318,13 @@ pub fn split_into_lines(text: &str, selections: &[Selection]) -> Vec<Selection> 
             }
         }
         if start < s.end() {
-            out.push(s.with_bounds(start, s.end()));
+            let end = s.end();
+            let end = if chars[end - 1] == '\r' && chars.get(end) == Some(&'\n') {
+                end - 1
+            } else {
+                end
+            };
+            out.push(s.with_bounds(start, end));
         }
     }
     normalize(&out, chars.len())

@@ -305,6 +305,7 @@ pub(super) fn valid_capabilities(capabilities: &[Permission]) -> bool {
 
 pub(super) struct Manifest {
     pub(super) id: String,
+    pub(super) viewer: Option<super::viewer::Definition>,
     commands: Vec<Command>,
     scripts: BTreeMap<String, Arc<str>>,
     pub(super) lua_digest: Option<String>,
@@ -834,6 +835,21 @@ pub(super) fn parse_manifest(text: &str) -> Result<Manifest, String> {
             "Manifest exceeds the {MAX_MANIFEST_BYTES}-byte limit."
         ));
     }
+    if version.api_version == super::viewer::API_VERSION {
+        let viewer = super::viewer::Definition::parse(text)?;
+        return Ok(Manifest {
+            id: super::viewer::PACKAGE.into(),
+            viewer: Some(viewer),
+            commands: Vec::new(),
+            scripts: BTreeMap::new(),
+            lua_digest: None,
+            settings: Default::default(),
+            sdk: false,
+            modules: Default::default(),
+            resources: Default::default(),
+            capabilities: None,
+        });
+    }
     let mut capabilities = None;
     let mut modules = Arc::new(BTreeMap::new());
     let mut resources = Arc::new(BTreeMap::new());
@@ -1124,6 +1140,7 @@ pub(super) fn parse_manifest(text: &str) -> Result<Manifest, String> {
     }
     Ok(Manifest {
         id,
+        viewer: None,
         commands,
         scripts,
         lua_digest: lua_digest.clone(),

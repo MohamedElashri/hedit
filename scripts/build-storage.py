@@ -21,13 +21,16 @@ def git(*arguments):
 
 
 def worktrees():
-    return [Path(field.removeprefix(b'worktree ').decode('utf-8'))
+    return [Path(os.fsdecode(field.removeprefix(b'worktree ')))
             for field in git('worktree', 'list', '--porcelain', '-z').split(b'\0')
             if field.startswith(b'worktree ')]
 
 
 def shared_directory():
-    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip())
+    raw = git('rev-parse', '--path-format=absolute', '--git-common-dir').removesuffix(b'\n')
+    if os.name == 'nt':
+        raw = raw.removesuffix(b'\r')
+    common = Path(os.fsdecode(raw))
     return common.parent / 'target/cargo-build'
 
 

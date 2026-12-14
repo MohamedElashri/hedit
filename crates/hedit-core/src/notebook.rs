@@ -499,6 +499,15 @@ impl Notebook {
         {
             return Err("This cell source cannot be edited in the notebook view.".into());
         }
+        let current = if let Some(raw) = self.projected_source(index) {
+            raw == original
+        } else {
+            let CellSource(current) = decode(original)?;
+            original.starts_with('[') == cell.source_array && current == cell.source
+        };
+        if !current {
+            return Err("The cell source changed. Reload the notebook and retry.".into());
+        }
         if source == cell.source {
             return Ok(Edit {
                 range: cell.source_span.end..cell.source_span.end,
@@ -577,10 +586,15 @@ impl Notebook {
             cell["execution_count"] = serde_json::Value::Null;
             cell["outputs"] = serde_json::json!([]);
         }
-        let (at, prefix) = match after
-            .and_then(|index| self.cells.get(index))
-            .or_else(|| self.cells.last())
-        {
+        let anchor = match after {
+            Some(index) => Some(
+                self.cells
+                    .get(index)
+                    .ok_or("The insertion cell was removed.")?,
+            ),
+            None => self.cells.last(),
+        };
+        let (at, prefix) = match anchor {
             Some(cell) => (cell.span.end, if self.crlf { ",\r\n  " } else { ",\n  " }),
             None => (self.cells_span.start + 1, ""),
         };
@@ -834,6 +848,9 @@ pub fn review(
     offset: usize,
     cancel: &AtomicBool,
 ) -> Result<Review, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Notebook review cancelled.".into());
+    }
     let mut digest = Sha256::new();
     for side in [before, after] {
         digest.update([u8::from(side.is_some())]);
@@ -1067,6 +1084,25 @@ fn ordered_matches(pairs: &[Option<usize>]) -> HashSet<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notebook_source_edit_rejects_stale_raw_text_even_with_the_same_length() {
+        let notebook = Notebook::parse(LEGACY).unwrap();
+        let range = notebook.source_range(0).unwrap();
+        let raw = LEGACY[range].replacen("before", "staler", 1);
+        assert!(notebook.edit_source(0, &raw, "replacement").is_err());
+    }
+
+    #[test]
+    fn notebook_add_cell_rejects_a_removed_insertion_anchor() {
+        let notebook = Notebook::parse(LEGACY).unwrap();
+        assert!(notebook.add_cell(Some(1), Kind::Markdown, "new").is_err());
+    }
+
+    #[test]
+    fn cancelled_notebook_review_does_not_report_success_for_empty_inputs() {
+        assert!(review(None, None, 0, &AtomicBool::new(true)).is_err());
+    }
 
     const LEGACY: &str = r#"{"nbformat":4,"nbformat_minor":4,"metadata":{},"cells":[{"cell_type":"code","metadata":{},"source":["before\n", "print(\"🦀\")"],"outputs":[{"output_type":"display_data","data":{"image/png":"PAYLOAD"},"metadata":{}}],"execution_count":null}]}"#;
 

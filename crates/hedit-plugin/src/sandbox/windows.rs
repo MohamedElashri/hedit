@@ -321,7 +321,10 @@ fn private_acl_rights(sid: Option<(PSID, u32)>) -> io::Result<Acl> {
     Ok(Acl(acl))
 }
 fn image_permissions(path: &Path, sid: PSID) -> io::Result<()> {
-    let acl = private_acl(Some(sid))?;
+    set_private_permissions(path, private_acl(Some(sid))?)
+}
+
+fn set_private_permissions(path: &Path, acl: Acl) -> io::Result<()> {
     let status = unsafe {
         SetNamedSecurityInfoW(
             wide(path).as_ptr(),
@@ -494,7 +497,12 @@ fn connection(
     Ok((read, write))
 }
 
-fn job(service: bool, native: bool, cpu_ticks: i64) -> io::Result<OwnedHandle> {
+fn job(
+    service: bool,
+    native: bool,
+    cpu_ticks: i64,
+    memory_bytes: usize,
+) -> io::Result<OwnedHandle> {
     let handle = unsafe { owned(CreateJobObjectW(ptr::null(), ptr::null())) }?;
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = LIMITS
@@ -509,9 +517,9 @@ fn job(service: bool, native: bool, cpu_ticks: i64) -> io::Result<OwnedHandle> {
     }
     limits.BasicLimitInformation.ActiveProcessLimit = 1;
     limits.BasicLimitInformation.PerProcessUserTimeLimit = cpu_ticks;
-    limits.ProcessMemoryLimit = PROCESS_BYTES;
+    limits.ProcessMemoryLimit = memory_bytes;
     if native {
-        limits.JobMemoryLimit = PROCESS_BYTES;
+        limits.JobMemoryLimit = memory_bytes;
     }
     check(unsafe {
         SetInformationJobObject(
@@ -537,7 +545,7 @@ fn job(service: bool, native: bool, cpu_ticks: i64) -> io::Result<OwnedHandle> {
     }
     Ok(handle)
 }
-fn require_job(handle: HANDLE, cpu_ticks: i64) -> io::Result<()> {
+fn require_job(handle: HANDLE, cpu_ticks: i64, memory_bytes: usize) -> io::Result<()> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     check(unsafe {
         QueryInformationJobObject(
@@ -552,7 +560,7 @@ fn require_job(handle: HANDLE, cpu_ticks: i64) -> io::Result<()> {
     if basic.LimitFlags & LIMITS != LIMITS
         || basic.ActiveProcessLimit != 1
         || limits.ProcessMemoryLimit == 0
-        || limits.ProcessMemoryLimit > PROCESS_BYTES
+        || limits.ProcessMemoryLimit > memory_bytes
         || basic.PerProcessUserTimeLimit <= 0
         || basic.PerProcessUserTimeLimit > cpu_ticks
     {
@@ -638,7 +646,11 @@ impl Worker {
     ) -> io::Result<Self> {
         let profile = Profile::new("tool")?;
         image_permissions(&launch.executable, profile.sid)?;
-        native::snapshot_permissions(&launch.snapshot, profile.sid)?;
+        if role == crate::tool::Role::Viewer {
+            native::viewer_permissions(&launch.snapshot, profile.sid)?;
+        } else {
+            native::snapshot_permissions(&launch.snapshot, profile.sid)?;
+        }
         let arguments: Vec<_> = launch.arguments.iter().map(String::as_str).collect();
         Self::launch(
             &launch.executable,
@@ -649,6 +661,7 @@ impl Worker {
             match role {
                 crate::tool::Role::Filter => native::Mode::Tool,
                 crate::tool::Role::Service => native::Mode::ToolService,
+                crate::tool::Role::Viewer => native::Mode::Viewer,
             },
         )
     }
@@ -661,17 +674,28 @@ impl Worker {
         mode: native::Mode,
     ) -> io::Result<Self> {
         let native = mode != native::Mode::Lua;
-        let cpu_ticks = if mode == native::Mode::ToolService {
-            crate::tool::Role::Service.cpu_seconds() as i64 * 10_000_000
+        let memory_bytes = if mode == native::Mode::Viewer {
+            crate::tool::Role::Viewer.memory_bytes()
         } else {
-            CPU_TICKS
+            PROCESS_BYTES
+        };
+        let cpu_ticks = match mode {
+            native::Mode::ToolService => {
+                crate::tool::Role::Service.cpu_seconds() as i64 * 10_000_000
+            }
+            native::Mode::Viewer => crate::tool::Role::Viewer.cpu_seconds() as i64 * 10_000_000,
+            _ => CPU_TICKS,
         };
         let job = job(
             native || arguments == [crate::runtime::SERVICE_HELPER_ARG],
             native,
             cpu_ticks,
+            memory_bytes,
         )?;
-        let asynchronous = matches!(mode, native::Mode::Tool | native::Mode::ToolService);
+        let asynchronous = matches!(
+            mode,
+            native::Mode::Tool | native::Mode::ToolService | native::Mode::Viewer
+        );
         let (input, input_writer) = if asynchronous {
             let (parent, child) = connection(
                 PIPE_ACCESS_OUTBOUND,
@@ -763,7 +787,10 @@ impl Worker {
         let mut information = PROCESS_INFORMATION::default();
         // Console initialization can require a helper process and conflicts
         // with the child-process restriction. All worker I/O uses these pipes.
-        let write_token = if matches!(mode, native::Mode::Tool | native::Mode::ToolService) || {
+        let write_token = if matches!(
+            mode,
+            native::Mode::Tool | native::Mode::ToolService | native::Mode::Viewer
+        ) || {
             #[cfg(test)]
             {
                 mode == native::Mode::ToolProbe
@@ -854,14 +881,14 @@ impl Worker {
                     format!("Native tool token verification failed: {error}"),
                 )
             })?;
-            native::require_job(worker.job.as_raw_handle()).map_err(|error| {
+            native::require_job(worker.job.as_raw_handle(), memory_bytes).map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("Native tool job verification failed: {error}"),
                 )
             })?;
         }
-        require_job(worker.job.as_raw_handle(), cpu_ticks).map_err(|error| {
+        require_job(worker.job.as_raw_handle(), cpu_ticks, memory_bytes).map_err(|error| {
             if native {
                 io::Error::new(
                     error.kind(),
@@ -944,7 +971,7 @@ impl Drop for Worker {
 
 pub(crate) fn enter() -> io::Result<()> {
     require_token(unsafe { GetCurrentProcess() }, None)?;
-    require_job(ptr::null_mut(), CPU_TICKS)?;
+    require_job(ptr::null_mut(), CPU_TICKS, PROCESS_BYTES)?;
     let mut pipes = Vec::new();
     for standard in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE] {
         let handle = unsafe { GetStdHandle(standard) };

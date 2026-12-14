@@ -78,6 +78,7 @@ impl HeditApp {
         if index >= self.workspace.open.len() {
             return;
         }
+        self.pdf_tabs.select_text(self.panes.focused_id());
         self.select_group_tab(index);
         self.leave_review();
         if index == self.workspace.active {
@@ -154,17 +155,39 @@ impl HeditApp {
         }
     }
     /// Ctrl+PageDown / Ctrl+PageUp: the next or previous tab in the tab strip.
-    pub(super) fn step_tab(&mut self, forward: bool) {
+    pub(super) fn step_tab(&mut self, ctx: &egui::Context, forward: bool) {
+        use super::pdf_viewer::TabTarget;
         self.sync_groups();
+        let group = self.panes.focused_id();
         let ids = self.group_tab_ids(self.panes.focused);
-        if ids.is_empty() {
+        let tabs: Vec<_> = ids
+            .into_iter()
+            .map(TabTarget::Text)
+            .chain(self.pdf_tabs.group_targets(group))
+            .collect();
+        if tabs.is_empty() {
             return;
         }
-        let active = ids
+        let active = tabs
             .iter()
-            .position(|id| *id == self.active().view.id)
+            .position(|target| *target == self.tab_target())
             .unwrap_or(0);
-        self.select_tab_position((active + if forward { 1 } else { ids.len() - 1 }) % ids.len());
+        match tabs[(active + if forward { 1 } else { tabs.len() - 1 }) % tabs.len()] {
+            TabTarget::Text(id) => {
+                if let Some(index) = self
+                    .workspace
+                    .open
+                    .iter()
+                    .position(|buffer| buffer.view.id == id)
+                {
+                    self.select_tab(index);
+                }
+            }
+            TabTarget::Pdf(id) => {
+                self.pdf_tabs.select_pdf(group, id);
+                self.focus_pdf(ctx);
+            }
+        }
     }
     pub(super) fn select_tab_position(&mut self, position: usize) {
         self.sync_groups();

@@ -18,6 +18,26 @@ fn file(root: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
+fn file_reference_accepts_an_escaped_quote_inside_a_quoted_path() {
+    let text = r#"open("a\"b draft.txt");"#;
+    assert_eq!(
+        at(text, cursor(text, "draft")).as_deref(),
+        Some("a\"b draft.txt")
+    );
+    assert_eq!(
+        at(
+            text,
+            Selection {
+                anchor: 5,
+                head: 21
+            }
+        )
+        .as_deref(),
+        Some("a\"b draft.txt")
+    );
+}
+
+#[test]
 fn file_reference_extracts_quoted_include_bare_and_unicode_paths() {
     for (text, needle, expected) in [
         ("#include \"my header.hpp\"", "header", "my header.hpp"),

@@ -6,23 +6,46 @@ Usage: python3 scripts/ppm-to-png.py input.ppm output.png
 import struct
 import sys
 import zlib
+from pathlib import Path
 
 
 def read_ppm(path):
-    data = open(path, 'rb').read()
-    # Header: magic, width, height, maxval, each separated by whitespace.
-    fields, index = [], 0
-    while len(fields) < 4:
-        while data[index:index + 1].isspace():
-            index += 1
+    data = Path(path).read_bytes()
+    if not data.startswith(b'P6') or not data[2:3].isspace():
+        raise ValueError('Expected an 8-bit binary PPM (P6).')
+    fields, index = [], 2
+    while len(fields) < 3:
+        while index < len(data):
+            if data[index:index + 1].isspace():
+                index += 1
+            elif data[index] == ord('#'):
+                index += 1
+                while index < len(data) and data[index] not in b'\r\n':
+                    index += 1
+            else:
+                break
         start = index
-        while not data[index:index + 1].isspace():
+        while index < len(data) and data[index:index + 1].isdigit():
             index += 1
-        fields.append(data[start:index])
-    if fields[0] != b'P6' or fields[3] != b'255':
-        sys.exit('Expected an 8-bit binary PPM (P6).')
-    width, height = int(fields[1]), int(fields[2])
-    return width, height, data[index + 1:index + 1 + width * height * 3]
+        if index == start or index == len(data):
+            raise ValueError('Invalid or incomplete PPM header.')
+        fields.append(int(data[start:index]))
+    width, height, maxval = fields
+    if not 0 < maxval <= 255 or not data[index:index + 1].isspace():
+        raise ValueError('Expected a PPM image with a maximum sample value between 1 and 255.')
+    if not 0 < width < 2**31 or not 0 < height < 2**31:
+        raise ValueError('PPM dimensions are outside the PNG limits.')
+    raster = index + 1
+    size = width * height * 3
+    if len(data) - raster < size:
+        raise ValueError('Incomplete PPM raster.')
+    pixels = data[raster:raster + size]
+    if maxval < 255:
+        if max(pixels) > maxval:
+            raise ValueError('PPM raster contains a sample greater than its maximum.')
+        table = bytes((value * 255 + maxval // 2) // maxval for value in range(maxval + 1))
+        pixels = pixels.translate(table.ljust(256, b'\0'))
+    return width, height, pixels
 
 
 def write_png(path, width, height, pixels):
@@ -41,4 +64,7 @@ def write_png(path, width, height, pixels):
 if __name__ == '__main__':
     if len(sys.argv) != 3:
         sys.exit(__doc__.strip())
-    write_png(sys.argv[2], *read_ppm(sys.argv[1]))
+    try:
+        write_png(sys.argv[2], *read_ppm(sys.argv[1]))
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))

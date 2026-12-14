@@ -15,3 +15,11 @@ fn fuzzy_matching_keeps_character_positions_when_lowercase_expands() {
     }
     assert!(fuzzy_match("İşlem", "İx").is_none());
 }
+#[test]
+fn go_to_file_matches_greek_sigma_across_case_and_word_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ΟΣΑ.txt"), "").unwrap();
+    let found = hedit::folder::quick_open(dir.path().to_owned(), "ΟΣ").unwrap();
+    assert_eq!(found.entries.len(), 1);
+    assert_eq!(found.entries[0].name, "ΟΣΑ.txt");
+}

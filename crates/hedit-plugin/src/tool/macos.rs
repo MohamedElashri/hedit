@@ -1,5 +1,5 @@
 //! Fixed Seatbelt policy for native tools, separate from the Lua App Sandbox.
-use super::Launch;
+use super::{Launch, Role};
 use std::{ffi::CString, io, os::unix::ffi::OsStrExt};
 
 const PROFILE: &std::ffi::CStr = c"
@@ -33,8 +33,8 @@ type Initialize = unsafe extern "C" fn(
 ) -> libc::c_int;
 type FreeError = unsafe extern "C" fn(*mut libc::c_char);
 
-pub(super) fn check_resources(pid: u32) -> io::Result<std::time::Duration> {
-    if crate::sandbox::over_memory_limit_pid(pid)? {
+pub(super) fn check_resources(pid: u32, role: Role) -> io::Result<std::time::Duration> {
+    if crate::sandbox::over_memory_limit_pid_with_limit(pid, role.memory_bytes() as u64)? {
         return Err(io::Error::other("Tool memory limit exceeded."));
     }
     let mut task = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
@@ -77,16 +77,41 @@ pub(super) fn check_resources(pid: u32) -> io::Result<std::time::Duration> {
     ))
 }
 
-pub(super) fn enter(launch: &Launch) -> io::Result<()> {
+pub(super) fn enter(launch: &Launch, role: Role) -> io::Result<()> {
     let executable = CString::new(launch.executable.as_os_str().as_bytes())?;
     let snapshot = CString::new(launch.snapshot.as_os_str().as_bytes())?;
-    let parameters = [
+    let mut parameters = vec![
         c"EXE".as_ptr(),
         executable.as_ptr(),
         c"SNAPSHOT".as_ptr(),
         snapshot.as_ptr(),
-        std::ptr::null(),
     ];
+    let viewer_profile;
+    let document;
+    let profile = if role == Role::Viewer {
+        document = CString::new(
+            launch
+                .snapshot
+                .join(super::VIEWER_DOCUMENT)
+                .as_os_str()
+                .as_bytes(),
+        )?;
+        parameters.extend([c"DOCUMENT".as_ptr(), document.as_ptr()]);
+        // Keep the fixed runtime rules. The projection permits metadata on
+        // its directory and content reads on its one document leaf.
+        let profile = PROFILE.to_str().map_err(io::Error::other)?;
+        let (before, after) = profile
+            .split_once(r#"(subpath (param "SNAPSHOT"))"#)
+            .ok_or_else(|| io::Error::other("Native viewer policy is unavailable."))?;
+        viewer_profile = CString::new(format!(
+            r#"{before}(literal (param "DOCUMENT")){after}
+(allow file-read-metadata file-test-existence (literal (param "SNAPSHOT")))"#
+        ))?;
+        viewer_profile.as_c_str()
+    } else {
+        PROFILE
+    };
+    parameters.push(std::ptr::null());
     // Resolve only the trusted system library before applying deny-by-default.
     let library = unsafe {
         libc::dlopen(
@@ -108,7 +133,7 @@ pub(super) fn enter(launch: &Launch) -> io::Result<()> {
     let initialize: Initialize = unsafe { std::mem::transmute(initialize) };
     let free: FreeError = unsafe { std::mem::transmute(free) };
     let mut error = std::ptr::null_mut();
-    let status = unsafe { initialize(PROFILE.as_ptr(), 0, parameters.as_ptr(), &mut error) };
+    let status = unsafe { initialize(profile.as_ptr(), 0, parameters.as_ptr(), &mut error) };
     if !error.is_null() {
         unsafe { free(error) };
     }

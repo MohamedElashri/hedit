@@ -319,3 +319,81 @@ fn terminal_appearance_is_optional_roundtrips_and_validates_colors_and_font_size
         assert!(Settings::parse(input).is_err(), "{input}");
     }
 }
+#[test]
+fn settings_accept_a_utf8_signature_before_comments() {
+    let (settings, _) =
+        hedit::settings::Settings::parse("\u{feff}// edited elsewhere\n{\"font_size\": 18}")
+            .unwrap();
+    assert_eq!(settings.font_size, 18.0);
+}
+
+#[test]
+fn settings_report_an_unterminated_block_comment() {
+    assert!(hedit::settings::Settings::parse("{\"font_size\": 18} /* pending edit").is_err());
+}
+
+#[test]
+fn settings_reject_comma_before_the_first_property_or_array_value() {
+    for text in ["{,}", r#"{"rulers": [,]}"#] {
+        assert!(hedit::settings::Settings::parse(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn saving_settings_to_a_basename_prepares_and_syncs_the_current_directory() {
+    let temporary = tempfile::Builder::new()
+        .prefix("settings-regression-")
+        .tempfile_in(".")
+        .unwrap()
+        .into_temp_path();
+    let basename = std::path::Path::new(temporary.file_name().unwrap());
+    let settings = hedit::settings::Settings {
+        font_size: 18.0,
+        ..Default::default()
+    };
+    settings.save(basename).unwrap();
+    assert_eq!(
+        hedit::settings::Settings::load(basename)
+            .unwrap()
+            .0
+            .font_size,
+        18.0
+    );
+}
+#[test]
+fn a_relative_font_path_is_opened_as_a_file() {
+    let path = std::path::Path::new("assets/fonts/NotoSans-Regular.ttf");
+    let (font, index) = hedit::fonts::load(path.to_str().unwrap()).unwrap();
+    assert_eq!(font, std::fs::read(path).unwrap());
+    assert_eq!(index, 0);
+}
+
+#[test]
+fn font_filename_fallback_does_not_confuse_families_that_share_a_prefix() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("Interstellar.ttf"), "fixture").unwrap();
+    std::fs::write(directory.path().join("Interstellar-Regular.ttf"), "fixture").unwrap();
+    let paths = [directory.path().to_owned()];
+    assert!(hedit::fonts::find("Inter", &paths).is_err());
+    let upright = directory.path().join("Inter-Semilight.ttf");
+    std::fs::write(&upright, "fixture").unwrap();
+    assert_eq!(hedit::fonts::find("Inter", &paths).unwrap(), upright);
+}
+
+#[test]
+fn font_picker_recognizes_traditional_chinese_language_tags() {
+    let fonts = hedit::fonts::parse_fc_list("Taiwan|90|/test/font.otf|zh-tw|zh-hk");
+    assert_eq!(fonts[0].scripts, ["CJK"]);
+}
+
+#[test]
+fn fontconfig_face_path_can_contain_a_pipe() {
+    let result = hedit::fonts::pick_face("/test/Font|Draft.ttf|2|Regular");
+    assert_eq!(result, Some(("/test/Font|Draft.ttf".into(), 2)));
+}
+
+#[test]
+fn malformed_fontconfig_face_index_does_not_choose_face_zero() {
+    let result = hedit::fonts::pick_face("/test/a.ttc|unknown|Regular\n/test/b.ttc|3|Book");
+    assert_eq!(result, Some(("/test/b.ttc".into(), 3)));
+}

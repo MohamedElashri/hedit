@@ -359,6 +359,10 @@ impl HeditApp {
             }
             return;
         };
+        if super::pdf_viewer::is_pdf(Path::new(&path)) {
+            self.open_existing(ctx, path.into());
+            return;
+        }
         if let Target::Line(Some(line), column) = target {
             self.open_existing_location(ctx, path.into(), line as u64, column.unwrap_or(1) as u64);
             return;

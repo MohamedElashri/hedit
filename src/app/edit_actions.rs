@@ -45,11 +45,13 @@ impl HeditApp {
         let width = b.view.tab_size.unwrap_or(4) as usize;
         let language = b.language().id();
         let batch = match command {
-            Command::ToggleBlockComment => match t::block_comment(language) {
-                Some((open, close)) => t::toggle_block_comment(text, &selections, open, close),
-                // Without block comments, comment the lines instead.
-                None => return self.edit_command(Operation::ToggleComment),
-            },
+            Command::ToggleBlockComment => {
+                let Some(batch) = t::toggle_block_comment_for_language(text, &selections, language)
+                else {
+                    return self.edit_command(Operation::ToggleComment);
+                };
+                batch
+            }
             Command::WrapLines => {
                 let column = match (self.settings.wrap_width, self.settings.rulers.first()) {
                     (0, Some(&ruler)) => ruler as usize,

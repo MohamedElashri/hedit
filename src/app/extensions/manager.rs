@@ -4,7 +4,7 @@ mod resources;
 use super::{
     activity::{Activity, Invocation, InvocationOutcome},
     catalog::{
-        self, Catalog, ImportPreview, InstallChange, InstallReview, InstalledManifest,
+        self, viewer, Catalog, ImportPreview, InstallChange, InstallReview, InstalledManifest,
         ManifestStatus, View,
     },
     manifest::{Contribution, ExtensionAction},
@@ -50,7 +50,11 @@ enum Update {
         feedback: Option<Feedback>,
         keep_one_time: bool,
     },
-    File(Option<Box<InstallReview>>),
+    File(Option<Review>),
+    Viewer {
+        status: Option<viewer::Status>,
+        feedback: Feedback,
+    },
     OneTime(Contribution),
     FolderOpened,
     Scope {
@@ -74,6 +78,10 @@ enum Request {
     CancelOnce,
     ChooseScope,
     RevokeResources(String),
+    ReviewViewerImage(hedit_broker::Handle),
+    ChooseViewerImage,
+    SetViewerEnabled(hedit_broker::Handle, bool),
+    RevokeViewer(hedit_broker::Handle),
 }
 
 enum Review {
@@ -83,6 +91,9 @@ enum Review {
     ResetApprovals,
     ResetResourceApprovals,
     Resources(Box<resources::ResourceReview>),
+    Viewer(Box<viewer::Review>),
+    ViewerImage(Box<viewer::ImageReview>),
+    UninstallViewer(hedit_broker::Handle),
 }
 
 #[derive(Clone)]
@@ -170,7 +181,7 @@ impl Manager {
     fn reload(&mut self, ctx: &egui::Context, config: PathBuf, manual: bool) {
         let one_time = self.one_time.clone();
         self.work(ctx, move || {
-            let catalog = catalog::read(&config);
+            let catalog = catalog::read_for_settings(&config);
             let keep_one_time = one_time
                 .as_ref()
                 .is_some_and(|command| catalog::one_time_current(&config, &catalog, command));
@@ -191,17 +202,38 @@ impl Manager {
     ) {
         self.one_time = None;
         self.work(ctx, move || {
-            let (catalog, feedback) = match action(&config) {
+            let (mut catalog, feedback) = match action(&config) {
                 Ok(catalog) => (catalog, Feedback::Success(success)),
                 // An on-disk change can make the review stale, or a failed
                 // update can leave its prior approvals revoked.
                 Err(error) => (catalog::read(&config), Feedback::Error(error)),
             };
+            catalog::add_viewer_status(&config, &mut catalog.view);
             Ok(Update::Catalog {
                 catalog,
                 feedback: Some(feedback),
                 keep_one_time: false,
             })
+        });
+    }
+
+    fn mutate_viewer(
+        &mut self,
+        ctx: &egui::Context,
+        config: PathBuf,
+        success: &'static str,
+        action: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+    ) {
+        self.work(ctx, move || {
+            let result = action(&config);
+            let (status, feedback) = match viewer::status(&config) {
+                Ok(status) => (
+                    status,
+                    result.map_or_else(Feedback::Error, |()| Feedback::Success(success)),
+                ),
+                Err(error) => (None, Feedback::Error(error)),
+            };
+            Ok(Update::Viewer { status, feedback })
         });
     }
 
@@ -276,8 +308,12 @@ impl Manager {
             {
                 request = Some(Request::Review(Review::ResetApprovals));
             }
-            if view.files.is_empty() {
+            if view.files.is_empty() && view.viewer.is_none() {
                 ui.label("No extensions installed.");
+            }
+            if let Some(viewer) = &view.viewer {
+                ui.separator();
+                request = viewer_row(ui, viewer, can_act).or(request);
             }
             for entry in &view.files {
                 ui.push_id(&entry.path, |ui| {
@@ -311,12 +347,112 @@ impl Manager {
                     Some(ReviewChoice::Once) => return Some(Request::AllowOnce),
                     Some(ReviewChoice::ChooseScope) => return Some(Request::ChooseScope),
                     Some(ReviewChoice::Tool(action)) => return Some(Request::Tool(action)),
+                    Some(ReviewChoice::ChooseViewerImage) => {
+                        return Some(Request::ChooseViewerImage)
+                    }
                     Some(ReviewChoice::Cancel) | None => {}
                 }
             }
         }
         request
     }
+}
+
+fn choose_viewer_image(review: viewer::Review) -> Result<Update, String> {
+    let path = rfd::FileDialog::new()
+        .set_title("Choose the PDF Viewer executable")
+        .pick_file();
+    let Some(path) = path else {
+        return Ok(Update::File(None));
+    };
+    Ok(Update::File(Some(Review::ViewerImage(Box::new(
+        review.select_image(&path)?,
+    )))))
+}
+
+fn viewer_review(ui: &mut egui::Ui, review: &viewer::Review) {
+    ui.strong(review.title());
+    release_details(ui, review.release());
+    match review.target() {
+        Ok((target, artifact)) => viewer_artifact(ui, target, artifact),
+        Err(error) => {
+            ui.weak(error);
+        }
+    }
+}
+
+fn viewer_artifact(
+    ui: &mut egui::Ui,
+    target: super::viewer::Target,
+    artifact: &super::viewer::Artifact,
+) {
+    ui.label(format!(
+        "{} · {} · {} bytes",
+        target.name(),
+        artifact.file_name,
+        artifact.size_bytes
+    ));
+    ui.monospace(&artifact.sha256);
+}
+
+fn viewer_row(ui: &mut egui::Ui, viewer: &viewer::Status, can_act: bool) -> Option<Request> {
+    let mut request = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(&viewer.title);
+        let mut enabled = viewer.enabled;
+        if ui
+            .add_enabled(
+                can_act && viewer.release.is_some(),
+                egui::Checkbox::new(&mut enabled, "Enabled"),
+            )
+            .on_hover_text("Disabling the PDF Viewer revokes its approval.")
+            .changed()
+        {
+            request = Some(Request::SetViewerEnabled(viewer.generation, enabled));
+        }
+        if ui
+            .add_enabled(
+                can_act && viewer.release.is_some(),
+                egui::Button::new("Update…"),
+            )
+            .clicked()
+        {
+            request = Some(Request::ChooseFile(Some(super::viewer::PACKAGE.into())));
+        }
+        if ui
+            .add_enabled(can_act, egui::Button::new("Uninstall…"))
+            .clicked()
+        {
+            request = Some(Request::Review(Review::UninstallViewer(viewer.generation)));
+        }
+    });
+    if let Some(release) = &viewer.release {
+        release_details(ui, release);
+    }
+    if let Some((target, artifact)) = &viewer.target {
+        viewer_artifact(ui, *target, artifact);
+    }
+    if let Some(error) = &viewer.unavailable {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    if let Some(image) = viewer.approved_image() {
+        ui.label(format!("Approved executable {}", image.origin));
+        if ui
+            .add_enabled(can_act, egui::Button::new("Revoke approval"))
+            .clicked()
+        {
+            request = Some(Request::RevokeViewer(viewer.generation));
+        }
+    } else if viewer.target.is_some() {
+        ui.weak("Executable approval required.");
+        if ui
+            .add_enabled(can_act, egui::Button::new("Review executable…"))
+            .clicked()
+        {
+            request = Some(Request::ReviewViewerImage(viewer.generation));
+        }
+    }
+    request
 }
 
 fn installed_row(
@@ -477,6 +613,7 @@ enum ReviewChoice {
     Cancel,
     Once,
     ChooseScope,
+    ChooseViewerImage,
 }
 
 impl Review {
@@ -492,6 +629,10 @@ impl Review {
             Self::ResetApprovals => "Reset Lua approvals",
             Self::ResetResourceApprovals => "Reset resource approvals",
             Self::Resources(_) => "Review extension resources",
+            Self::Viewer(review) if review.update => "Update PDF Viewer",
+            Self::Viewer(_) => "Install PDF Viewer",
+            Self::ViewerImage(_) => "Approve PDF Viewer",
+            Self::UninstallViewer(_) => "Uninstall PDF Viewer",
         }
     }
 
@@ -530,7 +671,11 @@ impl Review {
             }
             if let Some(confirm) = confirm {
                 if ui.add_enabled(ready, egui::Button::new(confirm)).clicked() {
-                    return Some(ReviewChoice::Confirm);
+                    return Some(if matches!(self, Self::Viewer(review) if review.update) {
+                        ReviewChoice::ChooseViewerImage
+                    } else {
+                        ReviewChoice::Confirm
+                    });
                 }
             }
             None
@@ -596,6 +741,27 @@ impl Review {
                     ui.label("This exact manifest is already installed.");
                 }
                 button
+            }
+            Self::Viewer(review) => {
+                if let Some(source) = &review.source {
+                    path_label(ui, "From", source);
+                }
+                viewer_review(ui, review);
+                if review.update {
+                    review.target().ok().map(|_| "Choose executable…")
+                } else {
+                    Some("Install descriptor")
+                }
+            }
+            Self::ViewerImage(image) => {
+                viewer_review(ui, &image.review);
+                path_label(ui, "Selected executable", image.selected());
+                ui.label("Allow this viewer to read local PDFs you explicitly open and display their pages.");
+                Some("Approve and enable")
+            }
+            Self::UninstallViewer(_) => {
+                ui.label("Remove the PDF Viewer and revoke its approval?");
+                Some("Uninstall")
             }
             Self::Approve(approval) => {
                 ui.strong(&approval.title);
@@ -810,9 +976,18 @@ impl HeditApp {
                     }
                 }
             }
+            Ok(Update::Viewer { status, feedback }) => {
+                self.pdf_tabs.policy_changed();
+                if showing {
+                    if let Some(view) = &mut manager.view {
+                        view.viewer = status;
+                        manager.feedback = Some(feedback);
+                    }
+                }
+            }
             Ok(Update::File(review)) => {
                 if showing && !manager.discard_file_review {
-                    manager.review = review.map(Review::Install);
+                    manager.review = review;
                 }
             }
             Ok(Update::OneTime(command)) => {
@@ -864,11 +1039,15 @@ impl HeditApp {
             Some(
                 Request::SetEnabled(..)
                     | Request::Revoke(_)
-                    | Request::Confirm
                     | Request::RevokeResources(_)
                     | Request::Tool(resources::ToolAction::ClearUnused)
             )
-        ) {
+        ) || (matches!(&request, Some(Request::Confirm))
+            && !matches!(
+                &manager.review,
+                Some(Review::Viewer(_) | Review::ViewerImage(_) | Review::UninstallViewer(_))
+            ))
+        {
             self.broker_command.take();
             self.plugin_services.suspend();
         }
@@ -934,13 +1113,38 @@ impl HeditApp {
                             ));
                         }
                     }
+                    if preview.viewer.is_some() {
+                        let review = viewer::Review::bundle(&config, preview)?;
+                        if expected.is_some() && !review.update {
+                            return Err("The PDF Viewer is no longer installed.".into());
+                        }
+                        return Ok(Update::File(Some(Review::Viewer(Box::new(review)))));
+                    }
                     let review = preview.review(&config)?;
                     if expected.is_some() && matches!(review.change, InstallChange::New) {
                         return Err("The extension is no longer installed. Use Install from file to add it again.".into());
                     }
-                    Ok(Update::File(Some(Box::new(review))))
+                    Ok(Update::File(Some(Review::Install(Box::new(review)))))
                 });
             }
+            Some(Request::ReviewViewerImage(generation)) => {
+                manager.discard_file_review = false;
+                manager.work(ctx, move || choose_viewer_image(viewer::Review::installed(&config, generation)?))
+            }
+            Some(Request::ChooseViewerImage) => {
+                if let Some(Review::Viewer(review)) = manager.review.take() {
+                    manager.discard_file_review = false;
+                    manager.work(ctx, move || choose_viewer_image(*review));
+                }
+            }
+            Some(Request::SetViewerEnabled(generation, enabled)) => manager.mutate_viewer(
+                ctx, config,
+                if enabled { "PDF Viewer enabled. Review its executable to approve it." } else { "PDF Viewer disabled." },
+                move |config| viewer::revoke(config, generation, enabled),
+            ),
+            Some(Request::RevokeViewer(generation)) => manager.mutate_viewer(
+                ctx, config, "PDF Viewer approval revoked.", move |config| viewer::revoke(config, generation, true),
+            ),
             Some(Request::SetEnabled(id, enabled)) => manager.mutate(
                 ctx,
                 config,
@@ -999,6 +1203,23 @@ impl HeditApp {
                         InstallChange::Unchanged => return,
                     };
                     manager.mutate(ctx, config, message, move |config| review.install(config));
+                }
+                Some(Review::Viewer(review)) => {
+                    manager.mutate_viewer(ctx, config, "PDF Viewer descriptor installed.", move |config| {
+                        review.install(config)
+                    });
+                }
+                Some(Review::ViewerImage(image)) => {
+                    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    manager.tool_cancel = Some(cancel.clone());
+                    manager.mutate_viewer(ctx, config, "PDF Viewer approved.", move |config| {
+                        image.approve(config, &cancel)
+                    });
+                }
+                Some(Review::UninstallViewer(generation)) => {
+                    manager.mutate_viewer(ctx, config, "PDF Viewer uninstalled.", move |config| {
+                        viewer::uninstall(config, generation)
+                    });
                 }
                 Some(Review::Approve(approval)) => {
                     manager.mutate(ctx, config, "Lua command approved.", move |config| {

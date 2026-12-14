@@ -1,7 +1,7 @@
 use super::{nonblocking, Process};
 use crate::tool::{
     stream::{check, Progress, Rate, CHUNK},
-    Launch, HEADER_BYTES, READY, STDERR_BYTES,
+    Launch, Role, HEADER_BYTES, READY, STDERR_BYTES,
 };
 use std::{
     io::{self, Read, Write},
@@ -13,6 +13,8 @@ use std::{
 
 pub(in crate::tool) struct Stream {
     child: Process,
+    role: Role,
+    output_eof: bool,
     input: ChildStdin,
     output: ChildStdout,
     stderr: ChildStderr,
@@ -63,6 +65,7 @@ fn read(pipe: &mut impl Read, bytes: &mut [u8]) -> io::Result<usize> {
 impl Stream {
     pub(in crate::tool) fn open(
         launch: &Launch,
+        role: Role,
         cancel: &AtomicBool,
         deadline: Instant,
     ) -> io::Result<Self> {
@@ -72,12 +75,7 @@ impl Stream {
         }
         let mut bytes = (header.len() as u32).to_le_bytes().to_vec();
         bytes.extend(header);
-        let mut child = Process::spawn(
-            &crate::tool::launcher()?,
-            cancel,
-            deadline,
-            crate::tool::Role::Service,
-        )?;
+        let mut child = Process::spawn(&crate::tool::launcher()?, cancel, deadline, role)?;
         let input = child.child.stdin.take().ok_or_else(crate::tool::invalid)?;
         let output = child.child.stdout.take().ok_or_else(crate::tool::invalid)?;
         let stderr = child.child.stderr.take().ok_or_else(crate::tool::invalid)?;
@@ -86,6 +84,8 @@ impl Stream {
         nonblocking(&stderr)?;
         let mut stream = Self {
             child,
+            role,
+            output_eof: false,
             input,
             output,
             stderr,
@@ -99,7 +99,9 @@ impl Stream {
         let mut ready = [0; READY.len()];
         while received < ready.len() {
             check(cancel, deadline)?;
-            stream.resources()?;
+            if stream.resources()?.is_some() {
+                return Err(io::Error::other("Native worker exited during bootstrap."));
+            }
             sent += write(&mut stream.input, &bytes[sent..])?;
             received += read(&mut stream.output, &mut ready[received..])?;
             stream.drain_errors()?;
@@ -114,15 +116,30 @@ impl Stream {
         }
         Ok(stream)
     }
-    fn resources(&mut self) -> io::Result<()> {
-        if self.child.status()?.is_some() {
-            return Err(io::Error::other("Native service exited."));
+    fn resources(&mut self) -> io::Result<Option<bool>> {
+        if let Some(status) = self.child.status()? {
+            return if self.role == Role::Viewer {
+                Ok(Some(status.success()))
+            } else {
+                Err(io::Error::other("Native service exited."))
+            };
         }
         if self.accounting.elapsed() >= Duration::from_millis(50) {
-            self.cpu = crate::tool::native::check_resources(self.child.pid)?;
+            match crate::tool::native::check_resources(self.child.pid, self.role) {
+                Ok(cpu) => self.cpu = cpu,
+                Err(error) => {
+                    // The worker can exit between the status and accounting samples.
+                    if self.role == Role::Viewer {
+                        if let Some(status) = self.child.status()? {
+                            return Ok(Some(status.success()));
+                        }
+                    }
+                    return Err(error);
+                }
+            }
             self.accounting = Instant::now();
         }
-        Ok(())
+        Ok(None)
     }
     fn drain_errors(&mut self) -> io::Result<()> {
         if self.error_eof {
@@ -151,13 +168,45 @@ impl Stream {
         input: &[u8],
         output: &mut [u8; CHUNK],
     ) -> io::Result<Progress> {
-        self.resources()?;
+        let exited = self.resources()?;
         self.drain_errors()?;
-        let read = read(&mut self.output, output)?;
-        let written = write(&mut self.input, input)?;
-        Ok(Progress { written, read })
+        let read = if self.output_eof {
+            0
+        } else {
+            match read(&mut self.output, output) {
+                Err(error)
+                    if self.role == Role::Viewer
+                        && error.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    self.output_eof = true;
+                    0
+                }
+                result => result?,
+            }
+        };
+        if self.output_eof && exited == Some(false) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Native viewer exited unsuccessfully.",
+            ));
+        }
+        let written = if exited.is_none() && !self.output_eof {
+            write(&mut self.input, input)?
+        } else {
+            0
+        };
+        Ok(Progress {
+            written,
+            read,
+            eof: self.output_eof && exited == Some(true),
+        })
     }
     pub(in crate::tool) fn wait(&self, input_pending: bool) -> io::Result<()> {
+        if self.output_eof {
+            // stdout closed before process exit. Avoid spinning on pipe HUP.
+            std::thread::sleep(Duration::from_millis(5));
+            return Ok(());
+        }
         let mut descriptors = [
             libc::pollfd {
                 fd: self.output.as_raw_fd(),

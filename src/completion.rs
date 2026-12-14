@@ -1,7 +1,7 @@
 //! Words offered while typing: an index built away from the editor, and a
 //! ranking of its words against what was typed so far.
 
-use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 /// The most distinct words kept, so ranking stays fast on every keystroke.
 pub const MAX_WORDS: usize = 100_000;
@@ -77,7 +77,9 @@ pub fn index_cancellable<S: AsRef<str>>(
             }
             if (3..=64).contains(&length) {
                 let word = &text[start..at];
-                if !word.as_bytes()[0].is_ascii_digit() && seen.insert(word) {
+                if word.chars().next().unwrap().general_category() != GeneralCategory::DecimalNumber
+                    && seen.insert(word)
+                {
                     let word = Word {
                         text: word.to_owned(),
                         lower: word.to_lowercase(),

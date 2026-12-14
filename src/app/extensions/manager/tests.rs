@@ -37,7 +37,8 @@ fn show_picked_manifest(app: &mut HeditApp, source: &Path, config: &Path) {
     let (tx, rx) = mpsc::channel();
     app.extension_manager.pending = Some(rx);
     app.extension_manager.discard_file_review = false;
-    tx.send(Ok(Update::File(Some(Box::new(review))))).unwrap();
+    tx.send(Ok(Update::File(Some(Review::Install(Box::new(review))))))
+        .unwrap();
 }
 
 #[test]

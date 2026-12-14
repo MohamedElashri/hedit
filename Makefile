@@ -101,6 +101,8 @@ test-scripts: ## Run offline Python toolchain and package tests (Linux/macOS)
 	$(PYTHON) scripts/test-linux-package.py
 	$(PYTHON) scripts/test-macos-package.py
 	$(PYTHON) scripts/test-windows-package.py
+	$(PYTHON) scripts/test-package-pdf-viewer.py
+	$(PYTHON) scripts/test-image-tools.py
 
 test-renderer: ## Test the patched native text renderer and widget library
 	$(CARGO) test --locked -p egui -p epaint --lib

@@ -51,3 +51,16 @@ fn code_is_checked_only_in_comments_and_strings() {
         ["Introdution"]
     );
 }
+#[test]
+fn spelling_ranges_avoid_slicing_through_a_utf8_character() {
+    let text = "wrold é";
+    let found = spelling::misspelled(text, std::slice::from_ref(&(0..7)), &HashSet::new());
+    assert_eq!(found, std::slice::from_ref(&(0..5)));
+}
+
+#[test]
+fn spelling_reports_the_entire_decomposed_word() {
+    let word = "wrory\u{301}";
+    assert_eq!(wrong(word, Language::PlainText, &[]), [word]);
+    assert!(wrong(word, Language::PlainText, &[word]).is_empty());
+}

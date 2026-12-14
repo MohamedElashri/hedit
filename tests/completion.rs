@@ -160,3 +160,14 @@ fn bounded_prefix_matches_unicode_reference_and_rejects_overlong_tokens() {
     let long = "界".repeat(1_000_000);
     assert!(c::typed_word_at(&long, long.len(), 1_000_000).is_none());
 }
+#[test]
+fn completion_skips_tokens_starting_with_a_non_ascii_decimal_digit() {
+    let words = c::index(&["٣value _٣value value٣"]);
+    assert_eq!(
+        words
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<Vec<_>>(),
+        ["_٣value", "value٣"]
+    );
+}

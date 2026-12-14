@@ -75,6 +75,44 @@ pub fn comment_prefix(language: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn convert_line_endings(
+    text: &str,
+    operation: Operation,
+    positions: &mut [usize],
+) -> (String, usize) {
+    let ending = if operation == Operation::ToCrlf {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut order: Vec<_> = (0..positions.len()).collect();
+    order.sort_unstable_by_key(|&index| positions[index]);
+    let mut pending = order.into_iter().peekable();
+    let mut converted = String::with_capacity(text.len());
+    let mut offset = 0;
+    let mut chars = text.chars().enumerate().peekable();
+    while let Some((index, ch)) = chars.next() {
+        while pending.peek().is_some_and(|&i| positions[i] == index) {
+            positions[pending.next().unwrap()] = offset;
+        }
+        match ch {
+            '\r' if chars.peek().is_some_and(|&(_, next)| next == '\n') => {}
+            '\n' => {
+                converted.push_str(ending);
+                offset += ending.len();
+            }
+            _ => {
+                converted.push(ch);
+                offset += 1;
+            }
+        }
+    }
+    for index in pending {
+        positions[index] = offset;
+    }
+    (converted, offset)
+}
+
 pub fn apply(
     text: &str,
     anchor: usize,
@@ -84,6 +122,12 @@ pub fn apply(
     use_tabs: bool,
     comment: Option<&str>,
 ) -> Edit {
+    if matches!(operation, Operation::ToLf | Operation::ToCrlf) {
+        let mut positions = [anchor, head];
+        let (text, _) = convert_line_endings(text, operation, &mut positions);
+        let [anchor, head] = positions;
+        return Edit { text, anchor, head };
+    }
     let width = width.clamp(1, 8);
     let count = text.chars().count();
     let anchor = anchor.min(count);
@@ -116,43 +160,6 @@ pub fn apply(
         anchor,
         head,
     };
-    if matches!(operation, Operation::ToLf | Operation::ToCrlf) {
-        // Rewrite the whole buffer, mapping cursors across CRLF pairs without
-        // converting a literal standalone carriage return into a line break.
-        let ending = if operation == Operation::ToCrlf {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        result.text.clear();
-        let mut characters = text.chars().enumerate().peekable();
-        let mut offset = 0;
-        while let Some((i, ch)) = characters.next() {
-            if i == anchor {
-                result.anchor = offset;
-            }
-            if i == head {
-                result.head = offset;
-            }
-            if ch == '\r' && characters.peek().is_some_and(|(_, next)| *next == '\n') {
-                continue;
-            }
-            if ch == '\n' {
-                result.text.push_str(ending);
-                offset += ending.len();
-            } else {
-                result.text.push(ch);
-                offset += 1;
-            }
-        }
-        if anchor == count {
-            result.anchor = offset;
-        }
-        if head == count {
-            result.head = offset;
-        }
-        return result;
-    }
     if matches!(operation, Operation::InsertBefore | Operation::InsertAfter) {
         let (left, right) = line_range(text, byte(text, head), byte(text, head));
         let content = body(&text[left..right]).0;
@@ -177,8 +184,12 @@ pub fn apply(
         return result;
     }
     if operation == Operation::SelectLine {
-        result.anchor = text[..start].chars().count();
-        result.head = text[..end].chars().count();
+        let (left, right) = (text[..start].chars().count(), text[..end].chars().count());
+        (result.anchor, result.head) = if anchor > head {
+            (right, left)
+        } else {
+            (left, right)
+        };
         return result;
     }
     if operation == Operation::Duplicate {
@@ -285,15 +296,19 @@ pub fn apply(
         Operation::JoinLines => {
             let mut joined = String::new();
             for (i, line) in lines.iter().enumerate() {
-                if i > 0 {
-                    joined.push(' ');
-                }
                 let content = body(line).0.trim_end_matches([' ', '\t']);
-                joined.push_str(if i == 0 {
+                let content = if i == 0 {
                     content
                 } else {
                     content.trim_start_matches([' ', '\t'])
-                });
+                };
+                if content.is_empty() {
+                    continue;
+                }
+                if !joined.is_empty() {
+                    joined.push(' ');
+                }
+                joined.push_str(content);
             }
             joined.push_str(lines.last().map_or("", |line| body(line).1));
             joined
@@ -348,9 +363,13 @@ pub fn apply(
                 .iter()
                 .map(|line| {
                     let (content, ending) = body(line);
-                    let indentation = content.len() - content.trim_start_matches([' ', '\t']).len();
+                    let rest = if operation == Operation::ToggleComment {
+                        content.trim_start()
+                    } else {
+                        content.trim_start_matches([' ', '\t'])
+                    };
+                    let indentation = content.len() - rest.len();
                     let leading = &content[..indentation];
-                    let rest = &content[indentation..];
                     let converted = match operation {
                         Operation::Indent => format!(
                             "{}{content}",
@@ -361,15 +380,11 @@ pub fn apply(
                             }
                         ),
                         Operation::Unindent => {
-                            let remove = if content.starts_with('\t') {
-                                1
-                            } else {
-                                content
-                                    .bytes()
-                                    .take(width)
-                                    .take_while(|c| *c == b' ')
-                                    .count()
-                            };
+                            let remove = leading
+                                .bytes()
+                                .take(width)
+                                .position(|ch| ch == b'\t')
+                                .map_or(leading.len().min(width), |tab| tab + 1);
                             content[remove..].to_owned()
                         }
                         Operation::TrimWhitespace => content.trim_end_matches([' ', '\t']).into(),

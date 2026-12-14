@@ -21,3 +21,4 @@ pub mod lsp;
 pub mod recovery_store;
 pub mod state;
 pub mod tool;
+pub mod viewer;

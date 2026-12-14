@@ -14,6 +14,11 @@ spec.loader.exec_module(release)
 
 
 class ReleaseNotes(unittest.TestCase):
+    def test_fenced_examples_are_not_release_headings(self):
+        body = '- Show the changelog syntax.\n\n```markdown\n## [0.1.11] - 2026-10-30\n```\n\n- Keep this fix.\n'
+        changelog = '## [0.1.11] - 2026-10-30\n\n' + body + '\n## [0.1.10] - 2026-10-29\n- Earlier work.\n'
+        self.assertEqual(release.release_notes(changelog, '0.1.11'), body)
+
     def test_extracts_only_requested_release_and_preserves_markdown(self):
         changelog = '''# Changelog
 

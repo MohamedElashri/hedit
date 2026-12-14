@@ -121,6 +121,38 @@ impl Source {
             marks,
         })
     }
+    /// Pin an explicitly selected viewer executable and verify the signed byte identity.
+    /// Import checks the digest again while constructing the private copy.
+    pub fn select_viewer(path: &Path, bytes: u64, sha256: &str) -> io::Result<Self> {
+        #[cfg(windows)]
+        let local = hedit_core::file_io::open_local_regular(path)?;
+        #[cfg(unix)]
+        if !path.is_absolute() || path != path.canonicalize()? {
+            return Err(changed());
+        }
+        let mut source = Self::select(path)?;
+        #[cfg(windows)]
+        if identity::regular_descriptor(&local)?.0.identity != source.stamp.identity {
+            return Err(changed());
+        }
+        if source.bytes() != bytes || identity::regular_descriptor(&source.file)?.1 != 1 {
+            return Err(changed());
+        }
+        source.file.seek(SeekFrom::Start(0))?;
+        let checksum = hedit_core::file_io::sha256(&mut source.file, bytes)?;
+        if checksum
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            != sha256
+            || identity::regular_descriptor(&source.file)?.0 != source.stamp
+        {
+            return Err(changed());
+        }
+        same_file(&source.file, &source.path)?;
+        Ok(source)
+    }
+
     pub fn bytes(&self) -> u64 {
         self.stamp.bytes
     }

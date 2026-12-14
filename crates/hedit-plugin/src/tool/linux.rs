@@ -33,7 +33,7 @@ pub(super) fn prepare(role: super::Role) -> io::Result<()> {
         (libc::RLIMIT_CORE, 0),
         (libc::RLIMIT_CPU, role.cpu_seconds()),
         (libc::RLIMIT_NICE, 0),
-        (libc::RLIMIT_AS, 256 * 1024 * 1024),
+        (libc::RLIMIT_AS, role.memory_bytes() as u64),
         (libc::RLIMIT_NOFILE, 64),
     ] {
         super::unix::lower_limit(resource as _, maximum)?;
@@ -44,7 +44,7 @@ pub(super) fn prepare(role: super::Role) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn check_resources(pid: u32) -> io::Result<std::time::Duration> {
+pub(super) fn check_resources(pid: u32, _: super::Role) -> io::Result<std::time::Duration> {
     // The final ')' delimits comm, which may itself contain spaces/parens.
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -99,7 +99,7 @@ struct Beneath {
     parent_fd: i32,
 }
 
-fn landlock(launch: &Launch) -> io::Result<()> {
+fn landlock(launch: &Launch, role: super::Role) -> io::Result<()> {
     let abi = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
@@ -130,7 +130,15 @@ fn landlock(launch: &Launch) -> io::Result<()> {
     }
     let rules = unsafe { OwnedFd::from_raw_fd(fd as i32) };
     add(&rules, &launch.executable, EXECUTE | READ_FILE)?;
-    add(&rules, &launch.snapshot, READ_FILE | READ_DIR)?;
+    if role == super::Role::Viewer {
+        add(
+            &rules,
+            &launch.snapshot.join(super::VIEWER_DOCUMENT),
+            READ_FILE,
+        )?;
+    } else {
+        add(&rules, &launch.snapshot, READ_FILE | READ_DIR)?;
+    }
     for path in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
         let path = Path::new(path);
         match std::fs::canonicalize(path) {
@@ -209,8 +217,8 @@ fn values(
     }
     instructions.extend([DENY, ALLOW]);
 }
-pub(super) fn enter(launch: &Launch) -> io::Result<()> {
-    landlock(launch)?;
+pub(super) fn enter(launch: &Launch, role: super::Role) -> io::Result<()> {
+    landlock(launch, role)?;
     let mut instructions = vec![
         load_word(SYSCALL_ARCH),
         equal(AUDIT_ARCH, 1, 0),

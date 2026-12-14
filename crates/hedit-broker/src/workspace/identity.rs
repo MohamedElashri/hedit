@@ -119,6 +119,33 @@ pub(crate) fn regular_descriptor(file: &std::fs::File) -> io::Result<(Stamp, u64
         Ok((stamp, u64::from(links)))
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) fn local_viewer_file(file: &std::fs::File) -> io::Result<bool> {
+    let filesystem = rustix::fs::fstatfs(file)?.f_type;
+    // FUSE can represent arbitrary remote transports. Decline it along with
+    // standard remote filesystem types for this local-file-only feature.
+    Ok(!matches!(
+        filesystem as u64,
+        0x6969 | 0xFF53_4D42 | 0xFE53_4D42 | 0x517B | 0x0102_1997 | 0x6573_5546
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn local_viewer_file(file: &std::fs::File) -> io::Result<bool> {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+    let mut info = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the live descriptor is borrowed and the successful call fills info.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { info.assume_init() }.f_flags & libc::MNT_LOCAL as u32 != 0)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn local_viewer_file(_: &std::fs::File) -> io::Result<bool> {
+    Ok(false)
+}
 #[cfg(windows)]
 fn windows(file: &std::fs::File) -> io::Result<(Stamp, u32, u32)> {
     use std::{mem, os::windows::io::AsRawHandle};

@@ -27,3 +27,10 @@ path = "fuzz_targets/lsp_wire.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "viewer_wire"
+path = "fuzz_targets/viewer_wire.rs"
+test = false
+doc = false
+bench = false

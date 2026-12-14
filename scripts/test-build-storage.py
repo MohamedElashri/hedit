@@ -19,6 +19,19 @@ spec.loader.exec_module(storage)
 
 
 class CleanupTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'Unix paths can contain undecodable bytes')
+    def test_worktree_paths_round_trip_filesystem_bytes(self):
+        raw = os.fsencode(self.root) + b'/worktree-\xff'
+        with patch.object(storage, 'git', return_value=b'worktree ' + raw + b'\0\0'):
+            self.assertEqual(os.fsencode(storage.worktrees()[0]), raw)
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix paths can end with a space')
+    def test_shared_build_root_preserves_a_trailing_space_from_git(self):
+        common = self.root / ' '
+        common.mkdir()
+        with patch.object(storage, 'git', return_value=os.fsencode(common) + b'\n'):
+            self.assertEqual(storage.shared_directory(), self.root / 'target/cargo-build')
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)

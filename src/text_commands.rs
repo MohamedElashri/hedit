@@ -148,6 +148,47 @@ pub fn toggle_block_comment(
     open: &str,
     close: &str,
 ) -> Batch {
+    toggle_comment(text, selections, open, close, true)
+}
+
+pub fn toggle_block_comment_for_language(
+    text: &str,
+    selections: &[Selection],
+    language: &str,
+) -> Option<Batch> {
+    let (open, close) = block_comment(language)?;
+    let single_quoted_strings = matches!(
+        language,
+        "css"
+            | "dart"
+            | "groovy"
+            | "html"
+            | "javascript"
+            | "less"
+            | "lua"
+            | "php"
+            | "powershell"
+            | "scss"
+            | "sql"
+            | "typescript"
+            | "xml"
+    );
+    Some(toggle_comment(
+        text,
+        selections,
+        open,
+        close,
+        single_quoted_strings,
+    ))
+}
+
+fn toggle_comment(
+    text: &str,
+    selections: &[Selection],
+    open: &str,
+    close: &str,
+    single_quoted_strings: bool,
+) -> Batch {
     let chars: Vec<char> = text.chars().collect();
     let open: Vec<char> = open.chars().collect();
     let close: Vec<char> = close.chars().collect();
@@ -171,15 +212,17 @@ pub fn toggle_block_comment(
         let around = if wrapped {
             Some((a, b))
         } else if empty {
-            enclosing_comment(&chars, s.head, &open, &close)
+            enclosing_comment(&chars, s.head, &open, &close, single_quoted_strings)
         } else {
-            enclosing_comment(&chars, a, &open, &close).filter(|&(start, end)| {
-                let (inner_start, inner_end) = (start + open.len(), end - close.len());
-                a >= inner_start
-                    && b <= inner_end
-                    && chars[inner_start..a].iter().all(|ch| ch.is_whitespace())
-                    && chars[b..inner_end].iter().all(|ch| ch.is_whitespace())
-            })
+            enclosing_comment(&chars, a, &open, &close, single_quoted_strings).filter(
+                |&(start, end)| {
+                    let (inner_start, inner_end) = (start + open.len(), end - close.len());
+                    a >= inner_start
+                        && b <= inner_end
+                        && chars[inner_start..a].iter().all(|ch| ch.is_whitespace())
+                        && chars[b..inner_end].iter().all(|ch| ch.is_whitespace())
+                },
+            )
         };
         if let Some((a, b)) = around {
             let mut inner = (a + open.len(), b - close.len());
@@ -243,10 +286,11 @@ fn enclosing_comment(
     at: usize,
     open: &[char],
     close: &[char],
+    single_quoted_strings: bool,
 ) -> Option<(usize, usize)> {
-    let start = (0..at.min(chars.len()))
+    let start = (0..=at.min(chars.len()))
         .rev()
-        .find(|&i| starts_with(chars, i, open) && in_code(chars, i))?;
+        .find(|&i| starts_with(chars, i, open) && in_code(chars, i, single_quoted_strings))?;
     // A closing marker between the opening and the caret ends that comment.
     let closed_before =
         (start + open.len()..at).any(|i| i + close.len() <= at && starts_with(chars, i, close));
@@ -259,7 +303,7 @@ fn enclosing_comment(
 
 /// Whether `at` is outside strings and line comments on its line, so a
 /// comment marker there is real.
-fn in_code(chars: &[char], at: usize) -> bool {
+fn in_code(chars: &[char], at: usize, single_quoted_strings: bool) -> bool {
     let mut quote: Option<char> = None;
     let mut i = line_start(chars, at);
     while i < at {
@@ -269,12 +313,32 @@ fn in_code(chars: &[char], at: usize) -> bool {
             Some(q) if c == q => quote = None,
             Some(_) => {}
             None if c == '"' || c == '`' => quote = Some(c),
+            None if c == '\'' && single_quoted_strings && has_closing_single_quote(chars, i) => {
+                quote = Some(c);
+            }
             None if starts_with(chars, i, &['/', '/']) => return false,
             None => {}
         }
         i += 1;
     }
     quote.is_none()
+}
+
+fn has_closing_single_quote(chars: &[char], start: usize) -> bool {
+    let mut rest = chars[start + 1..].iter();
+    while let Some(&ch) = rest.next() {
+        match ch {
+            '\n' => break,
+            '\\' => {
+                if rest.next() == Some(&'\n') {
+                    break;
+                }
+            }
+            '\'' => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Line prefixes kept when wrapping: comment markers and quotes.
@@ -342,10 +406,8 @@ fn wrap_paragraph(
     let first_line = &chars[first..line_end(chars, first)];
     let prefix_length = wrap_prefix(first_line, markers);
     let prefix: String = first_line[..prefix_length].iter().collect();
-    let continuation = format!(
-        "{prefix}{}",
-        " ".repeat(bullet(&first_line[prefix_length..]))
-    );
+    let bullet_width = bullet(&first_line[prefix_length..]);
+    let continuation = format!("{prefix}{}", " ".repeat(bullet_width));
     let mut words: Vec<String> = vec![];
     let mut at = first;
     while at <= end {
@@ -366,9 +428,10 @@ fn wrap_paragraph(
     let mut column = columns(&prefix.chars().collect::<Vec<_>>(), tab_width);
     let continuation_columns = columns(&continuation.chars().collect::<Vec<_>>(), tab_width);
     let mut line_has_word = false;
-    for word in words {
+    for (index, word) in words.into_iter().enumerate() {
         let length = word.chars().count();
-        if line_has_word && column + 1 + length > width {
+        let first_word_after_bullet = index == 1 && bullet_width > 0;
+        if line_has_word && !first_word_after_bullet && column + 1 + length > width {
             output.push_str(eol);
             output.push_str(&continuation);
             column = continuation_columns;
@@ -411,6 +474,17 @@ pub fn wrap_lines(
         let line = &chars[start..line_end(&chars, start)];
         bullet(&line[wrap_prefix(line, markers)..]) > 0
     };
+    let same_paragraph = |first: usize, next: usize| {
+        if blank(next) || item(next) || marker(first) != marker(next) {
+            return false;
+        }
+        let line = &chars[first..line_end(&chars, first)];
+        let prefix = wrap_prefix(line, markers);
+        let other = &chars[next..line_end(&chars, next)];
+        let first_columns = columns(&line[..prefix], tab_width);
+        let next_columns = columns(&other[..wrap_prefix(other, markers)], tab_width);
+        next_columns == first_columns || next_columns == first_columns + bullet(&line[prefix..])
+    };
     let next_line = |at: usize| {
         chars[at..]
             .iter()
@@ -430,13 +504,15 @@ pub fn wrap_lines(
             if blank(first) {
                 continue;
             }
-            let kind = marker(first);
-            let same = |start: usize| !blank(start) && marker(start) == kind;
-            while first > 0 && !item(first) && same(line_start(&chars, first - 1)) {
-                first = line_start(&chars, first - 1);
+            while first > 0 {
+                let previous = line_start(&chars, first - 1);
+                if blank(previous) || !same_paragraph(previous, first) {
+                    break;
+                }
+                first = previous;
             }
             while let Some(next) = next_line(last) {
-                if next >= chars.len() || !same(next) || item(next) {
+                if next >= chars.len() || !same_paragraph(first, next) {
                     break;
                 }
                 last = next;
@@ -454,10 +530,9 @@ pub fn wrap_lines(
                 at = next;
                 continue;
             }
-            let kind = marker(at);
             let mut stop = at;
             while let Some(next) = next_line(stop) {
-                if next > last || blank(next) || marker(next) != kind || item(next) {
+                if next > last || !same_paragraph(at, next) {
                     break;
                 }
                 stop = next;
@@ -586,7 +661,7 @@ pub fn change_case(text: &str, selections: &[Selection], title: bool) -> Batch {
 }
 
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '\''
+    c == '\'' || (c != '_' && crate::completion::is_word_char(c))
 }
 
 /// Delete from each cursor to the start or end of its line. At the edge of a

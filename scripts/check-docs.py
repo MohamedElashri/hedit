@@ -6,6 +6,8 @@ import re
 import sys
 from urllib.parse import unquote, urlsplit
 
+from docs_links import PROSE_LINK, markdown_lines, srcset_candidates
+
 ROOT = Path(__file__).resolve().parents[1]
 files = [ROOT / name for name in ['README.md', 'USER_GUIDE.md', 'DEVELOPER_GUIDE.md', 'CHANGELOG.md',
                                    'docs/extensions.md', 'docs/extension-security.md', 'docs/plugin-sdk.md',
@@ -21,8 +23,10 @@ class HTMLLinks(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         for key, value in attrs:
-            if value and key in {'href', 'src', 'srcset'}:
+            if value and key in {'href', 'src'}:
                 self.targets.append(value)
+            if value and key == 'srcset':
+                self.targets.extend(url for url, _ in srcset_candidates(value))
 
 
 def anchors(path):
@@ -54,12 +58,15 @@ for path in files:
     if not path.is_file():
         errors.append(f'Missing guide: {path.name}')
         continue
-    content = path.read_text()
+    content = ''.join(line if not fenced else '\n' for line, fenced in markdown_lines(path.read_text()))
+    content = PROSE_LINK.sub(lambda match: ' ' if match['code'] else match[0], content)
     html = HTMLLinks()
     html.feed(content)
-    targets = re.findall(r'\]\(([^)]+)\)', content) + html.targets
+    targets = [match['target'] or match['ref_target'] for match in PROSE_LINK.finditer(content)
+               if match['target'] or match['ref_target']]
+    targets.extend(html.targets)
     for target in targets:
-        target = target.split(' "', 1)[0].strip('<>')
+        target = target.strip('<>')
         parsed = urlsplit(target)
         if parsed.scheme or parsed.netloc:
             continue

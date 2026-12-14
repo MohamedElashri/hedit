@@ -1209,6 +1209,46 @@ impl HeditApp {
         if self.preferences_open && matches!(command, Command::Save | Command::Close) {
             return true;
         }
+        if self.showing_pdf() {
+            return matches!(
+                command,
+                Command::Close
+                    | Command::Open
+                    | Command::New
+                    | Command::NewFileFromTemplate
+                    | Command::NewWindow
+                    | Command::OpenFolder
+                    | Command::Quit
+                    | Command::Settings
+                    | Command::Palette
+                    | Command::Switcher
+                    | Command::UserGuide
+                    | Command::About
+                    | Command::OpenRecent
+                    | Command::RecentTab
+                    | Command::RecentTabBack
+                    | Command::PreviousTab
+                    | Command::NextTab
+                    | Command::FocusPane
+                    | Command::MovePane
+                    | Command::FocusGroup1
+                    | Command::FocusGroup2
+                    | Command::FocusGroup3
+                    | Command::FocusGroup4
+                    | Command::SinglePane
+                    | Command::SplitColumns
+                    | Command::SplitRows
+                    | Command::Columns3
+                    | Command::Columns4
+                    | Command::Rows3
+                    | Command::Grid
+                    | Command::Fullscreen
+                    | Command::FindFiles
+                    | Command::FolderSidebar
+                    | Command::FocusExplorer
+                    | Command::Notifications
+            );
+        }
         if (self.notebook_visible() || self.notebooks.dirty(self.active().view.id))
             && command.requires_text_view()
         {
@@ -1331,10 +1371,12 @@ impl HeditApp {
             | Command::FoldLevel1
             | Command::FoldLevel2
             | Command::FoldLevel3 => !self.active().page.info.paged,
-            Command::NextTab
-            | Command::PreviousTab
-            | Command::RecentTab
-            | Command::RecentTabBack => self.group_tab_count() > 1,
+            Command::NextTab | Command::PreviousTab => {
+                self.group_tab_count()
+                    + self.pdf_tabs.group_targets(self.panes.focused_id()).count()
+                    > 1
+            }
+            Command::RecentTab | Command::RecentTabBack => self.group_tab_count() > 1,
             Command::FocusPane | Command::MovePane => self.panes.mode != 0,
             Command::FocusGroup1 => true,
             Command::FocusGroup2 => self.panes.groups() > 1,
@@ -1556,6 +1598,9 @@ impl HeditApp {
         if !self.command_enabled(command) {
             return;
         }
+        if command == Command::Close && !self.preferences_open && self.close_pdf(ctx) {
+            return;
+        }
         if command == Command::Close && self.close_pinned_search() {
             return;
         }
@@ -1774,8 +1819,8 @@ impl HeditApp {
             }
             Command::CopyFileLocation => self.copy_file_location(ctx),
             Command::RevealInSidebar => self.reveal_in_sidebar(),
-            Command::NextTab => self.step_tab(true),
-            Command::PreviousTab => self.step_tab(false),
+            Command::NextTab => self.step_tab(ctx, true),
+            Command::PreviousTab => self.step_tab(ctx, false),
             Command::RecentTab => self.cycle_recent(false),
             Command::RecentTabBack => self.cycle_recent(true),
             Command::Tab1 => self.select_tab_position(0),
@@ -1944,6 +1989,7 @@ impl HeditApp {
             Command::New => {
                 let r = self.workspace.new_buffer();
                 if r.is_ok() {
+                    self.pdf_tabs.select_text(self.panes.focused_id());
                     self.apply_format_preferences();
                 }
                 self.report(r);

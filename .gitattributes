@@ -1,0 +1,2 @@
+tests/fixtures/viewer/*.pdf binary
+extensions/pdf/vendor/hayro-syntax/** whitespace=-blank-at-eol

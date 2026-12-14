@@ -8,21 +8,26 @@ import re
 import sys
 import tomllib
 
+from docs_links import markdown_lines
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def release_notes(changelog, version):
-    pattern = rf'^## \[{re.escape(version)}\] - (\d{{4}}-\d{{2}}-\d{{2}})[ \t]*$'
-    entries = list(re.finditer(pattern, changelog, re.MULTILINE))
+    pattern = re.compile(rf'## \[{re.escape(version)}\] - (\d{{4}}-\d{{2}}-\d{{2}})[ \t]*')
+    lines = list(markdown_lines(changelog))
+    headings = [(i, line.rstrip('\r\n')) for i, (line, fenced) in enumerate(lines)
+                if not fenced and line.startswith('## ')]
+    entries = [(i, match) for i, header in headings if (match := pattern.fullmatch(header))]
     if len(entries) != 1:
         raise ValueError(f'CHANGELOG.md must have exactly one dated [{version}] entry.')
-    entry = entries[0]
+    start, entry = entries[0]
     date.fromisoformat(entry.group(1))
-    body = re.split(r'^## ', changelog[entry.end():], maxsplit=1,
-                    flags=re.MULTILINE)[0].strip()
-    if not re.search(r'^-\s+\S', body, re.MULTILINE):
+    end = next((i for i, _ in headings if i > start), len(lines))
+    selected = lines[start + 1:end]
+    if not any(not fenced and re.match(r'^-\s+\S', line) for line, fenced in selected):
         raise ValueError(f'CHANGELOG.md [{version}] has no release notes.')
-    return body + '\n'
+    return ''.join(line for line, _ in selected).strip() + '\n'
 
 
 def release_version():

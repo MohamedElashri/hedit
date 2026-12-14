@@ -102,6 +102,7 @@ type Work = Box<dyn FnOnce() -> Result<Action, String> + Send>;
 #[derive(Clone, PartialEq)]
 struct Origin {
     group: u64,
+    target: super::pdf_viewer::TabTarget,
     view: u64,
     revision: u64,
     anchor: usize,
@@ -113,6 +114,7 @@ impl Origin {
         let b = app.active();
         Self {
             group: app.panes.focused_id(),
+            target: app.tab_target(),
             view: b.view.id,
             revision: b.page.info.revision,
             anchor: b.view.anchor,
@@ -435,6 +437,13 @@ impl HeditApp {
                 {
                     return Action::Activate(buffer.view.id, position);
                 }
+                let path = std::path::Path::new(path);
+                if let Some(id) = self.pdf_tabs.id_for_path(path) {
+                    return Action::OpenPdf {
+                        path: path.to_owned(),
+                        existing: Some(super::pdf_viewer::ExistingPdf { id, group: None }),
+                    };
+                }
             }
             if let Some(path) = page.info.path.as_deref() {
                 if self.workspace.closed.iter().any(|view| {
@@ -455,6 +464,31 @@ impl HeditApp {
             Action::Add(doc, page, position)
         } else {
             match action {
+                Action::OpenPdf { path, existing } => {
+                    if existing.is_some_and(|tab| {
+                        let document_closed = self.pdf_tabs.id_for_path(&path) != Some(tab.id);
+                        let view_closed = tab.group.is_some_and(|group| {
+                            !self
+                                .pdf_tabs
+                                .group_targets(group)
+                                .any(|target| target == super::pdf_viewer::TabTarget::Pdf(tab.id))
+                        });
+                        document_closed || view_closed
+                    }) {
+                        return Action::Nothing;
+                    }
+                    let name = path.to_string_lossy();
+                    if let Some(buffer) = self
+                        .workspace
+                        .open
+                        .iter()
+                        .find(|b| b.page.info.path.as_deref() == Some(name.as_ref()))
+                    {
+                        Action::Activate(buffer.view.id, None)
+                    } else {
+                        Action::OpenPdf { path, existing }
+                    }
+                }
                 Action::ReopenRead(id, _, position)
                     if self
                         .workspace

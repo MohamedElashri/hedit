@@ -53,6 +53,19 @@ impl Binding {
             recipe: hex(&Sha256::digest(bytes)),
         })
     }
+    /// Only useful in the separate viewer store. The digest covers the signed descriptor.
+    pub fn for_pdf_viewer(source: Handle, descriptor: &str) -> io::Result<Self> {
+        if !digest(descriptor) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            command: "hedit.pdf".into(),
+            source,
+            profile: "pdf-viewer".into(),
+            recipe: descriptor.into(),
+        })
+    }
+
     fn validate(&self) -> io::Result<()> {
         if !hedit_plugin::options::valid_command_id(&self.command)
             || !hedit_plugin::options::valid_id(&self.profile)

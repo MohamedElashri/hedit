@@ -7,18 +7,19 @@ use crate::{
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::{Dir, OpenOptions};
-use hedit_plugin::tool::{Launch, Output};
+use hedit_plugin::tool::{Launch, Output, ViewerStream};
+use hedit_protocol::viewer::{DOCUMENT, MAX_DOCUMENT};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_RUNS: usize = 4;
@@ -37,10 +38,17 @@ struct Record {
 }
 impl Record {
     fn reserved(&self) -> io::Result<u64> {
-        if self.version != 1
-            || !(32..=super::format::MAX_IMAGE_BYTES).contains(&self.image)
-            || self.files.len() > crate::workspace::MAX_RESULTS
-        {
+        if !(32..=super::format::MAX_IMAGE_BYTES).contains(&self.image) {
+            return Err(invalid());
+        }
+        if self.version == 2 {
+            let bytes = self.files.get(DOCUMENT).copied().ok_or_else(invalid)?;
+            if self.files.len() != 1 || bytes > MAX_DOCUMENT {
+                return Err(invalid());
+            }
+            return Ok(OVERHEAD + self.image + bytes);
+        }
+        if self.version != 1 || self.files.len() > crate::workspace::MAX_RESULTS {
             return Err(invalid());
         }
         let mut paths = 0;
@@ -108,6 +116,7 @@ impl Drop for Lock {
     }
 }
 pub struct Runs {
+    viewer: bool,
     directory: Dir,
     path: PathBuf,
     identity: Identity,
@@ -118,6 +127,28 @@ pub struct Run {
     lease: Option<File>,
     launch: Launch,
 }
+/// A viewer lease owns one fixed binary projection and a private executable.
+pub struct ViewerRun(Run, [u8; 32]);
+
+impl ViewerRun {
+    pub fn snapshot_sha256(&self) -> [u8; 32] {
+        self.1
+    }
+
+    pub(crate) fn launch(
+        &self,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<ViewerStream> {
+        ViewerStream::open(
+            self.0.launch.executable.clone(),
+            self.0.launch.snapshot.clone(),
+            cancel,
+            deadline,
+        )
+    }
+}
+
 /// A service retains the private image/snapshot lease through native kill/reap.
 /// Field order intentionally drops the transport before retiring its bundle.
 pub struct Service {
@@ -180,9 +211,27 @@ impl Drop for Run {
 }
 impl Runs {
     pub fn open(directory: Dir, path: &Path, protected: &Protected) -> io::Result<Self> {
+        Self::open_kind(directory, path, protected, false)
+    }
+
+    pub(crate) fn open_viewer(
+        directory: Dir,
+        path: &Path,
+        protected: &Protected,
+    ) -> io::Result<Self> {
+        Self::open_kind(directory, path, protected, true)
+    }
+
+    fn open_kind(
+        directory: Dir,
+        path: &Path,
+        protected: &Protected,
+        viewer: bool,
+    ) -> io::Result<Self> {
         hedit_core::private_io::verify(&directory.try_clone()?.into_std_file())?;
         let physical = identity::directory(&directory)?;
         let store = Self {
+            viewer,
             directory,
             path: path.canonicalize()?,
             identity: physical,
@@ -216,6 +265,22 @@ impl Runs {
         hedit_core::private_io::verify(&directory.try_clone()?.into_std_file())?;
         Ok(directory)
     }
+    fn version(&self) -> u32 {
+        if self.viewer {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn max_runs(&self) -> usize {
+        if self.viewer {
+            2
+        } else {
+            MAX_RUNS
+        }
+    }
+
     fn records(&self) -> io::Result<Vec<Record>> {
         let mut records = Vec::new();
         let mut total = 0;
@@ -241,7 +306,10 @@ impl Runs {
             let record: Record =
                 serde_json::from_slice(&hedit_core::file_io::read_bounded(file, META_BYTES)?)
                     .map_err(|_| invalid())?;
-            if record.id != id || record.root != identity::directory(&directory)? {
+            if record.version != self.version()
+                || record.id != id
+                || record.root != identity::directory(&directory)?
+            {
                 return Err(invalid());
             }
             self.contents(&directory, &record)?;
@@ -251,7 +319,7 @@ impl Runs {
             }
             records.push(record);
         }
-        if records.len() > MAX_RUNS {
+        if records.len() > self.max_runs() {
             return Err(full());
         }
         Ok(records)
@@ -273,7 +341,120 @@ impl Runs {
         arguments: Vec<String>,
         cancel: &AtomicBool,
     ) -> io::Result<Run> {
+        let files = projection
+            .files
+            .iter()
+            .map(|(snapshot, _)| (snapshot.relative.clone(), snapshot.text.len() as u64))
+            .collect();
+        self.prepare_with(image, 1, files, arguments, cancel, move |snapshot_root| {
+            for (snapshot, _memory) in projection.files {
+                check(cancel)?;
+                let parts: Vec<_> = snapshot.relative.split('/').collect();
+                let mut parent = snapshot_root.try_clone()?;
+                for part in &parts[..parts.len() - 1] {
+                    parent = match native::private_directory(&parent, part) {
+                        Ok(dir) => dir,
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            parent.open_dir_nofollow(part)?
+                        }
+                        Err(error) => return Err(error),
+                    };
+                }
+                let mut file = store::new_file(&parent, parts[parts.len() - 1])?;
+                file.write_all(snapshot.text.as_bytes())?;
+                finish_snapshot(file)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The caller supplies the pinned, user-authorized snapshot. This path
+    /// makes a bounded binary projection, without opening a source path.
+    pub fn prepare_viewer(
+        self: &Arc<Self>,
+        image: Image,
+        snapshot: File,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<ViewerRun> {
+        self.prepare_viewer_checked(image, snapshot, cancel, deadline, || Ok(()))
+    }
+
+    pub fn prepare_selected_viewer(
+        self: &Arc<Self>,
+        image: Image,
+        source: crate::viewer::Source,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<ViewerRun> {
+        source.verify()?;
+        self.prepare_viewer_checked(image, source.file()?, cancel, deadline, || source.verify())
+    }
+
+    fn prepare_viewer_checked(
+        self: &Arc<Self>,
+        image: Image,
+        mut snapshot: File,
+        cancel: &AtomicBool,
+        deadline: Instant,
+        verify: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<ViewerRun> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Seek, SeekFrom};
+        let check_copy = || {
+            check(cancel)?;
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Viewer snapshot copy timed out.",
+                ));
+            }
+            Ok(())
+        };
+        check_copy()?;
+        let (before, _) = identity::regular_descriptor(&snapshot)?;
+        if before.bytes > MAX_DOCUMENT {
+            return Err(invalid());
+        }
+        snapshot.seek(SeekFrom::Start(0))?;
+        let files = BTreeMap::from([(DOCUMENT.to_owned(), before.bytes)]);
+        let mut digest = Sha256::new();
+        let run = self.prepare_with(image, 2, files, Vec::new(), cancel, |directory| {
+            check_copy()?;
+            let mut output = store::new_file(directory, DOCUMENT)?;
+            let mut remaining = before.bytes;
+            let mut buffer = [0; 64 * 1024];
+            while remaining != 0 {
+                check_copy()?;
+                let wanted = remaining.min(buffer.len() as u64) as usize;
+                snapshot.read_exact(&mut buffer[..wanted])?;
+                output.write_all(&buffer[..wanted])?;
+                digest.update(&buffer[..wanted]);
+                remaining -= wanted as u64;
+            }
+            if identity::regular_descriptor(&snapshot)?.0 != before {
+                return Err(invalid());
+            }
+            verify()?;
+            check_copy()?;
+            finish_snapshot(output)
+        })?;
+        Ok(ViewerRun(run, digest.finalize().into()))
+    }
+
+    fn prepare_with(
+        self: &Arc<Self>,
+        image: Image,
+        version: u32,
+        files: BTreeMap<String, u64>,
+        arguments: Vec<String>,
+        cancel: &AtomicBool,
+        write_snapshot: impl FnOnce(&Dir) -> io::Result<()>,
+    ) -> io::Result<Run> {
         check(cancel)?;
+        if version != self.version() {
+            return Err(invalid());
+        }
         Launch::validate_arguments(&arguments)?;
         let _lock = self.lock()?;
         for record in self.records()? {
@@ -282,18 +463,14 @@ impl Runs {
         let records = self.records()?;
         let id = Handle::fresh()?;
         let mut record = Record {
-            version: 1,
+            version,
             id,
             root: self.identity,
             image: image.bytes(),
-            files: projection
-                .files
-                .iter()
-                .map(|(snapshot, _)| (snapshot.relative.clone(), snapshot.text.len() as u64))
-                .collect(),
+            files,
         };
         let reserved = record.reserved()?;
-        if records.len() >= MAX_RUNS
+        if records.len() >= self.max_runs()
             || records
                 .iter()
                 .map(Record::reserved)
@@ -339,28 +516,7 @@ impl Runs {
         image.copy_to(&mut executable, &run.launch.executable, cancel)?;
         drop(executable);
         let snapshot_root = native::private_directory(&directory, "snapshot")?;
-        for (snapshot, _memory) in projection.files {
-            check(cancel)?;
-            let parts: Vec<_> = snapshot.relative.split('/').collect();
-            let mut parent = snapshot_root.try_clone()?;
-            for part in &parts[..parts.len() - 1] {
-                parent = match native::private_directory(&parent, part) {
-                    Ok(dir) => dir,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        parent.open_dir_nofollow(part)?
-                    }
-                    Err(error) => return Err(error),
-                };
-            }
-            let mut file = store::new_file(&parent, parts[parts.len() - 1])?;
-            file.write_all(snapshot.text.as_bytes())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
-            }
-            file.sync_all()?;
-        }
+        write_snapshot(&snapshot_root)?;
         native::sync_dir(&snapshot_root)?;
         self.current()?;
         run.launch.validate()?;
@@ -408,7 +564,10 @@ impl Runs {
                     serde_json::from_slice(&hedit_core::file_io::read_bounded(file, META_BYTES)?)
                         .map_err(|_| invalid())?;
                 record.reserved()?;
-                if record.id != id || record.root != identity::directory(&directory)? {
+                if record.version != self.version()
+                    || record.id != id
+                    || record.root != identity::directory(&directory)?
+                {
                     return Err(invalid());
                 }
                 let lease = store::read(&directory, "lease")?;
@@ -521,6 +680,15 @@ impl Runs {
         directory.remove_file("lease")?;
         native::sync_dir(directory)
     }
+}
+
+fn finish_snapshot(file: File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+    }
+    file.sync_all()
 }
 
 fn paths<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<BTreeMap<String, u64>, D::Error> {

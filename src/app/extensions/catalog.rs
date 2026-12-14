@@ -3,6 +3,7 @@ mod lifecycle;
 mod permissions;
 mod resources;
 mod tools;
+pub(super) mod viewer;
 pub(super) use tools::{clear_unused_tools, import_tool, tool_info, Selection as ToolSelection};
 mod state;
 pub(super) use resources::{
@@ -70,6 +71,7 @@ pub(super) struct View {
     pub(super) state_unreadable: bool,
     pub(super) grants_unreadable: bool,
     pub(super) resources_unreadable: bool,
+    pub(super) viewer: Option<viewer::Status>,
 }
 
 pub(super) struct ManifestStatus {
@@ -139,8 +141,24 @@ fn scan(config: &Path) -> Result<(bool, Vec<ScannedManifest>), String> {
     Ok((over_limit, entries))
 }
 
+/// Called by the settings worker. Viewer image verification stays out of
+/// startup catalog loading and the Lua policy refresh path.
+pub(super) fn read_for_settings(config: &Path) -> Catalog {
+    let mut catalog = read(config);
+    add_viewer_status(config, &mut catalog.view);
+    catalog
+}
+
+pub(super) fn add_viewer_status(config: &Path, view: &mut View) {
+    match viewer::status(config) {
+        Ok(status) => view.viewer = status,
+        Err(error) => view.notices.push(format!("PDF Viewer: {error}")),
+    }
+}
+
 pub(super) fn read(config: &Path) -> Catalog {
     let mut catalog = Catalog::default();
+
     let disabled = match disabled(config) {
         Ok(disabled) => disabled,
         Err(error) => {

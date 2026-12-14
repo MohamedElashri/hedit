@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Package an x86-64 Windows executable as a portable ZIP with a checksum."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import os
 import json
@@ -8,7 +9,9 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
+import time
 import tomllib
 import zipfile
 from package_resources import copy_documentation
@@ -62,15 +65,38 @@ def package(binary, out_dir, worker=None, json_tool=None):
     return archive
 
 
+@contextmanager
+def smoke_directory():
+    # Spaces in the installation path catch common Windows launch mistakes.
+    directory = tempfile.TemporaryDirectory(prefix='hedit portable test ')
+    try:
+        yield Path(directory.name)
+    finally:
+        probe_error = sys.exception()
+        try:
+            for attempt in range(6):
+                try:
+                    directory.cleanup()
+                    break
+                except OSError as error:
+                    # Windows can briefly retain a handle to an extracted executable.
+                    if getattr(error, 'winerror', None) not in (32, 33) or attempt == 5:
+                        raise
+                    time.sleep(0.25 * (attempt + 1))
+        except OSError as error:
+            if probe_error is None:
+                raise
+            probe_error.add_note(f'Could not remove the smoke test directory: {error}')
+
+
 def smoke(archive, native_broker=False):
     digest, filename = archive.with_name(archive.name + '.sha256').read_text(encoding='utf-8').strip().split('  ')
     if filename != archive.name or digest != hashlib.sha256(archive.read_bytes()).hexdigest():
         raise ValueError('Archive checksum does not match.')
-    # Spaces in the installation path catch common Windows launch mistakes.
-    with tempfile.TemporaryDirectory(prefix='hedit portable test ') as work:
+    with smoke_directory() as work:
         with zipfile.ZipFile(archive) as bundle:
             bundle.extractall(work)
-        root = Path(work) / archive.stem
+        root = work / archive.stem
         for relative in ['hedit.exe', 'hedit-plugin-worker.exe', 'hedit-json-tools.exe', 'LICENSE', 'USER_GUIDE.md',
                          'themes/hedit-ink.json', 'assets/dictionaries/en_US-LICENSE.txt',
                          'examples/cuda/vector_add.cu', 'docs/extensions.md',
@@ -93,7 +119,7 @@ def smoke(archive, native_broker=False):
         output = subprocess.run([str(binary), '--help'], check=True, capture_output=True, timeout=30)
         if b'Usage: hedit' not in output.stdout:
             raise ValueError('Packaged executable did not print its help.')
-        fixture = Path(work) / 'lua-fixture.json'
+        fixture = work / 'lua-fixture.json'
         fixture.write_text(json.dumps([{
             'command': 'markdown-quote.quote',
             'input': 'café / 東京', 'expected': '> café / 東京',
@@ -126,6 +152,12 @@ def main():
         if args.smoke:
             smoke(archive, args.native_broker)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if isinstance(error, subprocess.CalledProcessError):
+            for output in (error.stdout, error.stderr):
+                if output:
+                    print(output.decode('utf-8', errors='replace').rstrip(), file=sys.stderr)
+        for note in getattr(error, '__notes__', ()):
+            print(note, file=sys.stderr)
         parser.exit(1, f'{error}\n')
     print(archive)
     print(archive.with_name(archive.name + '.sha256'))

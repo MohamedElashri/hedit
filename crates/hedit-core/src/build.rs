@@ -28,7 +28,7 @@ pub struct BuildSystem {
     pub selector: Vec<String>,
 }
 
-const GCC_ERRORS: &str = r"^(.+?):(\d+):(\d+): (.*)$";
+const GCC_ERRORS: &str = r"^(.+?):(\d+)(?::(\d+))?: (.*)$";
 
 /// The built-in build systems; settings can add more or replace these by name.
 pub fn defaults() -> Vec<BuildSystem> {
@@ -44,7 +44,7 @@ pub fn defaults() -> Vec<BuildSystem> {
             "CUDA (nvcc)",
             r#"nvcc -g -G "$file" -o "$file_base_name""#,
             "",
-            r"^(..[^(\n]*)\((\d+)\): (.*)$",
+            r"^(.+?)\((\d+)\): (.*)$",
             &["cuda"],
         ),
         system(
@@ -210,11 +210,19 @@ pub fn locations_with_regex(
     if regex.captures_len() < 3 {
         return vec![];
     }
+    static COLOR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\x1b\[[0-9;:]*m").expect("ANSI color sequence")
+    });
     output
         .lines()
         .enumerate()
         .filter_map(|(n, text)| {
-            let c = regex.captures(text)?;
+            let plain = if text.contains('\x1b') {
+                COLOR.replace_all(text, "")
+            } else {
+                std::borrow::Cow::Borrowed(text)
+            };
+            let c = regex.captures(&plain)?;
             let file = PathBuf::from(c.get(1)?.as_str());
             let line = c.get(2)?.as_str().parse().ok()?;
             // A third numeric capture is the column; otherwise it is the message.

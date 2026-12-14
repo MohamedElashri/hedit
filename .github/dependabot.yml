@@ -10,6 +10,9 @@ updates:
     schedule:
       interval: "weekly"
     ignore:
+      # Upgrade these together with the vendored egui and epaint crates.
       - dependency-name: "eframe"
-        update-types: ["version-update:semver-major"]
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "egui_extras"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 

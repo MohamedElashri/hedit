@@ -1,6 +1,32 @@
 use hedit::editing::{apply, Operation::*};
 
 #[test]
+fn joining_blank_lines_does_not_leave_trailing_space() {
+    assert_eq!(apply("a\n\n", 0, 0, JoinLines, 4, false, None).text, "a\n");
+    assert_eq!(apply("a\n\nb", 0, 4, JoinLines, 4, false, None).text, "a b");
+}
+
+#[test]
+fn uncomment_uses_the_same_unicode_indentation_as_comment_detection() {
+    assert_eq!(
+        apply("\u{2003}// word", 0, 0, ToggleComment, 4, false, Some("//")).text,
+        "\u{2003}word"
+    );
+}
+
+#[test]
+fn select_line_keeps_a_backward_selection_backward() {
+    let edit = apply("abc\ndef", 2, 1, SelectLine, 4, false, None);
+    assert_eq!((edit.anchor, edit.head), (4, 0));
+}
+
+#[test]
+fn unindent_removes_one_visual_stop_from_mixed_whitespace() {
+    let edit = apply(" \t  α\n    \tβ", 0, 13, Unindent, 4, false, None);
+    assert_eq!(edit.text, "  α\n\tβ");
+}
+
+#[test]
 fn line_selection_excludes_the_line_starting_at_the_selection_end() {
     let edit = apply("α\nβ\nγ", 0, 2, SelectLine, 4, false, None);
     assert_eq!((edit.anchor, edit.head), (0, 2));

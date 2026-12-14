@@ -24,9 +24,9 @@ def default_cache():
 def matches_version(executable):
     try:
         result = subprocess.run([str(executable), 'version'], check=False,
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, timeout=10)
         return result.returncode == 0 and result.stdout.strip() == ZIG_VERSION
-    except OSError:
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
         return False
 
 

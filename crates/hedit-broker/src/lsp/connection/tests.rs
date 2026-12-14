@@ -108,6 +108,7 @@ impl Transport for Wire {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "fixture EOF"));
         }
         Ok(Progress {
+            eof: false,
             written,
             read: count,
         })

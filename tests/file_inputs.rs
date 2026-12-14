@@ -230,3 +230,13 @@ fn paged_reads_skip_only_complete_utf8_characters() {
     assert!(document.page(0).is_err());
     assert!(document.page(1).is_err());
 }
+#[test]
+fn padded_latin1_labels_preserve_iso_8859_1_bytes() {
+    let (text, bom) = hedit::text_encoding::decode(&[0x80], " latin1 ").unwrap();
+    assert_eq!(text, "\u{80}");
+    assert!(!bom);
+    assert_eq!(
+        hedit::text_encoding::encode(&text, "\tISO-8859-1 ", false).unwrap(),
+        [0x80]
+    );
+}

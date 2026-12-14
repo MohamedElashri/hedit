@@ -2,6 +2,51 @@ use hedit::{document::Document, projects};
 use std::fs;
 
 #[test]
+fn leading_bom_character_cannot_silently_disappear_on_save_and_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    fs::write(&path, "original").unwrap();
+    let mut document = Document::open(1, &path).unwrap();
+    document.replace(0, 8, "\u{feff}typed".into(), 0).unwrap();
+    assert!(document.save(None).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    assert!(document.info().dirty);
+    assert_eq!(document.text(1024).unwrap(), "\u{feff}typed");
+    document.set_bom(true).unwrap();
+    document.save(None).unwrap();
+    assert_eq!(
+        Document::open(2, &path).unwrap().text(1024).unwrap(),
+        "\u{feff}typed"
+    );
+}
+
+#[test]
+fn shift_jis_does_not_save_a_yen_sign_as_a_backslash() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    fs::write(&path, "original").unwrap();
+    let mut document = Document::open_with_encoding(1, &path, "Shift_JIS").unwrap();
+    document.replace(0, 8, "¥".into(), 0).unwrap();
+    assert!(document.save(None).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    assert!(document.info().dirty);
+    assert_eq!(document.text(1024).unwrap(), "¥");
+    document.set_encoding("UTF-8").unwrap();
+    document.save(None).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "¥");
+}
+
+#[test]
+fn registered_latin1_alias_uses_iso_8859_1_instead_of_windows_1252() {
+    let (text, _) = hedit::text_encoding::decode(&[0x80], "ISO_8859-1:1987").unwrap();
+    assert_eq!(text, "\u{80}");
+    assert_eq!(
+        hedit::text_encoding::encode(&text, "ISO_8859-1:1987", false).unwrap(),
+        [0x80]
+    );
+}
+
+#[test]
 fn a_normal_document_edit_cannot_save_text_that_cannot_reopen() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("notes.txt");

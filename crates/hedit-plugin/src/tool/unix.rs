@@ -137,7 +137,7 @@ pub(super) fn run(
             return Err(io::Error::new(io::ErrorKind::TimedOut, "Tool timed out."));
         }
         if child.status()?.is_none() {
-            match super::native::check_resources(child.pid) {
+            match super::native::check_resources(child.pid, super::Role::Filter) {
                 Ok(_) => {}
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
                 Err(error) if child.status()?.is_none() => return Err(error),
@@ -238,13 +238,13 @@ pub(super) fn bootstrap(role: super::Role) -> io::Result<()> {
     let mut header = vec![0; length];
     input.read_exact(&mut header)?;
     let launch: Launch = serde_json::from_slice(&header).map_err(|_| super::invalid())?;
-    launch.validate()?;
+    launch.validate_role(role)?;
     let mut command = Command::new(&launch.executable);
     command
         .args(&launch.arguments)
         .env_clear()
         .current_dir(&launch.snapshot);
-    super::native::enter(&launch)?;
+    super::native::enter(&launch, role)?;
     io::stdout().write_all(READY)?;
     io::stdout().flush()?;
     drop(input);

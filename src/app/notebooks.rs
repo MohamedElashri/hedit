@@ -850,7 +850,8 @@ impl HeditApp {
                                 .map_err(|error| error.to_string())
                                 .and_then(|()| {
                                     let id = format!("{:016x}", u64::from_ne_bytes(bytes));
-                                    model.add_cell(Some(cell), kind, &id).map(|edit| (edit, id))
+                                    let after = (!model.cells.is_empty()).then_some(cell);
+                                    model.add_cell(after, kind, &id).map(|edit| (edit, id))
                                 });
                             match result {
                                 Ok((edit, id)) => {
@@ -1593,6 +1594,7 @@ mod tests {
         let (session, ctx, mut app, _, _) = open_text(INITIAL);
         let path = session.path().join("location.ipynb");
         std::fs::write(&path, INITIAL).unwrap();
+        let canonical = path.canonicalize().unwrap();
         app.open(&ctx, Some(PathBuf::from(format!("{}:1:1", path.display()))));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !app.active().view.notebook_source {
@@ -1603,7 +1605,7 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(app.active().page.info.path.as_deref(), path.to_str());
+        assert_eq!(app.active().page.info.path.as_deref(), canonical.to_str());
         assert_eq!(app.active().view.head, 0);
     }
 

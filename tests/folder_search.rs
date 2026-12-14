@@ -103,3 +103,35 @@ fn selection_search_does_not_let_an_unselected_match_block_a_selected_match() {
     assert_eq!(hits[0], 1..3);
     assert_eq!(replaced, ("ax".into(), 1));
 }
+#[test]
+fn whole_word_search_accepts_a_trailing_verbose_pattern_comment() {
+    let options = hedit::search::Options {
+        regex: true,
+        whole_word: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        hedit::search::matches("cat cats", "(?x) cat # animal", &options, 0..8).unwrap(),
+        std::slice::from_ref(&(0..3))
+    );
+}
+
+#[test]
+fn replacing_cached_capture_spans_rejects_a_match_at_a_different_location() {
+    let regex = hedit::search::Options {
+        regex: true,
+        ..Default::default()
+    }
+    .compile("(cat)")
+    .unwrap();
+    for (text, span) in [("dog cat", 0..3), ("cat", 0..2)] {
+        assert!(hedit::search::replace_matches(
+            text,
+            "[$1]",
+            Some(&regex),
+            std::slice::from_ref(&span),
+            100
+        )
+        .is_err());
+    }
+}
