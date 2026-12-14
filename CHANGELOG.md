@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.2] - 2026-12-14
+
+- Open local, unencrypted PDFs in a read-only viewer with the optional signed PDF extension and an approved worker for your platform.
+- Edit Jupyter code, Markdown, and raw cells locally and over SSH. Saves preserve cell outputs and notebook metadata, and Source Control can compare changes by cell.
+- Preserve the selected encoding and byte order mark on save. Reject edits that would silently lose characters in Shift JIS files.
+- Keep Find results and selections accurate after edits, and fix cursor movement and rendering around Unicode text and line breaks.
+- Keep unsaved documents recoverable across save failures, session restore, and SSH reconnects.
+
 ## [0.8.1] - 2026-12-09
 
 ### Workspace trust and release verification
