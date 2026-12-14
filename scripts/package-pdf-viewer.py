@@ -107,7 +107,12 @@ def is_universal_macos(source, header, size):
 
 
 def file_identity(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    # Windows Python 3.12 reports creation time for lstat's ctime and
+    # metadata change time for fstat's ctime. Both report the creation time.
+    timestamp = info.st_ctime_ns
+    if os.name == 'nt':
+        timestamp = getattr(info, 'st_birthtime_ns', timestamp)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, timestamp
 
 
 def describe_binary(target, path, copy_to=None):
@@ -122,7 +127,8 @@ def describe_binary(target, path, copy_to=None):
     flags = (os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
              | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
     with os.fdopen(os.open(path, flags), 'rb') as binary:
-        if file_identity(os.fstat(binary.fileno())) != file_identity(before):
+        opened = os.fstat(binary.fileno())
+        if not stat.S_ISREG(opened.st_mode) or file_identity(opened) != file_identity(before):
             raise ValueError(changed)
         check_target(target, binary, before.st_size)
         binary.seek(0)
@@ -135,7 +141,10 @@ def describe_binary(target, path, copy_to=None):
             if copy_to is not None:
                 copy_to.write(data)
             remaining -= len(data)
-        if (binary.read(1) or file_identity(os.fstat(binary.fileno())) != file_identity(before)
+        extra_data = binary.read(1)
+        after = os.fstat(binary.fileno())
+        if (extra_data or after.st_ctime_ns != opened.st_ctime_ns
+                or file_identity(after) != file_identity(before)
                 or file_identity(path.lstat()) != file_identity(before)):
             raise ValueError(changed)
     return {'file_name': expected, 'sha256': checksum.hexdigest(), 'size_bytes': before.st_size}
