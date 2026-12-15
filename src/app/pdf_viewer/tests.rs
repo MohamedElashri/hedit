@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn a_pdf_finishing_after_its_split_is_removed_opens_in_the_remaining_group() {
+    let directory = tempfile::tempdir().unwrap();
+    let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    let path = directory.path().join("paper.pdf");
+    let read_path = path.clone();
+    app.split(1);
+    app.focus_group(1, false);
+    let removed = app.panes.focused_id();
+    let (release, gate) = std::sync::mpsc::channel();
+    app.read_open(&ctx, "paper.pdf".into(), move || {
+        gate.recv().unwrap();
+        Ok(super::super::Action::OpenPdf {
+            path: read_path,
+            existing: None,
+        })
+    });
+    app.split(0);
+    assert!(!app.panes.has_group(removed));
+    release.send(()).unwrap();
+    finish_app_job(&mut app, &ctx);
+
+    let id = app.pdf_tabs.id_for_path(&path).unwrap();
+    assert!(app
+        .pdf_tabs
+        .group_targets(app.panes.focused_id())
+        .any(|target| target == TabTarget::Pdf(id)));
+    assert!(!app.showing_pdf());
+}
+
+#[test]
 fn merging_a_removed_group_keeps_selection_in_the_receiving_tab_strip() {
     let mut tabs = Tabs::default();
     tabs.open(33, "paper.pdf".into(), true).unwrap();
@@ -139,7 +171,8 @@ fn pinned_search_and_git_review_take_selection_from_a_pdf() {
     let context = egui::Context::default();
     let mut app = HeditApp::from_context(&context, None, workspace, vec![], vec![]);
     let group = app.panes.focused_id();
-    app.opened_pdf(&context, group, root.path().join("paper.pdf"), true);
+    app.opened_pdf(&context, group, root.path().join("paper.pdf"), true)
+        .unwrap();
     let TabTarget::Pdf(id) = app.tab_target() else {
         panic!("expected a PDF tab")
     };

@@ -238,7 +238,7 @@ impl HeditApp {
             draft.rename.clone(),
         );
         if rename.is_some() {
-            self.opens.cancel();
+            self.cancel_open_reads();
             if let Err(error) = self.workspace.checkpoint() {
                 let d = self.project.create.as_mut().unwrap();
                 d.error = Some(error);
@@ -287,7 +287,7 @@ impl HeditApp {
                         if directory {
                             self.project.expanded.insert(path.clone());
                         } else {
-                            self.pending_paths.push_back(PathBuf::from(&path));
+                            self.pending_paths.push_back(PathBuf::from(&path).into());
                         }
                         self.refresh_folder();
                         path
@@ -494,7 +494,8 @@ impl HeditApp {
                 self.toggle_explorer_node(node);
             } else {
                 self.quality.preview_request = false;
-                self.pending_paths.push_back(PathBuf::from(&node.path));
+                self.pending_paths
+                    .push_back(PathBuf::from(&node.path).into());
             }
             return true;
         }

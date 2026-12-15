@@ -541,13 +541,14 @@ Escape also hides Problems or Output.
 | --- | --- |
 | Text filter | Matches message, filename, or source. |
 | Severity and source | Narrows the list. Build messages without a severity prefix are informational. |
-| **Current file** | Follows the active editor. |
+| **Current file** | Shows diagnostics for the file visible in the editor. |
 | **Group by file** | Adds file headers. |
 | **Next diagnostic / Previous diagnostic** | Follows active filters and wraps. The VS Code preset uses **F8 / Shift+F8**. Stale language positions are rejected. |
 
-Counts show filtered results and overall severity totals. Explorer badges
-include build and language diagnostics. The catalogue holds up to 10,000
-entries and 8 MiB.
+Counts show filtered results and overall severity totals. Click the error and
+warning counts in the status bar to toggle Problems. Explorer badges include
+build and language diagnostics. The catalogue holds up to 10,000 entries and
+8 MiB.
 
 ### Panel and focus controls
 
@@ -564,17 +565,18 @@ session when enabled. Restoring a disabled terminal shows Problems.
 ### Notifications and progress
 
 Open **Notifications** from the status bar, **View → Panel**, or the Command
-Palette. History stays in this window. It combines consecutive repeats and
-keeps up to 128 entries or 256 KiB. Dismiss entries without interrupting work.
+Palette. **Needs attention** shows current errors and warnings. **History**
+shows completed, resolved, replaced, and dismissed messages. Filter by severity or
+search by message, source, or path.
 
-| Message or progress | Action |
-| --- | --- |
-| Failed save | **Retry save** while the same document and path are open. Retrying **Save As** asks for a destination. |
-| Build completed | Open **Output**. |
-| Language or Git failure | Open its manager or log. |
-| Running build, search, or language job | Cancel cooperatively. Cancelling language work clears stale diagnostics and stops owned servers. Refresh in Language Servers to resume. |
+Expand **Details** to copy a message. **Open log** shows output captured for
+that operation. When the saved output ages out, the entry shows **Log expired**.
+Clearing history keeps current issues. Dismissing the alert above the editor
+keeps its save or recovery retry available in Notifications.
 
-Recovery errors and file-writing jobs have their own controls.
+Use **Retry save** while the original document and path are open. Retrying
+**Save As** asks for a destination. You can also cancel a running build,
+folder search, or language-server operation from Notifications.
 
 ## Integrated terminal
 
@@ -662,8 +664,9 @@ submodule, non-UTF-8, or large conflicts may need a terminal. Refresh externally
 changed sides before resolving.
 
 Git jobs run in the background. Cancel stops work; refresh to check its outcome.
-**Git output** in the repository menu keeps recent results. If a repository moves, reopen it. Offline
-help and editing work without Git installed.
+**Git output** in the repository menu keeps recent results for the selected
+repository. If a repository moves, reopen it. Offline help and editing work
+without Git installed.
 
 ## Jupyter notebooks
 

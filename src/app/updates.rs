@@ -10,6 +10,8 @@ pub(super) struct Updates {
     error: Option<String>,
     message: String,
     events: Option<Receiver<Event>>,
+    run: u64,
+    operation: &'static str,
     installing: bool,
     installed: Option<String>,
 }
@@ -26,11 +28,16 @@ impl Updates {
     pub(super) fn active(&self) -> bool {
         self.events.is_some()
     }
+    pub(super) fn notification_run(&self) -> u64 {
+        self.run
+    }
     fn check(&mut self, ctx: &egui::Context) {
         if self.active() || self.installed.is_some() {
             return;
         }
         self.error = None;
+        self.run = self.run.wrapping_add(1);
+        self.operation = "Check for updates";
         self.release = None;
         self.installation = None;
         self.location_error = None;
@@ -62,6 +69,8 @@ impl Updates {
             return;
         }
         self.error = None;
+        self.run = self.run.wrapping_add(1);
+        self.operation = "Install update";
         self.installing = true;
         self.message = "Preparing download…".into();
         let client = Client::default();
@@ -79,19 +88,17 @@ impl Updates {
             ctx.request_repaint();
         });
     }
-    pub(super) fn poll(&mut self) {
+    fn poll(&mut self) -> Option<String> {
         loop {
-            let Some(receiver) = self.events.as_ref() else {
-                return;
-            };
+            let receiver = self.events.as_ref()?;
             let event = match receiver.try_recv() {
                 Ok(event) => event,
-                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Empty) => return None,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.error = Some("The update worker stopped unexpectedly. Check the installation before trying again.".into());
                     self.events = None;
                     self.installing = false;
-                    return;
+                    return self.error.clone();
                 }
             };
             match event {
@@ -115,7 +122,7 @@ impl Updates {
                             self.error = Some(error);
                         }
                     }
-                    return;
+                    return self.error.clone();
                 }
                 Event::Installed(result) => {
                     self.events = None;
@@ -130,19 +137,38 @@ impl Updates {
                             self.error = Some(error);
                         }
                     }
-                    return;
+                    return self.error.clone();
                 }
             }
         }
     }
 }
 impl HeditApp {
+    pub(super) fn poll_updates(&mut self) {
+        if let Some(message) = self.updates.poll() {
+            let run = self.updates.notification_run();
+            self.publish_notification(
+                notifications::Event {
+                    scope: notifications::Scope::Updates(run),
+                    kind: notifications::Kind::Error,
+                    message,
+                    context: Some(self.updates.operation.to_owned().into()),
+                    action: Some(notifications::Action::UpdateRun { run }),
+                },
+                None,
+            );
+        }
+    }
+
     pub(super) fn open_updates(&mut self, ctx: &egui::Context) {
+        self.show_updates();
+        self.updates.check(ctx);
+    }
+    pub(super) fn show_updates(&mut self) {
         self.updates.open = true;
         self.preferences_open = false;
         self.about_open = false;
         self.focus_editor = false;
-        self.updates.check(ctx);
     }
     pub(super) fn updates_window(&mut self, ctx: &egui::Context) {
         if !self.updates.open {
@@ -267,7 +293,7 @@ impl HeditApp {
                                 )
                                 .show(ui, |ui| {
                                     if let Some(error) = &self.updates.error {
-                                        ui.add(egui::Label::new(error).wrap().selectable(true));
+                                        notifications::Kind::Error.inline(ui, &self.theme, error);
                                     }
                                 });
                             ui.hyperlink_to(
@@ -531,6 +557,28 @@ mod tests {
     }
 
     #[test]
+    fn an_update_failure_from_a_previous_run_cannot_open_the_new_result() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().into()).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        for run in 1..=2 {
+            app.updates.run = run;
+            let (tx, rx) = mpsc::channel();
+            app.updates.events = Some(rx);
+            tx.send(Event::Checked(Box::new(Err("Update check failed".into()))))
+                .unwrap();
+            app.poll_updates();
+            app.observe_notifications();
+        }
+        assert_eq!(app.notifications.unread(), 1);
+        app.notification_action(&ctx, notifications::Action::UpdateRun { run: 1 });
+        assert!(!app.updates.open);
+        app.notification_action(&ctx, notifications::Action::UpdateRun { run: 2 });
+        assert!(app.updates.open);
+    }
+
+    #[test]
     fn restart_requires_a_completed_successful_update() {
         let directory = tempfile::tempdir().unwrap();
         let (workspace, _) = Workspace::restore(directory.path().into()).unwrap();
@@ -546,7 +594,7 @@ mod tests {
         assert!(!app.closing);
         tx.send(Event::Installed(Err("Download failed".into())))
             .unwrap();
-        app.updates.poll();
+        app.poll_updates();
         app.restart_after_update();
         assert!(!app.closing);
         assert!(!app.restart_requested.load(Ordering::Relaxed));
@@ -573,7 +621,7 @@ mod tests {
             Err("source build".into()),
         )))))
         .unwrap();
-        updates.poll();
+        let _ = updates.poll();
         assert!(!updates.active());
         assert!(!updates.installing());
         assert!(updates.installed.is_none());
@@ -595,7 +643,7 @@ mod tests {
         app.receive(&ctx);
         assert!(!app.exit_ready);
         tx.send(Event::Installed(Ok("9.4.0".into()))).unwrap();
-        app.updates.poll();
+        app.poll_updates();
         app.receive(&ctx);
         assert!(app.exit_ready);
         assert!(!app.updates.installing());
@@ -828,7 +876,7 @@ mod tests {
                 assert!(app.updates.installing());
                 tx.send(Event::Progress("Installing update…")).unwrap();
                 tx.send(Event::Installed(Ok("9.4.0".into()))).unwrap();
-                app.updates.poll();
+                app.poll_updates();
                 assert_eq!(app.updates.installed.as_deref(), Some("9.4.0"));
                 assert!(!app.updates.active());
                 assert!(!app.updates.installing());

@@ -116,6 +116,17 @@ pub enum Operation {
     },
 }
 impl Operation {
+    pub fn configuration_target(&self) -> Option<&str> {
+        match self {
+            Self::Install { id }
+            | Self::Remove { id }
+            | Self::Configure { id, .. }
+            | Self::Restart { id }
+            | Self::Stop { id } => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn map_paths(
         &mut self,
         mut map: impl FnMut(&Path) -> Result<PathBuf, String>,
@@ -209,6 +220,9 @@ pub struct Status {
     pub state: String,
     pub detail: String,
     pub logs: Vec<String>,
+    /// Ticket of the latest configuration change processed by this worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Event {
@@ -278,7 +292,10 @@ impl Service {
         let worker_processes = processes.clone();
         let guarded = authority.is_some();
         std::thread::spawn(move || {
-            let emit = |event: Event| {
+            let emit = |mut event: Event, configuration: u64| {
+                if let Event::Status(status) = &mut event {
+                    status.configuration = Some(configuration);
+                }
                 let sent = tx.send(event).is_ok();
                 wake();
                 sent
@@ -293,6 +310,7 @@ impl Service {
                 grants: guarded.then(BTreeMap::new),
                 authority_at: Instant::now(),
             };
+            let mut configuration = 0;
             while !stop.load(Ordering::Relaxed) {
                 match rx.recv_timeout(Duration::from_millis(40)) {
                     Ok(envelope) => {
@@ -304,7 +322,12 @@ impl Service {
                             &envelope.operation,
                             Operation::Request { .. } | Operation::Rename { .. }
                         );
-                        let result = worker.run(envelope.operation, &stop, &emit);
+                        if envelope.operation.configuration_target().is_some() {
+                            configuration = ticket;
+                        }
+                        let result = worker.run(envelope.operation, &stop, &|event| {
+                            emit(event, configuration)
+                        });
                         let event = if request {
                             Event::Response {
                                 ticket,
@@ -314,14 +337,14 @@ impl Service {
                         } else {
                             Event::Result { ticket, result }
                         };
-                        if !emit(event) {
+                        if !emit(event, configuration) {
                             break;
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => (),
                 }
-                worker.poll(&emit);
+                worker.poll(&|event| emit(event, configuration));
             }
             for (_, mut session) in worker.sessions.drain() {
                 session.client.stop();
@@ -480,6 +503,7 @@ impl Worker {
             state: state.into(),
             detail: detail.chars().take(4096).collect(),
             logs: vec![],
+            configuration: None,
         })
     }
     fn stop(&mut self, id: &str, emit: &impl Fn(Event) -> bool) {
@@ -637,6 +661,7 @@ impl Worker {
                         state: "Running".into(),
                         detail: String::new(),
                         logs,
+                        configuration: None,
                     }));
                 }
                 Ok(
@@ -950,6 +975,7 @@ impl Worker {
                     state: "Failed".into(),
                     detail: e,
                     logs,
+                    configuration: None,
                 }));
                 failed.push(key.clone());
                 continue;

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_TABS: usize = 16;
+pub(super) const MAX_TABS: usize = 16;
 const MAX_TEXTURES: usize = 64;
 const TILE: u32 = 512;
 const DEBOUNCE: Duration = Duration::from_millis(250);
@@ -821,13 +821,13 @@ impl HeditApp {
         group: u64,
         path: PathBuf,
         focus: bool,
-    ) {
-        if let Err(message) = self.pdf_tabs.open(group, path, focus) {
-            self.error = Some(message.into());
-        } else if focus {
+    ) -> Result<(), String> {
+        self.pdf_tabs.open(group, path, focus)?;
+        if focus {
             self.focus_pdf(ctx);
         }
         ctx.request_repaint();
+        Ok(())
     }
 
     pub(super) fn focus_pdf(&mut self, ctx: &egui::Context) {
@@ -895,7 +895,7 @@ impl HeditApp {
         let Some(id) = self.pdf_tabs.active(group) else {
             return false;
         };
-        if self.pdf_tabs.show(ui, group, id) {
+        if self.pdf_tabs.show(ui, group, id, &self.theme) {
             self.open_preferences(super::preferences::PreferencesPage::Extensions);
         }
         true

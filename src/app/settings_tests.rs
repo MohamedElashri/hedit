@@ -499,11 +499,8 @@ fn settings_choose_themes_by_name() {
     std::fs::write(&path, r#"{ "color_theme": "No Such Theme" }"#).unwrap();
     app.reload_settings(&ctx);
     assert_eq!(app.theme.name, "Dracula");
-    assert!(app
-        .error
-        .take()
-        .unwrap()
-        .contains("Unknown theme “No Such Theme”"));
+    assert!(app.error.is_none());
+    assert!(app.notice.contains("Unknown theme “No Such Theme”"));
     // Following the system uses the dark and light names.
     thread::sleep(Duration::from_millis(20));
     std::fs::write(

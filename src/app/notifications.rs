@@ -1,7 +1,20 @@
-//! Bounded, passive history. Actions retain the identity of their original work.
+//! Window-local notification history and bounded operation logs.
 use super::*;
+use hedit::icons::Icon;
+use std::path::Path;
 const MAX_ENTRIES: usize = 128;
 const MAX_BYTES: usize = 256 * 1024;
+const MAX_MESSAGE_CHARS: usize = 4096;
+const MAX_LOGS: usize = 8;
+const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOG_VIEW_BYTES: usize = 64 * 1024;
+
+fn message_preview(message: &str) -> &str {
+    match message.char_indices().nth(MAX_MESSAGE_CHARS) {
+        Some((cutoff, _)) => &message[..cutoff],
+        None => message,
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     RetrySave {
@@ -9,54 +22,371 @@ pub(super) enum Action {
         path: Option<String>,
         save_as: bool,
     },
-    Output,
-    LanguageLog,
-    GitLog,
+    Output {
+        run: u64,
+    },
+    LanguageSession {
+        session: u64,
+    },
+    GitLog {
+        scope: u64,
+    },
     Checkpoint,
-    Search,
+    SearchRun {
+        run: u64,
+    },
+    UpdateRun {
+        run: u64,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Info,
     Success,
+    Warning,
     Error,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Source {
+    #[default]
+    Editor,
+    Save,
+    Recovery,
+    Build,
+    Language,
+    Git,
+    Search,
+    Settings,
+    Updates,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SeverityFilter {
+    #[default]
+    All,
+    Errors,
+    Warnings,
+    Information,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Attention,
+    History,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Scope {
+    #[default]
+    Editor,
+    Open(u64),
+    Save(u64),
+    Recovery,
+    Build(u64),
+    Git(u64),
+    Language(u64),
+    LanguageOperation(u64),
+    Search(u64),
+    Settings,
+    Updates(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lifecycle {
+    Open,
+    Resolved,
+    Superseded,
+    Dismissed,
+    Recorded,
+}
+
+pub(super) struct Event {
+    pub scope: Scope,
+    pub kind: Kind,
+    pub message: String,
+    pub context: Option<Context>,
+    pub action: Option<Action>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Context {
+    Text(String),
+    LanguageServer { id: String, root: PathBuf },
+}
+
+impl From<String> for Context {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl Context {
+    fn label(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Text(text) => text.as_str().into(),
+            Self::LanguageServer { id, root } => format!("{id} · {}", root.display()).into(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::LanguageServer { id, root } => id.len() + root.as_os_str().len(),
+        }
+    }
+}
+
 struct Entry {
     id: u64,
     kind: Kind,
+    source: Source,
+    scope: Scope,
+    lifecycle: Lifecycle,
+    context: Option<Context>,
+    time: std::time::SystemTime,
     message: String,
+    truncated: bool,
     action: Option<Action>,
     count: u32,
     read: bool,
+    has_log: bool,
 }
+
+struct Log {
+    entry: u64,
+    text: String,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub open: bool,
     entries: VecDeque<Entry>,
     bytes: usize,
     next: u64,
+    logs: VecDeque<Log>,
+    log_bytes: usize,
+    shown_log: Option<(u64, usize)>,
+    expanded: Option<u64>,
+    tab: Tab,
     seen_error: Option<String>,
     seen_notice: String,
-    seen_language: Option<String>,
-    seen_git: Option<String>,
-    seen_search: Option<String>,
-    pub pending_save: Option<Action>,
+    seen_git: Option<(u64, String)>,
+    active: Option<(Source, Option<Action>)>,
+    active_entry: Option<u64>,
+    filter: SeverityFilter,
+    query: String,
+    pub pending_save: Option<(jobs::Id, Action)>,
 }
 impl Action {
     fn label(&self) -> &'static str {
         match self {
             Self::RetrySave { .. } => "Retry save",
-            Self::Output => "Open output",
-            Self::LanguageLog => "Open server logs",
-            Self::GitLog => "Open Git output",
+            Self::Output { .. } => "Open output",
+            Self::LanguageSession { .. } => "Open Language Servers",
+            Self::GitLog { .. } => "Open Git output",
             Self::Checkpoint => "Retry checkpoint",
-            Self::Search => "Open Search",
+            Self::SearchRun { .. } => "Open Search",
+            Self::UpdateRun { .. } => "Open Updates",
+        }
+    }
+
+    fn source(&self) -> Source {
+        match self {
+            Self::RetrySave { .. } => Source::Save,
+            Self::Output { .. } => Source::Build,
+            Self::LanguageSession { .. } => Source::Language,
+            Self::GitLog { .. } => Source::Git,
+            Self::Checkpoint => Source::Recovery,
+            Self::SearchRun { .. } => Source::Search,
+            Self::UpdateRun { .. } => Source::Updates,
+        }
+    }
+
+    fn scope(&self) -> Scope {
+        match *self {
+            Self::RetrySave { view, .. } => Scope::Save(view),
+            Self::Checkpoint => Scope::Recovery,
+            Self::Output { run } => Scope::Build(run),
+            Self::GitLog { scope } => Scope::Git(scope),
+            Self::LanguageSession { session } => Scope::Language(session),
+            Self::SearchRun { run } => Scope::Search(run),
+            Self::UpdateRun { run } => Scope::Updates(run),
+        }
+    }
+
+    fn current(&self, app: &HeditApp) -> bool {
+        match self {
+            Self::Output { run } => app.build.run_id == *run,
+            Self::GitLog { scope } => app.source_control.notification_output_is_current(*scope),
+            Self::LanguageSession { session } => app.languages.notification_session() == *session,
+            Self::SearchRun { run } => app.quality.folder_generation == *run,
+            Self::UpdateRun { run } => app.updates.notification_run() == *run,
+            _ => true,
+        }
+    }
+
+    fn available(&self, app: &HeditApp) -> bool {
+        !app.closing
+            && self.current(app)
+            && match self {
+                Self::RetrySave { view, path, .. } => {
+                    !app.jobs.is_running()
+                        && app
+                            .workspace
+                            .open
+                            .iter()
+                            .any(|buffer| buffer.view.id == *view && buffer.page.info.path == *path)
+                }
+                Self::Checkpoint => app.can_checkpoint(),
+                _ => true,
+            }
+    }
+
+    fn button(&self, ui: &mut egui::Ui, app: &HeditApp) -> egui::Response {
+        let response = ui.add_enabled(self.available(app), egui::Button::new(self.label()).small());
+        match self {
+            Self::Output { run } if app.build.run_id != *run => {
+                response.on_disabled_hover_text("A newer build replaced this output")
+            }
+            Self::GitLog { scope }
+                if !app.source_control.notification_output_is_current(*scope) =>
+            {
+                response.on_disabled_hover_text("The active Git repository changed")
+            }
+            Self::RetrySave { .. } => response.on_disabled_hover_text(
+                "Retry when the original document is open and the editor is idle",
+            ),
+            _ if !self.current(app) => response.on_disabled_hover_text("This operation has ended"),
+            _ => response,
         }
     }
 }
+
+impl Scope {
+    fn source(self) -> Source {
+        match self {
+            Self::Editor | Self::Open(_) => Source::Editor,
+            Self::Save(_) => Source::Save,
+            Self::Recovery => Source::Recovery,
+            Self::Build(_) => Source::Build,
+            Self::Git(_) => Source::Git,
+            Self::Language(_) | Self::LanguageOperation(_) => Source::Language,
+            Self::Search(_) => Source::Search,
+            Self::Settings => Source::Settings,
+            Self::Updates(_) => Source::Updates,
+        }
+    }
+}
+
+impl Lifecycle {
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Open | Self::Recorded => None,
+            Self::Resolved => Some("Resolved"),
+            Self::Superseded => Some("Superseded"),
+            Self::Dismissed => Some("Dismissed"),
+        }
+    }
+}
+
+impl Source {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Editor => "Editor",
+            Self::Save => "Save",
+            Self::Recovery => "Recovery",
+            Self::Build => "Build",
+            Self::Language => "Language servers",
+            Self::Git => "Git",
+            Self::Search => "Search",
+            Self::Settings => "Settings",
+            Self::Updates => "Updates",
+        }
+    }
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Error => "Error",
+            Self::Warning => "Warning",
+            Self::Success => "Success",
+            Self::Info => "Information",
+        }
+    }
+
+    pub(in crate::app) fn color(self, theme: &Theme) -> egui::Color32 {
+        match self {
+            Self::Error => theme.error.color(),
+            Self::Warning => theme.warning.color(),
+            Self::Success => theme.success.color(),
+            Self::Info => theme.muted.color(),
+        }
+    }
+
+    pub(in crate::app) fn diagnostic(severity: u8) -> Self {
+        match severity {
+            1 => Self::Error,
+            2 => Self::Warning,
+            _ => Self::Info,
+        }
+    }
+
+    pub(in crate::app) fn marker(self, ui: &mut egui::Ui, theme: &Theme) {
+        let icon = match self {
+            Self::Error => Some(Icon::Error),
+            Self::Warning => Some(Icon::Warning),
+            Self::Success => Some(Icon::Check),
+            Self::Info => None,
+        };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+        if let Some(icon) = icon {
+            icon.paint(ui, rect, self.color(theme));
+        } else {
+            ui.painter()
+                .circle_filled(rect.center(), 2.5, self.color(theme));
+        }
+    }
+
+    pub(in crate::app) fn inline(self, ui: &mut egui::Ui, theme: &Theme, message: &str) {
+        ui.horizontal_top(|ui| {
+            self.marker(ui, theme);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(self.label())
+                        .strong()
+                        .color(self.color(theme)),
+                );
+                ui.add(egui::Label::new(message).wrap().selectable(true));
+            });
+        });
+    }
+}
 impl Entry {
+    fn keeps_retry(&self) -> bool {
+        self.lifecycle == Lifecycle::Open
+            && matches!(
+                self.action,
+                Some(Action::Checkpoint | Action::RetrySave { .. })
+            )
+    }
+
+    fn caption(&self) -> String {
+        let secs = self
+            .time
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        format!(
+            "{:02}:{:02}:{:02} UTC",
+            secs / 3600 % 24,
+            secs / 60 % 60,
+            secs % 60
+        )
+    }
+
     fn bytes(&self) -> usize {
         self.message.len()
+            + self.context.as_ref().map_or(0, Context::bytes)
             + match &self.action {
                 Some(Action::RetrySave {
                     path: Some(path), ..
@@ -64,48 +394,188 @@ impl Entry {
                 _ => 0,
             }
     }
+
+    fn matches(&self, filter: SeverityFilter, query: &str) -> bool {
+        let severity = match filter {
+            SeverityFilter::All => true,
+            SeverityFilter::Errors => self.kind == Kind::Error,
+            SeverityFilter::Warnings => self.kind == Kind::Warning,
+            SeverityFilter::Information => matches!(self.kind, Kind::Info | Kind::Success),
+        };
+        severity
+            && (query.is_empty()
+                || self.message.to_lowercase().contains(query)
+                || self
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| context.label().to_lowercase().contains(query))
+                || self.source.label().to_lowercase().contains(query))
+    }
 }
 impl State {
-    pub fn seen_error_record(&mut self, error: &str) {
-        self.seen_error = Some(error.to_owned());
+    pub(super) fn seen_status(&mut self, notice: &str) {
+        notice.clone_into(&mut self.seen_notice);
     }
+
     pub fn unread(&self) -> usize {
         self.entries.iter().filter(|e| !e.read).count()
     }
-    fn push(&mut self, kind: Kind, message: String, action: Option<Action>) {
-        let message: String = message.chars().take(4096).collect();
-        if message.trim().is_empty() {
-            return;
+
+    fn clear_history(&mut self) {
+        let history: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.lifecycle != Lifecycle::Open)
+            .map(|entry| entry.id)
+            .collect();
+        for id in history {
+            self.remove(id);
         }
-        if let Some(previous) = self.entries.back_mut() {
-            if previous.kind == kind && previous.message == message && previous.action == action {
+    }
+
+    fn dismiss_entry(&mut self, id: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.read = true;
+            if entry.lifecycle == Lifecycle::Open && !entry.keeps_retry() {
+                entry.lifecycle = Lifecycle::Dismissed;
+            }
+        }
+    }
+
+    pub(super) fn take_save_retry(&mut self, job: Option<jobs::Id>) -> Option<Action> {
+        if self
+            .pending_save
+            .as_ref()
+            .is_some_and(|(id, _)| Some(*id) == job)
+        {
+            self.pending_save.take().map(|(_, action)| action)
+        } else {
+            None
+        }
+    }
+    #[cfg(test)]
+    fn push(&mut self, kind: Kind, source: Source, message: String, action: Option<Action>) {
+        let scope = action.as_ref().map_or(Scope::Editor, Action::scope);
+        assert_eq!(scope.source(), source);
+        self.record(
+            Event {
+                scope,
+                kind,
+                message,
+                context: None,
+                action,
+            },
+            None,
+        );
+    }
+
+    pub(super) fn record(&mut self, event: Event, log: Option<String>) -> Option<u64> {
+        let Event {
+            scope,
+            kind,
+            mut message,
+            context,
+            action,
+        } = event;
+        let length = message_preview(&message).len();
+        let truncated = length < message.len();
+        if truncated {
+            message.truncate(length);
+            message.push('…');
+            message.shrink_to_fit();
+        }
+        if message.trim().is_empty() {
+            return None;
+        }
+        let time = std::time::SystemTime::now();
+        let lifecycle = if matches!(kind, Kind::Error | Kind::Warning) {
+            Lifecycle::Open
+        } else {
+            Lifecycle::Recorded
+        };
+        if !truncated && log.is_none() {
+            if let Some((index, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .rev()
+                .take(
+                    if scope == Scope::Editor || lifecycle == Lifecycle::Recorded {
+                        1
+                    } else {
+                        MAX_ENTRIES
+                    },
+                )
+                .find(|(_, entry)| {
+                    !entry.truncated
+                        && entry.scope == scope
+                        && entry.lifecycle == lifecycle
+                        && entry.kind == kind
+                        && entry.message == message
+                        && entry.context == context
+                        && entry.action == action
+                })
+            {
+                let mut previous = self.entries.remove(index).unwrap();
                 previous.count = previous.count.saturating_add(1);
-                previous.read = self.open;
-                return;
+                previous.time = time;
+                let id = previous.id;
+                self.entries.push_back(previous);
+                return Some(id);
             }
         }
         self.next = self.next.wrapping_add(1);
         let entry = Entry {
             id: self.next,
             kind,
+            source: scope.source(),
+            scope,
+            lifecycle,
+            context,
+            time,
             message,
+            truncated,
             action,
             count: 1,
-            read: self.open,
+            read: false,
+            has_log: log.is_some(),
         };
+        let id = entry.id;
         self.bytes += entry.bytes();
         self.entries.push_back(entry);
         while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_BYTES {
-            if let Some(entry) = self.entries.pop_front() {
-                self.bytes = self.bytes.saturating_sub(entry.bytes());
-            } else {
-                break;
-            }
+            // A burst of routine notices must not displace a pending recovery or save warning.
+            let victim = self
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.lifecycle != Lifecycle::Open
+                        || !matches!(entry.scope, Scope::Recovery | Scope::Save(_))
+                })
+                .unwrap_or(&self.entries[0])
+                .id;
+            self.remove(victim);
         }
+        if let Some(log) = log.filter(|_| self.entries.iter().any(|entry| entry.id == id)) {
+            self.store_log(id, log);
+        }
+        Some(id)
     }
-    fn mark_read(&mut self) {
-        for entry in &mut self.entries {
-            entry.read = true;
+    pub(super) fn unread_kind(&self) -> Kind {
+        if self
+            .entries
+            .iter()
+            .any(|entry| !entry.read && entry.kind == Kind::Error)
+        {
+            Kind::Error
+        } else if self
+            .entries
+            .iter()
+            .any(|entry| !entry.read && entry.kind == Kind::Warning)
+        {
+            Kind::Warning
+        } else {
+            Kind::Info
         }
     }
     fn remove(&mut self, id: u64) {
@@ -113,385 +583,380 @@ impl State {
             let entry = self.entries.remove(index).unwrap();
             self.bytes = self.bytes.saturating_sub(entry.bytes());
         }
+        if let Some(index) = self.logs.iter().position(|log| log.entry == id) {
+            self.log_bytes -= self.logs.remove(index).unwrap().text.len();
+        }
+        if self.expanded == Some(id) {
+            self.expanded = None;
+        }
+    }
+
+    fn store_log(&mut self, entry: u64, mut text: String) {
+        if text.len() > MAX_LOG_BYTES {
+            text.truncate(text.floor_char_boundary(MAX_LOG_BYTES));
+            text.shrink_to_fit();
+        }
+        self.log_bytes += text.len();
+        self.logs.push_back(Log { entry, text });
+        while self.logs.len() > MAX_LOGS || self.log_bytes > MAX_LOG_BYTES {
+            self.log_bytes -= self.logs.pop_front().unwrap().text.len();
+        }
+    }
+
+    fn log(&self, id: u64) -> Option<&str> {
+        self.logs
+            .iter()
+            .find(|log| log.entry == id)
+            .map(|log| log.text.as_str())
+    }
+
+    fn set_lifecycle(&mut self, matches: impl Fn(&Entry) -> bool, lifecycle: Lifecycle) {
+        for entry in &mut self.entries {
+            if (entry.lifecycle == Lifecycle::Open
+                || entry.lifecycle == Lifecycle::Dismissed && lifecycle != Lifecycle::Dismissed
+                || entry.lifecycle == Lifecycle::Recorded && lifecycle == Lifecycle::Superseded)
+                && matches(entry)
+            {
+                entry.lifecycle = lifecycle;
+                entry.read = true;
+            }
+        }
+    }
+
+    pub(super) fn end_scope(&mut self, scope: Scope, lifecycle: Lifecycle) {
+        self.set_lifecycle(|entry| entry.scope == scope, lifecycle);
+    }
+
+    pub(super) fn resolve_context(&mut self, scope: Scope, context: &str) {
+        self.set_lifecycle(
+            |entry| {
+                entry.scope == scope
+                    && matches!(&entry.context, Some(Context::Text(text)) if text == context)
+            },
+            Lifecycle::Resolved,
+        );
+    }
+
+    pub(super) fn end_server_notices(
+        &mut self,
+        session: u64,
+        lifecycle: Lifecycle,
+        matches: impl Fn(&str, &Path) -> bool,
+    ) {
+        self.set_lifecycle(
+            |entry| entry.scope == Scope::Language(session)
+                && matches!(&entry.context, Some(Context::LanguageServer { id: server, root: workspace })
+                    if matches(server, workspace)),
+            lifecycle,
+        );
+    }
+
+    pub(super) fn record_git(&mut self, scope: u64, context: Option<String>, message: String) {
+        self.seen_git = Some((scope, message.clone()));
+        self.record(
+            Event {
+                scope: Scope::Git(scope),
+                kind: Kind::Error,
+                context: context.map(Into::into),
+                message: message.clone(),
+                action: Some(Action::GitLog { scope }),
+            },
+            Some(message),
+        );
+    }
+
+    fn retire_actions(&mut self, matches: impl Fn(&Action) -> bool) {
+        for entry in &mut self.entries {
+            if entry.action.as_ref().is_some_and(&matches) {
+                let old_size = entry.bytes();
+                entry.action = None;
+                self.bytes -= old_size - entry.bytes();
+                if matches!(entry.lifecycle, Lifecycle::Open | Lifecycle::Dismissed) {
+                    entry.lifecycle = Lifecycle::Resolved;
+                    entry.read = true;
+                }
+            }
+        }
     }
 }
 impl HeditApp {
     pub(super) fn notify(&mut self, kind: Kind, message: String, action: Option<Action>) {
-        self.notifications.push(kind, message, action);
+        let scope = action.as_ref().map_or(Scope::Editor, Action::scope);
+        self.notifications.record(
+            Event {
+                scope,
+                kind,
+                message,
+                action,
+                context: None,
+            },
+            None,
+        );
     }
-    pub(super) fn observe_notifications(&mut self) {
-        if self.notifications.seen_error != self.error {
-            self.notifications.seen_error = self.error.clone();
-            if let Some(error) = self.error.clone() {
-                let action = if error.starts_with(CHECKPOINT_FAILED) {
-                    Some(Action::Checkpoint)
-                } else if !self.jobs.is_running() {
-                    self.notifications.pending_save.take()
-                } else {
-                    None
-                };
-                self.notify(Kind::Error, error, action);
+
+    pub(super) fn warn(&mut self, source: Source, message: String) {
+        debug_assert_eq!(source, Source::Settings);
+        self.notifications.record(
+            Event {
+                scope: Scope::Settings,
+                kind: Kind::Warning,
+                message: message.clone(),
+                action: None,
+                context: None,
+            },
+            None,
+        );
+        self.notice = message;
+        self.notifications.seen_notice.clone_from(&self.notice);
+    }
+
+    pub(super) fn present_error(&mut self, error: String, action: Option<Action>) {
+        let scope = action.as_ref().map_or(Scope::Editor, Action::scope);
+        let context = match &action {
+            Some(Action::RetrySave { path, .. }) => {
+                Some(path.as_deref().unwrap_or("Untitled").to_owned().into())
+            }
+            _ => None,
+        };
+        self.present_failure(Event {
+            scope,
+            kind: Kind::Error,
+            message: error,
+            action,
+            context,
+        });
+    }
+
+    pub(super) fn present_failure(&mut self, event: Event) {
+        self.observe_editor_error();
+        let scope = event.scope;
+        let error = event.message.clone();
+        let action = event.action.clone();
+        let id = self.notifications.record(event, None);
+        self.notifications.active_entry = id;
+        if scope == Scope::Recovery {
+            if let Some(entry) = self
+                .notifications
+                .entries
+                .iter_mut()
+                .find(|entry| Some(entry.id) == id)
+            {
+                entry.read = false;
             }
         }
+        self.notifications.active = Some((scope.source(), action));
+        self.notifications.seen_error = Some(error.clone());
+        self.transient_error = None;
+        self.error = Some(error);
+    }
+
+    pub(super) fn dismiss_error(&mut self) -> bool {
+        self.observe_editor_error();
+        let active = self.notifications.active_entry;
+        self.notifications.set_lifecycle(
+            |entry| {
+                Some(entry.id) == active && matches!(entry.scope, Scope::Editor | Scope::Open(_))
+            },
+            Lifecycle::Dismissed,
+        );
+        self.clear_error_banner()
+    }
+
+    pub(super) fn archive_transient_error(&mut self) {
+        let active = self.notifications.active_entry;
+        if let Some(entry) = self
+            .notifications
+            .entries
+            .iter_mut()
+            .find(|entry| Some(entry.id) == active && entry.lifecycle == Lifecycle::Open)
+        {
+            entry.lifecycle = Lifecycle::Recorded;
+        }
+        self.clear_error_banner();
+    }
+
+    fn clear_error_banner(&mut self) -> bool {
+        self.notifications.active_entry = None;
+        self.notifications.active = None;
+        self.notifications.seen_error = None;
+        self.transient_error = None;
+        self.error.take().is_some()
+    }
+
+    pub(super) fn resolve_alert(&mut self, matches: impl Fn(&Action) -> bool) {
+        self.observe_editor_error();
+        self.notifications.retire_actions(&matches);
+        if self
+            .notifications
+            .active
+            .as_ref()
+            .and_then(|(_, action)| action.as_ref())
+            .is_some_and(matches)
+        {
+            self.dismiss_error();
+        }
+    }
+
+    pub(super) fn resolve_save_alerts(&mut self, view: u64) {
+        self.resolve_alert(
+            |action| matches!(action, Action::RetrySave { view: target, .. } if *target == view),
+        );
+    }
+
+    pub(super) fn observe_editor_error(&mut self) {
+        if self.notifications.seen_error != self.error {
+            self.notifications.seen_error.clone_from(&self.error);
+            self.notifications.active = None;
+            self.notifications.active_entry = None;
+            if let Some(error) = self.error.clone() {
+                let action = error
+                    .starts_with(CHECKPOINT_FAILED)
+                    .then_some(Action::Checkpoint);
+                let source = action.as_ref().map_or(Source::Editor, Action::source);
+                let scope = action.as_ref().map_or(Scope::Editor, Action::scope);
+                self.notifications.active = Some((source, action.clone()));
+                self.notifications.active_entry = self.notifications.record(
+                    Event {
+                        scope,
+                        kind: Kind::Error,
+                        message: error,
+                        action,
+                        context: None,
+                    },
+                    None,
+                );
+            }
+        }
+    }
+
+    pub(super) fn observe_notice(&mut self) {
         if self.notifications.seen_notice != self.notice {
             self.notifications.seen_notice = self.notice.clone();
             if self.notice != "Ready." && self.notice != "File saved." {
                 self.notify(Kind::Info, self.notice.clone(), None);
             }
         }
-        let language = self.languages.notification_error().map(str::to_owned);
-        if self.notifications.seen_language != language {
-            self.notifications.seen_language = language.clone();
-            if let Some(error) = language {
-                self.notify(
-                    Kind::Error,
-                    format!("Language server: {error}"),
-                    Some(Action::LanguageLog),
+    }
+
+    pub(super) fn observe_notifications(&mut self) {
+        self.observe_editor_error();
+        self.observe_notice();
+        let git = self.source_control.notification_error();
+        if self
+            .notifications
+            .seen_git
+            .as_ref()
+            .map(|(scope, error)| (*scope, error.as_str()))
+            != git
+        {
+            if let Some((scope, error)) = git.map(|(scope, error)| (scope, error.to_owned())) {
+                self.notifications.record_git(
+                    scope,
+                    self.source_control.notification_root(),
+                    error,
                 );
+            } else {
+                self.notifications.seen_git = None;
             }
         }
-        let git = self.source_control.notification_error().map(str::to_owned);
-        if self.notifications.seen_git != git {
-            self.notifications.seen_git = git.clone();
-            if let Some(error) = git {
-                self.notify(Kind::Error, format!("Git: {error}"), Some(Action::GitLog));
-            }
-        }
-        let search = match &self.quality.folder_state {
-            folder_search::State::Failed(e) => Some(format!("Search failed: {e}")),
-            folder_search::State::Cancelled => Some("Search cancelled.".into()),
-            folder_search::State::Applied(s) => Some(s.clone()),
-            _ => None,
-        };
-        if self.notifications.seen_search != search {
-            self.notifications.seen_search = search.clone();
-            if let Some(message) = search {
-                let kind = if matches!(self.quality.folder_state, folder_search::State::Failed(_)) {
-                    Kind::Error
-                } else {
-                    Kind::Info
-                };
-                self.notify(kind, message, Some(Action::Search));
-            }
+        let workspace = &self.workspace;
+        let git = &self.source_control;
+        let session = self.languages.notification_session();
+        let build = self.build.run_id;
+        let search = self.quality.folder_generation;
+        let update = self.updates.notification_run();
+        self.notifications.set_lifecycle(
+            |entry| match entry.scope {
+                Scope::Git(scope) => !git.notification_output_is_current(scope),
+                Scope::Language(previous) | Scope::LanguageOperation(previous) => previous != session,
+                Scope::Search(run) => run != search,
+                Scope::Updates(run) => run != update,
+                Scope::Build(run) => run != build,
+                _ => matches!(&entry.action, Some(Action::RetrySave { view, path, .. }) if
+                    !workspace.open.iter().any(|buffer| buffer.view.id == *view && buffer.page.info.path == *path)),
+            },
+            Lifecycle::Superseded,
+        );
+        if self.notifications.active.as_ref().is_some_and(|(_, action)| {
+            matches!(action, Some(Action::RetrySave { view, path, .. }) if !self.workspace.open.iter().any(|buffer| buffer.view.id == *view && buffer.page.info.path == *path))
+        }) {
+            self.dismiss_error();
         }
     }
+
+    pub(super) fn publish_notification(&mut self, event: Event, log: Option<String>) {
+        self.notifications.record(event, log);
+    }
+
     pub(super) fn toggle_notifications(&mut self) {
         self.notifications.open = !self.notifications.open;
-        if self.notifications.open {
-            self.notifications.mark_read();
-        }
     }
-    fn notification_action(&mut self, ctx: &egui::Context, action: Action) {
-        if self.jobs.is_running() || self.closing {
+
+    pub(super) fn notification_action(&mut self, ctx: &egui::Context, action: Action) {
+        if self.closing || !action.current(self) {
             return;
         }
-        match action {
+        match &action {
             Action::RetrySave {
                 view,
                 path,
                 save_as,
             } => {
+                if self.jobs.is_running() {
+                    return;
+                }
                 let Some(index) = self
                     .workspace
                     .open
                     .iter()
-                    .position(|b| b.view.id == view && b.page.info.path == path)
+                    .position(|b| b.view.id == *view && b.page.info.path == *path)
                 else {
                     self.notice = "Open the original file before retrying this save.".into();
                     return;
                 };
                 self.select_tab(index);
-                self.error = None;
-                self.save_file(ctx, save_as);
+                if self
+                    .notifications
+                    .active
+                    .as_ref()
+                    .is_some_and(|(_, active)| active.as_ref() == Some(&action))
+                {
+                    self.dismiss_error();
+                }
+                self.save_file(ctx, *save_as);
             }
-            Action::Output => self.show_build_output(),
-            Action::LanguageLog => {
-                self.notifications.open = false;
-                self.execute(ctx, Command::LanguageServers);
+            Action::Output { run } => {
+                if self.build.run_id != *run {
+                    return;
+                }
+                self.show_build_output();
             }
-            Action::GitLog => {
+            Action::LanguageSession { .. } => {
+                self.open_preferences(PreferencesPage::LanguageServers)
+            }
+            Action::GitLog { scope } => {
+                if !self.source_control.notification_output_is_current(*scope) {
+                    return;
+                }
                 self.show_git_sidebar(ctx);
-                self.source_control.open_notification_output();
+                if self.source_control.notification_output_is_current(*scope) {
+                    self.source_control.open_notification_output();
+                }
             }
-            Action::Checkpoint => self.checkpoint(ctx),
-            Action::Search => self.show_search_sidebar(),
-        }
-    }
-    pub(super) fn notification_center(&mut self, ctx: &egui::Context) {
-        if !self.notifications.open {
-            return;
-        }
-        self.notifications.mark_read();
-        let mut open = true;
-        let mut action = None;
-        let mut remove = None;
-        let mut clear = false;
-        let language = self.languages.notification_progress().to_owned();
-        let language_active = self.languages.notification_working();
-        let mut cancel_build = false;
-        let mut cancel_search = false;
-        let mut cancel_language = false;
-        egui::Window::new("Notifications")
-            .open(&mut open)
-            .default_width(570.0)
-            .default_height(400.0)
-            .show(ctx, |ui| {
-                if self.jobs.is_running() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Working…");
-                    });
+            Action::Checkpoint => {
+                if self.can_checkpoint() {
+                    self.checkpoint_error = None;
+                    self.checkpoint(ctx);
                 }
-                if self.build.running() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("Build · {}", self.build.name));
-                        cancel_build = ui.small_button("Cancel build").clicked();
-                    });
-                }
-                if self.quality.folder_task.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Searching files…");
-                        cancel_search = ui.small_button("Cancel search").clicked();
-                    });
-                }
-                if language_active {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spinner();
-                        ui.label(if language.is_empty() {
-                            "Language server operation…"
-                        } else {
-                            &language
-                        });
-                        cancel_language = ui.small_button("Cancel server operation").clicked();
-                    });
-                }
-                ui.horizontal(|ui| {
-                    ui.weak(format!(
-                        "{} notifications",
-                        self.notifications.entries.len()
-                    ));
-                    clear = ui.small_button("Clear history").clicked();
-                });
-                ui.separator();
-                if self.notifications.entries.is_empty() {
-                    ui.weak("No notifications.");
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(420.0)
-                    .show(ui, |ui| {
-                        for entry in self.notifications.entries.iter().rev() {
-                            ui.push_id(entry.id, |ui| {
-                                let color = if entry.kind == Kind::Error {
-                                    self.theme.error.color()
-                                } else {
-                                    self.theme.text.color()
-                                };
-                                ui.horizontal_top(|ui| {
-                                    let width = (ui.available_width() - 30.0).max(80.0);
-                                    ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&entry.message).color(color),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
-                                    });
-                                    if controls::close_button(ui, "Dismiss notification").clicked()
-                                    {
-                                        remove = Some(entry.id);
-                                    }
-                                });
-                                if entry.count > 1 {
-                                    ui.weak(format!("Repeated {} times", entry.count));
-                                }
-                                if let Some(a) = &entry.action {
-                                    if ui
-                                        .add_enabled(
-                                            !self.jobs.is_running() && !self.closing,
-                                            egui::Button::new(a.label()),
-                                        )
-                                        .clicked()
-                                    {
-                                        action = Some(a.clone());
-                                    }
-                                }
-                                ui.separator();
-                            });
-                        }
-                    });
-            });
-        self.notifications.open = open;
-        if clear {
-            self.notifications.entries.clear();
-            self.notifications.bytes = 0;
-        }
-        if let Some(id) = remove {
-            self.notifications.remove(id);
-        }
-        if cancel_build {
-            self.cancel_build();
-        }
-        if cancel_search {
-            if let Some(task) = &self.quality.folder_task {
-                task.cancel.store(true, Ordering::Relaxed);
             }
+            Action::SearchRun { .. } => self.show_search_sidebar(),
+            Action::UpdateRun { .. } => self.show_updates(),
         }
-        if cancel_language {
-            self.cancel_language_work();
-            self.notify(
-                Kind::Info,
-                "Language-server operation cancelled. Refresh Language servers to resume.".into(),
-                Some(Action::LanguageLog),
-            );
-        }
-        if let Some(action) = action {
-            self.notification_action(ctx, action);
-        }
+        self.notifications.open = false;
     }
 }
 
+mod ui;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::tests::{click_label, finish_app_job, frame, key};
-    fn fixture() -> (tempfile::TempDir, egui::Context, HeditApp) {
-        let dir = tempfile::tempdir().unwrap();
-        settings_store::TEST_CONFIG_DIR.with(|d| *d.borrow_mut() = Some(dir.path().join("config")));
-        let (workspace, _) = Workspace::restore(dir.path().join("session")).unwrap();
-        let ctx = egui::Context::default();
-        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
-        app.choose_terminal(false);
-        (dir, ctx, app)
-    }
-    #[test]
-    fn history_deduplicates_caps_bytes_and_entries_and_marks_read() {
-        let mut state = State::default();
-        state.push(Kind::Error, "same".into(), Some(Action::Output));
-        state.push(Kind::Error, "same".into(), Some(Action::Output));
-        assert_eq!(state.entries.len(), 1);
-        assert_eq!(state.entries[0].count, 2);
-        assert_eq!(state.unread(), 1);
-        state.mark_read();
-        assert_eq!(state.unread(), 0);
-        for i in 0..300 {
-            state.push(Kind::Info, format!("{i}:{}", "ع".repeat(5000)), None);
-        }
-        assert!(state.entries.len() <= MAX_ENTRIES);
-        assert!(state.bytes <= MAX_BYTES);
-        assert_eq!(
-            state.bytes,
-            state.entries.iter().map(Entry::bytes).sum::<usize>()
-        );
-        let id = state.entries[0].id;
-        state.remove(id);
-        assert_eq!(
-            state.bytes,
-            state.entries.iter().map(Entry::bytes).sum::<usize>()
-        );
-    }
-    #[test]
-    fn passive_errors_do_not_take_focus_and_dismissal_keeps_history() {
-        let (_dir, ctx, mut app) = fixture();
-        frame(&ctx, &mut app, vec![]);
-        let focus = ctx.memory(|m| m.focused());
-        app.error = Some("A recoverable problem".into());
-        app.observe_notifications();
-        assert_eq!(ctx.memory(|m| m.focused()), focus);
-        assert!(!app.notifications.open);
-        assert_eq!(app.notifications.entries.len(), 1);
-        app.error = None;
-        app.observe_notifications();
-        assert_eq!(app.notifications.entries.len(), 1);
-        app.execute(&ctx, Command::Notifications);
-        assert!(app.notifications.open);
-        assert_eq!(app.notifications.unread(), 0);
-        frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
-        assert!(!app.notifications.open);
-        assert_eq!(app.notifications.entries.len(), 1);
-    }
-    #[test]
-    fn retry_save_uses_original_document_identity_after_switching_tabs() {
-        let (dir, ctx, mut app) = fixture();
-        let path = dir.path().join("original.txt");
-        std::fs::write(&path, "original").unwrap();
-        app.open(&ctx, Some(path.clone()));
-        finish_app_job(&mut app, &ctx);
-        let view = app.active().view.id;
-        let original_path = app.active().page.info.path.clone();
-        app.batch(hedit::advanced::Batch {
-            text: "edited".into(),
-            selections: vec![hedit::advanced::Selection::caret(0)],
-        });
-        app.execute(&ctx, Command::New);
-        finish_app_job(&mut app, &ctx);
-        let scratch = app.active().view.id;
-        app.notification_action(
-            &ctx,
-            Action::RetrySave {
-                view,
-                path: original_path,
-                save_as: false,
-            },
-        );
-        finish_app_job(&mut app, &ctx);
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "edited");
-        assert_ne!(app.active().view.id, scratch);
-        assert_eq!(app.active().view.id, view);
-        assert!(app
-            .workspace
-            .open
-            .iter()
-            .any(|b| b.view.id == scratch && b.page.text.is_empty()));
-    }
-    #[test]
-    fn stale_retry_cannot_save_another_document_or_a_retargeted_path() {
-        let (_dir, ctx, mut app) = fixture();
-        let view = app.active().view.id;
-        app.notification_action(
-            &ctx,
-            Action::RetrySave {
-                view,
-                path: Some("old.txt".into()),
-                save_as: false,
-            },
-        );
-        assert!(!app.jobs.is_running());
-        assert!(app.notice.contains("original file"));
-        assert!(app.active().page.info.path.is_none());
-    }
-    #[test]
-    fn notification_controls_cancel_only_named_cooperative_work() {
-        let (_dir, ctx, mut app) = fixture();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (_tx, rx) = mpsc::channel();
-        app.quality.folder_task = Some(folder_search::Task {
-            cancel: cancel.clone(),
-            rx,
-        });
-        app.execute(&ctx, Command::Notifications);
-        for _ in 0..3 {
-            frame(&ctx, &mut app, vec![]);
-        }
-        click_label(&ctx, &mut app, "Cancel search");
-        assert!(cancel.load(Ordering::Relaxed));
-        assert!(app.notifications.open);
-    }
-    #[test]
-    fn clearing_history_does_not_dismiss_recovery_errors_or_cancel_work() {
-        let (_dir, ctx, mut app) = fixture();
-        app.error = Some("Recovery needs attention".into());
-        app.observe_notifications();
-        app.execute(&ctx, Command::Notifications);
-        let (_, cancel) = app.start_test_job(None);
-        for _ in 0..3 {
-            frame(&ctx, &mut app, vec![]);
-        }
-        click_label(&ctx, &mut app, "Clear history");
-        assert!(app.notifications.entries.is_empty());
-        assert_eq!(app.error.as_deref(), Some("Recovery needs attention"));
-        assert!(!cancel.load(Ordering::Relaxed));
-    }
-}
+mod tests;

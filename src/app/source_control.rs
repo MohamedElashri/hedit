@@ -147,6 +147,8 @@ pub(super) struct SourceControl {
     filter: String,
     limit: usize,
     error: Option<String>,
+    error_operation: Option<&'static str>,
+    output_scope: u64,
     output: VecDeque<String>,
     output_open: bool,
     split_diff: bool,
@@ -187,8 +189,56 @@ impl SourceControl {
         .then_some(root)
     }
 
-    pub(super) fn notification_error(&self) -> Option<&str> {
-        self.error.as_deref()
+    pub(super) fn notification_error(&self) -> Option<(u64, &str)> {
+        self.error
+            .as_deref()
+            .map(|error| (self.output_scope, error))
+    }
+    pub(super) fn notification_output_is_current(&self, scope: u64) -> bool {
+        self.output_scope == scope
+    }
+    pub(super) fn notification_root(&self) -> Option<String> {
+        self.root.as_ref().map(|root| root.display().to_string())
+    }
+    fn report_error(&mut self, notifications: &mut notifications::State, error: String) {
+        self.report_operation_error(notifications, None, error);
+    }
+
+    fn operation_context(&self, activity: Option<&str>) -> Option<String> {
+        match (self.notification_root(), activity) {
+            (Some(root), Some(activity)) => Some(format!("{root} · {activity}")),
+            (root, None) => root,
+            (None, Some(activity)) => Some(activity.to_owned()),
+        }
+    }
+
+    fn report_operation_error(
+        &mut self,
+        notifications: &mut notifications::State,
+        activity: Option<&'static str>,
+        error: String,
+    ) {
+        notifications.record_git(
+            self.output_scope,
+            self.operation_context(activity),
+            error.clone(),
+        );
+        self.error_operation = activity;
+        self.error = Some(error);
+    }
+
+    fn resolve_operation_error(
+        &mut self,
+        notifications: &mut notifications::State,
+        activity: Option<&'static str>,
+    ) {
+        if let Some(context) = self.operation_context(activity) {
+            notifications.resolve_context(notifications::Scope::Git(self.output_scope), &context);
+        }
+        if activity.is_some() && self.error_operation == activity {
+            self.error = None;
+            self.error_operation = None;
+        }
     }
     pub(super) fn open_notification_output(&mut self) {
         self.output_open = true;
@@ -237,8 +287,10 @@ impl Default for SourceControl {
             filter: String::new(),
             limit: 200,
             error: None,
+            error_operation: None,
             output: VecDeque::new(),
             output_open: false,
+            output_scope: 0,
             split_diff: true,
             tree_view: false,
             commit_file_filter: String::new(),
@@ -504,6 +556,10 @@ impl SourceControl {
         self.request(ctx, None);
     }
     fn set_root(&mut self, root: Option<PathBuf>) {
+        if self.root != root {
+            self.output.clear();
+            self.output_open = false;
+        }
         if let Some(old) = &self.root {
             self.drafts
                 .insert(old.clone(), std::mem::take(&mut self.draft));
@@ -514,6 +570,8 @@ impl SourceControl {
             .cloned()
             .unwrap_or_default();
         self.root = root;
+        self.error_operation = None;
+        self.output_scope = self.output_scope.wrapping_add(1);
         self.prompt = None;
         self.inspection = inspect::State::default();
         self.ux = ux::State::default();
@@ -625,7 +683,9 @@ impl HeditApp {
                 self.explorer.badges.invalidate();
                 self.source_control.request(ctx, None);
             }
-            Err(error) => self.source_control.error = Some(error),
+            Err(error) => self
+                .source_control
+                .report_error(&mut self.notifications, error),
         }
     }
 
@@ -902,7 +962,7 @@ impl HeditApp {
         while let Ok(reply) = self.source_control.rx.try_recv() {
             let state = &mut self.source_control;
             state.pending = false;
-            state.ux.activity = None;
+            let activity = state.ux.activity.take();
             let completion = state.ux.completion.take();
             state.last_refresh = Instant::now();
             let Some(reply) = reply else {
@@ -950,11 +1010,24 @@ impl HeditApp {
                 match outcome {
                     Ok(message) => {
                         state.ux.notice = completion;
+                        let scope = notifications::Scope::Git(state.output_scope);
+                        let context = state.operation_context(activity);
+                        state.resolve_operation_error(&mut self.notifications, activity);
+                        self.notifications.record(
+                            notifications::Event {
+                                scope,
+                                kind: notifications::Kind::Success,
+                                context: context.map(Into::into),
+                                message: completion.unwrap_or("Git operation completed").into(),
+                                action: None,
+                            },
+                            Some(message.clone()),
+                        );
                         state.log(message);
                     }
                     Err(error) => {
                         state.log(error.clone());
-                        state.error = Some(error);
+                        state.report_operation_error(&mut self.notifications, activity, error);
                     }
                 }
             }
@@ -972,6 +1045,10 @@ impl HeditApp {
             }
             match reply.snapshot {
                 Ok(Some(snapshot)) if state.trust.permits(&snapshot.root) => {
+                    state.resolve_operation_error(
+                        &mut self.notifications,
+                        Some("Refresh repository"),
+                    );
                     state.snapshot = Some(Arc::new(snapshot));
                     if state.selection == reply.requested_selection {
                         let same_diff = state.selection == reply.selection
@@ -991,7 +1068,7 @@ impl HeditApp {
                                 Ok(diff) => state.diff = Some(Arc::new(diff)),
                                 Err(error) => {
                                     state.diff = None;
-                                    state.error = Some(error);
+                                    state.report_error(&mut self.notifications, error);
                                 }
                             }
                         }
@@ -1000,7 +1077,7 @@ impl HeditApp {
                         state.files = reply.files;
                         state.body = reply.body;
                         if let Some(error) = reply.detail_error {
-                            state.error = Some(error);
+                            state.report_error(&mut self.notifications, error);
                             state.selection = None;
                             state.diff = None;
                             state.clear_line_selection();
@@ -1015,7 +1092,11 @@ impl HeditApp {
                     state.diff = None;
                     state.clear_line_selection();
                     if state.error.is_none() {
-                        state.error = Some(error);
+                        state.report_operation_error(
+                            &mut self.notifications,
+                            Some("Refresh repository"),
+                            error,
+                        );
                     }
                 }
             }
@@ -1029,7 +1110,7 @@ impl HeditApp {
                         Err(error) => {
                             state.inspection.data = None;
                             state.inspection.loaded = None;
-                            state.error = Some(error);
+                            state.report_error(&mut self.notifications, error);
                         }
                     }
                 }
@@ -1054,7 +1135,7 @@ impl HeditApp {
                         );
                     }
                     Ok(_) => {}
-                    Err(error) => state.error = Some(error),
+                    Err(error) => state.report_error(&mut self.notifications, error),
                 }
             }
         }
@@ -1146,7 +1227,7 @@ impl HeditApp {
             vec![]
         };
         if !unsaved.is_empty() {
-            self.source_control.error = Some(format!("Save or close these edited files before this Git action: {}. Your editor text has been kept.", unsaved.join(", ")));
+            self.source_control.report_error(&mut self.notifications, format!("Save or close these edited files before this Git action: {}. Your editor text has been kept.", unsaved.join(", ")));
             return;
         }
         self.source_control
@@ -2077,6 +2158,7 @@ impl HeditApp {
                 .inner_margin(8.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        notifications::Kind::Error.marker(ui, &self.theme);
                         ui.strong("Git error");
                         if !self.source_control.output.is_empty() {
                             ui.toggle_value(&mut self.source_control.output_open, "Git output");
@@ -2089,11 +2171,7 @@ impl HeditApp {
                         .id_salt("git-error")
                         .max_height(92.0)
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(error).color(color))
-                                    .wrap()
-                                    .selectable(true),
-                            );
+                            ui.add(egui::Label::new(error).wrap().selectable(true));
                         });
                 });
         }
