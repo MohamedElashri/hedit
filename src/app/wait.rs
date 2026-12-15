@@ -221,8 +221,9 @@ mod tests {
     #[test]
     fn a_refused_pdf_does_not_keep_polling_while_another_waited_file_is_open() {
         let directory = tempfile::tempdir().unwrap();
-        let notes = directory.path().join("notes.txt");
-        let pdf = directory.path().join("book.pdf");
+        let root = directory.path().canonicalize().unwrap();
+        let notes = root.join("notes.txt");
+        let pdf = root.join("book.pdf");
         std::fs::write(&notes, "notes").unwrap();
         std::fs::write(&pdf, "%PDF-1.7\n").unwrap();
         let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();

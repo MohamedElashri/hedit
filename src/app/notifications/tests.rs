@@ -573,13 +573,14 @@ fn wait_for_deferred_open(ctx: &egui::Context, app: &mut HeditApp) {
 #[test]
 fn a_forwarded_pdf_refused_at_the_tab_limit_reports_failure_without_replacing_recovery() {
     let (dir, ctx, mut app) = fixture();
+    let root = dir.path().canonicalize().unwrap();
     let group = app.panes.focused_id();
     for tab in 0..pdf_viewer::MAX_TABS {
-        let path = dir.path().join(format!("{tab}.pdf"));
+        let path = root.join(format!("{tab}.pdf"));
         app.opened_pdf(&ctx, group, path, false).unwrap();
     }
     assert_eq!(app.pdf_tabs.open_paths().count(), pdf_viewer::MAX_TABS);
-    let file = dir.path().join("one-too-many.pdf");
+    let file = root.join("one-too-many.pdf");
     std::fs::write(&file, b"%PDF-1.7\n").unwrap();
     app.checkpoint_at = Instant::now();
     forward_file(&dir, &ctx, &mut app, &file);
