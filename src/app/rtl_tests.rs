@@ -154,22 +154,22 @@ pub(super) fn rasterize_with_textures(
                     let color: [f32; 4] =
                         [0, 1, 2, 3].map(|c| mix(&|v| v.color.to_array()[c] as f32 / 255.0));
                     let sample = if mesh.texture_id == egui::TextureId::default() {
+                        let [font_width, font_height] = font.resolution();
                         let (u, t) = (mix(&|v| v.uv.x), mix(&|v| v.uv.y));
                         let (u, t) = (
-                            (u * font.size[0] as f32) as usize,
-                            (t * font.size[1] as f32) as usize,
+                            (u * font_width as f32) as usize,
+                            (t * font_height as f32) as usize,
                         );
-                        [font.pixels
-                            [t.min(font.size[1] - 1) * font.size[0] + u.min(font.size[0] - 1)]
-                        .a() as f32
+                        [font.pixels()[t.min(font_height - 1) * font_width + u.min(font_width - 1)]
+                            .a() as f32
                             / 255.0; 4]
                     } else if let Some(texture) = textures.get(&mesh.texture_id) {
-                        let x = (mix(&|v| v.uv.x) * texture.size[0] as f32) as usize;
-                        let y = (mix(&|v| v.uv.y) * texture.size[1] as f32) as usize;
-                        texture.pixels[y.min(texture.size[1] - 1) * texture.size[0]
-                            + x.min(texture.size[0] - 1)]
-                        .to_array()
-                        .map(|c| c as f32 / 255.0)
+                        let [tex_width, tex_height] = texture.resolution();
+                        let x = (mix(&|v| v.uv.x) * tex_width as f32) as usize;
+                        let y = (mix(&|v| v.uv.y) * tex_height as f32) as usize;
+                        texture.pixels()[y.min(tex_height - 1) * tex_width + x.min(tex_width - 1)]
+                            .to_array()
+                            .map(|c| c as f32 / 255.0)
                     } else {
                         [1.0; 4]
                     };

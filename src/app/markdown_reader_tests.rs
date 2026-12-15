@@ -236,7 +236,7 @@ fn markdown_wide_equations_scroll_locally_without_shrinking_or_widening_prose() 
     let side = ctx.input(|i| i.max_texture_side);
     assert!(textures
         .values()
-        .all(|image| image.size[0] <= side && image.size[1] <= side));
+        .all(|image| image.resolution()[0] <= side && image.resolution()[1] <= side));
     let bounds = figures.iter().fold(egui::Rect::NOTHING, |bounds, p| {
         let egui::epaint::Primitive::Mesh(mesh) = &p.primitive else {
             unreachable!()

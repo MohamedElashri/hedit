@@ -94,7 +94,7 @@ dependencies:
             - 'actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f'
     'dtolnay/rust-toolchain@master':
         ref: 'master'
-        commit: 'sha1-df2a88e9fe4098bad09cb42c3dec7187f15861fc'
+        commit: 'sha1-d915a31d3cb64096b97269d1c7dd6373c82e7d31'
         owner_id: 1940490
         repo_id: 260749683
     'swatinem/rust-cache@v2.9.3':

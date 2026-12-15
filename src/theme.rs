@@ -557,7 +557,7 @@ impl Theme {
         v.window_fill = self.surface.color();
         v.extreme_bg_color = self.background.color();
         v.faint_bg_color = self.surface.color();
-        v.code_bg_color = self.background.color();
+        v.code.bg_color = self.background.color();
         v.hyperlink_color = self.accent.color();
         v.warn_fg_color = self.warning.color();
         v.error_fg_color = self.error.color();

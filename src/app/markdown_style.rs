@@ -38,10 +38,11 @@ pub(super) fn apply(ui: &mut egui::Ui, theme: &Theme, font_size: f32) {
     style.visuals.widgets.noninteractive.fg_stroke.color = theme.text.color();
     style.visuals.widgets.active.fg_stroke.color = theme.text.color();
     style.visuals.hyperlink_color = link_color(theme).color();
-    style.visuals.code_bg_color = theme.elevated.color();
+    style.visuals.code.bg_color = theme.elevated.color();
     style.visuals.faint_bg_color = theme.panel.color();
     style.visuals.panel_fill = theme.surface.color();
-    style.visuals.striped = false;
+    style.visuals.grid.striped = false;
+    style.visuals.table.striped = false;
     style.url_in_tooltip = true;
 }
 

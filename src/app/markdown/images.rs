@@ -71,7 +71,7 @@ impl Raster {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let extra = (!first)
-                    .then(|| budget.reserve(self.image.pixels.len()))
+                    .then(|| budget.reserve(self.image.pixels().len()))
                     .transpose()
                     .map_err(|error| {
                         LoadError::Loading(PreviewImageError::Capacity(error).message().to_owned())
@@ -84,7 +84,7 @@ impl Raster {
             }
         };
         Ok(TexturePoll::Ready {
-            texture: SizedTexture::new(texture.handle.id(), self.image.source_size),
+            texture: SizedTexture::new(texture.handle.id(), self.image.source_size()),
         })
     }
 }
@@ -96,7 +96,7 @@ impl Cache {
             .filter_map(|entry| match &entry.state {
                 Poll::Ready(Ok(raster)) => {
                     let copies = if textures { raster.textures.len() } else { 1 };
-                    Some(raster.image.pixels.len() * size_of::<egui::Color32>() * copies)
+                    Some(size_of_val(raster.image.pixels()) * copies)
                 }
                 _ => None,
             })
@@ -114,7 +114,7 @@ impl Cache {
                 Poll::Ready(result.map_err(PreviewImageError::Render).and_then(|image| {
                     let reservation = self
                         .pixels
-                        .reserve(image.pixels.len())
+                        .reserve(image.pixels().len())
                         .map_err(PreviewImageError::Capacity)?;
                     Ok(Raster {
                         image: Arc::new(image),
@@ -394,7 +394,7 @@ mod image_path_tests {
         image::codecs::png::PngEncoder::new(&mut png)
             .write_image(&[255; 24], 3, 2, image::ExtendedColorType::Rgba8)
             .unwrap();
-        assert_eq!(decode(&png, 3).unwrap().size, [3, 2]);
+        assert_eq!(decode(&png, 3).unwrap().resolution(), [3, 2]);
         assert!(decode(&png, 2).is_err());
     }
 

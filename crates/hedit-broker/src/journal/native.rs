@@ -257,7 +257,7 @@ pub(super) fn rename(
         // SAFETY: aligned storage covers the flexible UTF-16 member; both handles
         // are live, target is a validated single component, replacement is false.
         unsafe {
-            (*info).Anonymous.ReplaceIfExists = false;
+            (*info).Anonymous.ReplaceIfExists = 0;
             (*info).RootDirectory = to.as_raw_handle();
             (*info).FileNameLength = ((name.len() - 1) * 2) as u32;
             std::ptr::copy_nonoverlapping(

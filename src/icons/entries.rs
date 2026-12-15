@@ -384,7 +384,14 @@ mod tests {
         for svg in icons.chain([CLOSED_FOLDER, OPEN_FOLDER]) {
             for pixels in [9, 16, 32] {
                 let image = rasterize(svg, pixels).unwrap();
-                assert!(image.pixels.iter().filter(|color| color.a() > 127).count() > 4);
+                assert!(
+                    image
+                        .pixels()
+                        .iter()
+                        .filter(|color| color.a() > 127)
+                        .count()
+                        > 4
+                );
             }
         }
         assert_ne!(rasterize(CLOSED_FOLDER, 16), rasterize(OPEN_FOLDER, 16));

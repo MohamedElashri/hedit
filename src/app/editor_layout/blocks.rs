@@ -129,7 +129,7 @@ pub(super) fn layout(
             let mini = LayoutJob {
                 text: job.text[part].into(),
                 sections: sections.clone(),
-                wrap: job.wrap.clone(),
+                wrap: job.wrap,
                 first_row_min_height: 0.0,
                 break_on_newline: job.break_on_newline,
                 halign: job.halign,

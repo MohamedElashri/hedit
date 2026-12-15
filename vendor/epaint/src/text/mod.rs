@@ -22,13 +22,14 @@ mod text_layout_types;
 mod unicode;
 
 pub use {
-    cursor_index::{CursorIndex, CursorIndexCache},
+    cursor_index::{CursorIndex, CursorIndexCache, CursorRow},
     font_data::{Blob, FontData, FontVariationAxis},
     font_definitions::{FontDefinitions, FontInsert, FontPriority, InsertFontFamily},
     font_id::{FontFamily, FontId},
     font_provider::{FallbackRequest, FontProvider},
     font_tweak::{FontTweak, HintingTarget, SmoothHinting},
     fonts::{Fonts, FontsView, MAX_GLYPH_SIZE, MissingGlyphPolicy, ViewportKey},
+    glyph_atlas::UvRect,
     glyph_rasterizer::{
         GlyphBitmap, GlyphRasterizer, GlyphRasterizerRequest, RasterizedGlyph,
         has_emoji_presentation,

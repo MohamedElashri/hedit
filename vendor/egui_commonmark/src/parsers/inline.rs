@@ -52,7 +52,7 @@ fn rich_text(style: &Style, ui: &Ui, text: &str, height: Option<f32>) -> egui::R
             ui.fonts_mut(|fonts| {
                 let galley = fonts.layout_no_wrap("M".into(), font, egui::Color32::WHITE);
                 let glyph = &galley.rows[0].glyphs[0];
-                glyph.font_face_ascent + 0.5 * (glyph.font_height - glyph.font_face_height)
+                glyph.font_ascent
             })
         };
         (height - 2.0 * (ascent(prose) - ascent(code))).max(1.0)
