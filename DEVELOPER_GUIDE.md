@@ -627,9 +627,10 @@ offline documentation and extension examples shared by all three packagers and
    Match README feature availability to the release downloads.
 2. Run `make ci`, no-default-features/live SSH tests, native platform validation,
    and `RELEASE_TAG=vX.Y.Z python3 scripts/check-release.py --version-only`.
-3. Review and save the notes in a GitHub draft for the version tag. The publish
-   job preserves text from that draft. To source notes from a dated entry in
-   `CHANGELOG.md`, preview them with
+3. Group release notes under `### Added`, `### Changed`, and `### Fixed`.
+   Omit empty sections. Review and save the notes in a GitHub draft for the
+   version tag. The publish job preserves text from that draft. To use a dated
+   entry in `CHANGELOG.md`, preview it with
    `RELEASE_TAG=vX.Y.Z python3 scripts/check-release.py --notes-file /tmp/hedit-notes.md`.
 4. After review, commit and push the code, then create and push the version tag.
    When using draft notes, add the dated changelog entry after publication.

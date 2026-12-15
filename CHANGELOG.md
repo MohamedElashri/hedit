@@ -2,102 +2,174 @@
 
 ## [0.8.3] - 2026-12-15
 
+### Added
+
 - Search and filter Notifications, revisit the output captured for each operation, and retry failed saves or recovery checkpoints after dismissing the alert.
-- Open Problems from the status bar. Language-server diagnostics clear after edits and show the correct columns in files with Unicode text.
-- Keep build and Git output tied to the run or repository that produced it. Retire messages when their operation is superseded.
-- Fix command-line opens and `--wait` for renamed tabs, SSH paths, and PDF open failures. If switching projects fails, keep the current tabs and unsaved edits open.
+- Open Problems from the status bar.
+
+### Changed
+
+- Keep build and Git output tied to the run or repository that produced it.
 - Update the editor's GUI libraries, native file dialogs, and Markdown math and SVG renderers, along with the PDF worker's dependencies.
 - Update the SSH helper alongside the editor. Keep the existing host recovery directory when upgrading.
 
+### Fixed
+
+- Clear stale language-server diagnostics after edits and show the correct columns in files with Unicode text.
+- Retire messages when their operation is superseded.
+- Fix command-line opens and `--wait` for renamed tabs, SSH paths, and PDF open failures. If switching projects fails, keep the current tabs and unsaved edits open.
+
 ## [0.8.2] - 2026-12-14
+
+### Added
 
 - Open local, unencrypted PDFs in a read-only viewer with the optional signed PDF extension and an approved worker for your platform.
 - Edit Jupyter code, Markdown, and raw cells locally and over SSH. Saves preserve cell outputs and notebook metadata, and Source Control can compare changes by cell.
+
+### Fixed
+
 - Preserve the selected encoding and byte order mark on save. Reject edits that would silently lose characters in Shift JIS files.
 - Keep Find results and selections accurate after edits, and fix cursor movement and rendering around Unicode text and line breaks.
 - Keep unsaved documents recoverable across save failures, session restore, and SSH reconnects.
 
 ## [0.8.1] - 2026-12-09
 
-### Workspace trust and release verification
+### Changed
 
 - Require workspace trust before running local Git or language servers. Revoking trust stops the language server and its child processes on Windows.
-- Verify signed release provenance before installing an update or downloading an SSH helper. Use private executable storage for the pinned verifier when the temporary volume disallows execution.
+- Verify signed release provenance before installing an update or downloading an SSH helper.
+- Use the SSH helper that matches the editor version. Close any running 0.8.0 worker for the workspace before opening it in 0.8.1, and retain the existing recovery directory.
+
+### Fixed
+
+- Use private executable storage for the pinned verifier when the temporary volume disallows execution.
 - Bound Markdown preview image memory. On Windows, automatic image previews open local files without following redirected paths.
-
-### Editing and SSH workspaces
-
 - Keep workspace replacements within undo limits. If reviewed-save recovery finds a newer write, preserve the staged copies and let the current file reopen.
 - Bound local folder search reads. On SSH workspaces, apply filename filters before loading drafts or charging the search budget.
 - Preserve SSH filenames and typed task results across the connection. Start a deferred build only after its own save is confirmed, including saves recovered after reconnect.
-- Use the SSH helper that matches the editor version. Close any running 0.8.0 worker for the workspace before opening it in 0.8.1, and retain the existing recovery directory.
 
 ## [0.8.0] - 2026-12-06
 
-### Remote development
+### Added
 
-- Explorer, Search, Source Control, builds, terminals, and language servers now share one authenticated SSH workspace session. The connection window shows setup progress and lets you cancel.
-- Reopen the active SSH document from the workspace manifest and load shelved documents as needed. After an interrupted save, Hedit checks the host’s durable receipt to determine whether the save completed.
+- The SSH connection window shows setup progress and lets you cancel.
 - Remote file watches refresh Explorer and Go to File, with polling as a fallback. Use **Compare with Host Disk** when a file changes outside the editor.
 - Review project tasks before running them on a trusted host. The terminal indicates whether its shell runs on the SSH host or locally.
 
-### Workbench fixes
+### Changed
 
-- Source Control shows labeled Added, Modified, Deleted, and Untracked badges in list and tree views. Staged and unstaged rows show their own status for files with both kinds of changes.
+- Explorer, Search, Source Control, builds, terminals, and language servers now share one authenticated SSH workspace session.
+- Reopen the active SSH document from the workspace manifest and load shelved documents as needed. After an interrupted save, Hedit checks the host’s durable receipt to determine whether the save completed.
+- Source Control shows labeled Added, Modified, Deleted, and Untracked badges in list and tree views.
+- Use a helper that matches the editor version. Close any running 0.7.9 worker for the workspace before opening it in 0.8.0. Keep the existing host recovery directory to preserve workspace state and support rollback.
+
+### Fixed
+
+- Staged and unstaged rows show their own status for files with both kinds of changes.
 - Workspace Symbols updates its results while the picker is open. The SSH folder picker requires a preview for the current path before adding it.
 - Editing stays responsive during large SSH downloads. Cancelling an operation that is waiting for an edit receipt stops it before it is sent to the host.
 
-### Upgrading from 0.7.9
-
-- Use a helper that matches the editor version. Close any running 0.7.9 worker for the workspace before opening it in 0.8.0. Keep the existing host recovery directory to preserve workspace state and support rollback.
-
 ## [0.7.9] - 2026-12-05
 
-- Remove repositories from Source Control when their last workspace folder closes, while keeping open tabs and commit drafts.
-- Add branch reconciliation, stash previews, and safer staging and undo. Speed up review of large change lists.
-- Undo workspace-wide edits and improve selection-only Find and regex search in large files.
+### Added
+
+- Add branch reconciliation and stash previews.
+- Undo workspace-wide edits.
 - Navigate language-server snippet placeholders and see the active parameter in local calls.
+
+### Changed
+
+- Make staging and undo safer and speed up review of large change lists.
+- Improve selection-only Find and regex search in large files.
+
+### Fixed
+
+- Remove repositories from Source Control when their last workspace folder closes, while keeping open tabs and commit drafts.
 
 ## [0.7.8] - 2026-11-27
 
-- Rework Source Control and resolve Git conflicts block by block.
+### Added
+
+- Resolve Git conflicts block by block.
 - Compare files with unsaved edits and restore saved versions from local history.
 - Find workspace symbols and save or pin folder searches.
 - Add language packs, semantic highlighting, inlay hints, and sticky scope headers.
 - Run project tasks and Rust tests from the editor. Preview CSV and TSV files as tables.
 
+### Changed
+
+- Rework the Source Control interface.
+
 ## [0.7.7] - 2026-11-27
 
-- Fix committing from Source Control and keep the draft and index when Git rejects a commit.
+### Added
+
 - Add collapsible change groups, staged and unstaged diff switching, and keyboard branch selection.
-- Fix rename staging, upstream status, repository discovery, and custom merge commits. Require a fresh confirmation to amend a commit.
+
+### Changed
+
+- Require a fresh confirmation to amend a commit.
+
+### Fixed
+
+- Fix committing from Source Control and keep the draft and index when Git rejects a commit.
+- Fix rename staging, upstream status, repository discovery, and custom merge commits.
 
 ## [0.7.6] - 2026-11-26
 
+### Changed
+
 - Upgrade egui and AccessKit together, preserving keyboard navigation, text selection, and recovery.
 - Speed up large-file navigation, rendering, terminal updates, and SSH workspace startup.
+
+### Fixed
+
 - Fix folder searches, file operations, editor navigation, formatting, and Git review.
 
 ## [0.7.5] - 2026-11-26
 
+### Added
+
 - Search an Explorer folder and open a terminal in a selected directory.
 - Copy file locations and see selection counts in the status bar.
-- Fix folder search, replacement undo, file jumps, selections, and terminal state.
+
+### Changed
+
 - Shorten the docs and add lookup tables, screenshots, and plugin workflow diagrams.
+
+### Fixed
+
+- Fix folder search, replacement undo, file jumps, selections, and terminal state.
 
 ## [0.7.4] - 2026-11-26
 
+### Added
+
 - Add built-in file and folder icons to Explorer, Source Control, tabs, and Go to File.
 - Add permanent Delete in Explorer and an option to skip the Move to Trash prompt.
+
+### Changed
+
 - Show plain Untitled when only one unnamed tab is open. Preserve draft names and recovery.
+
+### Fixed
+
 - Fix editing, clipboard, search, paged navigation, Git staging, and Windows build cancellation. Accept colons in CLI filenames.
 
 ## [0.7.3] - 2026-11-23
 
+### Added
+
+- Add a Ko-fi badge to the README.
+
+### Changed
+
 - Make the optional Ko-fi tip easy to find in About and keep it visible while browsing the app information.
-- Add a Ko-fi badge to the README and use the `melashri.net/software` catalog for project links.
+- Use the `melashri.net/software` catalog for project links.
 
 ## [0.7.2] - 2026-11-23
+
+### Changed
 
 - Refresh About with project links and an optional Ko-fi tip link.
 
