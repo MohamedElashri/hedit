@@ -209,13 +209,13 @@ fn failed_ssh_discard_keeps_the_tab_and_its_draft() {
     let ctx = egui::Context::default();
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
     app.request_close(vec![id]);
+    // Keep local startup recovery out of this synthetic SSH fixture.
+    app.persisted = app.generation;
     app.choose_close(&ctx, Choice::Discard);
-    let started = Instant::now();
-    while app.jobs.is_running() {
-        assert!(started.elapsed() < Duration::from_secs(5));
-        app.receive(&ctx);
-        thread::sleep(Duration::from_millis(5));
-    }
+    let completion = app.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    app.tx.send(completion).unwrap();
+    app.receive(&ctx);
+    assert!(!app.jobs.is_running());
     let kept = app
         .workspace
         .open
@@ -224,10 +224,13 @@ fn failed_ssh_discard_keeps_the_tab_and_its_draft() {
         .unwrap();
     assert!(kept.page.info.dirty);
     assert_eq!(kept.page.text, "unsaved remotely\n");
-    assert!(app
-        .error
-        .as_deref()
-        .is_some_and(|error| error.contains("disconnected")));
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("disconnected")),
+        "{:?}",
+        app.error
+    );
     assert!(!app.closing);
 }
 
