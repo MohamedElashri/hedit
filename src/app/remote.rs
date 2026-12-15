@@ -2522,13 +2522,14 @@ mod tests {
                     [size.x, size.y],
                     app.theme.background.color(),
                 );
-                let mut fonts = resvg::usvg::fontdb::Database::new();
-                fonts.load_system_fonts();
-                let options = resvg::usvg::Options {
-                    fontdb: Arc::new(fonts),
+                let fonts = resvg::usvg::FontdbResolver::system();
+                let resolvers = resvg::usvg::Resolvers {
+                    font: &fonts,
                     ..Default::default()
                 };
-                let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &options).unwrap();
+                let tree =
+                    resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default(), &resolvers)
+                        .unwrap();
                 let mut pixels =
                     resvg::tiny_skia::Pixmap::new(size.x as u32, size.y as u32).unwrap();
                 resvg::render(

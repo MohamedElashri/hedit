@@ -1,6 +1,6 @@
 [package]
 name = "hedit"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2021"
 rust-version = "1.99"
 description = "A native text editor with durable recovery, Git, and private SSH workspaces"
@@ -21,7 +21,7 @@ default = ["terminal"]
 terminal = ["dep:libghostty-vt", "dep:portable-pty", "dep:rustybuzz"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 getrandom = "0.4"
 hedit-core = { path = "crates/hedit-core" }
 hedit-plugin = { path = "crates/hedit-plugin" }
@@ -30,8 +30,8 @@ hedit-remote = { path = "crates/hedit-remote" }
 libghostty-vt = { version = "=0.2.2", default-features = false, optional = true }
 portable-pty = { version = "0.9", optional = true }
 rustybuzz = { version = "0.20.1", optional = true }
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "persistence", "clipboard", "links"] }
-rfd = "0.17"
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "persistence", "clipboard", "links"] }
+rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tempfile = "3"
@@ -40,7 +40,7 @@ directories = "6"
 semver = "1"
 sha2 = "0.11"
 hex = "0.4"
-ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
 zeroize = "1"
 regex = "1.13.1"
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -55,15 +55,15 @@ unicode-bidi = "0.3"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 ab_glyph = "0.2.32"
 spellbook = "0.4.2"
-egui_commonmark = { version = "0.26.0", default-features = false }
+egui_commonmark = { version = "0.27.0", default-features = false }
 # Keep the generic loaders disabled. Markdown owns its image decode and cache.
-egui_extras = { version = "0.37.0", default-features = false }
+egui_extras = { version = "0.38.0", default-features = false }
 percent-encoding = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 latex-rust = "3.0.1"
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
-resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts"] }
-notify = "8.2.0"
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts"] }
+notify = "9"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
@@ -78,12 +78,12 @@ wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies.eframe]
-version = "0.37.0"
+version = "0.38.0"
 default-features = false
 features = ["accesskit"]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
@@ -95,7 +95,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # Exercise successive trees with the same consumer as the native adapter.
-accesskit_consumer = "=0.39.2"
+accesskit_consumer = "=0.39.3"
 
 # Native editor row sharing and document layout; see DEVELOPER_GUIDE.md
 # and vendor/egui_commonmark/PATCH.md.

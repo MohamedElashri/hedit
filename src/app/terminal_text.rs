@@ -263,7 +263,7 @@ impl Renderer {
             key.height as usize,
             key.size as f32 / 64.0,
         )?;
-        let pixels = image.pixels.len();
+        let pixels = image.pixels().len();
         let texture = ctx.load_texture("terminal-shaped-run", image, egui::TextureOptions::LINEAR);
         self.pixels += pixels;
         self.cache.push_back(Cached {
@@ -370,6 +370,7 @@ fn shape_image(
         1.0
     };
     let offset = if adjust { 1.0 - top * fit } else { 0.0 };
+    let pixels = image.pixels_mut();
     for mut glyph in raster_glyphs {
         glyph.scale.y *= fit;
         glyph.position.y = glyph.position.y * fit + offset;
@@ -379,7 +380,7 @@ fn shape_image(
                 let x = x as i32 + bounds.min.x as i32;
                 let y = y as i32 + bounds.min.y as i32;
                 if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height {
-                    let pixel = &mut image.pixels[y as usize * width + x as usize];
+                    let pixel = &mut pixels[y as usize * width + x as usize];
                     let alpha = (coverage * 255.0).round() as u8;
                     let combined = alpha.saturating_add(
                         ((u16::from(pixel.a()) * u16::from(255 - alpha)) / 255) as u8,
@@ -495,12 +496,12 @@ mod tests {
             let rows = layout(&grid, true);
             let run = &rows[0].runs[0];
             let image = shape_image(ARABIC, 0, run, run.width * 24, 36, 28.0).unwrap();
-            assert!(image.pixels.iter().any(|p| p.a() > 0), "{text}");
+            assert!(image.pixels().iter().any(|p| p.a() > 0), "{text}");
             if text == "ببب" {
                 for border in [24, 48] {
                     assert!(
-                        (0..36).any(|y| image.pixels[y * 72 + border - 1].a() > 10
-                            && image.pixels[y * 72 + border].a() > 10),
+                        (0..36).any(|y| image.pixels()[y * 72 + border - 1].a() > 10
+                            && image.pixels()[y * 72 + border].a() > 10),
                         "joining gap at {border}"
                     );
                 }
@@ -510,7 +511,7 @@ mod tests {
         let marked = layout(&grid(&["سَلَام"], &[false]), true);
         let a = shape_image(ARABIC, 0, &unmarked[0].runs[0], 96, 36, 28.0).unwrap();
         let b = shape_image(ARABIC, 0, &marked[0].runs[0], 96, 36, 28.0).unwrap();
-        assert_ne!(a.pixels, b.pixels, "diacritics must be rendered");
+        assert_ne!(a.pixels(), b.pixels(), "diacritics must be rendered");
     }
 
     #[test]

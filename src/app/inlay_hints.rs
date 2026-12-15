@@ -91,6 +91,7 @@ impl Display {
                 if at > section.byte_range.start {
                     sections.push(LayoutSection {
                         leading_space: section.leading_space,
+                        wrap_indent: section.wrap_indent,
                         byte_range: section.byte_range.start..at,
                         format: section.format.clone(),
                     });

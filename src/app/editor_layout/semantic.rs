@@ -74,6 +74,7 @@ impl Colors {
                         } else {
                             0.0
                         },
+                        wrap_indent: section.wrap_indent,
                         byte_range: ByteIndex(first)..ByteIndex(last),
                         format,
                     });

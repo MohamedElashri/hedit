@@ -203,8 +203,8 @@ impl Scene {
                 if let Some(target) = self.textures.get_mut(id) {
                     for row in 0..image.height() {
                         let start = (y + row) * target.width() + x;
-                        target.pixels[start..start + image.width()].copy_from_slice(
-                            &image.pixels[row * image.width()..(row + 1) * image.width()],
+                        target.pixels_mut()[start..start + image.width()].copy_from_slice(
+                            &image.pixels()[row * image.width()..(row + 1) * image.width()],
                         );
                     }
                 }

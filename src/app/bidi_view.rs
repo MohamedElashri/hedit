@@ -793,7 +793,7 @@ mod tests {
                     for dx in 0..w.max(0) {
                         let u = lt.uv.x as usize + dx as usize;
                         let v = lt.uv.y as usize + dy as usize;
-                        let coverage = atlas.pixels[v * atlas.size[0] + u];
+                        let coverage = atlas.pixels()[v * atlas.resolution()[0] + u];
                         let (x, y) = (lt.pos.x as i64 + dx + 10, lt.pos.y as i64 + dy + 10);
                         if x < 0 || y < 0 || x as usize >= width || y as usize >= height {
                             continue;

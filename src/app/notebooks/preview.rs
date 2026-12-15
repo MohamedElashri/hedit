@@ -615,7 +615,7 @@ mod tests {
         let raw: &RawValue = serde_json::from_str(&bundle_json).unwrap();
         let budget = Arc::new(markdown::PixelBudget::default());
         assert!(
-            matches!(bundle(raw, "plot", &budget), Ok(Item::Image { rgba: Some(image), .. }) if image.size == [1, 1])
+            matches!(bundle(raw, "plot", &budget), Ok(Item::Image { rgba: Some(image), .. }) if image.resolution() == [1, 1])
         );
     }
 

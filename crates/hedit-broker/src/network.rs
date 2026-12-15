@@ -240,8 +240,12 @@ impl Network {
                 let _guard = authority()?;
             }
             let addresses = resolve(endpoint).await?;
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            let tls = tls_config(roots)?;
             // No pooled connection or subsequent DNS lookup can escape the pinned set.
             let client = Client::builder()
+                .tls_backend_preconfigured(tls)
                 .https_only(true)
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -264,6 +268,22 @@ impl Network {
         tokio::select! {biased;_=cancel.cancelled()=>Err(io::Error::new(io::ErrorKind::Interrupted,"Endpoint request cancelled.")),result=tokio::time::timeout(Duration::from_secs(10),operation)=>result.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"Endpoint request timed out."))?}
     }
 }
+fn tls_config(roots: rustls::RootCertStore) -> io::Result<rustls::ClientConfig> {
+    Ok(rustls::ClientConfig::builder_with_provider(tls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| failed())?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+#[expect(
+    deprecated,
+    reason = "Keep the ring TLS backend used by the existing packages"
+)]
+fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::ring::default_provider().into()
+}
+
 async fn transfer(
     endpoint: &Endpoint,
     body: String,

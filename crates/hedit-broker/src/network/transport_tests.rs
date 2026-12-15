@@ -21,7 +21,9 @@ async fn server(
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(tls_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(CERT.to_vec())],
@@ -84,17 +86,20 @@ fn local_endpoint(address: SocketAddr, maximum: usize) -> Endpoint {
     }
 }
 fn client(address: SocketAddr, trusted: bool) -> Client {
-    let mut builder = Client::builder()
+    let mut roots = rustls::RootCertStore::empty();
+    if trusted {
+        roots.add(CertificateDer::from(ROOT)).unwrap();
+    }
+    Client::builder()
+        .tls_backend_preconfigured(tls_config(roots).unwrap())
         .no_proxy()
         .https_only(true)
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
-        .resolve_to_addrs("example.test", &[address]);
-    if trusted {
-        builder = builder.add_root_certificate(reqwest::Certificate::from_der(ROOT).unwrap());
-    }
-    builder.build().unwrap()
+        .resolve_to_addrs("example.test", &[address])
+        .build()
+        .unwrap()
 }
 #[tokio::test]
 async fn tls_transport_pins_addresses_checks_trust_and_bounds_encoded_and_streamed_bodies() {

@@ -1,6 +1,6 @@
 [package]
 name = "hedit-remote"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2021"
 rust-version = "1.99"
 description = "Headless SSH workspace and host-only recovery for hedit"
@@ -24,7 +24,7 @@ regex = "1"
 cap-std = "4"
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "process", "net"] }
-rusqlite = { version = "=0.43.0", features = ["bundled", "limits"] }
+rusqlite = { version = "=0.44.0", features = ["bundled", "limits"] }
 portable-pty = "0.9"
 tempfile = "3"
 

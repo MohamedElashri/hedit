@@ -179,7 +179,7 @@ impl Media {
                     .map_err(PreviewImageError::Render)
                     .and_then(|raster| {
                         let reservation = pixels
-                            .reserve(raster.image.pixels.len())
+                            .reserve(raster.image.pixels().len())
                             .map_err(PreviewImageError::Capacity)?;
                         Ok((Arc::new(raster), reservation))
                     });
@@ -375,7 +375,7 @@ fn inline_image(ui: &mut egui::Ui, tiles: &[Tile], raster: &Raster) -> egui::Res
 /// Tile the raster while retaining its logical dimensions and sampling density.
 fn upload(ctx: &egui::Context, raster: &Raster, id: u64) -> Vec<Tile> {
     let side = ctx.input(|i| i.max_texture_side).max(1);
-    let [width, height] = raster.image.size;
+    let [width, height] = raster.image.resolution();
     let mut tiles = vec![];
     for y in (0..height).step_by(side) {
         for x in (0..width).step_by(side) {
@@ -383,7 +383,7 @@ fn upload(ctx: &egui::Context, raster: &Raster, id: u64) -> Vec<Tile> {
             let h = side.min(height - y);
             let pixels = (y..y + h)
                 .flat_map(|row| {
-                    raster.image.pixels[row * width + x..row * width + x + w]
+                    raster.image.pixels()[row * width + x..row * width + x + w]
                         .iter()
                         .copied()
                 })
@@ -505,58 +505,45 @@ fn render(key: &Key) -> Result<Raster, String> {
 }
 
 fn rasterize(svg: &str) -> Result<Raster, String> {
-    rasterize_with_fonts(svg, || {
-        use resvg::usvg;
-        static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-        FONTS
-            .get_or_init(|| {
-                let mut fonts = usvg::fontdb::Database::new();
-                #[cfg(not(test))]
-                fonts.load_system_fonts();
-                // Keep rendering tests independent of the runner's fonts and font scan time.
-                #[cfg(test)]
-                {
-                    let bundled = egui::FontDefinitions::default();
-                    fonts.load_font_data(
-                        bundled.font_data["Ubuntu-Light"]
-                            .font
-                            .as_ref()
-                            .as_ref()
-                            .to_vec(),
-                    );
-                    fonts.set_sans_serif_family("Ubuntu");
-                }
-                Arc::new(fonts)
-            })
-            .clone()
-    })
+    use resvg::usvg::FontdbResolver;
+    use std::sync::LazyLock;
+
+    #[cfg(not(test))]
+    static FONTS: LazyLock<FontdbResolver> = LazyLock::new(FontdbResolver::system);
+    // Keep rendering tests independent of the runner's fonts and font scan time.
+    #[cfg(test)]
+    static FONTS: LazyLock<FontdbResolver> = LazyLock::new(|| {
+        FontdbResolver::new(|| {
+            let mut fonts = resvg::usvg::fontdb::Database::new();
+            let bundled = egui::FontDefinitions::default();
+            fonts.load_font_data(
+                bundled.font_data["Ubuntu-Light"]
+                    .font
+                    .as_ref()
+                    .as_ref()
+                    .to_vec(),
+            );
+            fonts.set_sans_serif_family("Ubuntu");
+            fonts
+        })
+    });
+    rasterize_with_fonts(svg, &*FONTS)
 }
 
 fn rasterize_with_fonts(
     svg: &str,
-    load_fonts: impl Fn() -> Arc<resvg::usvg::fontdb::Database> + Send + Sync,
+    fonts: &impl resvg::usvg::FontResolver,
 ) -> Result<Raster, String> {
     use resvg::{tiny_skia, usvg};
-    let select_font = usvg::FontResolver::default_font_selector();
-    let options = usvg::Options {
-        font_resolver: usvg::FontResolver {
-            select_font: Box::new(move |font, database| {
-                // Outlined equations need no host fonts. Populate the empty
-                // SVG database only when actual text requests a font.
-                if database.is_empty() {
-                    *database = load_fonts();
-                }
-                select_font(font, database)
-            }),
+    let resolvers = usvg::Resolvers {
+        font: fonts,
+        image_href: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _, _| None),
             ..Default::default()
         },
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_string: Box::new(|_, _| None),
-            ..Default::default()
-        },
-        ..Default::default()
     };
-    let tree = usvg::Tree::from_data(svg.as_bytes(), &options).map_err(|e| e.to_string())?;
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &resolvers)
+        .map_err(|e| e.to_string())?;
     let natural = tree.size();
     let size = egui::vec2(natural.width(), natural.height());
     // Render at up to 2x density, while bounding memory for wide/tall diagrams.
@@ -588,35 +575,47 @@ fn rasterize_with_fonts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resvg::usvg::{fontdb::Database, FontdbResolver};
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn outlined_svg_renders_without_requesting_system_fonts() {
-        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let loads = Arc::new(AtomicUsize::new(0));
+        let count = loads.clone();
+        let fonts = FontdbResolver::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Database::new()
+        });
         let raster = rasterize_with_fonts(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M2 2h12v12H2z" fill="black"/></svg>"#,
-            || {
-                loads.fetch_add(1, Ordering::Relaxed);
-                Arc::new(resvg::usvg::fontdb::Database::new())
-            },
+            &fonts,
         ).unwrap();
         assert_eq!(loads.load(Ordering::Relaxed), 0);
-        assert!(raster.image.pixels.iter().any(|pixel| pixel.a() > 0));
+        assert!(raster.image.pixels().iter().any(|pixel| pixel.a() > 0));
     }
 
     #[test]
     fn svg_text_loads_fonts_once_and_keeps_visible_labels() {
-        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let loads = Arc::new(AtomicUsize::new(0));
+        let count = loads.clone();
+        let fonts = FontdbResolver::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            let mut fonts = Database::new();
+            fonts.load_font_data(
+                egui::FontDefinitions::default().font_data["Ubuntu-Light"]
+                    .font
+                    .as_ref()
+                    .as_ref()
+                    .to_vec(),
+            );
+            fonts
+        });
         let raster = rasterize_with_fonts(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="48"><text x="2" y="18" font-family="Ubuntu">First</text><text x="2" y="38" font-family="Ubuntu">Second</text></svg>"#,
-            || {
-                loads.fetch_add(1, Ordering::Relaxed);
-                let mut fonts = resvg::usvg::fontdb::Database::new();
-                fonts.load_font_data(egui::FontDefinitions::default().font_data["Ubuntu-Light"].font.as_ref().as_ref().to_vec());
-                Arc::new(fonts)
-            },
+            &fonts,
         ).unwrap();
         assert_eq!(loads.load(Ordering::Relaxed), 1);
-        assert!(raster.image.pixels.iter().any(|pixel| pixel.a() > 0));
+        assert!(raster.image.pixels().iter().any(|pixel| pixel.a() > 0));
     }
 
     #[test]
@@ -701,7 +700,7 @@ mod tests {
         ] {
             let raster = render(&key(source, kind)).unwrap();
             assert!(raster.size.x > 1.0 && raster.size.y > 1.0);
-            assert!(raster.image.pixels.iter().any(|color| color.a() > 0));
+            assert!(raster.image.pixels().iter().any(|color| color.a() > 0));
         }
         assert!(render(&key(r"\frac{", Kind::DisplayMath)).is_err());
         assert!(render(&key("not a diagram", Kind::Mermaid)).is_err());

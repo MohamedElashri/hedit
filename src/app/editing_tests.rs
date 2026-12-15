@@ -122,7 +122,7 @@ fn display_settings_change_cursor_and_line_spacing() {
     app.settings.caret_width = 3.0;
     app.settings.caret_blink = false;
     frame(&ctx, &mut app, vec![]);
-    let cursor = ctx.global_style().visuals.text_cursor.clone();
+    let cursor = ctx.global_style().visuals.text_cursor;
     assert_eq!(cursor.stroke.width, 3.0);
     assert!(!cursor.blink);
     // Line spacing makes each laid-out row taller.

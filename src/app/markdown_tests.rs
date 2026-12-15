@@ -378,7 +378,7 @@ fn markdown_local_images_resolve_relative_and_absolute_paths_without_blocking() 
         path.to_string_lossy().into_owned(),
     ] {
         let uri = format!("hedit-markdown://{}/{target}", app.active().view.id);
-        assert_eq!(loaded_image(&ctx, &uri).unwrap().size, [12, 12]);
+        assert_eq!(loaded_image(&ctx, &uri).unwrap().resolution(), [12, 12]);
     }
     let moved = directory.path().join("moved");
     std::fs::create_dir(&moved).unwrap();
@@ -397,7 +397,7 @@ fn markdown_local_images_resolve_relative_and_absolute_paths_without_blocking() 
         {
             egui::load::ImagePoll::Ready { image } => {
                 assert_eq!(
-                    image.size,
+                    image.resolution(),
                     [24, 24],
                     "Save As must reload relative images from the new folder"
                 );
@@ -531,13 +531,13 @@ fn markdown_reentering_preview_retries_fixed_images_and_closing_releases_them() 
     app.execute(&ctx, Command::MarkdownSource);
     app.execute(&ctx, Command::MarkdownPreview);
     frame(&ctx, &mut app, vec![]);
-    assert_eq!(loaded_image(&ctx, &uri).unwrap().size, [8, 8]);
+    assert_eq!(loaded_image(&ctx, &uri).unwrap().resolution(), [8, 8]);
     let revision = app.active().page.info.revision;
     image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 120, 180, 255]))
         .save(directory.path().join("picture.png"))
         .unwrap();
     click_label(&ctx, &mut app, "Refresh");
-    assert_eq!(loaded_image(&ctx, &uri).unwrap().size, [16, 16]);
+    assert_eq!(loaded_image(&ctx, &uri).unwrap().resolution(), [16, 16]);
     assert_eq!(
         app.active().page.info.revision,
         revision,
@@ -567,7 +567,7 @@ fn markdown_many_images_finish_loading_and_oversized_images_fail_cleanly() {
     frame(&ctx, &mut app, vec![]);
     for n in 0..24 {
         let uri = format!("hedit-markdown://{}/image-{n}.png", app.active().view.id);
-        assert_eq!(loaded_image(&ctx, &uri).unwrap().size, [4, 4]);
+        assert_eq!(loaded_image(&ctx, &uri).unwrap().resolution(), [4, 4]);
     }
     let oversized = std::fs::File::create(directory.path().join("large.png")).unwrap();
     oversized.set_len(33 * 1024 * 1024).unwrap();

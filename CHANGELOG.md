@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.8.3] - 2026-12-15
+
+- Search and filter Notifications, revisit the output captured for each operation, and retry failed saves or recovery checkpoints after dismissing the alert.
+- Open Problems from the status bar. Language-server diagnostics clear after edits and show the correct columns in files with Unicode text.
+- Keep build and Git output tied to the run or repository that produced it. Retire messages when their operation is superseded.
+- Fix command-line opens and `--wait` for renamed tabs, SSH paths, and PDF open failures. If switching projects fails, keep the current tabs and unsaved edits open.
+- Update the editor's GUI libraries, native file dialogs, and Markdown math and SVG renderers, along with the PDF worker's dependencies.
+- Update the SSH helper alongside the editor. Keep the existing host recovery directory when upgrading.
+
 ## [0.8.2] - 2026-12-14
 
 - Open local, unencrypted PDFs in a read-only viewer with the optional signed PDF extension and an approved worker for your platform.

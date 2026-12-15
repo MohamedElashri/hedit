@@ -94,14 +94,15 @@ fn paint_texture(ui: &egui::Ui, rect: egui::Rect, texture: &TextureHandle, tint:
 
 fn rasterize(svg: &[u8], pixels: u32) -> Result<egui::ColorImage, String> {
     use resvg::{tiny_skia, usvg};
-    let options = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_string: Box::new(|_, _| None),
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _, _| None),
             ..Default::default()
         },
         ..Default::default()
     };
-    let tree = usvg::Tree::from_data(svg, &options).map_err(|e| e.to_string())?;
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default(), &resolvers)
+        .map_err(|e| e.to_string())?;
     let size = tree.size();
     let mut pixmap = tiny_skia::Pixmap::new(pixels, pixels).ok_or("Invalid icon size")?;
     resvg::render(
@@ -194,8 +195,8 @@ mod tests {
             );
             for pixels in [16, 24, 32, 64] {
                 let image = rasterize(icon.svg(), pixels).unwrap();
-                assert_eq!(image.size, [pixels as usize, pixels as usize]);
-                let visible: Vec<_> = image.pixels.iter().filter(|c| c.a() > 0).collect();
+                assert_eq!(image.resolution(), [pixels as usize, pixels as usize]);
+                let visible: Vec<_> = image.pixels().iter().filter(|c| c.a() > 0).collect();
                 assert!(visible.len() > 4, "{icon:?}");
                 assert!(
                     visible
