@@ -192,6 +192,7 @@ pub(super) struct Quality {
     pub replaying: bool,
     pub incoming: Option<hedit::ipc::Incoming>,
     pub incoming_error: Option<String>,
+    pub incoming_job: Option<jobs::Id>,
 }
 pub(super) struct LastFind {
     id: u64,
@@ -276,14 +277,16 @@ pub(super) enum Event {
     FileHistoryDiff(u64, u64, String, String),
     FileChanged(PathBuf, Option<PathBuf>),
     FileRemovalFailed(String, Vec<(u64, hedit::document::RemovalState)>),
-    ProjectLoaded(
-        PathBuf,
-        projects::Project,
-        Option<projects::State>,
-        Vec<(Document, Page, hedit::session::TabView)>,
-    ),
     ProjectSaved(PathBuf),
 }
+
+pub(super) struct LoadedProject {
+    path: PathBuf,
+    project: projects::Project,
+    state: Option<projects::State>,
+    tabs: Vec<(Document, Page, hedit::session::TabView)>,
+}
+
 /// Save-time cleanup preserves lines and only changes their trailing whitespace
 /// and separators. Keep the cursor on the same line and clamp it to the body.
 fn cursor_after_save_cleanup(before: &str, after: &str, cursor: usize) -> usize {
@@ -431,7 +434,7 @@ impl HeditApp {
                         format!("Updated {count} files on disk and {edited} open files (unsaved).")
                     }
                 };
-                self.quality.folder_state = folder_search::State::Applied(self.notice.clone());
+                self.folder_search_applied();
                 self.changed();
                 if !errors.is_empty() {
                     self.error = Some(errors.join("\n"));
@@ -472,7 +475,7 @@ impl HeditApp {
                 }
                 self.changed();
                 self.notice = format!("Restored {} files.", outcome.count);
-                self.quality.folder_state = folder_search::State::Applied(self.notice.clone());
+                self.folder_search_applied();
                 if !outcome.errors.is_empty() {
                     self.error = Some(outcome.errors.join("\n"));
                 }
@@ -610,100 +613,108 @@ impl HeditApp {
                 self.recent_project(path);
                 self.notice = "Project and workspace saved.".into();
             }
-            Event::ProjectLoaded(path, project, state, tabs) => {
-                let saved_layout = state.is_some();
-                let state = state.unwrap_or_default();
-                self.opens.cancel();
-                if let Err(e) = self.workspace.checkpoint() {
-                    self.error = Some(e);
-                    return;
-                }
-                self.quality.undo_buffers.clear();
-                self.quality.replace_undo.clear();
-                self.quality.undo_review = None;
-                let count = self.workspace.open.len();
-                for _ in 0..count {
-                    if self.workspace.open[0].page.info.dirty
-                        || self.workspace.open[0].page.info.path.is_none()
-                            && !self.workspace.open[0].page.text.is_empty()
-                    {
-                        if let Err(e) = self.workspace.close(0) {
-                            self.error = Some(e);
-                            return;
-                        }
-                    } else {
-                        let b = self.workspace.open.remove(0);
-                        let _ = self.workspace.editor.remove(b.view.id);
-                    }
-                }
-                if self.workspace.open.is_empty() {
-                    if let Err(e) = self.workspace.new_buffer() {
-                        self.error = Some(e);
-                        return;
-                    }
-                }
-                if !tabs.is_empty() {
-                    if let Some(b) = self.workspace.open.pop() {
-                        let _ = self.workspace.editor.remove(b.view.id);
-                    }
-                }
-                let mut ids = std::collections::HashMap::new();
-                for (doc, page, mut view) in tabs {
-                    ids.insert(view.id, (doc.id, doc.info().revision));
-                    view.id = doc.id;
-                    let b = Buffer::new(page, Some(view));
-                    if let Err(e) = self.workspace.editor.insert(doc) {
-                        self.error = Some(e);
-                        return;
-                    }
-                    self.workspace.open.push(b);
-                }
-                self.workspace.active = state
-                    .active
-                    .min(self.workspace.open.len().saturating_sub(1));
-                self.workspace.folders = project
-                    .folders
-                    .iter()
-                    .map(|p| hedit::session::FolderView {
-                        path: p.to_string_lossy().into_owned(),
-                        visible: true,
-                        expanded: vec![p.to_string_lossy().into_owned()],
-                        collapsed: false,
-                    })
-                    .collect();
-                self.project = project::ProjectBrowser::new(&self.workspace.folders);
-                self.settings.show_folders = true;
-                self.settings.show_sidebar = true;
-                self.quality.project_tasks = project.tasks;
-                self.quality.last_project_task = None;
-                self.quality.project_settings = project.settings;
-                self.quality.project_path = Some(path.clone());
-                self.recent_project(path);
-                self.panes = Default::default();
-                self.pdf_tabs.stop();
-                self.split(state.pane_mode.min(panes::LAYOUTS - 1));
-                if let Some(index) = state.secondary.filter(|i| *i < self.workspace.open.len()) {
-                    self.panes.set_secondary(self.workspace.open[index].view.id);
-                }
-                if let Some(views) = state.pane_views {
-                    if let Ok(mut panes) = serde_json::from_value::<panes::Panes>(views) {
-                        panes.remap(&ids);
-                        self.panes = panes;
-                    }
-                }
-                if saved_layout {
-                    self.settings.word_wrap = state.wrap;
-                }
-                if state.font_size.is_finite() && state.font_size >= 10.0 {
-                    self.settings.font_size = state.font_size.min(28.0);
-                }
-                self.quality.preview = None;
-                self.quality.navigation.clear();
-                self.changed();
-                self.focus_editor = true;
-            }
         }
         ctx.request_repaint();
+    }
+    pub(super) fn finish_project_load(
+        &mut self,
+        ctx: &egui::Context,
+        loaded: LoadedProject,
+    ) -> Result<(), String> {
+        let LoadedProject {
+            path,
+            project,
+            state,
+            tabs,
+        } = loaded;
+        let saved_layout = state.is_some();
+        let state = state.unwrap_or_default();
+        self.workspace.editor.check_membership_writable()?;
+        self.cancel_open_reads();
+        self.workspace.checkpoint()?;
+        self.workspace.editor.check_membership_writable()?;
+        self.quality.undo_buffers.clear();
+        self.quality.replace_undo.clear();
+        self.quality.undo_review = None;
+        let count = self.workspace.open.len();
+        for _ in 0..count {
+            if self.workspace.open[0].page.info.dirty
+                || self.workspace.open[0].page.info.path.is_none()
+                    && !self.workspace.open[0].page.text.is_empty()
+            {
+                self.workspace.close(0)?;
+            } else {
+                self.workspace
+                    .editor
+                    .remove(self.workspace.open[0].view.id)?;
+                self.workspace.open.remove(0);
+            }
+        }
+        if self.workspace.open.is_empty() {
+            self.workspace.new_buffer()?;
+        }
+        if !tabs.is_empty() {
+            if let Some(buffer) = self.workspace.open.last() {
+                self.workspace.editor.remove(buffer.view.id)?;
+                self.workspace.open.pop();
+            }
+        }
+        let mut ids = std::collections::HashMap::new();
+        for (doc, page, mut view) in tabs {
+            ids.insert(view.id, (doc.id, doc.info().revision));
+            view.id = doc.id;
+            let b = Buffer::new(page, Some(view));
+            self.workspace.editor.insert(doc)?;
+            self.workspace.open.push(b);
+        }
+        self.workspace.active = state
+            .active
+            .min(self.workspace.open.len().saturating_sub(1));
+        self.workspace.folders = project
+            .folders
+            .iter()
+            .map(|p| hedit::session::FolderView {
+                path: p.to_string_lossy().into_owned(),
+                visible: true,
+                expanded: vec![p.to_string_lossy().into_owned()],
+                collapsed: false,
+            })
+            .collect();
+        self.reset_folder_search_results();
+        self.reset_language_workspace();
+        self.detach_workspace_build();
+        self.project = project::ProjectBrowser::new(&self.workspace.folders);
+        self.settings.show_folders = true;
+        self.settings.show_sidebar = true;
+        self.quality.project_tasks = project.tasks;
+        self.quality.last_project_task = None;
+        self.quality.project_settings = project.settings;
+        self.quality.project_path = Some(path.clone());
+        self.recent_project(path);
+        self.panes = Default::default();
+        self.pdf_tabs.stop();
+        self.split(state.pane_mode.min(panes::LAYOUTS - 1));
+        if let Some(index) = state.secondary.filter(|i| *i < self.workspace.open.len()) {
+            self.panes.set_secondary(self.workspace.open[index].view.id);
+        }
+        if let Some(views) = state.pane_views {
+            if let Ok(mut panes) = serde_json::from_value::<panes::Panes>(views) {
+                panes.remap(&ids);
+                self.panes = panes;
+            }
+        }
+        if saved_layout {
+            self.settings.word_wrap = state.wrap;
+        }
+        if state.font_size.is_finite() && state.font_size >= 10.0 {
+            self.settings.font_size = state.font_size.min(28.0);
+        }
+        self.quality.preview = None;
+        self.quality.navigation.clear();
+        self.changed();
+        self.focus_editor = true;
+        ctx.request_repaint();
+        Ok(())
     }
     pub(super) fn recent_project(&mut self, path: PathBuf) {
         self.quality.recent.retain(|p| p != &path);
@@ -1037,6 +1048,10 @@ impl HeditApp {
         }
     }
     pub(super) fn reset_folder_search_results(&mut self) {
+        self.notifications.end_scope(
+            notifications::Scope::Search(self.quality.folder_generation),
+            notifications::Lifecycle::Superseded,
+        );
         self.quality.folder_task = None;
         self.quality.folder_generation = self.quality.folder_generation.wrapping_add(1);
         self.quality.results = Default::default();
@@ -1050,6 +1065,12 @@ impl HeditApp {
         self.quality.preview_query = None;
         self.quality.preview_diff = None;
         self.quality.preview_rendered = None;
+    }
+
+    fn folder_search_applied(&mut self) {
+        self.quality.folder_state = folder_search::State::Applied(self.notice.clone());
+        self.folder_search_notification(notifications::Kind::Success, self.notice.clone());
+        self.notifications.seen_status(&self.notice);
     }
 
     pub(super) fn folder_search(&mut self, ctx: &egui::Context, preview: bool) {
@@ -1092,6 +1113,10 @@ impl HeditApp {
             match search::remote_open_buffers(&roots, &filter, buffers) {
                 Ok(open) => open,
                 Err(error) => {
+                    self.folder_search_notification(
+                        notifications::Kind::Error,
+                        format!("Search failed: {error}"),
+                    );
                     self.quality.folder_state = folder_search::State::Failed(error);
                     return;
                 }
@@ -1504,18 +1529,19 @@ impl HeditApp {
         });
     }
     pub(super) fn load_project(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
-        self.opens.cancel();
+        if let Err(error) = self.start_project_load(ctx, path) {
+            self.present_error(error, None);
+        }
+    }
+    pub(super) fn start_project_load(
+        &mut self,
+        ctx: &egui::Context,
+        path: Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.cancel_open_reads();
         if let Some(current) = self.quality.project_path.clone() {
-            match self
-                .project_snapshot()
-                .and_then(|s| projects::save_workspace(&current, &s))
-            {
-                Ok(()) => (),
-                Err(e) => {
-                    self.error = Some(e);
-                    return;
-                }
-            }
+            let state = self.project_snapshot()?;
+            projects::save_workspace(&current, &state)?;
         }
         let editor = Arc::clone(&self.workspace.editor);
         self.job(ctx, move || {
@@ -1548,10 +1574,14 @@ impl HeditApp {
                 let page = doc.page(tab.view.page_start)?;
                 tabs.push((doc, page, tab.view.clone()));
             }
-            Ok(Action::Quality(Box::new(Event::ProjectLoaded(
-                path, project, state, tabs,
-            ))))
+            Ok(Action::ProjectLoaded(Box::new(LoadedProject {
+                path,
+                project,
+                state,
+                tabs,
+            })))
         });
+        Ok(())
     }
     pub(super) fn list_symbols(&mut self, ctx: &egui::Context) {
         self.quality.symbols_open = true;
@@ -1824,7 +1854,7 @@ impl HeditApp {
             self.flush_settings();
         }
         if operation != FileOperation::Duplicate {
-            self.opens.cancel();
+            self.cancel_open_reads();
         }
         if let Some(remote) = self.workspace.remote.clone() {
             let name = self.quality.file_name.clone();
@@ -1990,6 +2020,14 @@ impl HeditApp {
         self.refresh_removal_buffer_info();
     }
 
+    pub(super) fn incoming_failed(&mut self, error: &str) {
+        if self.quality.incoming.is_some() {
+            self.quality
+                .incoming_error
+                .get_or_insert_with(|| error.to_owned());
+        }
+    }
+
     pub(super) fn poll_incoming(&mut self, ctx: &egui::Context) {
         if self.closing {
             return;
@@ -2001,10 +2039,13 @@ impl HeditApp {
                 && !self.checkpoint_pending
             {
                 if self.generation != self.persisted {
-                    self.checkpoint(ctx);
+                    if self.checkpoint_error.is_none() {
+                        self.checkpoint(ctx);
+                    }
                     return;
                 }
                 let incoming = self.quality.incoming.take().unwrap();
+                self.quality.incoming_job = None;
                 let result = self.quality.incoming_error.take().map_or(Ok(()), Err);
                 let _ = incoming.finish(result);
             }
@@ -2013,7 +2054,7 @@ impl HeditApp {
         if self.jobs.is_running() || self.opens.pending() || !self.pending_paths.is_empty() {
             return;
         }
-        let Some(incoming) = hedit::ipc::receive(self.workspace.store.directory()) else {
+        let Some(incoming) = self.requests.take() else {
             return;
         };
         let incoming = match incoming {
@@ -2024,17 +2065,25 @@ impl HeditApp {
             }
         };
         self.request_activation(ctx, incoming.request.activation.clone());
-        if incoming.request.new_buffer {
-            let result = self.workspace.new_buffer();
-            self.report(result);
-        }
+        let new_buffer = incoming.request.new_buffer;
         let spool = incoming.request.stdin.as_ref().map(|p| p.path());
         let files: Vec<PathBuf> = incoming.request.files.iter().map(|p| p.path()).collect();
         if let Some(wait) = &incoming.request.wait {
             self.wait_for(&files, wait.path());
         }
-        self.pending_paths.extend(files);
+        self.pending_paths
+            .extend(files.into_iter().map(|path| opening::PathRequest {
+                path,
+                forwarded: true,
+            }));
         self.quality.incoming = Some(incoming);
+        if new_buffer {
+            let result = self.workspace.new_buffer();
+            if let Err(error) = &result {
+                self.incoming_failed(error);
+            }
+            self.report(result);
+        }
         self.changed();
         if let Some(path) = spool {
             let editor = Arc::clone(&self.workspace.editor);
@@ -2043,6 +2092,7 @@ impl HeditApp {
                 let page = doc.page(0)?;
                 Ok(Action::Add(Box::new(doc), page, None))
             });
+            self.quality.incoming_job = self.jobs.active_id();
         }
     }
 }

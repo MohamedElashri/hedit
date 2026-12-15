@@ -3,6 +3,82 @@ use super::super::tests::{
 };
 use super::*;
 
+#[test]
+fn git_history_opens_the_original_log_after_switching_repositories() {
+    let directory = tempfile::tempdir().unwrap();
+    let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    app.choose_terminal(false);
+    app.source_control
+        .set_root(Some(directory.path().join("first")));
+    app.source_control.error = Some("Failed to check repository".into());
+    app.observe_notifications();
+    app.source_control
+        .set_root(Some(directory.path().join("second")));
+    app.toggle_notifications();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    click_label(&ctx, &mut app, "History");
+    click_label(&ctx, &mut app, "Open log");
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(output
+        .shapes
+        .iter()
+        .any(|shape| text_rect(&shape.shape, "Back to notifications").is_some()));
+    assert!(!app.source_control.output_open);
+    assert!(app.notifications.open);
+}
+
+#[test]
+fn same_git_error_from_two_repositories_creates_two_notifications() {
+    let directory = tempfile::tempdir().unwrap();
+    let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    app.choose_terminal(false);
+    for repo in ["first", "second"] {
+        app.source_control
+            .set_root(Some(directory.path().join(repo)));
+        app.source_control.error = Some("Failed to check repository".into());
+        app.observe_notifications();
+    }
+    assert_eq!(app.notifications.unread(), 1);
+}
+
+#[test]
+fn successful_git_refresh_clears_its_error_without_resolving_an_unrelated_operation() {
+    let mut state = SourceControl::default();
+    let mut notifications = notifications::State::default();
+    state.set_root(Some(PathBuf::from("workspace")));
+    state.report_operation_error(&mut notifications, Some("Push"), "Push failed".into());
+    state.report_operation_error(
+        &mut notifications,
+        Some("Refresh repository"),
+        "Refresh failed".into(),
+    );
+    assert_eq!(notifications.unread(), 2);
+
+    state.resolve_operation_error(&mut notifications, Some("Refresh repository"));
+    assert!(state.error.is_none());
+    assert_eq!(notifications.unread(), 1);
+    state.resolve_operation_error(&mut notifications, Some("Push"));
+    assert_eq!(notifications.unread(), 0);
+}
+
+#[test]
+fn switching_repositories_replaces_the_visible_git_output() {
+    let mut state = SourceControl::default();
+    state.set_root(Some(PathBuf::from("first")));
+    state.log("Output from the first repository".into());
+    state.output_open = true;
+    state.set_root(Some(PathBuf::from("second")));
+    state.log("Output from the second repository".into());
+    assert_eq!(state.output, ["Output from the second repository"]);
+    assert!(!state.output_open);
+}
+
 #[derive(Default)]
 struct Storage(BTreeMap<String, String>);
 impl eframe::Storage for Storage {

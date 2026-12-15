@@ -123,13 +123,27 @@ impl Origin {
         }
     }
 }
+pub(super) struct PathRequest {
+    pub path: PathBuf,
+    pub forwarded: bool,
+}
+
+impl From<PathBuf> for PathRequest {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            forwarded: false,
+        }
+    }
+}
+
 pub(super) struct Request {
-    id: u64,
+    pub id: u64,
     origin: Origin,
     epoch: u64,
-    label: String,
-    started: Instant,
+    pub label: String,
     pub preview: bool,
+    pub forwarded: bool,
     cancel: Arc<AtomicBool>,
 }
 impl Request {
@@ -146,6 +160,12 @@ struct Completed {
     request: Request,
     result: Result<Action, String>,
 }
+struct VisibleOpen {
+    label: String,
+    started: Instant,
+    forwarded: bool,
+}
+
 pub(super) struct Opens {
     next: u64,
     latest: u64,
@@ -155,7 +175,7 @@ pub(super) struct Opens {
     ready: VecDeque<Completed>,
     tx: Sender<Completed>,
     rx: Receiver<Completed>,
-    visible: HashMap<u64, (String, Instant)>,
+    visible: HashMap<u64, VisibleOpen>,
     reopening: HashMap<u64, u64>,
 }
 impl Default for Opens {
@@ -229,10 +249,20 @@ impl Opens {
     }
     pub fn take(&mut self) -> Option<(Request, Result<Action, String>)> {
         let completed = self.ready.pop_front()?;
-        self.visible.remove(&completed.request.id);
-        self.reopening.remove(&completed.request.id);
         Some((completed.request, completed.result))
     }
+
+    pub(super) fn tracks(&self, request: &Request) -> bool {
+        self.visible.contains_key(&request.id)
+    }
+
+    pub(super) fn finish(&mut self, request: &Request) {
+        // A read can be deferred while a workspace commit installs new content.
+        // It still occupies a pending slot until it is ready to apply.
+        self.visible.remove(&request.id);
+        self.reopening.remove(&request.id);
+    }
+
     fn wants_focus(&self, request: &Request, app: &HeditApp) -> bool {
         request.id == self.latest
             && request.epoch == self.epoch
@@ -246,6 +276,15 @@ impl HeditApp {
         label: String,
         work: impl FnOnce() -> Result<Action, String> + Send + 'static,
     ) {
+        self.queue_open(ctx, label, false, work);
+    }
+    pub(super) fn queue_open(
+        &mut self,
+        ctx: &egui::Context,
+        label: String,
+        forwarded: bool,
+        work: impl FnOnce() -> Result<Action, String> + Send + 'static,
+    ) {
         if self.closing {
             return;
         }
@@ -256,18 +295,24 @@ impl HeditApp {
         self.opens.next = self.opens.next.wrapping_add(1);
         let id = self.opens.next;
         self.opens.latest = id;
+        let started = Instant::now();
         let request = Request {
             id,
             origin: Origin::capture(self),
             epoch: self.opens.epoch,
-            label,
-            started: Instant::now(),
+            label: label.clone(),
             preview: std::mem::take(&mut self.quality.preview_request),
+            forwarded,
             cancel: Arc::new(AtomicBool::new(false)),
         };
-        self.opens
-            .visible
-            .insert(id, (request.label.clone(), request.started));
+        self.opens.visible.insert(
+            id,
+            VisibleOpen {
+                label,
+                started,
+                forwarded,
+            },
+        );
         self.opens.queued.push_back(Task {
             request,
             work: Box::new(work),
@@ -276,6 +321,14 @@ impl HeditApp {
         ctx.request_repaint_after(Duration::from_millis(150));
     }
     pub(super) fn reopen_closed(&mut self, ctx: &egui::Context, index: usize) -> bool {
+        self.queue_reopen(ctx, index, false)
+    }
+    pub(super) fn queue_reopen(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        forwarded: bool,
+    ) -> bool {
         let Some(view) = self.workspace.closed.get(index) else {
             return false;
         };
@@ -284,16 +337,26 @@ impl HeditApp {
             return false;
         }
         let editor = self.workspace.editor.clone();
-        self.read_open(ctx, label, move || read_reopened(&editor, id, start, None));
+        self.queue_open(ctx, label, forwarded, move || {
+            read_reopened(&editor, id, start, None)
+        });
         self.opens.reopening.insert(self.opens.latest, id);
         true
     }
     pub(super) fn cancel_opens(&mut self) {
-        self.opens.cancel();
-        self.pending_paths.clear();
-        if self.quality.incoming.is_some() {
-            self.quality.incoming_error = Some("File opening cancelled.".into());
+        self.cancel_open_reads();
+        if self.pending_paths.iter().any(|request| request.forwarded) {
+            self.incoming_failed("File opening cancelled.");
         }
+        self.pending_paths.clear();
+    }
+    pub(super) fn cancel_open_reads(&mut self) {
+        if self.opens.visible.values().any(|open| open.forwarded) {
+            self.incoming_failed("File opening cancelled.");
+        }
+        self.opens.cancel();
+        self.broker_deferred
+            .retain(|deferred| deferred.request.is_none());
     }
     pub(super) fn opening_bar(&mut self, root: &mut egui::Ui) {
         let context = root.ctx().clone();
@@ -303,7 +366,7 @@ impl HeditApp {
             .visible
             .iter()
             .min_by_key(|(id, _)| *id)
-            .map(|(_, v)| v.clone())
+            .map(|(_, open)| (open.label.clone(), open.started))
         else {
             return;
         };

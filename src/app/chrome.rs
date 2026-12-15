@@ -771,15 +771,8 @@ impl HeditApp {
                                         .color(theme.accent.color()),
                                 );
                             }
-                            if ui
-                                .small_button(format!(
-                                    "Notifications {}",
-                                    self.notifications.unread()
-                                ))
-                                .clicked()
-                            {
-                                self.toggle_notifications();
-                            }
+                            self.notification_button(ui);
+                            self.problem_status(ui);
                             if self.jobs.is_running() {
                                 ui.spinner();
                                 if ui.small_button("Cancel").clicked() {

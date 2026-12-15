@@ -116,6 +116,30 @@ impl Drop for Task {
 }
 
 impl HeditApp {
+    pub(super) fn folder_search_notification(
+        &mut self,
+        kind: notifications::Kind,
+        message: String,
+    ) {
+        let run = self.quality.folder_generation;
+        let roots = self.folder_search_roots();
+        let context = match roots.as_slice() {
+            [root] => Some(root.display().to_string()),
+            [] => None,
+            _ => Some(format!("{} folders", roots.len())),
+        };
+        self.publish_notification(
+            notifications::Event {
+                scope: notifications::Scope::Search(run),
+                kind,
+                message,
+                context: context.map(Into::into),
+                action: Some(notifications::Action::SearchRun { run }),
+            },
+            None,
+        );
+    }
+
     pub(super) fn folder_search_roots(&self) -> Vec<PathBuf> {
         if let Some(scope) = &self.quality.folder_scope {
             if self
@@ -321,7 +345,7 @@ impl HeditApp {
                 }
                 match &self.quality.folder_state {
                     State::Failed(error) => {
-                        ui.colored_label(self.theme.error.color(), error);
+                        notifications::Kind::Error.inline(ui, &self.theme, error);
                     }
                     State::Cancelled => {
                         ui.weak("Search cancelled");
@@ -348,7 +372,7 @@ impl HeditApp {
             self.quality.results.files.len()
         ));
         if self.quality.results.truncated {
-            ui.colored_label(self.theme.warning.color(), "Result limit reached");
+            notifications::Kind::Warning.inline(ui, &self.theme, "Result limit reached");
         }
         let height = (ui.available_height() - metrics.small * 1.6 - metrics.gap).max(0.0);
         if self.quality.folder_replace && !self.quality.results.plans.is_empty() {
@@ -376,6 +400,12 @@ impl HeditApp {
     }
 
     pub(super) fn receive_folder_search(&mut self, ctx: &egui::Context) {
+        if self.quality.folder_task.is_some()
+            && self.quality.folder_roots != self.folder_search_roots()
+        {
+            self.reset_folder_search_results();
+            return;
+        }
         let result = self
             .quality
             .folder_task
@@ -398,10 +428,20 @@ impl HeditApp {
             self.quality.folder_task = None;
             if cancelled {
                 self.quality.folder_state = State::Cancelled;
+                self.folder_search_notification(
+                    notifications::Kind::Info,
+                    "Search cancelled.".into(),
+                );
             } else {
                 match result {
                     Ok(results) => self.quality_event(ctx, quality::Event::Results(results)),
-                    Err(error) => self.quality.folder_state = State::Failed(error),
+                    Err(error) => {
+                        self.folder_search_notification(
+                            notifications::Kind::Error,
+                            format!("Search failed: {error}"),
+                        );
+                        self.quality.folder_state = State::Failed(error);
+                    }
                 }
             }
         }

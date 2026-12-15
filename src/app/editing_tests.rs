@@ -508,7 +508,12 @@ fn hedit_w_waits_until_the_files_are_closed() {
         serde_json::to_vec(&request).unwrap(),
     )
     .unwrap();
-    app.poll_incoming(&ctx);
+    let started = Instant::now();
+    while app.quality.incoming.is_none() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        app.poll_incoming(&ctx);
+        thread::sleep(Duration::from_millis(5));
+    }
     finish_app_job(&mut app, &ctx);
     app.track_waits();
     assert!(!released.exists());

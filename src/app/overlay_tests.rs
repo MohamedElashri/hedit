@@ -187,15 +187,29 @@ fn routine_search_outcomes_are_notices_not_errors() {
 }
 
 fn open_binary(ctx: &egui::Context, app: &mut HeditApp, path: &std::path::Path) {
+    // Let startup recovery settle before opening a file with a timed alert.
+    let started = Instant::now();
+    while app.checkpoint_pending || app.generation != app.persisted {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "startup checkpoint did not settle: {:?}",
+            app.error
+        );
+        if !app.checkpoint_pending {
+            app.checkpoint(ctx);
+        }
+        app.receive(ctx);
+        thread::sleep(Duration::from_millis(5));
+    }
+
     std::fs::write(path, [0, 1, 2, 3]).unwrap();
     app.open(ctx, Some(path.to_owned()));
     let started = Instant::now();
-    while app.jobs.is_running()
-        || app.opens.pending()
-        || app.checkpoint_pending
-        || app.generation != app.persisted
-    {
-        assert!(started.elapsed() < Duration::from_secs(5));
+    while app.jobs.is_running() || app.opens.pending() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "binary open did not finish"
+        );
         app.receive(ctx);
         thread::sleep(Duration::from_millis(5));
     }
@@ -212,7 +226,7 @@ fn binary_file_error_expires_and_wakes_an_idle_window() {
     assert!(output
         .shapes
         .iter()
-        .any(|s| text_rect(&s.shape, &message).is_some()));
+        .any(|s| text_rect(&s.shape, "Editor error").is_some()));
     let wake = app
         .next_wake(&ctx)
         .expect("repaint when the banner expires");
@@ -226,7 +240,7 @@ fn binary_file_error_expires_and_wakes_an_idle_window() {
     assert!(!output
         .shapes
         .iter()
-        .any(|s| text_rect(&s.shape, &message).is_some()));
+        .any(|s| text_rect(&s.shape, "Editor error").is_some()));
     assert_eq!(app.next_wake(&ctx), None, "no polling after expiry");
     assert_eq!(app.active().view.id, id);
     assert_eq!(app.active().page.text, "keep my notes");

@@ -196,6 +196,9 @@ impl HeditApp {
                 expanded: vec![],
                 collapsed: false,
             });
+            if self.quality.folder_roots != self.folder_search_roots() {
+                self.reset_folder_search_results();
+            }
         }
         self.project.invalidate();
         self.project
@@ -248,6 +251,9 @@ impl HeditApp {
     }
     pub(super) fn close_folder(&mut self) {
         let removed = std::mem::take(&mut self.workspace.folders);
+        if !removed.is_empty() {
+            self.reset_folder_search_results();
+        }
         for folder in &removed {
             self.forget_language_workspace(Path::new(&folder.path));
         }
@@ -259,6 +265,9 @@ impl HeditApp {
     }
     fn remove_folder(&mut self, path: &str) {
         self.workspace.folders.retain(|f| f.path != path);
+        if self.quality.folder_roots != self.folder_search_roots() {
+            self.reset_folder_search_results();
+        }
         self.forget_language_workspace(Path::new(path));
         self.git_folders_removed([PathBuf::from(path)]);
         self.project.invalidate();
@@ -603,7 +612,8 @@ impl HeditApp {
                         if response.double_clicked() {
                             self.quality.preview = None;
                         }
-                        self.pending_paths.push_back(PathBuf::from(&node.path));
+                        self.pending_paths
+                            .push_back(PathBuf::from(&node.path).into());
                     }
                     ui.ctx().request_repaint();
                 }

@@ -225,6 +225,7 @@ enum Action {
     DebugProgram(PathBuf),
     OpenFailed(String),
     OpenProject(PathBuf),
+    ProjectLoaded(Box<quality::LoadedProject>),
     OpenPdf {
         path: PathBuf,
         existing: Option<pdf_viewer::ExistingPdf>,
@@ -255,26 +256,37 @@ struct Checkpoint {
 
 /// Wakes the window when another `hedit` process sends files, so an idle
 /// window needs no redraw timer. Stops when the app is dropped.
-struct RequestWatch(Arc<AtomicBool>);
+struct RequestWatch {
+    stop: Arc<AtomicBool>,
+    queued: Receiver<PathBuf>,
+}
 impl RequestWatch {
     fn start(ctx: &egui::Context, directory: PathBuf) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let ctx = ctx.clone();
+        let (sender, queued) = mpsc::sync_channel(1);
         thread::spawn(move || {
             while !flag.load(Ordering::Relaxed) {
-                if hedit::ipc::pending(&directory) {
+                if let Some(path) = hedit::ipc::next_request_path(&directory) {
+                    if let Err(mpsc::TrySendError::Disconnected(_)) = sender.try_send(path) {
+                        return;
+                    }
                     ctx.request_repaint();
                 }
                 thread::sleep(Duration::from_millis(250));
             }
         });
-        Self(stop)
+        Self { stop, queued }
+    }
+
+    fn take(&self) -> Option<Result<hedit::ipc::Incoming, String>> {
+        hedit::ipc::receive_path(&self.queued.try_recv().ok()?)
     }
 }
 impl Drop for RequestWatch {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -289,7 +301,7 @@ pub struct HeditApp {
     native_perf: Option<native_perf::Trace>,
     remote_ui: remote::RemoteUi,
     activation: hedit::activation::Window,
-    _requests: RequestWatch,
+    requests: RequestWatch,
     quality: quality::Quality,
     source_control: source_control::SourceControl,
     sidebar: workbench_navigation::Sidebar,
@@ -302,6 +314,7 @@ pub struct HeditApp {
     checkpoint_pending: bool,
     checkpoint_worker: Option<thread::JoinHandle<()>>,
     checkpoint_at: Instant,
+    checkpoint_error: Option<String>,
     generation: u64,
     persisted: u64,
     last_saved: Option<Instant>,
@@ -313,7 +326,7 @@ pub struct HeditApp {
     exit_ready: bool,
     /// Shared with main: relaunch only after the UI and session lock are dropped.
     restart_requested: Arc<AtomicBool>,
-    pending_paths: VecDeque<PathBuf>,
+    pending_paths: VecDeque<opening::PathRequest>,
     error: Option<String>,
     /// File-open errors expire; keep the message so a newer error is not hidden.
     transient_error: Option<(String, Instant)>,
@@ -500,11 +513,13 @@ impl HeditApp {
             storage
         };
         let mut errors = errors;
+        let mut appearance_warning = None;
         let theme = match storage.and_then(|s| s.get_string("theme")) {
             Some(json) => match Theme::from_json(&json) {
                 Ok(theme) => themes::refresh_saved_theme(theme),
                 Err(error) => {
-                    errors.push(format!("Saved appearance could not be loaded: {error}"));
+                    appearance_warning =
+                        Some(format!("Saved appearance could not be loaded: {error}"));
                     Theme::default()
                 }
             },
@@ -517,9 +532,9 @@ impl HeditApp {
         let (tx, rx) = mpsc::channel();
         let (checkpoint_tx, checkpoint_rx) = mpsc::channel();
         let project = project::ProjectBrowser::new(&workspace.folders);
-        let (mut settings, config, settings_files, setting_errors) =
+        let (mut settings, config, settings_files, setting_feedback) =
             settings_store::load(storage, workspace.store.directory());
-        errors.extend(setting_errors);
+        errors.extend(setting_feedback.errors);
         let (extensions, extension_errors) = extensions::load(settings_files.dir.as_deref());
         errors.extend(extension_errors);
         // The session remembers whether this workspace's folders were shown.
@@ -534,7 +549,7 @@ impl HeditApp {
             native_perf: None,
             remote_ui: Default::default(),
             activation: Default::default(),
-            _requests: RequestWatch::start(ctx, workspace.store.directory().to_owned()),
+            requests: RequestWatch::start(ctx, workspace.store.directory().to_owned()),
             quality: Default::default(),
             source_control: source_control::SourceControl::load(storage),
             sidebar: storage
@@ -549,6 +564,7 @@ impl HeditApp {
             checkpoint_pending: false,
             checkpoint_worker: None,
             checkpoint_at: Instant::now() - Duration::from_secs(3),
+            checkpoint_error: None,
             generation: 1,
             persisted: 0,
             last_saved: None,
@@ -559,7 +575,7 @@ impl HeditApp {
             close_flow: None,
             exit_ready: false,
             restart_requested: Arc::new(AtomicBool::new(false)),
-            pending_paths: paths.into(),
+            pending_paths: paths.into_iter().map(Into::into).collect(),
             error: if errors.is_empty() {
                 None
             } else {
@@ -699,10 +715,13 @@ impl HeditApp {
         app.quality.config = config;
         app.apply_settings();
         app.sync_groups();
-        let warnings = app.apply_theme_settings(ctx);
-        if !warnings.is_empty() {
-            let banner = app.error.take().into_iter().chain(warnings);
-            app.error = Some(banner.collect::<Vec<_>>().join("\n"));
+        for warning in setting_feedback
+            .warnings
+            .into_iter()
+            .chain(app.apply_theme_settings(ctx))
+            .chain(appearance_warning)
+        {
+            app.warn(notifications::Source::Settings, warning);
         }
         app
     }
@@ -723,7 +742,7 @@ impl HeditApp {
     }
     fn report(&mut self, result: Result<(), String>) {
         if let Err(error) = result {
-            self.error = Some(error);
+            self.present_error(error, None);
         } else {
             self.changed();
             self.focus_editor = true;
@@ -765,25 +784,36 @@ impl HeditApp {
     fn active(&self) -> &Buffer {
         &self.workspace.open[self.workspace.active]
     }
-    fn checkpoint(&mut self, ctx: &egui::Context) {
-        if self.checkpoint_pending {
-            return;
-        }
-        if self.notebooks.has_draft() {
-            return;
-        }
+    fn can_checkpoint(&self) -> bool {
         // A save/reload job can hold a remote document lock while waiting for
         // SSH. Its host journal already owns content recovery; defer view
         // metadata until the job finishes instead of waiting on the UI thread.
-        if self.jobs.is_running() && self.workspace.remote.is_some() {
+        !self.checkpoint_pending
+            && !self.notebooks.has_draft()
+            && (!self.jobs.is_running() || self.workspace.remote.is_none())
+    }
+    fn checkpoint_failed(&mut self, error: String) {
+        if self.closing || self.checkpoint_error.as_ref() != Some(&error) {
+            self.present_error(
+                format!(
+                    "{CHECKPOINT_FAILED}\n{error}\nKeep hedit open and save your files to disk."
+                ),
+                Some(notifications::Action::Checkpoint),
+            );
+            self.checkpoint_error = Some(error);
+        }
+        self.cancel_close();
+    }
+    fn checkpoint(&mut self, ctx: &egui::Context) {
+        if !self.can_checkpoint() {
             return;
         }
         self.checkpoint_at = Instant::now();
         if let Some(remote) = self.workspace.remote.clone() {
             let view = match self.workspace.remote_view() {
                 Ok(view) => view,
-                Err(e) => {
-                    self.error = Some(e);
+                Err(error) => {
+                    self.checkpoint_failed(error);
                     return;
                 }
             };
@@ -799,8 +829,7 @@ impl HeditApp {
         ) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                self.error = Some(format!("{CHECKPOINT_FAILED}\n{error}"));
-                self.cancel_close();
+                self.checkpoint_failed(error);
                 return;
             }
         };
@@ -826,10 +855,10 @@ impl HeditApp {
         });
     }
     fn open(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
-        self.open_path(ctx, path, true, None);
+        self.open_path(ctx, path.map(Into::into), true, None);
     }
     fn open_existing(&mut self, ctx: &egui::Context, path: PathBuf) {
-        self.open_path(ctx, Some(path), false, None);
+        self.open_path(ctx, Some(path.into()), false, None);
     }
     fn open_existing_location(
         &mut self,
@@ -838,15 +867,17 @@ impl HeditApp {
         line: u64,
         column: u64,
     ) {
-        self.open_path(ctx, Some(path), false, Some((line, column)));
+        self.open_path(ctx, Some(path.into()), false, Some((line, column)));
     }
     fn open_path(
         &mut self,
         ctx: &egui::Context,
-        path: Option<PathBuf>,
+        request: Option<opening::PathRequest>,
         allow_new: bool,
         location: Option<(u64, u64)>,
     ) {
+        let forwarded = request.as_ref().is_some_and(|request| request.forwarded);
+        let path = request.map(|request| request.path);
         if let Some(remote) = self.workspace.remote.clone() {
             let Some(path) = path else {
                 self.remote_ui.picker = Some(remote::Picker::Open);
@@ -854,8 +885,10 @@ impl HeditApp {
                 return;
             };
             if !hedit_core::backend::is_remote(&path) {
-                self.error =
-                    Some("Open remote files using paths inside this SSH workspace.".into());
+                self.reject_open(
+                    forwarded,
+                    "Open remote files using paths inside this SSH workspace.",
+                );
                 return;
             }
             let (path, location) = if location.is_some() {
@@ -864,7 +897,7 @@ impl HeditApp {
                 opening::remote_location(&path)
             };
             if pdf_viewer::is_pdf(&path) {
-                self.error = Some("PDF viewing is available for local files.".into());
+                self.reject_open(forwarded, "PDF viewing is available for local files.");
                 return;
             }
             if let Some(buffer) = self
@@ -898,13 +931,15 @@ impl HeditApp {
                 })
             {
                 let Some((line, column)) = location else {
-                    self.reopen_closed(ctx, index);
+                    if !self.queue_reopen(ctx, index, forwarded) && forwarded {
+                        self.reject_open(forwarded, "This file is already reopening.");
+                    }
                     return;
                 };
                 let id = view.id;
                 let editor = self.workspace.editor.clone();
                 let label = view.name.clone();
-                self.read_open(ctx, label, move || {
+                self.queue_open(ctx, label, forwarded, move || {
                     opening::read_reopened(&editor, id, 0, Some((line, column)))
                 });
                 return;
@@ -915,7 +950,7 @@ impl HeditApp {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            self.read_open(ctx, label, move || {
+            self.queue_open(ctx, label, forwarded, move || {
                 let mut doc = if location.is_none() && hedit::notebook::is_notebook(&path) {
                     remote.open_notebook(editor.id(), &path)?
                 } else {
@@ -1066,9 +1101,15 @@ impl HeditApp {
                 }),
             ))
         };
-        self.read_open(ctx, label, move || {
+        self.queue_open(ctx, label, forwarded, move || {
             Ok(open().unwrap_or_else(Action::OpenFailed))
         });
+    }
+    fn reject_open(&mut self, forwarded: bool, error: &str) {
+        if forwarded {
+            self.incoming_failed(error);
+        }
+        self.present_error(error.into(), None);
     }
     fn load_page(&mut self, ctx: &egui::Context, offset: u64, reload: bool) {
         let editor = Arc::clone(&self.workspace.editor);
@@ -1179,13 +1220,18 @@ impl HeditApp {
             self.notice = "Apply or copy the pending notebook cell edit before saving.".into();
             return;
         }
+        let retry = notifications::Action::RetrySave {
+            view: id,
+            path: self.workspace.open[index].page.info.path.clone(),
+            save_as: target.is_some(),
+        };
         let target = match target
             .map(|path| hedit::document::save_destination(&path))
             .transpose()
         {
             Ok(target) => target,
             Err(error) => {
-                self.error = Some(error);
+                self.present_error(error, Some(retry));
                 return;
             }
         };
@@ -1200,24 +1246,21 @@ impl HeditApp {
                         .is_some_and(|path| std::path::Path::new(path) == target)
             });
             if open_elsewhere {
-                self.error = Some("This file is already open in another tab.".into());
+                self.present_error(
+                    "This file is already open in another tab.".into(),
+                    Some(retry),
+                );
                 return;
             }
         }
-        let retry = notifications::Action::RetrySave {
-            view: id,
-            path: self.workspace.open[index].page.info.path.clone(),
-            save_as: target.is_some(),
-        };
         self.workspace.active = index;
         if !self.notebook_visible() && self.unloaded_remote_buffer() {
             self.notice = "Wait for the SSH source to load before saving.".into();
             return;
         }
         if !self.notebook_visible() && !self.format_before_save_for(target.as_deref()) {
-            if let Some(error) = self.error.clone() {
-                self.notifications.seen_error_record(&error);
-                self.notify(notifications::Kind::Error, error, Some(retry));
+            if let Some(error) = self.error.take() {
+                self.present_error(error, Some(retry));
             }
             return;
         }
@@ -1225,7 +1268,7 @@ impl HeditApp {
             let operation = match hedit::remote::SaveId::new() {
                 Ok(operation) => operation,
                 Err(error) => {
-                    self.error = Some(error);
+                    self.present_error(error, Some(retry));
                     return;
                 }
             };
@@ -1235,7 +1278,6 @@ impl HeditApp {
         } else {
             None
         };
-        self.notifications.pending_save = Some(retry);
         let editor = Arc::clone(&self.workspace.editor);
         let history = self.file_history_root();
         let remote = self.workspace.remote.clone();
@@ -1267,6 +1309,7 @@ impl HeditApp {
                 (Err(failure), None) => Err(failure.to_string()),
             }
         });
+        self.notifications.pending_save = self.jobs.active_id().map(|id| (id, retry));
     }
     fn history(&mut self, ctx: &egui::Context, redo: bool) {
         let id = self.active().page.info.id;
@@ -1411,6 +1454,12 @@ impl HeditApp {
             if job.is_some_and(|id| !self.jobs.owns(id)) {
                 continue;
             }
+            if request
+                .as_ref()
+                .is_some_and(|request| !self.opens.tracks(request))
+            {
+                continue;
+            }
             if self.defer_broker_event(&event) {
                 self.broker_deferred.push_back(extensions::DeferredEvent {
                     event,
@@ -1420,8 +1469,14 @@ impl HeditApp {
                 });
                 continue;
             }
+            if let Some(request) = &request {
+                self.opens.finish(request);
+            }
             let restore_focus = job.and_then(|id| self.jobs.finish(id));
             let foreground = job.is_some();
+            let retry = self.notifications.take_save_retry(job);
+            let forwarded = request.as_ref().is_some_and(|request| request.forwarded)
+                || job.is_some_and(|id| self.quality.incoming_job == Some(id));
             if let Ok(
                 Action::Page(id, page, _)
                 | Action::Reloaded(id, page, _)
@@ -1434,16 +1489,12 @@ impl HeditApp {
                     buffer.page.info.id == *id && buffer.page.info.revision > page.info.revision
                 }) {
                     if request.is_some() {
-                        self.notice =
-                            "The file changed while opening. Open the location again.".into();
+                        self.report_stale_open_location(forwarded);
                     }
                     continue;
                 }
             }
             if let Ok(Action::Saved { view: id, info, .. }) = &event {
-                if foreground {
-                    self.notifications.pending_save = None;
-                }
                 if self.workspace.open.iter().any(|buffer| {
                     buffer.page.info.id == *id && buffer.page.info.revision > info.revision
                 }) {
@@ -1470,8 +1521,7 @@ impl HeditApp {
                                 || b.page.info.path != page.info.path
                         })
                     {
-                        self.notice =
-                            "The file changed while opening. Open the location again.".into();
+                        self.report_stale_open_location(forwarded);
                         continue;
                     }
                 }
@@ -1481,8 +1531,20 @@ impl HeditApp {
             } else {
                 event
             };
-            if background && matches!(&event, Ok(Action::Activate(..) | Action::Page(..))) {
-                continue;
+            if forwarded {
+                if let Err(error) | Ok(Action::OpenFailed(error)) = &event {
+                    self.incoming_failed(error);
+                }
+            }
+            if background {
+                match &event {
+                    Ok(Action::Activate(..) | Action::Page(..)) => continue,
+                    Ok(Action::OpenFailed(error)) | Err(error) => {
+                        self.report_open_failure(request.as_ref(), true, error.clone());
+                        continue;
+                    }
+                    _ => (),
+                }
             }
             if let Some(request) = &request {
                 self.quality.preview_request = request.preview
@@ -1553,16 +1615,41 @@ impl HeditApp {
                         self.attach_open_tab(request.as_ref().map(opening::Request::group), id);
                     }
                 }
-                Ok(Action::OpenProject(path)) => self.load_project(ctx, Some(path)),
+                Ok(Action::OpenProject(path)) => match self.start_project_load(ctx, Some(path)) {
+                    Ok(()) if forwarded => self.quality.incoming_job = self.jobs.active_id(),
+                    Ok(()) => (),
+                    Err(error) => {
+                        if forwarded {
+                            self.incoming_failed(&error);
+                        }
+                        self.present_error(error, None);
+                    }
+                },
+                Ok(Action::ProjectLoaded(project)) => {
+                    if let Err(error) = self.finish_project_load(ctx, *project) {
+                        if forwarded {
+                            self.incoming_failed(&error);
+                        }
+                        self.present_error(error, None);
+                    }
+                }
                 Ok(Action::OpenPdf { path, .. }) => {
-                    if self.workspace.remote.is_none() {
+                    let result = if self.workspace.remote.is_none() {
                         self.sync_groups();
                         let group = request
                             .as_ref()
-                            .map_or_else(|| self.panes.focused_id(), opening::Request::group);
-                        if self.panes.has_group(group) {
-                            self.opened_pdf(ctx, group, path, !background);
+                            .map(opening::Request::group)
+                            .filter(|group| self.panes.has_group(*group))
+                            .unwrap_or_else(|| self.panes.focused_id());
+                        self.opened_pdf(ctx, group, path, !background)
+                    } else {
+                        Err("PDF viewing is available for local files.".into())
+                    };
+                    if let Err(error) = result {
+                        if forwarded {
+                            self.incoming_failed(&error);
                         }
+                        self.report_open_failure(request.as_ref(), background, error);
                     }
                 }
                 Ok(Action::Folder(listing)) => self.set_folder(listing),
@@ -1577,7 +1664,7 @@ impl HeditApp {
                         self.project.expanded.insert(path);
                         self.sync_folder_view();
                     } else {
-                        self.pending_paths.push_back(path.into());
+                        self.pending_paths.push_back(PathBuf::from(path).into());
                     }
                 }
                 Ok(Action::Add(doc, page, position)) => {
@@ -1702,7 +1789,6 @@ impl HeditApp {
                     }
                 }
                 Ok(Action::SaveCancelled) if foreground => {
-                    self.notifications.pending_save = None;
                     // Cancel a pending tab closure, but let an app shutdown
                     // preserve the unsaved buffer through session recovery.
                     if self.close_flow.is_some() {
@@ -1734,6 +1820,7 @@ impl HeditApp {
                     info,
                     operation,
                 }) => {
+                    self.resolve_save_alerts(id);
                     if notebooks::is_notebook(&info) {
                         self.invalidate_notebook_review();
                     }
@@ -1796,7 +1883,10 @@ impl HeditApp {
                     if self.settings.font_face.trim() == name {
                         self.editor_font = None;
                         self.rebuild_fonts(ctx);
-                        self.notice = format!("Font “{name}”: {error} Using the built-in font.");
+                        self.warn(
+                            notifications::Source::Settings,
+                            format!("Font “{name}”: {error} Using the built-in font."),
+                        );
                     }
                 }
                 Ok(Action::TerminalFont(generation, name, result)) => {
@@ -1814,8 +1904,10 @@ impl HeditApp {
                             Ok(font) => self.terminal_font = Some(font),
                             Err(error) => {
                                 self.terminal_font = None;
-                                self.notice =
-                                    format!("Terminal font: {error} Using the built-in font.");
+                                self.warn(
+                                    notifications::Source::Settings,
+                                    format!("Terminal font: {error} Using the built-in font."),
+                                );
                             }
                         }
                         self.rebuild_fonts(ctx);
@@ -1840,12 +1932,7 @@ impl HeditApp {
                 }
                 Ok(Action::OpenFailed(error)) => {
                     self.quality.preview_request = false;
-                    if self.quality.incoming.is_some() {
-                        self.quality.incoming_error = Some(error.clone());
-                    }
-                    self.transient_error = Some((error.clone(), Instant::now()));
-                    self.error = Some(error);
-                    self.cancel_close();
+                    self.report_open_failure(request.as_ref(), false, error);
                 }
                 Ok(Action::DebugProgram(path)) => {
                     self.debug_program = path.to_string_lossy().into_owned();
@@ -1860,9 +1947,14 @@ impl HeditApp {
                     if matches!(failure, hedit::remote::SaveFailure::Definitive(_)) {
                         self.build.cancel_save(&operation);
                     }
-                    self.report_worker_error(failure.to_string(), foreground, request.is_some());
+                    self.report_worker_error(
+                        failure.to_string(),
+                        foreground,
+                        request.is_some(),
+                        retry,
+                    );
                 }
-                Err(error) => self.report_worker_error(error, foreground, request.is_some()),
+                Err(error) => self.report_worker_error(error, foreground, request.is_some(), retry),
             }
             if (foreground || request.is_some()) && !self.jobs.is_running() && !background {
                 self.finish_markdown_link(ctx, opened);
@@ -1884,6 +1976,8 @@ impl HeditApp {
                     ctx.memory_mut(|m| m.request_focus(id));
                 }
             }
+            self.observe_editor_error();
+            self.observe_notice();
         }
         while let Ok(checkpoint) = self.checkpoint_rx.try_recv() {
             if let Some(worker) = self.checkpoint_worker.take() {
@@ -1892,13 +1986,14 @@ impl HeditApp {
             self.checkpoint_pending = false;
             match checkpoint.result {
                 Ok(()) => {
+                    self.checkpoint_error = None;
                     self.persisted = checkpoint.generation;
                     self.last_saved = Some(Instant::now());
+                    self.resolve_alert(|action| {
+                        matches!(action, notifications::Action::Checkpoint)
+                    });
                 }
-                Err(error) => {
-                    self.error = Some(format!("{CHECKPOINT_FAILED}\n{error}\nKeep hedit open and save your files to disk."));
-                    self.cancel_close();
-                }
+                Err(error) => self.checkpoint_failed(error),
             }
         }
         self.expire_error(Instant::now());
@@ -1911,8 +2006,8 @@ impl HeditApp {
         self.advance_close();
         self.run_saved_build(ctx);
         if !self.jobs.is_running() && !self.closing && self.opens.room() {
-            if let Some(path) = self.pending_paths.pop_front() {
-                self.open(ctx, Some(path));
+            if let Some(request) = self.pending_paths.pop_front() {
+                self.open_path(ctx, Some(request), true, None);
             }
         }
         if self.closing
@@ -1934,24 +2029,62 @@ impl HeditApp {
             self.checkpoint(ctx);
         }
     }
-    fn report_worker_error(&mut self, error: String, foreground: bool, open_request: bool) {
+    fn report_stale_open_location(&mut self, forwarded: bool) {
+        let error = "The file changed while opening. Open the location again.";
+        if forwarded {
+            self.incoming_failed(error);
+        }
+        self.notice = error.into();
+    }
+
+    fn report_open_failure(
+        &mut self,
+        request: Option<&opening::Request>,
+        background: bool,
+        error: String,
+    ) {
+        let kind = if background && ROUTINE.contains(&error.as_str()) {
+            notifications::Kind::Info
+        } else {
+            notifications::Kind::Error
+        };
+        let scope = request.map_or(notifications::Scope::Editor, |request| {
+            notifications::Scope::Open(request.id)
+        });
+        let event = notifications::Event {
+            scope,
+            kind,
+            context: request.map(|request| request.label.clone().into()),
+            message: error.clone(),
+            action: None,
+        };
+        if background {
+            self.publish_notification(event, None);
+            if request.is_some() {
+                self.notifications
+                    .end_scope(scope, notifications::Lifecycle::Superseded);
+            }
+        } else {
+            self.present_failure(event);
+            self.transient_error = Some((error, Instant::now()));
+            self.cancel_close();
+        }
+    }
+
+    fn report_worker_error(
+        &mut self,
+        error: String,
+        foreground: bool,
+        open_request: bool,
+        retry: Option<notifications::Action>,
+    ) {
         if foreground {
             self.notebooks.worker_failed(&error);
         }
-        let action = if foreground {
-            self.notifications.pending_save.take()
-        } else {
-            None
-        };
-        self.notifications.seen_error_record(&error);
-        self.notify(notifications::Kind::Error, error.clone(), action);
         if foreground || open_request {
-            if self.quality.incoming.is_some() {
-                self.quality.incoming_error = Some(error.clone());
-            }
             self.cancel_close();
         }
-        self.error = Some(error);
+        self.present_error(error, retry);
     }
 
     fn expire_error(&mut self, now: Instant) {
@@ -1959,8 +2092,7 @@ impl HeditApp {
             if self.error.as_ref() != Some(message) {
                 self.transient_error = None;
             } else if now.saturating_duration_since(*shown) >= FILE_ERROR_TIME {
-                self.error = None;
-                self.transient_error = None;
+                self.archive_transient_error();
             }
         }
     }
@@ -2508,6 +2640,7 @@ impl HeditApp {
         self.apply_editor_style(ctx);
         root.reset_style();
         self.sync_review_group();
+        self.error_banner(root);
         if self.source_control.open && self.panes.mode == 0 {
             self.source_control_editor(root);
             self.finish_tab_drag(ctx);
@@ -2523,47 +2656,10 @@ impl HeditApp {
                     .inner_margin(egui::Margin::symmetric(4, 6)),
             )
             .show(root, |ui| {
-                self.error_banner(ui, &theme);
                 self.pane_layout(ui);
             });
         self.git_prompt(ctx);
         self.finish_tab_drag(ctx);
-    }
-    /// One banner above all panes; Escape or its close button clears it.
-    fn error_banner(&mut self, ui: &mut egui::Ui, theme: &Theme) {
-        let Some(error) = self.error.clone() else {
-            return;
-        };
-        let ctx = ui.ctx().clone();
-        egui::Frame::new()
-            .fill(theme.error.color().gamma_multiply(0.12))
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                let retry = error.starts_with(CHECKPOINT_FAILED);
-                ui.horizontal_top(|ui| {
-                    // Leave room on the right for the buttons; the message wraps.
-                    let buttons = if retry { 150.0 } else { 0.0 } + 28.0;
-                    ui.allocate_ui(
-                        egui::vec2((ui.available_width() - buttons).max(120.0), 0.0),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(&error).color(theme.error.color()))
-                                    .wrap(),
-                            )
-                        },
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if controls::close_button(ui, "Dismiss · Esc").clicked() {
-                            self.error = None;
-                            self.transient_error = None;
-                        }
-                        if retry && ui.button("Retry checkpoint").clicked() {
-                            self.checkpoint(&ctx);
-                        }
-                    });
-                });
-            });
-        ui.add_space(6.0);
     }
     fn editor_pane(&mut self, ui: &mut egui::Ui, pane_id: usize) {
         if self.notebook_pane(ui, pane_id) {
@@ -4444,7 +4540,7 @@ impl HeditApp {
         }
         self.remote_controls(ctx);
         self.review_remote_project_task(ctx);
-        self.updates.poll();
+        self.poll_updates();
         self.receive(ctx);
         self.poll_language_servers(ctx);
         self.poll_incoming(ctx);
@@ -4586,7 +4682,8 @@ impl eframe::App for HeditApp {
                 .map(|file| file.path().to_path_buf())
                 .collect()
         });
-        self.pending_paths.extend(paths);
+        self.pending_paths
+            .extend(paths.into_iter().map(opening::PathRequest::from));
         self.persist_settings();
         if let Some(after) = self.next_wake(ctx) {
             ctx.request_repaint_after(after);
@@ -5851,7 +5948,7 @@ mod tests {
         assert!(!ctx.global_style().visuals.dark_mode);
     }
     #[test]
-    fn invalid_saved_theme_keeps_editor_usable_and_reports_error() {
+    fn invalid_saved_theme_keeps_editor_usable_and_reports_warning() {
         let directory = tempfile::tempdir().unwrap();
         let (workspace, _) = Workspace::restore(directory.path().into()).unwrap();
         let ctx = egui::Context::default();
@@ -5859,7 +5956,8 @@ mod tests {
         eframe::Storage::set_string(&mut storage, "theme", "broken JSON".into());
         let mut app = HeditApp::from_context(&ctx, Some(&storage), workspace, vec![], vec![]);
         assert_eq!(app.theme, Theme::default());
-        assert!(app.error.as_deref().unwrap().contains("Saved appearance"));
+        assert!(app.error.is_none());
+        assert!(app.notice.contains("Saved appearance"));
         frame(&ctx, &mut app, vec![]);
     }
 

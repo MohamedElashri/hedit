@@ -33,7 +33,13 @@ fn tile_scale(size: wire::PageSize, requested: f32) -> wire::Scale {
 }
 
 impl Tabs {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, group: u64, id: u64) -> bool {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        group: u64,
+        id: u64,
+        theme: &super::super::Theme,
+    ) -> bool {
         let Some(doc) = self.docs.get_mut(&id) else {
             return false;
         };
@@ -131,10 +137,8 @@ impl Tabs {
             }
         });
         if let Some(message) = &doc.error {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(message);
-                settings = ui.button("Extension settings").clicked();
-            });
+            super::super::notifications::Kind::Error.inline(ui, theme, message);
+            settings = ui.button("Extension settings").clicked();
         } else if doc.generation != doc.displayed {
             ui.label(if doc.displayed == 0 {
                 "Opening PDF…"
@@ -464,7 +468,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    ctx.root_ui(|ui| tabs.show(ui, 1, id));
+                    ctx.root_ui(|ui| tabs.show(ui, 1, id, &hedit::theme::Theme::default()));
                 },
             );
             output.textures_delta.clear();

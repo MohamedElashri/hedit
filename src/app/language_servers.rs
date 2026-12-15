@@ -75,6 +75,10 @@ pub(super) struct LanguageServers {
     statuses: BTreeMap<(String, PathBuf), Status>,
     pending: HashMap<u64, Intent>,
     next: u64,
+    notification_session: u64,
+    notification_after: u64,
+    configuration_tickets: BTreeMap<String, u64>,
+    last_result_ticket: u64,
     snapshots: Vec<Snapshot>,
     observed: Option<(Vec<Snapshot>, Instant)>,
     diagnostics: BTreeMap<PathBuf, Vec<Diagnostics>>,
@@ -221,17 +225,11 @@ impl LanguageServers {
             .service
             .as_ref()
             .ok_or("Language-server manager is not available.")?;
-        let changes_servers = matches!(
-            operation,
-            Operation::Install { .. }
-                | Operation::Remove { .. }
-                | Operation::Configure { .. }
-                | Operation::Restart { .. }
-                | Operation::Stop { .. }
-        );
+        let target = operation.configuration_target().map(str::to_owned);
         self.next += 1;
         service.submit(self.next, operation)?;
-        if changes_servers {
+        if let Some(target) = target {
+            self.configuration_tickets.insert(target, self.next);
             self.clear_semantics();
             self.inlay.clear();
             // Replies already in flight belong to the previous configuration.
@@ -243,8 +241,8 @@ impl LanguageServers {
         self.pending.insert(self.next, intent);
         Ok(())
     }
-    pub(super) fn notification_error(&self) -> Option<&str> {
-        self.error.as_deref()
+    pub(super) fn notification_session(&self) -> u64 {
+        self.notification_session
     }
     pub(super) fn notification_progress(&self) -> &str {
         &self.progress
@@ -287,6 +285,57 @@ pub(super) struct Completion {
     pub fields: Option<Vec<Vec<(usize, usize)>>>,
 }
 impl HeditApp {
+    fn start_language_notification_scope(&mut self) {
+        self.start_language_operation();
+        let session = self.languages.notification_session;
+        self.notifications.end_scope(
+            notifications::Scope::Language(session),
+            notifications::Lifecycle::Superseded,
+        );
+        self.languages.notification_session = session.wrapping_add(1);
+    }
+
+    fn start_language_operation(&mut self) {
+        self.notifications.end_scope(
+            notifications::Scope::LanguageOperation(self.languages.notification_session),
+            notifications::Lifecycle::Superseded,
+        );
+        self.languages.notification_after = self.languages.next;
+        self.languages.error = None;
+    }
+
+    fn submit_language_management(
+        &mut self,
+        operation: Operation,
+        intent: Intent,
+    ) -> Result<(), String> {
+        let target = operation.configuration_target().map(str::to_owned);
+        self.languages.send(operation, intent)?;
+        if let Some(id) = target {
+            self.notifications.end_server_notices(
+                self.languages.notification_session,
+                notifications::Lifecycle::Superseded,
+                |server, _| server == id,
+            );
+        }
+        Ok(())
+    }
+
+    fn report_language_error(&mut self, message: String, context: Option<String>) {
+        let session = self.languages.notification_session;
+        self.languages.error = Some(message.clone());
+        self.publish_notification(
+            notifications::Event {
+                scope: notifications::Scope::LanguageOperation(session),
+                kind: notifications::Kind::Error,
+                context: context.map(Into::into),
+                message: message.clone(),
+                action: Some(notifications::Action::LanguageSession { session }),
+            },
+            Some(message),
+        );
+    }
+
     fn ensure_language_servers(&mut self, ctx: &egui::Context) {
         if self.languages.service.is_some() || self.closing || self.languages.blocked {
             return;
@@ -311,13 +360,16 @@ impl HeditApp {
             let trust = self.languages.local_trust.clone();
             Service::start_guarded(directory, wake, move |root| trust.lease(root))
         };
+        self.start_language_notification_scope();
         self.languages.service = Some(service);
+        self.languages.configuration_tickets.clear();
+        self.languages.last_result_ticket = 0;
         self.languages.listed = false;
         self.languages.snapshots.clear();
         self.languages.pending.clear();
         self.languages.statuses.clear();
         if let Err(e) = self.languages.send(Operation::List, Intent::List) {
-            self.languages.error = Some(e);
+            self.report_language_error(e, Some("List language servers".into()));
         }
     }
     fn language_root(&self, path: &Path) -> PathBuf {
@@ -359,6 +411,11 @@ impl HeditApp {
         self.languages
             .local_trust
             .retain(|candidate, _| candidate != root);
+        self.notifications.end_server_notices(
+            self.languages.notification_session,
+            notifications::Lifecycle::Superseded,
+            |_, workspace| workspace == root,
+        );
         if self
             .languages
             .trust_pending
@@ -375,6 +432,11 @@ impl HeditApp {
         }
         let trust = self.languages.local_trust.clone();
         trust.retain(|root, scope| self.language_scope(root) == Some(*scope));
+        self.notifications.end_server_notices(
+            self.languages.notification_session,
+            notifications::Lifecycle::Superseded,
+            |_, root| !trust.permits(root),
+        );
         let Some((root, result)) = self
             .languages
             .trust_pending
@@ -391,7 +453,7 @@ impl HeditApp {
                 self.languages.observed = None;
             }
             Ok(_) => {}
-            Err(error) => self.languages.error = Some(error),
+            Err(error) => self.report_language_error(error, Some("Language-server trust".into())),
         }
     }
 
@@ -511,9 +573,12 @@ impl HeditApp {
         if let Some(remote) = &self.workspace.remote {
             let (connected, trusted, _, _) = remote.status();
             if !connected || !trusted {
-                self.languages.service = None;
+                if self.languages.service.is_some() {
+                    self.reset_language_workspace();
+                }
                 self.languages.blocked = false;
                 self.languages.pending.clear();
+                self.languages.progress.clear();
                 self.languages.statuses.clear();
                 self.languages.diagnostics.clear();
                 self.languages.problem_rows = None;
@@ -529,8 +594,25 @@ impl HeditApp {
             .map(|s| s.poll())
             .unwrap_or_default();
         for event in events {
+            let disconnected = matches!(event, Event::Disconnected(_));
             self.language_event(ctx, event);
+            if disconnected {
+                break;
+            }
         }
+        self.prune_stale_diagnostics();
+        let _ = self.sync_language_documents(false);
+        self.schedule_semantics();
+        self.request_inlays();
+        self.poll_signature_help(ctx);
+        if !self.languages.installed.is_empty()
+            && self.languages.snapshots != self.language_snapshots()
+        {
+            ctx.request_repaint_after(Duration::from_millis(160));
+        }
+    }
+
+    fn prune_stale_diagnostics(&mut self) {
         let mut changed = false;
         self.languages.diagnostics.retain(|path, sources| {
             let before = sources.len();
@@ -550,15 +632,6 @@ impl HeditApp {
         if changed {
             self.languages.problem_rows = None;
             self.languages.explorer_badges = None;
-        }
-        let _ = self.sync_language_documents(false);
-        self.schedule_semantics();
-        self.request_inlays();
-        self.poll_signature_help(ctx);
-        if !self.languages.installed.is_empty()
-            && self.languages.snapshots != self.language_snapshots()
-        {
-            ctx.request_repaint_after(Duration::from_millis(160));
         }
     }
     fn schedule_semantics(&mut self) {
@@ -645,12 +718,14 @@ impl HeditApp {
     fn language_event(&mut self, ctx: &egui::Context, event: Event) {
         match event {
             Event::Disconnected(e) => {
+                self.start_language_notification_scope();
                 self.languages.clear_semantics();
                 self.languages.inlay.clear();
                 self.languages.service = None;
                 self.languages.blocked = true;
                 self.languages.pending.clear();
-                self.languages.error = Some(e);
+                self.languages.progress.clear();
+                self.report_language_error(e, Some("Language-server connection".into()));
                 self.languages.listed = false;
                 self.languages.statuses.clear();
                 self.languages.diagnostics.clear();
@@ -659,6 +734,60 @@ impl HeditApp {
             }
             Event::Progress { id, message } => self.languages.progress = format!("{id}: {message}"),
             Event::Status(status) => {
+                let expected = self.languages.configuration_tickets.get(&status.id);
+                if matches!((expected, status.configuration), (Some(expected), Some(ticket)) if ticket < *expected)
+                {
+                    return;
+                }
+                let key = (status.id.clone(), status.root.clone());
+                // Older SSH helpers omit the status ticket. Their FIFO stream
+                // can still establish freshness once the restart reply arrives.
+                let can_notify = expected.is_none_or(|ticket| {
+                    status.configuration.is_some() || self.languages.last_result_ticket >= *ticket
+                });
+                if can_notify && self.language_root_trusted(&status.root) {
+                    let scope = notifications::Scope::Language(self.languages.notification_session);
+                    if status.state == "Running" {
+                        self.notifications.end_server_notices(
+                            self.languages.notification_session,
+                            notifications::Lifecycle::Resolved,
+                            |server, root| server == status.id && root == status.root,
+                        );
+                    } else if status.state == "Failed"
+                        && !self.languages.statuses.get(&key).is_some_and(|previous| {
+                            previous.state == status.state
+                                && previous.detail == status.detail
+                                && previous.logs == status.logs
+                                && previous.configuration == status.configuration
+                        })
+                    {
+                        let output = if status.logs.is_empty() {
+                            status.detail.clone()
+                        } else {
+                            status.logs.join("\n")
+                        };
+                        let message = if status.detail.is_empty() {
+                            format!("{} stopped", status.id)
+                        } else {
+                            format!("{} · {}", status.id, status.detail)
+                        };
+                        self.publish_notification(
+                            notifications::Event {
+                                scope,
+                                kind: notifications::Kind::Error,
+                                context: Some(notifications::Context::LanguageServer {
+                                    id: status.id.clone(),
+                                    root: status.root.clone(),
+                                }),
+                                message,
+                                action: Some(notifications::Action::LanguageSession {
+                                    session: self.languages.notification_session,
+                                }),
+                            },
+                            Some(output),
+                        );
+                    }
+                }
                 if status.state == "Failed" {
                     self.languages.snapshots.clear();
                 }
@@ -675,9 +804,7 @@ impl HeditApp {
                         !sources.is_empty()
                     });
                 }
-                self.languages
-                    .statuses
-                    .insert((status.id.clone(), status.root.clone()), status);
+                self.languages.statuses.insert(key, status);
                 while self.languages.statuses.len() > 128 {
                     let obsolete = self
                         .languages
@@ -700,7 +827,16 @@ impl HeditApp {
                 encoding,
                 items,
             } => {
-                if !self.language_root_trusted(&self.language_root(&path)) {
+                let workspace = self.language_root(&path);
+                if !root.starts_with(&workspace)
+                    || !path.starts_with(&root)
+                    || !self.language_root_trusted(&workspace)
+                    || self
+                        .languages
+                        .configuration_tickets
+                        .get(&server)
+                        .is_some_and(|ticket| self.languages.last_result_ticket < *ticket)
+                {
                     return;
                 }
                 if self.workspace.open.iter().any(|b| {
@@ -731,10 +867,16 @@ impl HeditApp {
                 }
             }
             Event::Result { ticket, result } => {
-                let intent = self.languages.pending.remove(&ticket);
+                self.languages.last_result_ticket = self.languages.last_result_ticket.max(ticket);
+                let Some(intent) = self.languages.pending.remove(&ticket) else {
+                    return;
+                };
+                if ticket <= self.languages.notification_after {
+                    return;
+                }
                 match result {
                     Ok(value) => match intent {
-                        Some(Intent::List) => {
+                        Intent::List => {
                             match serde_json::from_value::<Vec<Installed>>(
                                 value["installed"].clone(),
                             ) {
@@ -746,10 +888,13 @@ impl HeditApp {
                                     self.languages.snapshots.clear();
                                     self.languages.last_completion = None;
                                 }
-                                Err(e) => self.languages.error = Some(e.to_string()),
+                                Err(e) => self.report_language_error(
+                                    e.to_string(),
+                                    Some("List language servers".into()),
+                                ),
                             }
                         }
-                        Some(Intent::Detect(id)) => {
+                        Intent::Detect(id) => {
                             if let Some(editor) = &mut self.languages.editor {
                                 if editor.id == id {
                                     editor.executable = serde_json::from_value::<PathBuf>(value)
@@ -758,8 +903,8 @@ impl HeditApp {
                                 }
                             }
                         }
-                        Some(Intent::Manage | Intent::Save(_)) => {
-                            if let Some(Intent::Save(id)) = intent {
+                        Intent::Manage | Intent::Save(_) => {
+                            if let Intent::Save(id) = intent {
                                 if self.languages.editor.as_ref().is_some_and(|e| e.id == id) {
                                     self.languages.editor = None;
                                 }
@@ -768,15 +913,21 @@ impl HeditApp {
                             self.languages.snapshots.clear();
                             self.languages.last_completion = None;
                             if let Err(e) = self.languages.send(Operation::List, Intent::List) {
-                                self.languages.error = Some(e);
+                                self.report_language_error(e, Some("List language servers".into()));
                             }
                         }
                         _ => (),
                     },
                     Err(e) => {
                         self.languages.progress.clear();
-                        if !matches!(intent, Some(Intent::Sync)) {
-                            self.languages.error = Some(e);
+                        let context = match intent {
+                            Intent::List => Some("List language servers".into()),
+                            Intent::Detect(id) | Intent::Save(id) => Some(id),
+                            Intent::Manage => Some("Manage language servers".into()),
+                            _ => None,
+                        };
+                        if let Some(context) = context {
+                            self.report_language_error(e, Some(context));
                         }
                     }
                 }
@@ -1113,11 +1264,11 @@ impl HeditApp {
         Ok(())
     }
     fn manage_language_server(&mut self, operation: Operation) {
-        self.languages.error = None;
+        self.start_language_operation();
         self.languages.progress = "Working…".into();
-        if let Err(e) = self.languages.send(operation, Intent::Manage) {
+        if let Err(e) = self.submit_language_management(operation, Intent::Manage) {
             self.languages.progress.clear();
-            self.languages.error = Some(e);
+            self.report_language_error(e, Some("Manage language servers".into()));
         }
     }
 
@@ -1175,7 +1326,7 @@ impl HeditApp {
                 .add_enabled(!self.languages.managing(), egui::Button::new("Refresh"))
                 .clicked()
             {
-                self.languages.error = None;
+                self.start_language_operation();
                 self.languages.blocked = false;
                 self.ensure_language_servers(ui.ctx());
                 if !self.languages.managing() {
@@ -1199,7 +1350,7 @@ impl HeditApp {
             });
         }
         if let Some(error) = &self.languages.error {
-            ui.colored_label(self.theme.warning.color(), error);
+            notifications::Kind::Error.inline(ui, &self.theme, error);
         }
         if self.languages.editor.is_some() {
             self.language_configuration_editor(ui);
@@ -1447,8 +1598,8 @@ impl HeditApp {
                 ui.label("Executable path (empty uses managed installation)");
                 ui.text_edit_singleline(&mut editor.executable);
                 if manager::catalog().iter().any(|e| e.id == editor.id) && ui.button("Detect installed on PATH").clicked() {
-                    self.languages.error = None;
-                    if let Err(e) = self.languages.send(Operation::Detect { id: editor.id.clone() }, Intent::Detect(editor.id.clone())) { self.languages.error = Some(e); }
+                    self.start_language_operation();
+                    if let Err(e) = self.languages.send(Operation::Detect { id: editor.id.clone() }, Intent::Detect(editor.id.clone())) { self.report_language_error(e, Some(editor.id.clone())); }
                 }
                 if cfg!(windows) { ui.small("For npm servers on Windows, choose node.exe and put the server script followed by --stdio in Arguments."); }
                 ui.horizontal(|ui| {
@@ -1506,18 +1657,18 @@ impl HeditApp {
         if keep && save {
             match editor.registration() {
                 Ok(registration) => {
-                    self.languages.error = None;
-                    if let Err(e) = self.languages.send(
+                    self.start_language_operation();
+                    if let Err(e) = self.submit_language_management(
                         Operation::Configure {
                             id: editor.id.clone(),
                             registration: Box::new(registration),
                         },
                         Intent::Save(editor.id.clone()),
                     ) {
-                        self.languages.error = Some(e);
+                        self.report_language_error(e, Some(editor.id.clone()));
                     }
                 }
-                Err(e) => self.languages.error = Some(e),
+                Err(e) => self.report_language_error(e, Some(editor.id.clone())),
             }
         }
         if keep {
@@ -1554,12 +1705,12 @@ impl HeditApp {
             .iter()
             .map(|i| i.id.clone())
             .collect();
+        self.start_language_operation();
         for id in ids {
-            if let Err(e) = self
-                .languages
-                .send(Operation::Restart { id }, Intent::Manage)
+            if let Err(e) =
+                self.submit_language_management(Operation::Restart { id }, Intent::Manage)
             {
-                self.languages.error = Some(e);
+                self.report_language_error(e, Some("Restart language servers".into()));
                 break;
             }
         }
@@ -1577,9 +1728,11 @@ impl HeditApp {
         self.languages.last_completion = None;
     }
     pub(super) fn cancel_language_work(&mut self) {
+        self.start_language_notification_scope();
         self.languages.clear_semantics();
         self.languages.inlay.clear();
         self.languages.service = None;
+        self.languages.configuration_tickets.clear();
         self.languages.pending.clear();
         self.languages.progress.clear();
         self.languages.snapshots.clear();
@@ -1589,6 +1742,11 @@ impl HeditApp {
         self.languages.explorer_badges = None;
         self.languages.blocked = true;
         self.languages.listed = false;
+    }
+    pub(super) fn reset_language_workspace(&mut self) {
+        self.cancel_language_work();
+        self.languages.blocked = false;
+        self.languages.observed = None;
     }
     pub(super) fn cancel_language_requests(&mut self) {
         self.languages
@@ -1969,6 +2127,223 @@ mod tests {
         }
     }
     #[test]
+    fn closing_a_loosely_trusted_file_retires_only_its_server_failure() {
+        let (dir, ctx, mut app) = app();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("attached");
+        std::fs::create_dir(&folder).unwrap();
+        app.set_folder(hedit::folder::read_directory(folder.clone()).unwrap());
+        app.languages.local_trust.grant(&folder, Scope::Attached);
+        let failure = |root| {
+            Event::Status(Status {
+                id: "fixture".into(),
+                root,
+                state: "Failed".into(),
+                detail: "Server stopped".into(),
+                logs: vec![],
+                configuration: Some(0),
+            })
+        };
+        let unread = app.notifications.unread();
+        app.language_event(&ctx, failure(root.clone()));
+        app.language_event(&ctx, failure(folder.clone()));
+        assert_eq!(app.notifications.unread(), unread + 2);
+
+        app.request_close(vec![app.active().view.id]);
+        app.poll_language_trust();
+        assert!(!app.languages.local_trust.permits(&root));
+        assert!(app.languages.local_trust.permits(&folder));
+        assert_eq!(app.notifications.unread(), unread + 1);
+    }
+
+    #[test]
+    fn a_disconnected_language_worker_retires_its_server_failures() {
+        let (dir, ctx, mut app) = app();
+        let root = dir.path().canonicalize().unwrap();
+        let unread = app.notifications.unread();
+        app.language_event(
+            &ctx,
+            Event::Status(Status {
+                id: "fixture".into(),
+                root,
+                state: "Failed".into(),
+                detail: "Server stopped".into(),
+                logs: vec![],
+                configuration: Some(0),
+            }),
+        );
+        assert_eq!(app.notifications.unread(), unread + 1);
+        app.language_event(&ctx, Event::Disconnected("Worker disconnected".into()));
+
+        assert_eq!(app.notifications.unread(), unread + 1);
+        assert_eq!(app.languages.error.as_deref(), Some("Worker disconnected"));
+    }
+
+    #[test]
+    fn diagnostics_from_a_removed_workspace_do_not_follow_a_file_into_its_new_root() {
+        let (dir, ctx, mut app) = app();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("main.rs");
+        let revision = app.active().page.info.revision;
+        let mut items = app.languages.diagnostics[&path][0].items.clone();
+        items[0]["message"] = json!("stale workspace diagnostic");
+        app.language_event(
+            &ctx,
+            Event::Diagnostics {
+                server: "fixture".into(),
+                root: root.join("old-workspace"),
+                path: path.clone(),
+                revision,
+                encoding: Encoding::Utf8,
+                items,
+            },
+        );
+        assert!(app.languages.diagnostics[&path]
+            .iter()
+            .all(|diagnostics| diagnostics.root == root));
+    }
+
+    #[test]
+    fn queued_diagnostics_cannot_restore_an_old_server_after_restart_is_requested() {
+        let (dir, ctx, mut app) = app();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("main.rs");
+        let revision = app.active().page.info.revision;
+        let mut items = app.languages.diagnostics[&path][0].items.clone();
+        items[0]["message"] = json!("queued before restart");
+        app.manage_language_server(Operation::Restart {
+            id: "fixture".into(),
+        });
+        app.language_event(
+            &ctx,
+            Event::Diagnostics {
+                server: "fixture".into(),
+                root,
+                path: path.clone(),
+                revision,
+                encoding: Encoding::Utf8,
+                items,
+            },
+        );
+        assert!(!app
+            .languages
+            .diagnostics
+            .get(&path)
+            .into_iter()
+            .flatten()
+            .flat_map(|d| &d.items)
+            .any(|item| item["message"] == "queued before restart"));
+    }
+
+    #[test]
+    fn the_language_worker_stamps_status_with_the_actual_restart_ticket() {
+        let (_dir, ctx, mut app) = app();
+        app.manage_language_server(Operation::Restart {
+            id: "fixture".into(),
+        });
+        let ticket = app.languages.next;
+        pump(&ctx, &mut app, |app| {
+            app.languages.statuses.values().any(|status| {
+                status.id == "fixture"
+                    && status.state == "Running"
+                    && status.configuration == Some(ticket)
+            })
+        });
+    }
+
+    #[test]
+    fn a_restart_ignores_old_server_failures_and_records_the_new_log() {
+        let (dir, ctx, mut app) = app();
+        let root = dir.path().canonicalize().unwrap();
+        app.language_event(
+            &ctx,
+            Event::Status(Status {
+                id: "another-server".into(),
+                root: root.clone(),
+                state: "Failed".into(),
+                detail: "This issue belongs to another server.".into(),
+                logs: vec![],
+                configuration: Some(0),
+            }),
+        );
+        app.manage_language_server(Operation::Restart {
+            id: "fixture".into(),
+        });
+        let ticket = app.languages.next;
+        let failure = |configuration| {
+            Event::Status(Status {
+                id: "fixture".into(),
+                root: root.clone(),
+                state: "Failed".into(),
+                detail: "Server stopped".into(),
+                logs: vec!["The process wrote this line.".into()],
+                configuration: Some(configuration),
+            })
+        };
+        let unread = app.notifications.unread();
+        assert_eq!(unread, 1);
+        app.language_event(&ctx, failure(ticket - 1));
+        assert_eq!(
+            app.languages.statuses[&("fixture".into(), root.clone())].state,
+            "Running"
+        );
+        assert_eq!(app.notifications.unread(), unread);
+
+        app.language_event(&ctx, failure(ticket));
+        assert_eq!(app.notifications.unread(), unread + 1);
+        app.language_event(&ctx, failure(ticket));
+        assert_eq!(app.notifications.unread(), unread + 1);
+
+        app.language_event(
+            &ctx,
+            Event::Status(Status {
+                id: "fixture".into(),
+                root,
+                state: "Running".into(),
+                detail: String::new(),
+                logs: vec![],
+                configuration: Some(ticket),
+            }),
+        );
+        assert_eq!(app.notifications.unread(), unread);
+    }
+
+    #[test]
+    fn late_language_results_from_before_a_restart_cannot_replace_the_current_error() {
+        let (_dir, ctx, mut app) = app();
+        app.languages.send(Operation::List, Intent::List).unwrap();
+        let old = app.languages.next;
+        app.manage_language_server(Operation::Restart {
+            id: "fixture".into(),
+        });
+        let current = app.languages.next;
+        app.language_event(
+            &ctx,
+            Event::Result {
+                ticket: current,
+                result: Err("Current failure".into()),
+            },
+        );
+        let unread = app.notifications.unread();
+        app.language_event(
+            &ctx,
+            Event::Result {
+                ticket: old,
+                result: Err("Old failure".into()),
+            },
+        );
+        app.language_event(
+            &ctx,
+            Event::Result {
+                ticket: current,
+                result: Err("Duplicate reply".into()),
+            },
+        );
+        assert_eq!(app.languages.error.as_deref(), Some("Current failure"));
+        assert_eq!(app.notifications.unread(), unread);
+    }
+
+    #[test]
     fn managing_servers_discards_earlier_feature_responses() {
         let (_dir, ctx, mut app) = app();
         for operation in [
@@ -2045,6 +2420,7 @@ mod tests {
                     state: "Failed".into(),
                     detail: "another session stopped".into(),
                     logs: vec![],
+                    configuration: None,
                 }),
             );
             assert!(
@@ -2060,6 +2436,7 @@ mod tests {
                 state: "Stopped".into(),
                 detail: String::new(),
                 logs: vec![],
+                configuration: None,
             }),
         );
         assert!(!app.languages.diagnostics.contains_key(&path));
@@ -2097,7 +2474,7 @@ mod tests {
         };
         draw(&mut app, vec![]);
         let output = draw(&mut app, vec![]);
-        let label = "Warning · fixture · main.rs:4294967296 · unexpected line";
+        let label = "Warning   unexpected line   4294967296:1 · fixture";
         let position = output
             .shapes
             .iter()
@@ -2121,6 +2498,21 @@ mod tests {
         }
         assert_eq!(app.active().view.head, head);
         assert_eq!(app.active().page.text, "fo");
+    }
+
+    #[test]
+    fn a_language_server_disconnect_clears_its_progress() {
+        let (_dir, ctx, mut app) = app();
+        app.language_event(
+            &ctx,
+            Event::Progress {
+                id: "fixture".into(),
+                message: "Starting".into(),
+            },
+        );
+        assert!(app.languages.notification_working());
+        app.language_event(&ctx, Event::Disconnected("Worker disconnected".into()));
+        assert!(!app.languages.notification_working());
     }
     #[test]
     fn language_hover_and_problems_are_available_from_commands() {
@@ -2442,6 +2834,7 @@ mod tests {
                 state: "Starting".into(),
                 detail: String::new(),
                 logs: vec![],
+                configuration: None,
             },
         );
         for (registered, enabled, expected) in [
@@ -2567,6 +2960,7 @@ mod tests {
                 state: "Stopped".into(),
                 detail: String::new(),
                 logs: vec![],
+                configuration: None,
             }),
         );
         assert_eq!(app.languages.diagnostics[&path].len(), 1);
@@ -2578,6 +2972,7 @@ mod tests {
                 state: "Stopped".into(),
                 detail: String::new(),
                 logs: vec![],
+                configuration: None,
             }),
         );
         assert!(!app.languages.diagnostics.contains_key(&path));
@@ -2760,6 +3155,7 @@ mod explorer_badge_tests {
                 state: "Stopped".into(),
                 detail: String::new(),
                 logs: vec![],
+                configuration: None,
             }),
         );
         assert!(app.explorer_diagnostic_badges().is_empty());

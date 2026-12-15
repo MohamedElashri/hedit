@@ -194,8 +194,7 @@ impl HeditApp {
             self.focus_editor = true;
             return;
         }
-        if self.error.take().is_some() {
-            self.transient_error = None;
+        if self.dismiss_error() {
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
             return;
         }

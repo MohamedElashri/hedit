@@ -26,6 +26,10 @@ impl Foreground {
         self.active.is_some()
     }
 
+    pub(super) fn active_id(&self) -> Option<Id> {
+        self.active.as_ref().map(|active| active.id)
+    }
+
     fn start(&mut self, editor_focus: Option<egui::Id>) -> Option<(Id, Arc<AtomicBool>)> {
         if self.is_running() {
             return None;

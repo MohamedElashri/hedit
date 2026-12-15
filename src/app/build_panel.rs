@@ -1,5 +1,25 @@
 //! Running builds and the build results panel, as in Sublime Text.
 use super::*;
+
+pub(in crate::app) fn location_severity(message: &str) -> u8 {
+    let message = message.trim_start();
+    let starts_with = |prefix: &str| {
+        message
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && message
+                .as_bytes()
+                .get(prefix.len())
+                .is_none_or(|next| !next.is_ascii_alphanumeric() && *next != b'_')
+    };
+    if starts_with("error") || starts_with("fatal error") {
+        1
+    } else if starts_with("warning") || starts_with("warn") {
+        2
+    } else {
+        3
+    }
+}
 use hedit::build::{self, Event, Location, Running};
 use std::path::Path;
 
@@ -23,8 +43,10 @@ pub(super) struct RemoteTaskReview {
 pub(super) struct BuildState {
     pub open: bool,
     running: Option<Running>,
+    cancelling: bool,
     pending: Option<PendingBuild>,
     pub name: String,
+    pub(super) previous_workspace: bool,
     pub output: String,
     output_truncated: bool,
     /// Append-only byte offset and row ranges for the running build.
@@ -33,7 +55,9 @@ pub(super) struct BuildState {
     /// Bytes of `output` already searched for locations.
     parsed: usize,
     parsed_lines: usize,
+    diagnostics: DiagnosticSummary,
     pub locations: Vec<Location>,
+    pub run_id: u64,
     pub problems_revision: u64,
     pub current: Option<usize>,
     regex: Option<regex::Regex>,
@@ -49,9 +73,54 @@ struct PendingBuild {
     saved: bool,
 }
 
+enum BuildEnd {
+    Finished(Option<i32>, Duration),
+    Disconnected,
+}
+
+#[derive(Default)]
+struct DiagnosticSummary {
+    warnings: usize,
+    errors: bool,
+}
+
+fn build_outcome(
+    code: Option<i32>,
+    cancelling: bool,
+    time: &str,
+    diagnostics: &DiagnosticSummary,
+) -> (notifications::Kind, String) {
+    use notifications::Kind;
+    match code {
+        None if cancelling => (Kind::Info, format!("Cancelled after {time}")),
+        None => (
+            Kind::Error,
+            format!("Stopped without an exit code after {time}"),
+        ),
+        Some(0) if diagnostics.errors => (Kind::Error, format!("Reported errors in {time}")),
+        Some(0) if diagnostics.warnings == 0 => (Kind::Success, format!("Finished in {time}")),
+        Some(0) => {
+            let warnings = diagnostics.warnings;
+            let label = if warnings == 1 { "warning" } else { "warnings" };
+            (
+                Kind::Warning,
+                format!("Finished in {time} with {warnings} {label}"),
+            )
+        }
+        Some(code) => (
+            Kind::Error,
+            format!("Failed in {time} with exit code {code}"),
+        ),
+    }
+}
+
 impl BuildState {
     pub(super) fn running(&self) -> bool {
         self.running.is_some()
+    }
+
+    pub(super) fn can_cancel(&self) -> bool {
+        self.running() && !self.cancelling
     }
 
     pub(super) fn wait_for_save(
@@ -147,14 +216,16 @@ impl BuildState {
             return;
         }
         let text = &self.output[self.parsed..end];
-        let previous_locations = self.locations.len();
-        self.locations.extend(build::locations_with_regex(
-            text,
-            regex,
-            &self.dir,
-            self.parsed_lines,
-        ));
-        if self.locations.len() != previous_locations {
+        let locations = build::locations_with_regex(text, regex, &self.dir, self.parsed_lines);
+        for location in &locations {
+            match location_severity(&location.message) {
+                1 => self.diagnostics.errors = true,
+                2 => self.diagnostics.warnings += 1,
+                _ => (),
+            }
+        }
+        if !self.previous_workspace && !locations.is_empty() {
+            self.locations.extend(locations);
             self.problems_revision = self.problems_revision.wrapping_add(1);
         }
         self.parsed_lines += text.lines().count();
@@ -436,9 +507,7 @@ impl HeditApp {
         dir: PathBuf,
         variables: &build::Variables,
     ) -> bool {
-        if let Some(previous) = self.build.running.take() {
-            previous.cancel();
-        }
+        self.cancel_build();
         let wake = {
             let ctx = ctx.clone();
             move || ctx.request_repaint()
@@ -463,11 +532,14 @@ impl HeditApp {
         dir: PathBuf,
         status: String,
     ) {
-        if let Some(previous) = self.build.running.take() {
-            previous.cancel();
-        }
+        self.cancel_build();
+        self.notifications.end_scope(
+            notifications::Scope::Build(self.build.run_id),
+            notifications::Lifecycle::Superseded,
+        );
         self.quality.results_newer = false;
         self.build = BuildState {
+            run_id: self.build.run_id.wrapping_add(1),
             problems_revision: self.build.problems_revision.wrapping_add(1),
             open: true,
             running: Some(running),
@@ -504,11 +576,33 @@ impl HeditApp {
         }
     }
     pub(super) fn cancel_build(&mut self) {
-        if let Some(running) = &self.build.running {
+        if let Some(running) = self
+            .build
+            .running
+            .as_ref()
+            .filter(|_| !self.build.cancelling)
+        {
+            self.build.cancelling = true;
             running.cancel();
             self.build.status = "Cancelling…".into();
         }
     }
+
+    pub(super) fn detach_workspace_build(&mut self) {
+        self.notifications.end_scope(
+            notifications::Scope::Build(self.build.run_id),
+            notifications::Lifecycle::Superseded,
+        );
+        self.build.previous_workspace = true;
+        self.build.pending = None;
+        self.build.current = None;
+        self.build.locations.clear();
+        self.build.problems_revision = self.build.problems_revision.wrapping_add(1);
+        if self.build.open {
+            self.hide_panel();
+        }
+    }
+
     /// Take new output and the result of a running build.
     pub(super) fn poll_build(&mut self, ctx: &egui::Context) {
         if self.build.running.is_none() {
@@ -518,16 +612,20 @@ impl HeditApp {
         let mut finished = None;
         let mut drained = 0;
         for _ in 0..EVENTS_PER_FRAME {
-            let Ok(event) = self.build.running.as_ref().unwrap().events.try_recv() else {
-                break;
-            };
-            drained += 1;
-            match event {
-                Event::Output(text) => self.build.append_output(&text),
-                Event::Finished(code, elapsed) => {
-                    finished = Some((code, elapsed));
+            match self.build.running.as_ref().unwrap().events.try_recv() {
+                Ok(Event::Output(text)) => {
+                    drained += 1;
+                    self.build.append_output(&text);
+                }
+                Ok(Event::Finished(code, elapsed)) => {
+                    finished = Some(BuildEnd::Finished(code, elapsed));
                     break;
                 }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = Some(BuildEnd::Disconnected);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         if finished.is_none() && drained == EVENTS_PER_FRAME {
@@ -544,34 +642,46 @@ impl HeditApp {
                 }
             }
         }
-        if let Some((code, elapsed)) = finished {
+        if let Some(end) = finished {
             self.build.running = None;
-            let time = format!("{:.1}s", elapsed.as_secs_f32());
-            let summary = match code {
-                Some(0) => format!("[Finished in {time}]"),
-                Some(code) => format!("[Finished in {time} with exit code {code}]"),
-                None => format!("[Cancelled after {time}]"),
+            let cancelling = std::mem::take(&mut self.build.cancelling);
+            let (kind, outcome) = match end {
+                BuildEnd::Finished(code, elapsed) => {
+                    let time = format!("{:.1}s", elapsed.as_secs_f32());
+                    build_outcome(code, cancelling, &time, &self.build.diagnostics)
+                }
+                BuildEnd::Disconnected => (
+                    notifications::Kind::Error,
+                    "Build worker stopped before reporting an exit status".into(),
+                ),
             };
+            let summary = format!("[{outcome}]");
             if !self.build.output.is_empty() && !self.build.output.ends_with('\n') {
                 self.build.output.push('\n');
             }
             self.build.output.push_str(&summary);
-            let errors = self.build.locations.len();
-            let notification = summary.clone();
-            self.build.status = match errors {
+            self.build.status = match self.build.locations.len() {
                 0 => summary,
                 1 => format!("{summary} · 1 location; F4 jumps to it"),
                 n => format!("{summary} · {n} locations; F4 jumps to the next"),
             };
-            self.notify(
-                match code {
-                    Some(0) => notifications::Kind::Success,
-                    Some(_) => notifications::Kind::Error,
-                    None => notifications::Kind::Info,
+            let run = self.build.run_id;
+            self.publish_notification(
+                notifications::Event {
+                    scope: notifications::Scope::Build(run),
+                    kind,
+                    message: format!("{} · {outcome}", self.build.name),
+                    context: Some(self.build.dir.display().to_string().into()),
+                    action: Some(notifications::Action::Output { run }),
                 },
-                notification,
-                Some(notifications::Action::Output),
+                Some(self.build.output.clone()),
             );
+            if self.build.previous_workspace {
+                self.notifications.end_scope(
+                    notifications::Scope::Build(run),
+                    notifications::Lifecycle::Superseded,
+                );
+            }
         }
     }
     /// Jump to the next (or previous) location in the build output.
@@ -632,7 +742,9 @@ impl HeditApp {
             ui.label(RichText::new(&self.build.status).color(self.theme.muted.color()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.build.running() {
-                    cancel = ui.button("Cancel").clicked();
+                    cancel = ui
+                        .add_enabled(self.build.can_cancel(), egui::Button::new("Cancel"))
+                        .clicked();
                 }
             });
         });
@@ -656,8 +768,13 @@ impl HeditApp {
                         .ok();
                     let backdrop = ui.painter().add(egui::Shape::Noop);
                     let mut text = RichText::new(&self.build.output[rows[n].clone()]).monospace();
-                    if location.is_some() {
-                        text = text.color(self.theme.warning.color());
+                    if let Some(index) = location {
+                        let kind = notifications::Kind::diagnostic(location_severity(
+                            &self.build.locations[index].message,
+                        ));
+                        if kind != notifications::Kind::Info {
+                            text = text.color(kind.color(&self.theme));
+                        }
                     }
                     let response = ui.add(
                         egui::Label::new(text)
@@ -700,6 +817,202 @@ impl HeditApp {
 #[cfg(test)]
 mod nested_root_tests {
     use super::*;
+
+    #[test]
+    fn repeating_cancel_does_not_send_another_build_cancel() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let (_send, events) = mpsc::channel();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        app.present_build(
+            Running::from_remote(hedit_core::backend::RemoteBuild {
+                events,
+                cancel: Arc::new(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+            }),
+            "Test",
+            "",
+            directory.path().into(),
+            "Running".into(),
+        );
+        app.cancel_build();
+        app.cancel_build();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let (_next_send, events) = mpsc::channel();
+        let count = calls.clone();
+        app.present_build(
+            Running::from_remote(hedit_core::backend::RemoteBuild {
+                events,
+                cancel: Arc::new(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+            }),
+            "Next test",
+            "",
+            directory.path().into(),
+            "Running".into(),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(app.build.can_cancel());
+        app.cancel_build();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_build_without_an_exit_code_is_a_failure_unless_cancelled() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        for cancel in [false, true] {
+            app.notifications = Default::default();
+            let (send, events) = mpsc::channel();
+            app.present_build(
+                Running::from_remote(hedit_core::backend::RemoteBuild {
+                    events,
+                    cancel: Arc::new(|| {}),
+                }),
+                "Test",
+                "",
+                directory.path().into(),
+                "Running".into(),
+            );
+            if cancel {
+                app.cancel_build();
+            }
+            send.send(Event::Finished(None, Duration::ZERO)).unwrap();
+            app.poll_build(&ctx);
+            let (kind, message) = if cancel {
+                (notifications::Kind::Info, "Cancelled after")
+            } else {
+                (notifications::Kind::Error, "Stopped without an exit code")
+            };
+            assert_eq!(app.notifications.unread_kind(), kind);
+            assert!(app.build.output.contains(message));
+            assert!(app.build.status.contains(message));
+        }
+    }
+
+    #[test]
+    fn a_build_from_the_previous_workspace_cannot_publish_current_problems() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let (send, events) = mpsc::channel();
+        app.present_build(
+            Running::from_remote(hedit_core::backend::RemoteBuild {
+                events,
+                cancel: Arc::new(|| {}),
+            }),
+            "Test",
+            r"^([^:]+):(\d+): (.*)$",
+            directory.path().into(),
+            "Running".into(),
+        );
+        let unread = app.notifications.unread();
+        app.detach_workspace_build();
+        send.send(Event::Output("file:1: error: old workspace\n".into()))
+            .unwrap();
+        send.send(Event::Finished(Some(1), Duration::ZERO)).unwrap();
+        app.poll_build(&ctx);
+        assert!(app.build.locations.is_empty());
+        assert!(app.build.output.contains("old workspace"));
+        assert!(!app.build.open);
+        assert_eq!(app.notifications.unread(), unread);
+    }
+
+    #[test]
+    fn archived_build_reports_warnings_from_before_and_after_a_workspace_switch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let (send, events) = mpsc::channel();
+        app.present_build(
+            Running::from_remote(hedit_core::backend::RemoteBuild {
+                events,
+                cancel: Arc::new(|| {}),
+            }),
+            "Test",
+            r"^([^:]+):(\d+): (.*)$",
+            directory.path().into(),
+            "Running".into(),
+        );
+        send.send(Event::Output("file:1: warning: first\n".into()))
+            .unwrap();
+        app.poll_build(&ctx);
+        assert_eq!(app.build.locations.len(), 1);
+        app.detach_workspace_build();
+        send.send(Event::Output("file:2: warning: second".into()))
+            .unwrap();
+        send.send(Event::Finished(Some(0), Duration::ZERO)).unwrap();
+        app.poll_build(&ctx);
+        assert!(app.build.locations.is_empty());
+        assert!(app.build.output.ends_with("with 2 warnings]"));
+        assert_eq!(app.notifications.unread(), 0);
+    }
+
+    #[test]
+    fn a_disconnected_build_leaves_output_available_and_reports_a_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let (send, events) = mpsc::channel();
+        app.present_build(
+            Running::from_remote(hedit_core::backend::RemoteBuild {
+                events,
+                cancel: Arc::new(|| {}),
+            }),
+            "Test",
+            r"^([^:]+):(\d+): (.*)$",
+            directory.path().into(),
+            "Running".into(),
+        );
+        send.send(Event::Output("file:1: error: incomplete output".into()))
+            .unwrap();
+        drop(send);
+        app.poll_build(&ctx);
+        assert!(!app.build.running());
+        assert_eq!(app.build.locations.len(), 1);
+        assert!(app.build.output.contains("incomplete output"));
+        assert_eq!(app.notifications.unread_kind(), notifications::Kind::Error);
+    }
+
+    #[test]
+    fn a_successful_build_reports_compiler_warnings() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let (send, events) = mpsc::channel();
+        app.present_build(
+            Running::from_remote(hedit_core::backend::RemoteBuild {
+                events,
+                cancel: Arc::new(|| {}),
+            }),
+            "Test",
+            r"^([^:]+):(\d+): (.*)$",
+            directory.path().into(),
+            "Running".into(),
+        );
+        send.send(Event::Output("file:1: Warning: unused value\n".into()))
+            .unwrap();
+        send.send(Event::Finished(Some(0), Duration::ZERO)).unwrap();
+        app.poll_build(&ctx);
+        assert_eq!(
+            app.notifications.unread_kind(),
+            notifications::Kind::Warning
+        );
+        assert!(app.build.status.contains("with 1 warning"));
+        assert!(app.build.output.ends_with("with 1 warning]"));
+    }
 
     #[test]
     fn streaming_build_indexes_split_lines_and_bounds_work_per_frame() {

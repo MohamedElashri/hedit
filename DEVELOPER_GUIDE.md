@@ -427,15 +427,14 @@ refresh. File contents use the existing conflict/reload/save guards.
 
 ### Notification history
 
-`src/app/notifications.rs` stores at most 128 entries and 256 KiB per window, with
-message length caps and consecutive deduplication. Passive observation records
-errors/notices without reopening windows or requesting focus. Typed save retry
-actions retain the buffer ID, source path and Save As mode. Build completions
-and existing error sources link to their corresponding output views. Clearing
-history never clears recovery errors. Cancellation controls target only build,
-folder-search and language-worker cancellation tokens; they do not abort generic
-file-writing jobs. Language cancellation blocks automatic restart until Refresh
-and clears all diagnostics and result caches from the stopped worker.
+`src/app/notifications.rs` keeps up to 128 entries and 256 KiB of messages per
+window. The log archive holds up to eight snapshots and 8 MiB total.
+`notifications/ui.rs` renders the alert strip, current issues, and history.
+
+Publish worker results when they arrive, with the original operation or
+workspace scope. Check action scope again on click. Successful saves and
+checkpoints resolve their retries. Replaced work moves to history, where its
+captured output stays available until eviction.
 
 ## Settings UI
 

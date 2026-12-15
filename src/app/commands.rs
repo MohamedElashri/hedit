@@ -1203,6 +1203,9 @@ impl HeditApp {
         self.palette_index = 0;
     }
     pub(super) fn command_enabled(&self, command: Command) -> bool {
+        if command == Command::Notifications {
+            return !self.closing;
+        }
         if self.jobs.is_running() || self.closing {
             return false;
         }
@@ -1382,7 +1385,7 @@ impl HeditApp {
             Command::FocusGroup2 => self.panes.groups() > 1,
             Command::FocusGroup3 => self.panes.groups() > 2,
             Command::FocusGroup4 => self.panes.groups() > 3,
-            Command::CancelBuild => self.build.running(),
+            Command::CancelBuild => self.build.can_cancel(),
             Command::Terminal | Command::FocusTerminal => {
                 cfg!(feature = "terminal") && self.settings.terminal_enabled
             }

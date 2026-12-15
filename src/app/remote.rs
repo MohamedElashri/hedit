@@ -417,7 +417,7 @@ impl HeditApp {
                     }
                 });
             if let Some(error) = &picker.error {
-                ui.colored_label(self.theme.warning.color(), error);
+                notifications::Kind::Error.inline(ui, &self.theme, error);
             }
             advanced = ui
                 .add_enabled(ready, egui::Button::new("Connection settings…"))
@@ -858,8 +858,19 @@ impl HeditApp {
                 .hint_text("Filter hosts and workspaces")
                 .desired_width(f32::INFINITY),
         );
-        for warning in &self.remote_ui.hosts.warnings {
-            ui.colored_label(self.theme.warning.color(), warning);
+        if !self.remote_ui.hosts.warnings.is_empty() {
+            egui::CollapsingHeader::new("SSH configuration warnings")
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("ssh-config-warnings")
+                        .max_height(100.0)
+                        .show(ui, |ui| {
+                            for warning in &self.remote_ui.hosts.warnings {
+                                notifications::Kind::Warning.inline(ui, &self.theme, warning);
+                            }
+                        });
+                });
         }
         let local = self.workspace.remote.is_none();
         match workspace_groups::show(ui, &self.remote_ui, ready, local) {

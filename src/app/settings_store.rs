@@ -116,17 +116,24 @@ fn from_storage(storage: Option<&dyn eframe::Storage>) -> Settings {
     settings
 }
 
+#[derive(Default)]
+pub(super) struct LoadFeedback {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// Load settings and the key binding and snippet files, migrating older
-/// storage on first run. Problems are returned as messages for the banner.
+/// storage on first run.
 pub(super) fn load(
     storage: Option<&dyn eframe::Storage>,
     session: &Path,
-) -> (Settings, Config, SettingsFiles, Vec<String>) {
+) -> (Settings, Config, SettingsFiles, LoadFeedback) {
     #[cfg(test)]
     let dir = TEST_CONFIG_DIR.with(|dir| dir.borrow().clone());
     #[cfg(not(test))]
     let dir = hedit::settings::config_dir();
     let mut errors = Vec::new();
+    let mut warnings = Vec::new();
     let legacy_path = session.join("editor-settings.json");
     let legacy: Option<Legacy> = legacy_path
         .exists()
@@ -156,14 +163,14 @@ pub(super) fn load(
         excludes: None,
     };
     let Some(dir) = dir else {
-        return (settings, config, files, errors);
+        return (settings, config, files, LoadFeedback { errors, warnings });
     };
     let path = dir.join(SETTINGS_FILE);
     if path.exists() {
         match Settings::load(&path) {
-            Ok((loaded, warnings)) => {
+            Ok((loaded, diagnostics)) => {
                 settings = loaded;
-                errors.extend(warnings);
+                warnings = diagnostics;
             }
             Err(error) => {
                 errors.push(format!(
@@ -207,7 +214,7 @@ pub(super) fn load(
         }
     }
     files.config_saved = config.clone();
-    (settings, config, files, errors)
+    (settings, config, files, LoadFeedback { errors, warnings })
 }
 
 impl HeditApp {
@@ -350,8 +357,8 @@ impl HeditApp {
                 let mut warnings = warnings;
                 warnings.extend(self.apply_theme_settings(ctx));
                 self.notice = "Settings reloaded.".into();
-                if !warnings.is_empty() {
-                    self.error = Some(warnings.join("\n"));
+                for warning in warnings {
+                    self.warn(notifications::Source::Settings, warning);
                 }
             }
             Err(error) => {

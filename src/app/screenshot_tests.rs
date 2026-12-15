@@ -791,7 +791,7 @@ fn export_notification_previews() {
         scene.app.notify(
             notifications::Kind::Success,
             "Build finished successfully in 1.3s.".into(),
-            Some(notifications::Action::Output),
+            Some(notifications::Action::Output { run: 0 }),
         );
         scene.app.notify(
             notifications::Kind::Error,

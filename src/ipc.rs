@@ -116,7 +116,7 @@ pub fn forward(
             .files
             .iter()
             .map(|p| {
-                WirePath::new(&if p.is_absolute() {
+                WirePath::new(&if p.is_absolute() || hedit_core::backend::is_remote(p) {
                     p.clone()
                 } else {
                     cwd.join(p)
@@ -161,31 +161,152 @@ pub fn forward(
     }
 }
 pub fn receive(directory: &Path) -> Option<Result<Incoming, String>> {
-    let entries = fs::read_dir(directory.join("requests")).ok()?;
-    for entry in entries.flatten().take(128) {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "request")
-            || !entry.file_type().is_ok_and(|t| t.is_file())
-        {
-            continue;
-        }
-        let request = crate::projects::read_json(&path, 1024 * 1024);
-        let _ = fs::remove_file(&path);
-        return Some(request.map(|request| Incoming {
-            request,
-            reply: path.with_extension("reply"),
-        }));
+    receive_path(&next_request_path(directory)?)
+}
+
+/// Take a request located by the background mailbox watcher.
+pub fn receive_path(path: &Path) -> Option<Result<Incoming, String>> {
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return None;
     }
-    None
+    let reply = path.with_extension("reply");
+    let request = crate::projects::read_json(path, 1024 * 1024);
+    fs::remove_file(path).ok()?;
+    Some(match request {
+        Ok(request) => Ok(Incoming { request, reply }),
+        Err(error) => {
+            let _ = crate::projects::atomic_json(&reply, &Err::<(), _>(&error));
+            Err(error)
+        }
+    })
 }
 
 /// Whether a request is waiting, without taking it. Cheap enough to poll from
 /// a background thread so an idle window needs no redraw timer.
 pub fn pending(directory: &Path) -> bool {
-    fs::read_dir(directory.join("requests")).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .take(128)
-            .any(|entry| entry.path().extension().is_some_and(|e| e == "request"))
-    })
+    next_request_path(directory).is_some()
+}
+
+/// Locate the next request without taking it.
+pub fn next_request_path(directory: &Path) -> Option<PathBuf> {
+    fs::read_dir(directory.join("requests"))
+        .ok()?
+        .flatten()
+        .find_map(|entry| {
+            let path = entry.path();
+            (path.extension().is_some_and(|ext| ext == "request")
+                && entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .then_some(path)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Request {
+        Request {
+            files: vec![],
+            stdin: None,
+            new_buffer: true,
+            wait: None,
+            activation: Default::default(),
+        }
+    }
+
+    #[test]
+    fn forwarding_preserves_a_virtual_ssh_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = File::create(directory.path().join("session.lock")).unwrap();
+        lock.lock().unwrap();
+        let path = PathBuf::from("hedit-ssh:project/src/name%3Avalue.rs:19:2");
+        let options = crate::cli::Options {
+            files: vec![path.clone()],
+            ..Default::default()
+        };
+        std::thread::scope(|scope| {
+            let receiver = scope.spawn(|| {
+                let start = Instant::now();
+                loop {
+                    if let Some(incoming) = receive(directory.path()) {
+                        let incoming = incoming.unwrap();
+                        let received = incoming.request.files[0].path();
+                        incoming.finish(Ok(())).unwrap();
+                        return received;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            assert!(forward(
+                directory.path(),
+                &options,
+                None,
+                None,
+                &crate::activation::Launch::default()
+            )
+            .unwrap());
+            assert_eq!(receiver.join().unwrap(), path);
+        });
+    }
+
+    #[test]
+    fn an_unreadable_request_writes_a_failure_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let mailbox = directory.path().join("requests");
+        fs::create_dir(&mailbox).unwrap();
+        fs::write(mailbox.join("truncated.request"), "{").unwrap();
+
+        assert!(receive(directory.path()).unwrap().is_err());
+        let reply: Result<(), String> =
+            crate::projects::read_json(&mailbox.join("truncated.reply"), 1024 * 1024).unwrap();
+        assert!(reply.is_err());
+    }
+
+    #[test]
+    fn the_request_watcher_ignores_directories_with_request_names() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir_all(directory.path().join("requests/ignored.request")).unwrap();
+
+        assert!(receive(directory.path()).is_none());
+        assert!(!pending(directory.path()));
+    }
+
+    #[test]
+    fn old_replies_do_not_hide_requests_later_in_the_mailbox() {
+        let directory = tempfile::tempdir().unwrap();
+        let mailbox = directory.path().join("requests");
+        fs::create_dir(&mailbox).unwrap();
+        for i in 0..256 {
+            fs::write(mailbox.join(format!("{i}.reply")), b"").unwrap();
+        }
+        let mut queued = None;
+        // Directory iteration order varies by filesystem. Choose a request
+        // whose observed position is beyond the old mailbox scan limit.
+        for i in 0..256 {
+            let path = mailbox.join(format!("{i}.request"));
+            crate::projects::atomic_json(&path, &request()).unwrap();
+            if fs::read_dir(&mailbox)
+                .unwrap()
+                .flatten()
+                .position(|entry| entry.path() == path)
+                .unwrap()
+                >= 128
+            {
+                queued = Some(path);
+                break;
+            }
+            fs::remove_file(path).unwrap();
+        }
+        let path = queued.expect("could not place a request after the first 128 entries");
+        assert!(pending(directory.path()));
+        assert!(
+            receive(directory.path())
+                .unwrap()
+                .unwrap()
+                .request
+                .new_buffer
+        );
+        assert!(!path.exists());
+    }
 }

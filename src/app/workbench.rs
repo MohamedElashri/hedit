@@ -62,7 +62,10 @@ impl HeditApp {
             Ok(font) => self.ui_font.data = Some(font),
             Err(error) => {
                 self.ui_font.data = None;
-                self.notice = format!("UI font: {error} Using built-in Noto Sans.");
+                self.warn(
+                    notifications::Source::Settings,
+                    format!("UI font: {error} Using built-in Noto Sans."),
+                );
             }
         }
         self.rebuild_fonts(ctx);
