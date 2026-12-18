@@ -1,17 +1,21 @@
 # Changelog
 
-## [Unreleased]
+## [0.8.4] - 2026-12-18
 
 ### Added
 
-- Organize Lua extension commands, modules, and resources in source folders using manifest aliases. The offline examples include a modular project replacement command and LuaLS configuration.
+- Install and approve the bundled PDF Viewer from First-party extensions in Settings.
+- Organize Lua commands, modules, and resources in nested source folders using manifest aliases. The offline examples include a modular project replacement command and LuaLS configuration.
+
+### Changed
+
+- Show installation status in the first-party catalog and keep manifest and bundle imports under Custom extensions.
 
 ### Fixed
 
-- List the PDF Viewer in Settings before installation and let users install and approve the bundled worker there. Keep custom manifests and bundles available under Custom extensions.
-- Retry open PDFs after approval, preserve previews when a failed operation leaves approval intact, and back up damaged viewer records when resetting the installation.
+- Retry open PDFs after approval, preserve previews when a failed operation leaves approval intact, and back up damaged viewer records during a reset.
 - Revoke Lua approvals when disabling an extension whose manifest is hidden by a duplicate ID.
-- Show all first-party catalog entries and support Cargo commands with arguments when building the bundled PDF worker.
+- Honor Cargo commands with arguments when building the bundled PDF worker.
 
 ## [0.8.3] - 2026-12-15
 
