@@ -123,7 +123,24 @@ for consent, confinement, and validation.
 ## Develop and package
 
 To keep Lua in ordinary files, replace `scripts` with `"script_files": ["quote.lua"]`
-and put that file beside the manifest. Commands still reference the Lua filename.
+and put that file beside the manifest. For nested folders, use a map from logical
+Lua names to source paths. The command's `action.source` still uses the logical
+name, such as `quote.lua`.
+
+```json
+{
+  "script_files": {"quote.lua": "src/commands/quote.lua"},
+  "module_files": {"format.lua": "src/modules/format.lua"},
+  "resource_files": {"defaults": "data/defaults.json"}
+}
+```
+
+`module_files` and `resource_files` require API 3 or later. Paths are relative to
+the manifest with forward slashes. Each directory name and filename stem uses
+the extension ID character rules. The CLI reports invalid paths and unreadable
+sources with their declared names. Symlinks and parent-directory segments are
+rejected. The packer embeds the bytes under their logical names, so the same
+bundle works after moving it away from the source directory.
 
 ```sh
 hedit plugin check extension.json
@@ -133,7 +150,7 @@ hedit plugin pack extension.json extension.hedit-plugin --version X.Y.Z
 
 Replace `X.Y.Z` with a version for the bundle. `check` validates a manifest and
 its referenced source without executing it. `test` runs fixtures inside the same
-sandbox used by editor commands. `pack` embeds sibling Lua source into a
+sandbox used by editor commands. `pack` embeds declared source files in a
 self-contained bundle for installation.
 
 A fixture file is a JSON array. Each case names a command and its expected text;

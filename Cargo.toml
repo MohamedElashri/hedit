@@ -22,6 +22,8 @@ terminal = ["dep:libghostty-vt", "dep:portable-pty", "dep:rustybuzz"]
 
 [dependencies]
 base64 = "0.23"
+cap-fs-ext = "=4.0.3"
+cap-std = "=4.0.3"
 getrandom = "0.4"
 hedit-core = { path = "crates/hedit-core" }
 hedit-plugin = { path = "crates/hedit-plugin" }

@@ -29,7 +29,10 @@
       }
     }
   ],
-  "script_files": [
-    "scoped-rename.lua"
-  ]
+  "script_files": {
+    "scoped-rename.lua": "scoped-rename/commands/replace.lua"
+  },
+  "module_files": {
+    "scoped-rename-edits.lua": "scoped-rename/modules/edits.lua"
+  }
 }

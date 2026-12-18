@@ -102,10 +102,11 @@ worker as editor commands; it does not create persistent approvals.
 
 | Need | Manifest field | Lua |
 | --- | --- | --- |
-| Lua module | `modules` or `module_files` with simple sibling `.lua` names | `hedit.import("helper.lua")` evaluates reviewed source. It caches the returned value for the invocation. Cycles and depth above eight fail. |
-| Text resource | `resources` or `resource_files` with lowercase IDs. Files can be sibling `.txt`, `.md`, `.json`, or `.csv`. | `hedit.resource("defaults")` returns reviewed text. |
+| Lua module | `modules` or `module_files` with simple logical `.lua` names. | `hedit.import("helper.lua")` evaluates reviewed source. It caches the returned value for the invocation. Cycles and depth above eight fail. |
+| Text resource | `resources` or `resource_files` with lowercase IDs. Files can be `.txt`, `.md`, `.json`, or `.csv`. | `hedit.resource("defaults")` returns reviewed text. |
 
-Use one inline or file-backed form for each field. The CLI embeds file contents.
+Use one inline or file-backed form for each field. The CLI resolves
+[declared authoring paths](extensions.md#develop-and-package) and embeds their contents.
 Installed workers receive bytes and resolve no paths or URIs. Module state
 ends with the invocation.
 

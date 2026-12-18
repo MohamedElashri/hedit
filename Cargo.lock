@@ -1958,6 +1958,8 @@ dependencies = [
  "ab_glyph",
  "accesskit_consumer",
  "base64",
+ "cap-fs-ext",
+ "cap-std",
  "directories",
  "ed25519-dalek",
  "eframe",

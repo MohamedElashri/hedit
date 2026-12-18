@@ -32,7 +32,10 @@ documents! {
     "examples/extensions/markdown-quote.json", "examples/extensions/json-language-pack.json",
     "schemas/plugin-manifest.schema.json", "schemas/hedit-sdk.lua",
     "examples/extensions/scoped-json.json", "examples/extensions/scoped-json.lua", "examples/extensions/scoped-json.fixtures.json",
-    "examples/extensions/scoped-rename.json", "examples/extensions/scoped-rename.lua", "examples/extensions/scoped-rename.fixtures.json",
+    "examples/extensions/.luarc.json",
+    "examples/extensions/scoped-rename.json", "examples/extensions/scoped-rename.fixtures.json",
+    "examples/extensions/scoped-rename/commands/replace.lua",
+    "examples/extensions/scoped-rename/modules/edits.lua",
     "examples/extensions/scoped-markdown-html.json", "examples/extensions/scoped-markdown-html.lua", "examples/extensions/scoped-markdown-html.fixtures.json",
 }
 

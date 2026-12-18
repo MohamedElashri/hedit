@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Organize Lua extension commands, modules, and resources in source folders using manifest aliases. The offline examples include a modular project replacement command and LuaLS configuration.
+
 ### Fixed
 
 - List the PDF Viewer in Settings before installation and let users install and approve the bundled worker there. Keep custom manifests and bundles available under Custom extensions.

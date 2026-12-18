@@ -126,8 +126,25 @@ Open the complete sources and fixtures for
 [JSON tools](../examples/extensions/scoped-json.json),
 [project replacement](../examples/extensions/scoped-rename.json), and
 [Markdown conversion](../examples/extensions/scoped-markdown-html.json).
-The manifests name their sibling Lua sources and companion fixture files.
+The manifests name their Lua sources and have companion fixture files.
 
+The project replacement reference separates the
+[broker callback](../examples/extensions/scoped-rename/commands/replace.lua) from
+[identifier matching and byte-range edits](../examples/extensions/scoped-rename/modules/edits.lua).
+The module accepts plain text and
+returns edit records. The callback decides which files to open and which
+changes to review. The manifest assigns the module the logical name
+`scoped-rename-edits.lua`, which is what the callback passes to `hedit.import`.
+
+For LuaLS diagnostics, open `examples/extensions` as a workspace. Its
+[`.luarc.json`](../examples/extensions/.luarc.json) loads the SDK annotations
+and selects Lua 5.4. Copy it into your own extension workspace and set
+`workspace.library` to the directory containing `hedit-sdk.lua`.
+
+The callback uses the SDK's `HeditScopedContext` annotation. The import has an
+explicit `ScopedRenameEdits` type so LuaLS can check calls across the module
+boundary. Run `hedit plugin test scoped-rename.json scoped-rename.fixtures.json`
+from that workspace to check the full sequence of broker requests and edits.
 
 | Reference | Behavior | Extra resource review |
 | --- | --- | --- |

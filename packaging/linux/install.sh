@@ -24,7 +24,6 @@ if [ -d "$package_dir/pdf-viewer" ]; then
     cp -R "$package_dir/pdf-viewer" "$install_prefix/share/doc/hedit/"
 fi
 install -d "$install_prefix/share/doc/hedit/examples/extensions"
-install -m644 "$package_dir"/examples/extensions/*.json "$package_dir"/examples/extensions/*.lua \
-    "$install_prefix/share/doc/hedit/examples/extensions/"
+cp -R "$package_dir/examples/extensions/." "$install_prefix/share/doc/hedit/examples/extensions/"
 printf 'Installed hedit in %s\n' "$install_prefix"
 printf 'Launch: %s/bin/hedit\n' "$install_prefix"

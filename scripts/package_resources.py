@@ -9,6 +9,7 @@ DOCUMENTATION_FILES = ['README.md', 'USER_GUIDE.md', 'DEVELOPER_GUIDE.md', 'CHAN
                      'vendor/egui_commonmark/PATCH.md', 'vendor/libghostty-vt-sys/PATCH.md',
                      'docs/extensions.md', 'docs/extension-security.md', 'docs/plugin-sdk.md',
                      'schemas/plugin-manifest.schema.json', 'schemas/hedit-sdk.lua',
+                     'examples/extensions/.luarc.json',
                      'examples/extensions/sdk-markdown.json', 'examples/extensions/sdk-markdown.fixtures.json',
                      'examples/extensions/sdk-table.json', 'examples/extensions/sdk-table.fixtures.json',
                      'examples/extensions/document-assist.json', 'examples/extensions/document-assist.fixtures.json',
@@ -18,8 +19,9 @@ DOCUMENTATION_FILES = ['README.md', 'USER_GUIDE.md', 'DEVELOPER_GUIDE.md', 'CHAN
                      'examples/extensions/markdown-quote.json',
                      'examples/extensions/scoped-json.json', 'examples/extensions/scoped-json.lua',
                      'examples/extensions/scoped-json.fixtures.json',
-                     'examples/extensions/scoped-rename.json', 'examples/extensions/scoped-rename.lua',
-                     'examples/extensions/scoped-rename.fixtures.json',
+                     'examples/extensions/scoped-rename.json', 'examples/extensions/scoped-rename.fixtures.json',
+                     'examples/extensions/scoped-rename/commands/replace.lua',
+                     'examples/extensions/scoped-rename/modules/edits.lua',
                      'examples/extensions/scoped-markdown-html.json', 'examples/extensions/scoped-markdown-html.lua',
                      'examples/extensions/scoped-markdown-html.fixtures.json']
 

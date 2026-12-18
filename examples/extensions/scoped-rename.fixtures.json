@@ -23,6 +23,24 @@
                   "excerpt": "café old_name\r\n"
                 },
                 {
+                  "relative": "a.txt",
+                  "start": 22,
+                  "finish": 30,
+                  "excerpt": "prefixold_name old_name_suffix éold_name\r\n"
+                },
+                {
+                  "relative": "a.txt",
+                  "start": 31,
+                  "finish": 39,
+                  "excerpt": "prefixold_name old_name_suffix éold_name\r\n"
+                },
+                {
+                  "relative": "a.txt",
+                  "start": 49,
+                  "finish": 57,
+                  "excerpt": "prefixold_name old_name_suffix éold_name\r\n"
+                },
+                {
                   "relative": "b.txt",
                   "start": 0,
                   "finish": 8,
@@ -51,9 +69,9 @@
                     "resource": "dddddddddddddddddddddddddddddddd",
                     "version": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                     "relative": "a.txt",
-                    "bytes": 16
+                    "bytes": 59
                   },
-                  "text": "café old_name\r\n"
+                  "text": "café old_name\r\nprefixold_name old_name_suffix éold_name\r\n"
                 },
                 {
                   "resource": {
@@ -101,6 +119,30 @@
           "response": {
             "edited": {
               "files": 2
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "scoped-rename.replace",
+    "input": "unrelated private document",
+    "expected": "unrelated private document",
+    "broker": {
+      "scope": true,
+      "exchanges": [
+        {
+          "intent": {
+            "search": {
+              "scope": "cccccccccccccccccccccccccccccccc",
+              "query": "old_name"
+            }
+          },
+          "response": {
+            "searched": {
+              "matches": [],
+              "truncated": false
             }
           }
         }
