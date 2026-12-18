@@ -826,6 +826,10 @@ Use `HEDIT_CONFIG_DIR` to override it. The folder also holds
 
 ### Extensions
 
+**Settings > Extensions** lists first-party extensions with their installation
+status. To add a third-party or personal extension, use **Custom extensions >
+Install from file** and choose a JSON manifest or a `.hedit-plugin` bundle.
+
 | Task | Where |
 | --- | --- |
 | Install, update, disable, or uninstall | **Settings → Extensions**. Disabling or updating revokes approvals. |
@@ -848,18 +852,22 @@ manifest fields, fixture tests, and bundle signing.
 
 ### PDF Viewer
 
-The experimental viewer opens local, unencrypted PDFs in read-only tabs.
-Use a Hedit build that trusts the PDF publisher, the signed extension bundle,
-and the worker executable for your platform.
+1. In **Settings > Extensions > First-party extensions**, find **PDF Viewer**
+   and select **Install**.
+2. Select **Approve and enable** to let the viewer render local PDFs you open.
+3. Open a local, unencrypted PDF to view it in a read-only tab.
 
-1. In **Settings → Extensions → Install from file…**, select the signed bundle.
-2. Select the matching worker executable in the PDF Viewer entry and approve it.
-3. Open a PDF as you would any local file.
+The worker is included in release packages for Linux, macOS, and Windows.
+For a source build, use `make dev` on Linux or macOS, or follow the
+[Windows build instructions](DEVELOPER_GUIDE.md#windows-builds).
 
 Limits are 128 MiB and 10,000 pages per file. Use **Reload** if a regenerated PDF
 stays stale. Hedit keeps the last preview if a reload fails. Reopen PDF tabs
-after restarting. Approve each replacement worker in Extensions. Revoke
-approval there to clear cached previews.
+after restarting. If an editor upgrade changes the bundled worker, select
+**Update** for PDF Viewer in Extensions and approve the replacement. Revoke
+approval there to clear cached previews. If Settings reports a damaged PDF
+Viewer installation, use **Reset installation** to back up the record and
+clear the approval, then install the viewer again.
 
 ## Appearance
 

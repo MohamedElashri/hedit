@@ -3,7 +3,7 @@
 Extensions add editing commands, file templates, language providers, syntax/theme
 packs and scoped project or external-service integrations using Lua 5.4.
 Install a JSON manifest or a versioned `.hedit-plugin` bundle through
-**Settings → Extensions → Install from file…**. Commands run from the Command
+**Settings > Extensions > Custom extensions > Install from file**. Commands run from the Command
 Palette or a personal key binding; file templates appear under
 **New File from Template…**.
 
@@ -14,7 +14,7 @@ for custom builds and platform requirements.
 
 ## Declarative example
 
-In **Settings → Extensions → Install from file…**, open
+In **Settings > Extensions > Custom extensions > Install from file**, open
 [markdown-task.json](../examples/extensions/markdown-task.json) and select
 **Install**. Run **Insert Markdown task** from the Command Palette. The
 insertion is one undoable edit. Type over the selected description and press
@@ -23,7 +23,7 @@ and needs no Lua approval.
 
 ## Lua example
 
-In **Settings → Extensions → Install from file…**, open
+In **Settings > Extensions > Custom extensions > Install from file**, open
 [markdown-quote.json](../examples/extensions/markdown-quote.json) and select
 **Install**. Open **Review permissions…** for the command and choose **Allow
 once** or **Approve command**. Select text and run **Quote selection as Markdown**
@@ -162,16 +162,19 @@ describes native checks and deliberate capability limits.
 
 ### Package the PDF Viewer
 
-API 6 reserves `hedit.pdf` for the first-party viewer. Hedit checks the signed
-bundle against `OFFICIAL_PUBLISHER` in the viewer catalog. Each target in the
-bundle specifies the expected executable's filename, size, and SHA-256 digest.
+API 6 reserves `hedit.pdf` for the first-party viewer. Its Settings entry is
+compiled from `extensions/catalog.json`. Release builds compile the worker
+from `extensions/pdf/Cargo.toml` with its lockfile and embed the final executable
+and its API 6 manifest in the editor. The manifest binds the executable name,
+target, size, and SHA-256 digest. Installation verifies the staged worker
+against this manifest and requires user approval before launching it.
 
-Build and test the worker from `extensions/pdf/Cargo.toml` with its lockfile.
-Sign the final Windows and universal macOS executables before passing them to
-`scripts/package-pdf-viewer.py`. Keep the script's license files and dependency
-inventory with the worker. Use `hedit plugin check` on the generated manifest,
-then sign the bundle with `hedit plugin pack`. Run the native viewer tests in
-`pdf-viewer.yml` against the extracted worker for each target you ship.
+`scripts/package-pdf-viewer.py --build --output target/bundled-pdf` stages the
+worker, manifest, and dependency notices. Set `HEDIT_BUNDLED_PDF` to that
+directory when building and packaging the editor. For manual staging, pass
+the final executables as `--artifact TARGET=PATH`. Apply any platform signing
+before staging so the manifest records the shipped bytes. Run the native
+viewer tests in `pdf-viewer.yml` for each target you ship.
 
 For installation, see the [user guide](../USER_GUIDE.md#pdf-viewer).
 

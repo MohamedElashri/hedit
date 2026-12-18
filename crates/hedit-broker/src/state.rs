@@ -327,6 +327,12 @@ impl State {
         self.write_record(VIEWER_FILE, bytes, MAX_VIEWER_BYTES)
     }
 
+    /// Caller holds both the viewer installation lock and the policy guard.
+    pub fn backup_viewer_record(&self) -> io::Result<()> {
+        self.current_viewer_directory()?;
+        self.backup_record(VIEWER_FILE, "pdf-viewer")
+    }
+
     pub fn tool_runs(&self) -> io::Result<Arc<crate::tool::Runs>> {
         crate::tool::Runs::open(
             private_child(&self.directory, "tool-runs")?,
@@ -517,17 +523,21 @@ impl State {
         Ok(())
     }
     pub fn reset(&self) -> io::Result<()> {
-        match self.directory.symlink_metadata(FILE) {
-            Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {
-                let backup = format!("approvals-backup-{}.json", Handle::fresh()?);
-                self.directory.rename(FILE, &self.directory, backup)?;
-                native::sync_dir(&self.directory)?;
-            }
-            Ok(_) => return Err(invalid()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        self.backup_record(FILE, "approvals")?;
         self.write(BTreeMap::new())
+    }
+
+    fn backup_record(&self, name: &str, prefix: &str) -> io::Result<()> {
+        match self.directory.symlink_metadata(name) {
+            Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {
+                let backup = format!("{prefix}-backup-{}.json", Handle::fresh()?);
+                self.directory.rename(name, &self.directory, backup)?;
+                native::sync_dir(&self.directory)
+            }
+            Ok(_) => Err(invalid()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 #[cfg(test)]

@@ -154,10 +154,7 @@ pub(super) fn inspect_manifest<T>(
     (
         manifest.and_then(|(manifest, _)| {
             if manifest.viewer.is_some() {
-                return Err(
-                    "Install the signed viewer through Extensions to review its native image."
-                        .into(),
-                );
+                return Err("Install PDF Viewer from First-party extensions in Settings.".into());
             }
             process(manifest)
         }),

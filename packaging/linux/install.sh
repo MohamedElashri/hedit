@@ -20,6 +20,9 @@ install -m644 "$package_dir/README.md" "$package_dir/USER_GUIDE.md" \
     "$package_dir/DEVELOPER_GUIDE.md" "$package_dir/CHANGELOG.md" "$package_dir/LICENSE" \
     "$install_prefix/share/doc/hedit/"
 cp -R "$package_dir/assets" "$package_dir/docs" "$package_dir/vendor" "$package_dir/schemas" "$install_prefix/share/doc/hedit/"
+if [ -d "$package_dir/pdf-viewer" ]; then
+    cp -R "$package_dir/pdf-viewer" "$install_prefix/share/doc/hedit/"
+fi
 install -d "$install_prefix/share/doc/hedit/examples/extensions"
 install -m644 "$package_dir"/examples/extensions/*.json "$package_dir"/examples/extensions/*.lua \
     "$install_prefix/share/doc/hedit/examples/extensions/"

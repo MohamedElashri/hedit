@@ -525,7 +525,7 @@ fn catalog() -> &'static [Setting] {
             Group(&["extensions"]),
             "extensions",
             "Extensions",
-            "Import local plugin manifests, preview their commands, and enable, disable, or reload extensions."
+            "Install the PDF Viewer, import custom plugins, and manage extension approvals."
         );
         setting!(Tools, Text, "cuda_gdb_path", "CUDA-GDB executable", "Set the debugger executable or absolute path. Stop running tool sessions before changing it.");
         setting!(

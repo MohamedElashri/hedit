@@ -10,6 +10,7 @@ CLEAN_KIND ?= builds
 APPLY ?= 0
 PREFIX ?= $(HOME)/.local
 REMOTE_HELPER ?= target/release/hedit-remote
+BUNDLED_PDF := target/bundled-pdf
 export RELEASE_TAG
 
 DEVELOPMENT_OUTPUT = target/$(if $(filter dev test,$(PROFILE)),debug,$(PROFILE))
@@ -21,7 +22,7 @@ endif
 export CARGO_BUILD_BUILD_DIR := $(HEDIT_SHARED_BUILD_DIR)
 endif
 
-.PHONY: build-space clean-dev clean-release clean-incremental clean-worktrees clean-shared
+.PHONY: build-space clean-dev clean-release clean-incremental clean-worktrees clean-shared bundled-pdf
 
 .PHONY: help dev build run fmt fmt-check policy docs docs-site docs-site-prepare test-docs-site scripts-check static clippy lint test test-scripts test-renderer test-macos test-remote test-remote-live check ci smoke package install release-check workflow-lint linux-packages smoke-linux-packages macos clean
 
@@ -34,16 +35,19 @@ help: ## Show available commands and configuration
 	@printf 'Broad cleanup: CLEAN_KIND=builds|dev|release|incremental; APPLY=1 deletes the preview\n'
 	@printf '\nBefore committing: make static clippy, then make test (Linux) or make test-macos (macOS)\n'
 
-dev: ## Build compact development output; PROFILE=debugging enables full symbols
-	$(CARGO) build --locked --workspace --profile $(PROFILE)
+bundled-pdf:
+	$(PYTHON) scripts/package-pdf-viewer.py --build --output "$(BUNDLED_PDF)" --cargo-command $(CARGO)
+
+dev: bundled-pdf ## Build compact development output; PROFILE=debugging enables full symbols
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) build --locked --workspace --profile $(PROFILE)
 	$(PYTHON) scripts/macos_plugin_helper.py --editor "$(DEVELOPMENT_OUTPUT)/hedit"
 
-build: ## Build the optimized release executable
-	$(CARGO) build --release --locked --workspace
+build: bundled-pdf ## Build the optimized release executable
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) build --release --locked --workspace
 	$(PYTHON) scripts/macos_plugin_helper.py --editor target/release/hedit
 
 run: dev ## Launch a development session; pass arguments with ARGS='...'
-	$(CARGO) run --locked --profile $(PROFILE) -- $(ARGS)
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) run --locked --profile $(PROFILE) -- $(ARGS)
 
 fmt: ## Format Rust source
 	$(CARGO) fmt --all
@@ -123,13 +127,13 @@ check: lint test ## Run Linux static checks and tests without a release build
 ci: check package smoke ## Run Linux checks, tests, packaging, and installation smoke tests
 
 package: build ## Create the Linux release archive and SHA-256 file in dist/
-	$(PYTHON) scripts/package-linux.py --helper "$(REMOTE_HELPER)"
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(PYTHON) scripts/package-linux.py --helper "$(REMOTE_HELPER)"
 
 smoke: build ## Verify Linux package extraction, installation, checksums, and the executable
-	$(PYTHON) scripts/smoke-package.py --native-broker --helper "$(REMOTE_HELPER)"
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(PYTHON) scripts/smoke-package.py --native-broker --helper "$(REMOTE_HELPER)"
 
 linux-packages: build ## Build Linux tarball, DEB, RPM, and AppImage (requires packaging tools)
-	$(PYTHON) scripts/package-linux.py --helper "$(REMOTE_HELPER)" --formats tar.gz deb rpm appimage
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(PYTHON) scripts/package-linux.py --helper "$(REMOTE_HELPER)" --formats tar.gz deb rpm appimage
 
 smoke-linux-packages: ## Verify Linux formats and distro installation (requires Docker)
 	$(PYTHON) scripts/smoke-linux-packages.py --helper "$(REMOTE_HELPER)" --containers
@@ -142,7 +146,7 @@ install: build ## Install the Linux build under PREFIX; supports DESTDIR staging
 	install -Dm644 packaging/linux/hedit.desktop "$(DESTDIR)$(PREFIX)/share/applications/hedit.desktop"
 	install -d "$(DESTDIR)$(PREFIX)/share/hedit/themes"
 	install -m644 themes/*.json "$(DESTDIR)$(PREFIX)/share/hedit/themes/"
-	$(PYTHON) scripts/package_resources.py --out-dir "$(DESTDIR)$(PREFIX)/share/doc/hedit"
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(PYTHON) scripts/package_resources.py --out-dir "$(DESTDIR)$(PREFIX)/share/doc/hedit"
 
 release-check: ## Check RELEASE_TAG=vX.Y.Z against the version in Cargo.toml
 	$(PYTHON) scripts/check-release.py
@@ -171,7 +175,8 @@ clean-worktrees: ## Preview compiler cleanup across worktrees; APPLY=1 deletes i
 clean-shared: ## Preview shared intermediate cleanup; APPLY=1 deletes it
 	$(PYTHON) scripts/build-storage.py clean --target-dir "$(shell $(PYTHON) scripts/build-storage.py shared-dir)" --kind $(CLEAN_KIND) $(if $(filter 1,$(APPLY)),--apply,)
 
-macos: ## Build and package one universal macOS app (requires macOS and Xcode)
-	MACOSX_DEPLOYMENT_TARGET=11.0 $(CARGO) build --release --locked --workspace --target aarch64-apple-darwin
-	MACOSX_DEPLOYMENT_TARGET=11.0 $(CARGO) build --release --locked --workspace --target x86_64-apple-darwin
-	$(PYTHON) scripts/package-macos.py
+macos: export MACOSX_DEPLOYMENT_TARGET=11.0
+macos: bundled-pdf ## Build and package one universal macOS app (requires macOS and Xcode)
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) build --release --locked --workspace --target aarch64-apple-darwin
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) build --release --locked --workspace --target x86_64-apple-darwin
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(PYTHON) scripts/package-macos.py

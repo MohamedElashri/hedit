@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- List the PDF Viewer in Settings before installation and let users install and approve the bundled worker there. Keep custom manifests and bundles available under Custom extensions.
+- Retry open PDFs after approval, preserve previews when a failed operation leaves approval intact, and back up damaged viewer records when resetting the installation.
+- Revoke Lua approvals when disabling an extension whose manifest is hidden by a duplicate ID.
+- Show all first-party catalog entries and support Cargo commands with arguments when building the bundled PDF worker.
+
 ## [0.8.3] - 2026-12-15
 
 ### Added

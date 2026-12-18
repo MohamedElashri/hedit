@@ -1,5 +1,6 @@
 """Install the offline documentation shared by source and release packages."""
 import argparse
+import os
 from pathlib import Path
 import shutil
 
@@ -30,6 +31,12 @@ def copy_documentation(root, destination):
         shutil.copy2(root / filename, target)
     for directory in ['assets', 'docs/images']:
         shutil.copytree(root / directory, destination / directory, dirs_exist_ok=True)
+    if bundled_pdf := os.environ.get('HEDIT_BUNDLED_PDF'):
+        source = Path(bundled_pdf)
+        target = destination / 'pdf-viewer'
+        shutil.copytree(source / 'licenses', target / 'licenses', dirs_exist_ok=True)
+        for filename in ['pdf-viewer.json', 'worker-build.json', 'worker.cdx.json']:
+            shutil.copy2(source / filename, target)
 
 
 def main():

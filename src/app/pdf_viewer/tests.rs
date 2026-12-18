@@ -331,12 +331,24 @@ fn approval_watcher_notices_removal_of_the_configuration_directory() {
 #[test]
 #[ignore = "requires the separately built renderer and a normal Hedit bootstrap executable"]
 fn signed_worker_renders_and_reloads_read_only_tab() {
-    use crate::app::tests::{finish_app_job, frame};
     let worker = PathBuf::from(
         std::env::var_os("HEDIT_PDF_TEST_WORKER").expect("supply the built PDF worker"),
     )
     .canonicalize()
     .unwrap();
+    renders_and_reloads_read_only_tab(Some(worker));
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires an embedded PDF worker and a normal Hedit bootstrap executable"]
+fn bundled_worker_renders_and_reloads_read_only_tab() {
+    renders_and_reloads_read_only_tab(None);
+}
+
+#[cfg(unix)]
+fn renders_and_reloads_read_only_tab(signed_worker: Option<PathBuf>) {
+    use crate::app::tests::{finish_app_job, frame};
     let editor = PathBuf::from(
         std::env::var_os("HEDIT_PDF_TEST_EDITOR").expect("supply a normal Hedit binary"),
     );
@@ -352,9 +364,9 @@ fn signed_worker_renders_and_reloads_read_only_tab() {
     let context = egui::Context::default();
     let mut app = HeditApp::from_context(&context, None, workspace, vec![], vec![]);
     app.settings_files.dir = Some(config.clone());
-    app.pdf_tabs.fixture_publisher = Some(crate::app::extensions::approve_fixture_pdf(
-        &config, &worker,
-    ));
+    app.pdf_tabs.fixture_publisher = signed_worker
+        .as_ref()
+        .map(|worker| crate::app::extensions::approve_fixture_pdf(&config, worker));
     app.open_existing(&context, file.clone());
     finish_app_job(&mut app, &context);
     let TabTarget::Pdf(id) = app.tab_target() else {
@@ -381,6 +393,10 @@ fn signed_worker_renders_and_reloads_read_only_tab() {
                         doc.next_pages,
                         doc.sizes.len(),
                         doc.pending.as_ref().map(Pending::page),
+                        doc.changed
+                            .as_ref()
+                            .map(|watch| (watch.file_watched, watch.policy_watched)),
+                        doc.retry_on_change,
                         &doc.page_errors,
                         &doc.error
                     ))
@@ -391,9 +407,16 @@ fn signed_worker_renders_and_reloads_read_only_tab() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    if signed_worker.is_none() {
+        await_view(&mut app, &context, "unapproved PDF", |tabs| {
+            tabs.docs[&id].error.is_some()
+        });
+        crate::app::extensions::approve_bundled_fixture_pdf(&mut app, &context);
+    }
     await_view(&mut app, &context, "first render", |tabs| {
-        tabs.docs[&id].displayed == 1
+        tabs.docs[&id].displayed != 0
     });
+    let first_render = app.pdf_tabs.docs[&id].displayed;
     assert_eq!(app.pdf_tabs.docs[&id].pages, 4);
     let replacement = path.join("replacement.pdf");
     std::fs::write(&replacement, b"%PDF-1.7\ntruncated test document").unwrap();
@@ -401,12 +424,12 @@ fn signed_worker_renders_and_reloads_read_only_tab() {
     await_view(&mut app, &context, "invalid reload", |tabs| {
         tabs.docs[&id].error.is_some()
     });
-    assert_eq!(app.pdf_tabs.docs[&id].displayed, 1);
+    assert_eq!(app.pdf_tabs.docs[&id].displayed, first_render);
     assert!(app.pdf_tabs.tiles.iter().any(|tile| tile.id == id));
     std::fs::write(&replacement, correct).unwrap();
     std::fs::rename(&replacement, &file).unwrap();
     await_view(&mut app, &context, "valid reload", |tabs| {
-        tabs.docs[&id].displayed > 1
+        tabs.docs[&id].displayed > first_render
     });
     assert!(app
         .pdf_tabs
@@ -418,15 +441,12 @@ fn signed_worker_renders_and_reloads_read_only_tab() {
     await_view(&mut app, &context, "return to text", |tabs| {
         tabs.running.is_none()
     });
-    assert!(app.pdf_tabs.docs[&id].displayed > 1);
+    assert!(app.pdf_tabs.docs[&id].displayed > first_render);
     assert!(!app.pdf_tabs.tiles.is_empty());
     let released = path.join("released");
     app.wait_for(std::slice::from_ref(&file), released.clone());
     app.track_waits();
-    crate::app::extensions::revoke_fixture_pdf(
-        &config,
-        app.pdf_tabs.fixture_publisher.as_deref().unwrap(),
-    );
+    crate::app::extensions::revoke_fixture_pdf(&config, app.pdf_tabs.fixture_publisher.as_deref());
     await_view(&mut app, &context, "external revoke", |tabs| {
         tabs.running.is_none() && tabs.docs[&id].displayed == 0
     });

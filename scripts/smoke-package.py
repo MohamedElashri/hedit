@@ -78,6 +78,13 @@ def main():
         for relative in documents + images:
             assert (package / relative).read_bytes() == (ROOT / relative).read_bytes(), relative
             assert (prefix / 'share/doc/hedit' / relative).read_bytes() == (ROOT / relative).read_bytes(), relative
+        if bundled_pdf := os.environ.get('HEDIT_BUNDLED_PDF'):
+            source = Path(bundled_pdf)
+            for notice in [source / 'worker.cdx.json', *source.glob('licenses/**/*')]:
+                if notice.is_file():
+                    relative = Path('pdf-viewer') / notice.relative_to(source)
+                    assert (package / relative).read_bytes() == notice.read_bytes(), relative
+                    assert (prefix / 'share/doc/hedit' / relative).read_bytes() == notice.read_bytes(), relative
         resources = prefix / 'share/doc/hedit/examples/extensions'
         for name in ['sdk-markdown', 'sdk-table', 'sdk-trim', 'scoped-json', 'scoped-rename', 'scoped-markdown-html']:
             subprocess.run([str(prefix / 'bin/hedit'), 'plugin', 'test',

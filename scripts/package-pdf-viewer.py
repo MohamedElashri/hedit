@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import stat
 import struct
@@ -30,12 +31,14 @@ def digest(path):
 
 
 def descriptor(artifacts):
+    catalog = json.loads((ROOT / 'extensions/catalog.json').read_text(encoding='utf-8'))
+    pdf = next(extension for extension in catalog if extension['id'] == 'hedit.pdf')
     return {
         'api_version': 6,
-        'id': 'hedit.pdf',
+        'id': pdf['id'],
         'viewer': {
             'id': 'pdf',
-            'title': 'PDF Viewer',
+            'title': pdf['title'],
             'extensions': ['pdf'],
             'media_type': 'application/pdf',
             'presentation': 'paged_raster_v1',
@@ -152,9 +155,13 @@ def describe_binary(target, path, copy_to=None):
 
 def write_text(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = value.encode('utf-8')
+    if (not path.is_symlink() and path.is_file() and path.stat().st_size == len(encoded)
+            and path.read_bytes() == encoded):
+        return
     with tempfile.TemporaryDirectory(dir=path.parent) as work:
         temporary = Path(work) / path.name
-        temporary.write_text(value, encoding='utf-8')
+        temporary.write_bytes(encoded)
         temporary.replace(path)
 
 
@@ -162,8 +169,8 @@ def write_json(path, value):
     write_text(path, json.dumps(value, indent=2, sort_keys=True) + '\n')
 
 
-def metadata(target, output):
-    command = ['cargo', 'metadata', '--locked', '--offline', '--format-version', '1',
+def metadata(target, output, cargo=('cargo',)):
+    command = [*cargo, 'metadata', '--locked', '--offline', '--format-version', '1',
                '--manifest-path', str(WORKER / 'Cargo.toml'), '--filter-platform']
     locked_packages = {}
     dependencies = {}
@@ -207,12 +214,55 @@ def metadata(target, output):
     return packages
 
 
+def build_worker(output, cargo):
+    host = (sys.platform, platform.machine().lower())
+    target = {
+        ('linux', 'x86_64'): 'linux-x86_64',
+        ('linux', 'aarch64'): 'linux-aarch64',
+        ('darwin', 'arm64'): 'macos-universal',
+        ('darwin', 'x86_64'): 'macos-universal',
+        ('win32', 'amd64'): 'windows-x86_64',
+    }.get(host)
+    if target is None:
+        raise ValueError(f'There is no bundled PDF worker for {host[0]} {host[1]}.')
+    binary = 'hedit-pdf-worker.exe' if target == 'windows-x86_64' else 'hedit-pdf-worker'
+    build_dir = output.parent / 'pdf-worker-build'
+    command = [*cargo, 'build', '--locked', '--release', '--manifest-path', str(WORKER / 'Cargo.toml'),
+               '--target-dir', str(build_dir)]
+    if target == 'macos-universal':
+        slices = []
+        for triple in TARGETS[target]:
+            subprocess.run(command + ['--target', triple], check=True, cwd=ROOT)
+            slices.append(build_dir / triple / 'release' / binary)
+        path = build_dir / binary
+        subprocess.run(['lipo', '-create', *slices, '-output', path], check=True)
+        subprocess.run(['codesign', '--force', '--sign', '-', path], check=True)
+    else:
+        subprocess.run(command, check=True, cwd=ROOT)
+        path = build_dir / 'release' / binary
+    return target, path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--artifact', action='append', required=True, metavar='TARGET=PATH')
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--artifact', action='append', metavar='TARGET=PATH')
+    source.add_argument('--build', action='store_true', help='Build and stage the worker for the current host.')
+    cargo_options = parser.add_mutually_exclusive_group()
+    cargo_options.add_argument('--cargo', default='cargo', help='Cargo executable for building and collecting licenses.')
+    cargo_options.add_argument('--cargo-command', nargs=argparse.REMAINDER,
+                               help='Cargo command and arguments. Put this option last.')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--license-target', choices=TARGETS, help='Collect the locked dependency graph and notices on the build host.')
     args = parser.parse_args()
+    cargo = args.cargo_command if args.cargo_command is not None else [args.cargo]
+    if not cargo:
+        parser.error('--cargo-command requires a Cargo executable.')
+    if args.build:
+        if args.license_target:
+            parser.error('--build selects the license target from the build host.')
+        args.license_target, binary = build_worker(args.output.resolve(), cargo)
+        args.artifact = [f'{args.license_target}={binary}']
     artifacts = {}
     paths = {}
     for value in args.artifact:
@@ -231,12 +281,19 @@ def main():
         with tempfile.TemporaryDirectory(dir=args.output) as work:
             temporary = Path(work) / destination.name
             copying = source.resolve() != destination.resolve() or destination.is_symlink()
+            if copying and args.build:
+                # Keep the embedded inputs stable across repeated editor builds.
+                try:
+                    executable = os.name != 'posix' or bool(destination.stat().st_mode & stat.S_IXUSR)
+                    copying = not executable or describe_binary(args.license_target, destination) != artifact
+                except (OSError, ValueError):
+                    pass
             if copying:
                 with temporary.open('xb') as copy_to:
                     if describe_binary(args.license_target, source, copy_to) != artifact:
                         raise ValueError(f'{source} changed during staging.')
                 temporary.chmod(0o755)
-            write_build_report(args.license_target, args.output)
+            write_build_report(args.license_target, args.output, cargo)
             if copying:
                 temporary.replace(destination)
             elif describe_binary(args.license_target, destination) != artifact:
@@ -248,8 +305,8 @@ def main():
     write_json(args.output / 'pdf-viewer.json', descriptor(artifacts))
 
 
-def write_build_report(target, output):
-    packages = metadata(target, output)
+def write_build_report(target, output, cargo=('cargo',)):
+    packages = metadata(target, output, cargo)
     write_json(output / 'worker-build.json', {
         'target': target,
         'lock_sha256': digest(WORKER / 'Cargo.lock'),
