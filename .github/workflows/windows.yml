@@ -104,9 +104,16 @@ jobs:
         run: python scripts/test-windows-package.py
       - name: Build portable release
         if: ${{ !inputs.checks_only }}
-        run: cargo build --release --locked --workspace
+        env:
+          HEDIT_BUNDLED_PDF: target/bundled-pdf
+        run: |
+          python scripts/package-pdf-viewer.py --build --output $env:HEDIT_BUNDLED_PDF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --workspace
       - name: Package and verify extracted executable
         if: ${{ !inputs.checks_only }}
+        env:
+          HEDIT_BUNDLED_PDF: target/bundled-pdf
         run: python scripts/package-windows.py --smoke --native-broker
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !inputs.checks_only }}

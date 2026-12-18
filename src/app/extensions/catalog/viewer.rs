@@ -1,5 +1,5 @@
 //! Private installation and approval of the official PDF viewer.
-use super::{change_lock, permissions::disclosure_lock, ImportPreview};
+use super::{change_lock, first_party, permissions::disclosure_lock, ImportPreview};
 use crate::app::extensions::{
     distribution::{parse_installable, Release},
     manifest,
@@ -41,14 +41,17 @@ struct Record {
 #[serde(deny_unknown_fields)]
 struct Installed {
     bundle: String,
+    #[serde(default)]
+    bundled: bool,
     enabled: bool,
     image: Option<Handle>,
 }
 
 struct Descriptor {
     definition: Definition,
-    release: Release,
+    release: Option<Release>,
     bundle: String,
+    worker: Option<&'static [u8]>,
 }
 
 impl Descriptor {
@@ -64,9 +67,38 @@ impl Descriptor {
         }
         Ok(Self {
             definition,
-            release,
+            release: Some(release),
             bundle,
+            worker: None,
         })
+    }
+
+    fn bundled() -> Result<Self, String> {
+        let (manifest, worker) = first_party::PDF
+            .ok_or("This build does not include a PDF worker for this platform.")?;
+        let descriptor = Self {
+            definition: Definition::parse(manifest)?,
+            release: None,
+            bundle: manifest.to_owned(),
+            worker: Some(worker),
+        };
+        let (_, artifact) = descriptor.target()?;
+        if worker.len() as u64 != artifact.size_bytes {
+            return Err(BAD_IMAGE.into());
+        }
+        Ok(descriptor)
+    }
+
+    fn installed(installed: Installed, trusted: Option<&str>) -> Result<Self, String> {
+        if installed.bundled {
+            let descriptor = Self::bundled()?;
+            if descriptor.bundle != installed.bundle {
+                return Err("The bundled PDF worker changed. Review the update to use it.".into());
+            }
+            Ok(descriptor)
+        } else {
+            Self::open(installed.bundle, trusted)
+        }
     }
 
     fn target(&self) -> Result<(Target, &Artifact), String> {
@@ -152,9 +184,39 @@ pub(in crate::app::extensions) struct Status {
     pub(in crate::app::extensions) title: String,
     pub(in crate::app::extensions) release: Option<Release>,
     pub(in crate::app::extensions) enabled: bool,
+    pub(in crate::app::extensions) bundled: bool,
     pub(in crate::app::extensions) target: Option<(Target, Artifact)>,
     pub(in crate::app::extensions) unavailable: Option<String>,
     grant: Option<(Grant, Info)>,
+}
+
+pub(in crate::app::extensions) struct Listing {
+    pub(in crate::app::extensions) available: Result<(), String>,
+    pub(in crate::app::extensions) installed: Result<Option<Status>, String>,
+}
+
+impl Listing {
+    pub(in crate::app::extensions) fn read(config: &Path) -> Self {
+        Self {
+            available: Descriptor::bundled().map(|_| ()),
+            installed: status(config),
+        }
+    }
+
+    pub(in crate::app::extensions) fn approved_generation(&self) -> Option<Handle> {
+        let status = self.installed.as_ref().ok()?.as_ref()?;
+        status.approved_image()?;
+        Some(status.generation)
+    }
+
+    pub(in crate::app::extensions) fn installation_generation(
+        &self,
+    ) -> Result<Option<Handle>, &str> {
+        self.installed
+            .as_ref()
+            .map(|status| status.as_ref().map(|status| status.generation))
+            .map_err(String::as_str)
+    }
 }
 
 impl Status {
@@ -249,6 +311,18 @@ impl Review {
         )
     }
 
+    pub(in crate::app::extensions) fn bundled(config: &Path) -> Result<Self, String> {
+        let descriptor = Descriptor::bundled()?;
+        let current = read_if_present(config)?;
+        let expected = generation(&current);
+        Ok(Self {
+            expected,
+            descriptor,
+            source: None,
+            update: current.is_some_and(|record| record.installed.is_some()),
+        })
+    }
+
     fn review_bundle(
         config: &Path,
         bundle: String,
@@ -261,7 +335,11 @@ impl Review {
         let old = current.and_then(|record| record.installed);
         if let Some(old) = &old {
             let previous = Descriptor::open(old.bundle.clone(), trusted)?;
-            descriptor.release.check_update(&previous.release)?;
+            descriptor
+                .release
+                .as_ref()
+                .ok_or(CHANGED)?
+                .check_update(previous.release.as_ref().ok_or(CHANGED)?)?;
             descriptor.target()?;
         }
         Ok(Self {
@@ -302,8 +380,12 @@ impl Review {
         &self.descriptor.definition.title
     }
 
-    pub(in crate::app::extensions) fn release(&self) -> &Release {
-        &self.descriptor.release
+    pub(in crate::app::extensions) fn release(&self) -> Option<&Release> {
+        self.descriptor.release.as_ref()
+    }
+
+    pub(in crate::app::extensions) fn is_bundled(&self) -> bool {
+        self.descriptor.worker.is_some()
     }
 
     pub(in crate::app::extensions) fn target(&self) -> Result<(Target, &Artifact), String> {
@@ -318,10 +400,39 @@ impl Review {
         change(config, self.expected, |_| {
             Ok(Some(Installed {
                 bundle: self.descriptor.bundle,
+                bundled: false,
                 enabled: false,
                 image: None,
             }))
         })
+    }
+
+    pub(in crate::app::extensions) fn approve_bundled(
+        self,
+        config: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        use std::{fs::OpenOptions, io::Write};
+        let worker = self.descriptor.worker.ok_or(CHANGED)?;
+        let (_, artifact) = self.target()?;
+        let staging = tempfile::tempdir().map_err(message)?;
+        let path = staging
+            .path()
+            .canonicalize()
+            .map_err(message)?
+            .join(&artifact.file_name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o700);
+        }
+        options
+            .open(&path)
+            .and_then(|mut file| file.write_all(worker))
+            .map_err(message)?;
+        self.select_image(&path)?.approve(config, cancel)
     }
 
     pub(in crate::app::extensions) fn select_image(
@@ -392,6 +503,7 @@ impl ImageReview {
             next,
             Some(Installed {
                 bundle: descriptor.bundle,
+                bundled: descriptor.worker.is_some(),
                 enabled: true,
                 image: Some(image),
             }),
@@ -426,6 +538,24 @@ pub(in crate::app::extensions) fn uninstall(config: &Path, expected: Handle) -> 
         installed.ok_or(CHANGED)?;
         Ok(None)
     })
+}
+
+pub(in crate::app::extensions) fn reset_unreadable(config: &Path) -> Result<(), String> {
+    let state = open(config)?;
+    let _install = state.lock_viewer_install().map_err(message)?;
+    {
+        let _policy = change_lock(config)?;
+        if read(&state).is_ok() {
+            return Err(CHANGED.into());
+        }
+        let generation = Handle::fresh().map_err(message)?;
+        state.backup_viewer_record().map_err(message)?;
+        write(&state, generation, None)?;
+    }
+    if let Ok(Some(images)) = state.existing_viewer_images() {
+        reclaim(&images, None);
+    }
+    Ok(())
 }
 
 fn change(
@@ -471,22 +601,29 @@ pub(in crate::app::extensions) fn status_with_trust(
     let Some(installed) = record.installed else {
         return Ok(None);
     };
+    let enabled = installed.enabled;
+    let bundled = installed.bundled;
+    let image = installed.image;
     let mut status = Status {
         generation: record.generation,
-        title: "PDF Viewer".into(),
-        enabled: installed.enabled,
+        title: first_party::entries()
+            .iter()
+            .find(|entry| entry.id == super::super::viewer::PACKAGE)
+            .map_or_else(|| "PDF Viewer".into(), |entry| entry.title.clone()),
+        enabled,
+        bundled,
         release: None,
         target: None,
         unavailable: None,
         grant: None,
     };
     let result = (|| {
-        let descriptor = Descriptor::open(installed.bundle, trusted)?;
+        let descriptor = Descriptor::installed(installed, trusted)?;
         status.title.clone_from(&descriptor.definition.title);
-        status.release = Some(descriptor.release.clone());
+        status.release.clone_from(&descriptor.release);
         let (target, artifact) = descriptor.target()?;
         status.target = Some((target, artifact.clone()));
-        if let Some(image) = installed.image.filter(|_| installed.enabled) {
+        if let Some(image) = image.filter(|_| enabled) {
             let grant = Grant::new(&descriptor, record.generation, image)?;
             let info = grant.inspect(&open(config)?.viewer_images().map_err(message)?)?;
             status.grant = Some((grant, info));

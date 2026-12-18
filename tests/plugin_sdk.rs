@@ -325,3 +325,40 @@ fn scoped_reference_plugins_pass_offline_continuation_fixtures() {
         );
     }
 }
+
+#[test]
+fn nested_rename_example_packs_and_runs_from_the_bundle() {
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/extensions");
+    let scratch = tempfile::tempdir().unwrap();
+    let bundle = scratch.path().join("scoped-rename.hedit-plugin");
+    let packed = Command::new(prepare())
+        .args(["plugin", "pack"])
+        .arg(examples.join("scoped-rename.json"))
+        .arg(&bundle)
+        .args(["--version", "1.0.0"])
+        .output()
+        .unwrap();
+    assert!(
+        packed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+
+    let tested = Command::new(prepare())
+        .args(["plugin", "test"])
+        .arg(&bundle)
+        .arg(examples.join("scoped-rename.fixtures.json"))
+        .output()
+        .unwrap();
+    assert!(
+        tested.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tested.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&tested.stdout)
+            .matches("PASS ")
+            .count(),
+        2
+    );
+}

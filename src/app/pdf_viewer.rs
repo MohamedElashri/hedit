@@ -286,7 +286,15 @@ impl Tabs {
         self.clear_approval(display_error(Error::Revoked));
     }
 
+    pub(super) fn approval_restored(&mut self) {
+        self.reset_approval(None);
+    }
+
     fn clear_approval(&mut self, message: String) {
+        self.reset_approval(Some(message));
+    }
+
+    fn reset_approval(&mut self, message: Option<String>) {
         self.tiles.clear();
         if let Some(Running {
             worker: Worker::Live(worker),
@@ -300,8 +308,8 @@ impl Tabs {
             doc.clear_preview();
             doc.changed = None;
             doc.idle = false;
-            doc.retry_on_change = false;
-            doc.error = Some(message.clone());
+            doc.retry_on_change = message.is_none();
+            doc.error.clone_from(&message);
         }
     }
     pub(super) fn stop(&mut self) {
@@ -618,7 +626,12 @@ impl Tabs {
                                 doc.idle = result.is_ok();
                             }
                         }
-                        if result == Err(Error::Revoked) && self.docs.contains_key(&running.id) {
+                        // A retired worker can report revocation after a new
+                        // approval has already cleared its cached previews.
+                        if result == Err(Error::Revoked)
+                            && self.docs.contains_key(&running.id)
+                            && (current || self.docs.values().any(|doc| doc.displayed != 0))
+                        {
                             self.policy_changed();
                         } else if current {
                             if let Err(error) = result {

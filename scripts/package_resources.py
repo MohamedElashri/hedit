@@ -1,5 +1,6 @@
 """Install the offline documentation shared by source and release packages."""
 import argparse
+import os
 from pathlib import Path
 import shutil
 
@@ -8,6 +9,7 @@ DOCUMENTATION_FILES = ['README.md', 'USER_GUIDE.md', 'DEVELOPER_GUIDE.md', 'CHAN
                      'vendor/egui_commonmark/PATCH.md', 'vendor/libghostty-vt-sys/PATCH.md',
                      'docs/extensions.md', 'docs/extension-security.md', 'docs/plugin-sdk.md',
                      'schemas/plugin-manifest.schema.json', 'schemas/hedit-sdk.lua',
+                     'examples/extensions/.luarc.json',
                      'examples/extensions/sdk-markdown.json', 'examples/extensions/sdk-markdown.fixtures.json',
                      'examples/extensions/sdk-table.json', 'examples/extensions/sdk-table.fixtures.json',
                      'examples/extensions/document-assist.json', 'examples/extensions/document-assist.fixtures.json',
@@ -17,8 +19,9 @@ DOCUMENTATION_FILES = ['README.md', 'USER_GUIDE.md', 'DEVELOPER_GUIDE.md', 'CHAN
                      'examples/extensions/markdown-quote.json',
                      'examples/extensions/scoped-json.json', 'examples/extensions/scoped-json.lua',
                      'examples/extensions/scoped-json.fixtures.json',
-                     'examples/extensions/scoped-rename.json', 'examples/extensions/scoped-rename.lua',
-                     'examples/extensions/scoped-rename.fixtures.json',
+                     'examples/extensions/scoped-rename.json', 'examples/extensions/scoped-rename.fixtures.json',
+                     'examples/extensions/scoped-rename/commands/replace.lua',
+                     'examples/extensions/scoped-rename/modules/edits.lua',
                      'examples/extensions/scoped-markdown-html.json', 'examples/extensions/scoped-markdown-html.lua',
                      'examples/extensions/scoped-markdown-html.fixtures.json']
 
@@ -30,6 +33,12 @@ def copy_documentation(root, destination):
         shutil.copy2(root / filename, target)
     for directory in ['assets', 'docs/images']:
         shutil.copytree(root / directory, destination / directory, dirs_exist_ok=True)
+    if bundled_pdf := os.environ.get('HEDIT_BUNDLED_PDF'):
+        source = Path(bundled_pdf)
+        target = destination / 'pdf-viewer'
+        shutil.copytree(source / 'licenses', target / 'licenses', dirs_exist_ok=True)
+        for filename in ['pdf-viewer.json', 'worker-build.json', 'worker.cdx.json']:
+            shutil.copy2(source / filename, target)
 
 
 def main():

@@ -68,8 +68,11 @@ pub(super) fn approve_fixture_pdf(config: &Path, worker: &Path) -> String {
 }
 
 #[cfg(all(test, unix))]
-pub(super) fn revoke_fixture_pdf(config: &Path, publisher: &str) {
-    let status = catalog::viewer::status_with_trust(config, Some(publisher))
+pub(super) use manager::approve_bundled_fixture_pdf;
+
+#[cfg(all(test, unix))]
+pub(super) fn revoke_fixture_pdf(config: &Path, publisher: Option<&str>) {
+    let status = catalog::viewer::status_with_trust(config, publisher)
         .unwrap()
         .unwrap();
     catalog::viewer::revoke(config, status.generation, false).unwrap();

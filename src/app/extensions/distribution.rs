@@ -4,6 +4,8 @@ use super::{
     manifest::{self, Manifest, MAX_COMMANDS, MAX_MANIFEST_BYTES},
 };
 use crate::plugin_runtime::MAX_SOURCE_BYTES;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+use cap_std::fs::{Dir, OpenOptions};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{de, Deserialize, Serialize};
 use serde_json::value::{self, RawValue};
@@ -217,8 +219,33 @@ impl<'de> Deserialize<'de> for ManifestFields {
     }
 }
 
-/// An author may refer to ordinary sibling Lua files. The portable form uses
-/// the same inline manifest parser and bounds as local manifests.
+fn file_map(files: &RawValue) -> Result<BTreeMap<String, String>, String> {
+    let ManifestFields(entries) = serde_json::from_str(files.get()).map_err(|e| e.to_string())?;
+    entries
+        .into_iter()
+        .map(|(name, path)| {
+            let path = serde_json::from_str(path.get())
+                .map_err(|e| format!("Expected a source path for {name:?} ({e})."))?;
+            Ok((name, path))
+        })
+        .collect()
+}
+
+fn lua_files(files: &RawValue) -> Result<BTreeMap<String, String>, String> {
+    if !files.get().trim_start().starts_with('[') {
+        return file_map(files);
+    }
+    let filenames: Vec<String> = serde_json::from_str(files.get()).map_err(|e| e.to_string())?;
+    let mut paths = BTreeMap::new();
+    for name in filenames {
+        if paths.insert(name.clone(), name).is_some() {
+            return Err("Duplicate Lua source filename.".into());
+        }
+    }
+    Ok(paths)
+}
+
+/// Resolve authoring paths to bytes before validating the portable manifest.
 fn authoring_manifest(path: &Path, original: &str) -> Result<String, String> {
     if original.len() as u64 > manifest::MAX_SDK_MANIFEST_BYTES {
         return Err("Manifest exceeds the SDK byte limit.".into());
@@ -256,29 +283,22 @@ fn authoring_manifest(path: &Path, original: &str) -> Result<String, String> {
                 "Declare either {file_field} or inline {inline_field}."
             ));
         }
-        let filenames: Vec<String> =
-            serde_json::from_str(files.get()).map_err(|error| error.to_string())?;
-        if !(1..=MAX_COMMANDS).contains(&filenames.len()) {
+        let paths = lua_files(&files).map_err(|error| format!("{file_field}: {error}"))?;
+        if !(1..=MAX_COMMANDS).contains(&paths.len()) {
             return Err(format!(
                 "Declare between 1 and {MAX_COMMANDS} source files."
             ));
         }
         let mut sources = BTreeMap::new();
-        for filename in filenames {
-            if !filename
-                .strip_suffix(".lua")
-                .is_some_and(manifest::valid_id)
-            {
+        for (alias, path) in paths {
+            if !alias.strip_suffix(".lua").is_some_and(manifest::valid_id) {
                 return Err(format!(
-                    "Use a simple sibling Lua filename for {filename:?}."
+                    "{file_field}: Use a simple Lua filename for the logical name {alias:?}."
                 ));
             }
-            let bytes = read_sibling(directory, &filename, MAX_SOURCE_BYTES as u64)?;
-            let source =
-                String::from_utf8(bytes).map_err(|_| "Lua files must contain UTF-8 source.")?;
-            if sources.insert(filename, source).is_some() {
-                return Err("Duplicate Lua source filename.".into());
-            }
+            let source = read_author_file(directory, &path, &["lua"])
+                .map_err(|error| format!("{file_field} {alias:?}: {error}"))?;
+            sources.insert(alias, source);
         }
         fields.insert(
             inline_field.into(),
@@ -293,24 +313,18 @@ fn authoring_manifest(path: &Path, original: &str) -> Result<String, String> {
                     .into(),
             );
         }
-        let filenames: BTreeMap<String, String> =
-            serde_json::from_str(files.get()).map_err(|e| e.to_string())?;
+        let filenames = file_map(&files).map_err(|error| format!("resource_files: {error}"))?;
         if filenames.len() > crate::plugin_runtime::sdk::MAX_RESOURCES {
             return Err("Too many text resources.".into());
         }
         let mut resources = BTreeMap::new();
-        for (name, filename) in filenames {
-            let simple = filename.rsplit_once('.').is_some_and(|(stem, extension)| {
-                manifest::valid_id(stem) && ["txt", "md", "json", "csv"].contains(&extension)
-            });
-            if !manifest::valid_id(&name) || !simple {
-                return Err("Use a resource ID and a simple sibling text filename.".into());
+        for (name, path) in filenames {
+            if !manifest::valid_id(&name) {
+                return Err(format!("resource_files: Invalid resource ID {name:?}."));
             }
-            let bytes = read_sibling(directory, &filename, MAX_SOURCE_BYTES as u64)?;
-            resources.insert(
-                name,
-                String::from_utf8(bytes).map_err(|_| "Resources must be UTF-8 text.")?,
-            );
+            let resource = read_author_file(directory, &path, &["txt", "md", "json", "csv"])
+                .map_err(|error| format!("resource_files {name:?}: {error}"))?;
+            resources.insert(name, resource);
         }
         fields.insert(
             "resources".into(),
@@ -327,29 +341,46 @@ fn authoring_manifest(path: &Path, original: &str) -> Result<String, String> {
     Ok(manifest)
 }
 
-fn read_sibling(directory: &Path, filename: &str, maximum: u64) -> Result<Vec<u8>, String> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let file: File = {
-        use rustix::fs::{open, openat, Mode, OFlags};
-        let base = open(
-            directory,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|error| format!("Could not open the authoring directory ({error})."))?;
-        openat(
-            base,
-            filename,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|error| format!("Could not open {filename} ({error})."))?
-        .into()
+fn read_author_file(root: &Path, path: &str, extensions: &[&str]) -> Result<String, String> {
+    let mut components = path.split('/');
+    let filename = components.next_back().unwrap_or_default();
+    let valid_filename = filename.rsplit_once('.').is_some_and(|(stem, extension)| {
+        manifest::valid_id(stem) && extensions.contains(&extension)
+    });
+    if !valid_filename || !components.clone().all(manifest::valid_id) {
+        return Err(format!(
+            "Use a relative source path for {path:?} with simple names and one of these extensions: {}.",
+            extensions.join(", ")
+        ));
+    }
+
+    let authority = cap_std::ambient_authority();
+    let root_dir = match (root.parent(), root.file_name()) {
+        (Some(parent), Some(leaf)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            Dir::open_ambient_dir(parent, authority).and_then(|dir| dir.open_dir_nofollow(leaf))
+        }
+        _ => Dir::open_ambient_dir(root, authority),
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let file = open_regular_leaf(&directory.join(filename))
-        .map_err(|error| format!("Could not open {filename} ({error})."))?;
-    checked_read(file, maximum).map_err(|error| format!("Could not read {filename} ({error})."))
+    let mut directory =
+        root_dir.map_err(|error| format!("Could not open the authoring directory ({error})."))?;
+    for component in components {
+        directory = directory.open_dir_nofollow(component).map_err(|error| {
+            format!("Could not open the directory {component:?} in {path:?} ({error}).")
+        })?;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
+    let file = directory
+        .open_with(filename, &options)
+        .map_err(|error| format!("Could not open {path:?} ({error})."))?;
+    let bytes = checked_read(file.into_std(), MAX_SOURCE_BYTES as u64)
+        .map_err(|error| format!("Could not read {path:?} ({error})."))?;
+    String::from_utf8(bytes).map_err(|_| format!("{path:?} must be UTF-8 text."))
 }
 
 fn checked_read(file: File, maximum: u64) -> io::Result<Vec<u8>> {
@@ -668,6 +699,97 @@ mod tests {
             std::os::unix::fs::symlink(actual, script).unwrap();
             assert!(authoring_manifest(&manifest, AUTHOR).is_err());
         }
+    }
+
+    #[test]
+    fn nested_sources_flatten_under_stable_logical_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for folder in ["src", "src/first", "src/second", "data"] {
+            fs::create_dir(root.join(folder)).unwrap();
+        }
+        fs::write(
+            root.join("src/main.lua"),
+            "return function(ctx) return hedit.replace(ctx.document.text) end",
+        )
+        .unwrap();
+        fs::write(root.join("src/first/helper.lua"), "return 'first'").unwrap();
+        fs::write(root.join("src/second/helper.lua"), "return 'second'").unwrap();
+        fs::write(root.join("data/prefix.txt"), "> ").unwrap();
+        let author = serde_json::json!({
+            "api_version": 3,
+            "sdk_version": 1,
+            "id": "quote",
+            "permissions": ["document.read", "document.edit"],
+            "commands": [{"id":"transform", "title":"Quote", "action":{"kind":"lua", "source":"quote.lua"}}],
+            "script_files": {"quote.lua": "src/main.lua"},
+            "module_files": {
+                "first.lua": "src/first/helper.lua",
+                "second.lua": "src/second/helper.lua"
+            },
+            "resource_files": {"prefix": "data/prefix.txt"}
+        });
+        let manifest = root.join("extension.json");
+        let flattened = authoring_manifest(&manifest, &author.to_string()).unwrap();
+        let flattened: serde_json::Value = serde_json::from_str(&flattened).unwrap();
+        assert_eq!(
+            flattened["scripts"]["quote.lua"],
+            fs::read_to_string(root.join("src/main.lua")).unwrap()
+        );
+        assert_eq!(
+            flattened["modules"],
+            serde_json::json!({"first.lua": "return 'first'", "second.lua": "return 'second'"})
+        );
+        assert_eq!(flattened["resources"]["prefix"], "> ");
+        for field in ["script_files", "module_files", "resource_files"] {
+            assert!(flattened.get(field).is_none());
+        }
+    }
+
+    #[test]
+    fn nested_sources_reject_invalid_paths_and_duplicate_aliases() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = directory.path().join("extension.json");
+        let mut author: serde_json::Value = serde_json::from_str(AUTHOR).unwrap();
+        for path in [
+            "../quote.lua",
+            "/quote.lua",
+            "src/../quote.lua",
+            "src/./quote.lua",
+            "src//quote.lua",
+            "src\\quote.lua",
+            "c:/quote.lua",
+            "src/quote.txt",
+        ] {
+            author["script_files"] = serde_json::json!({"quote.lua": path});
+            let error = authoring_manifest(&manifest, &author.to_string()).unwrap_err();
+            assert!(error.contains("relative source path"), "{path}: {error}");
+        }
+        let duplicate = AUTHOR.replace(
+            "[\"quote.lua\"]",
+            r#"{"quote.lua":"src/first.lua","quote.lua":"src/second.lua"}"#,
+        );
+        let error = authoring_manifest(&manifest, &duplicate).unwrap_err();
+        assert!(error.contains("Duplicate manifest field"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_source_read_refuses_directory_and_file_symlinks() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let script = outside.path().join("quote.lua");
+        fs::write(&script, "return function(s) return s end").unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        symlink(outside.path(), root.join("src/linked")).unwrap();
+        symlink(&script, root.join("src/quote.lua")).unwrap();
+        fs::create_dir(root.join("src/directory.lua")).unwrap();
+
+        assert!(read_author_file(root, "src/linked/quote.lua", &["lua"]).is_err());
+        assert!(read_author_file(root, "src/quote.lua", &["lua"]).is_err());
+        assert!(read_author_file(root, "src/directory.lua", &["lua"]).is_err());
     }
 
     #[test]

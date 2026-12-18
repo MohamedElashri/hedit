@@ -228,8 +228,82 @@ fn authoring_does_not_confer_publisher_or_discovery_authority() {
     fs::write(directory.join("viewer.json"), original).unwrap();
     let catalog = super::super::read_for_settings(root.path());
     assert!(catalog.contributions.is_empty());
-    assert!(catalog.view.viewer.is_none());
+    let listing = catalog.view.viewer.unwrap();
+    assert!(first_party::entries()
+        .iter()
+        .any(|entry| entry.title == "PDF Viewer"));
+    assert_eq!(listing.available.is_ok(), first_party::PDF.is_some());
+    assert!(listing.installed.unwrap().is_none());
     assert!(catalog.view.files[0].details.is_err());
+}
+
+#[test]
+fn resetting_a_damaged_record_backs_it_up_and_refuses_a_healthy_record() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path();
+    let state = open(config).unwrap();
+    let broken = b"{broken";
+    state.replace_viewer_record(broken).unwrap();
+    assert!(status(config).is_err());
+    reset_unreadable(config).unwrap();
+    assert!(status(config).unwrap().is_none());
+    assert!(
+        read(&state).unwrap().is_some(),
+        "reset writes a new generation"
+    );
+
+    let backups: Vec<_> = fs::read_dir(config.join("extensions-broker"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("pdf-viewer-backup-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(fs::read(&backups[0]).unwrap(), broken);
+    assert!(reset_unreadable(config).is_err());
+}
+
+#[test]
+fn bundled_worker_requires_review_and_a_current_descriptor() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path();
+    if first_party::PDF.is_none() {
+        assert!(Review::bundled(config).is_err());
+        return;
+    }
+
+    let review = Review::bundled(config).unwrap();
+    let stale = Review::bundled(config).unwrap();
+    assert!(status(config).unwrap().is_none());
+    let cancel = AtomicBool::new(false);
+    review.approve_bundled(config, &cancel).unwrap();
+    let installed = status(config).unwrap().unwrap();
+    assert!(installed.bundled && installed.enabled);
+    assert!(installed.approved_image().is_some());
+    assert!(stale.approve_bundled(config, &cancel).is_err());
+
+    let state = open(config).unwrap();
+    let mut previous = read(&state).unwrap().unwrap().installed.unwrap();
+    previous.bundle.push('\n');
+    let changed = Handle::fresh().unwrap();
+    write(&state, changed, Some(previous)).unwrap();
+    let outdated = status(config).unwrap().unwrap();
+    assert!(outdated.approved_image().is_none());
+    assert!(outdated.unavailable.unwrap().contains("changed"));
+
+    let update = Review::bundled(config).unwrap();
+    assert!(update.update);
+    update.approve_bundled(config, &cancel).unwrap();
+    let installed = status(config).unwrap().unwrap();
+    assert!(installed.approved_image().is_some());
+    uninstall(config, installed.generation).unwrap();
+    let listing = Listing::read(config);
+    assert!(listing.available.is_ok());
+    assert!(listing.installed.unwrap().is_none());
 }
 
 #[test]

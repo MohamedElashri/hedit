@@ -1,9 +1,11 @@
 //! Local manifest discovery and atomic changes from the Extensions manager.
+mod first_party;
 mod lifecycle;
 mod permissions;
 mod resources;
 mod tools;
 pub(super) mod viewer;
+pub(super) use first_party::{entries as first_party_entries, Entry as FirstPartyEntry};
 pub(super) use tools::{clear_unused_tools, import_tool, tool_info, Selection as ToolSelection};
 mod state;
 pub(super) use resources::{
@@ -71,7 +73,7 @@ pub(super) struct View {
     pub(super) state_unreadable: bool,
     pub(super) grants_unreadable: bool,
     pub(super) resources_unreadable: bool,
-    pub(super) viewer: Option<viewer::Status>,
+    pub(super) viewer: Option<viewer::Listing>,
 }
 
 pub(super) struct ManifestStatus {
@@ -150,10 +152,13 @@ pub(super) fn read_for_settings(config: &Path) -> Catalog {
 }
 
 pub(super) fn add_viewer_status(config: &Path, view: &mut View) {
-    match viewer::status(config) {
-        Ok(status) => view.viewer = status,
-        Err(error) => view.notices.push(format!("PDF Viewer: {error}")),
-    }
+    view.viewer = Some(viewer::Listing::read(config));
+}
+
+pub(super) fn open_extensions_folder(config: &Path) -> Result<PathBuf, String> {
+    let directory = extensions_dir(config)?;
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    extensions_dir(config)
 }
 
 pub(super) fn read(config: &Path) -> Catalog {
@@ -284,18 +289,11 @@ pub(super) fn set_enabled(config: &Path, id: &str, enabled: bool) -> Result<Cata
     let _lock = permissions::mutation_lock(config)?;
     let mut ids = disabled(config)?;
     let current = read(config);
-    let (entry, details) = current
+    let entry = current
         .view
         .files
         .iter()
-        .find_map(|entry| {
-            let details = entry
-                .details
-                .as_ref()
-                .ok()
-                .filter(|details| details.id == id)?;
-            Some((entry, details))
-        })
+        .find(|entry| entry.details.as_ref().is_ok_and(|details| details.id == id))
         .ok_or("The extension changed on disk. Reload the list and try again.")?;
     let changed = if enabled {
         ids.remove(id)
@@ -309,11 +307,10 @@ pub(super) fn set_enabled(config: &Path, id: &str, enabled: bool) -> Result<Cata
         ids.insert(id.to_owned())
     };
     if changed {
-        if details.lua.is_some() {
-            // A disable/enable round trip never revives an in-flight proposal.
-            invalidate_lua_grants(config, Some(id), &entry.path)
-                .map_err(|error| format!("Could not clear Lua approvals: {error}"))?;
-        }
+        // A declarative manifest with this ID can shadow a Lua manifest.
+        // Revoke by ID even when the visible copy has no Lua commands.
+        invalidate_lua_grants(config, Some(id), &entry.path)
+            .map_err(|error| format!("Could not clear Lua approvals: {error}"))?;
         projects::atomic_json(&config.join(DISABLED_FILE), &ids)?;
     }
     Ok(read(config))
@@ -576,6 +573,28 @@ mod tests {
             panic!("approved Lua command was not loaded");
         };
         plugin.clone()
+    }
+
+    #[test]
+    fn toggling_a_shadowed_lua_extension_revokes_its_approval() {
+        let config = tempfile::tempdir().unwrap();
+        let (_, digest) = lua_install(config.path());
+        let approved = set_approval(config.path(), &digest, true).unwrap();
+        assert_eq!(approved.contributions[0].id, COMMAND);
+
+        let shadow = config.path().join("extensions/a.json");
+        fs::write(&shadow, manifest("lua", "Declarative command")).unwrap();
+        let visible = read(config.path());
+        assert_eq!(visible.contributions[0].id, "lua.insert");
+
+        set_enabled(config.path(), "lua", false).unwrap();
+        assert!(!Grants::read(config.path())
+            .unwrap()
+            .commands
+            .contains_key(COMMAND));
+        set_enabled(config.path(), "lua", true).unwrap();
+        fs::remove_file(shadow).unwrap();
+        assert!(read(config.path()).contributions.is_empty());
     }
 
     fn once(config: &Path, path: &Path, digest: &str) -> LuaPlugin {

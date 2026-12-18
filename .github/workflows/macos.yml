@@ -68,10 +68,7 @@ jobs:
         if: ${{ !inputs.package_only }}
         run: make test-macos
       - name: Build architecture slices and assemble universal app
-        run: |
-          cargo build --release --locked --workspace --target aarch64-apple-darwin
-          cargo build --release --locked --workspace --target x86_64-apple-darwin
-          python3 scripts/package-macos.py
+        run: make macos
       - name: Verify the distributed app
         shell: bash
         run: |

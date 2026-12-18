@@ -42,6 +42,154 @@ fn show_picked_manifest(app: &mut HeditApp, source: &Path, config: &Path) {
 }
 
 #[test]
+fn settings_installs_and_uninstalls_the_bundled_viewer() {
+    let config = tempfile::tempdir().unwrap();
+    let (_session, ctx, mut app) = app_with("", Some(config.path()));
+    app.open_preferences(PreferencesPage::Extensions);
+    finish(&mut app, &ctx);
+
+    let listing = app
+        .extension_manager
+        .view
+        .as_ref()
+        .unwrap()
+        .viewer
+        .as_ref()
+        .unwrap();
+    assert!(listing.installed.as_ref().unwrap().is_none());
+    if listing.available.is_err() {
+        return;
+    }
+
+    click_label(&ctx, &mut app, "Install…");
+    finish(&mut app, &ctx);
+    assert!(viewer::status(config.path()).unwrap().is_none());
+    click_label(&ctx, &mut app, "Approve and enable");
+    finish(&mut app, &ctx);
+    let status = viewer::status(config.path()).unwrap().unwrap();
+    assert!(status.enabled && status.approved_image().is_some());
+
+    click_label(&ctx, &mut app, "Uninstall…");
+    finish(&mut app, &ctx);
+    click_label(&ctx, &mut app, "Uninstall");
+    finish(&mut app, &ctx);
+    let listing = app
+        .extension_manager
+        .view
+        .as_ref()
+        .unwrap()
+        .viewer
+        .as_ref()
+        .unwrap();
+    assert!(listing.available.is_ok());
+    assert!(listing.installed.as_ref().unwrap().is_none());
+}
+
+#[test]
+fn first_party_catalog_shows_entries_without_an_installer() {
+    let config = tempfile::tempdir().unwrap();
+    let listing = viewer::Listing::read(config.path());
+    let entries = [
+        FirstPartyEntry {
+            id: "hedit.pdf".into(),
+            title: "PDF Viewer".into(),
+            description: "Open PDFs.".into(),
+        },
+        FirstPartyEntry {
+            id: "hedit.example".into(),
+            title: "Example extension".into(),
+            description: "An extension declared in the catalog.".into(),
+        },
+    ];
+    let context = egui::Context::default();
+    let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+        assert!(first_party_rows(ui, &entries, Some(&listing), true).is_none());
+    });
+    output.textures_delta.clear();
+    for label in [
+        "PDF Viewer",
+        "Example extension",
+        "Unavailable in this build.",
+    ] {
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| { crate::app::tests::text_rect(&shape.shape, label).is_some() }),
+            "missing catalog label {label}"
+        );
+    }
+}
+
+#[test]
+fn settings_recovers_a_damaged_viewer_record() {
+    let config = tempfile::tempdir().unwrap();
+    hedit_broker::state::State::open(config.path(), [])
+        .unwrap()
+        .replace_viewer_record(b"{invalid")
+        .unwrap();
+    let (_session, ctx, mut app) = app_with("", Some(config.path()));
+    app.open_preferences(PreferencesPage::Extensions);
+    finish(&mut app, &ctx);
+
+    click_label(&ctx, &mut app, "Reset installation...");
+    finish(&mut app, &ctx);
+    assert!(matches!(
+        app.extension_manager.review,
+        Some(Review::ResetViewer)
+    ));
+    assert!(viewer::status(config.path()).is_err());
+    click_label(&ctx, &mut app, "Reset installation");
+    finish(&mut app, &ctx);
+    assert!(viewer::status(config.path()).unwrap().is_none());
+}
+
+#[test]
+fn failed_bundled_viewer_change_preserves_the_active_approval() {
+    let config = tempfile::tempdir().unwrap();
+    if viewer::Listing::read(config.path()).available.is_err() {
+        return;
+    }
+    viewer::Review::bundled(config.path())
+        .unwrap()
+        .approve_bundled(config.path(), &std::sync::atomic::AtomicBool::new(false))
+        .unwrap();
+    let (_, ctx, mut app) = app_with("", Some(config.path()));
+    let manager = &mut app.extension_manager;
+    manager.mutate_viewer(&ctx, config.path().to_owned(), "Viewer changed.", |_| {
+        Err("The operation failed before changing the record.".into())
+    });
+    let update = manager
+        .pending
+        .as_ref()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let Update::Viewer {
+        listing,
+        approval_changed,
+        feedback: Feedback::Error(_),
+    } = update
+    else {
+        panic!("expected failed viewer update");
+    };
+    assert!(!approval_changed);
+    assert!(listing.approved_generation().is_some());
+}
+
+#[cfg(unix)]
+pub(in crate::app) fn approve_bundled_fixture_pdf(app: &mut HeditApp, ctx: &egui::Context) {
+    app.open_preferences(PreferencesPage::Extensions);
+    finish(app, ctx);
+    click_label(ctx, app, "Install…");
+    finish(app, ctx);
+    click_label(ctx, app, "Approve and enable");
+    finish(app, ctx);
+    app.preferences_open = false;
+}
+
+#[test]
 fn extension_settings_reviews_install_update_command_approval_and_uninstall() {
     let config = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();

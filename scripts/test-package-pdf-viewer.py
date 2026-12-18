@@ -65,6 +65,31 @@ class PdfPackage(unittest.TestCase):
             data.extend(struct.pack('<IIII', 0xFEEDFACF, cpu, 0, 2) + bytes(16))
         return data
 
+    def test_build_passes_cargo_command_arguments_to_build_and_metadata(self):
+        with tempfile.TemporaryDirectory() as work:
+            output = Path(work) / 'staged'
+            cargo = ['cargo wrapper', '+1.99.1', '--offline']
+
+            def build(command, **_):
+                self.assertEqual(command[:4], [*cargo, 'build'])
+                directory = Path(command[command.index('--target-dir') + 1])
+                worker = directory / 'release/hedit-pdf-worker'
+                worker.parent.mkdir(parents=True)
+                worker.write_bytes(self.elf(62))
+
+            def metadata(command, **_):
+                self.assertEqual(command[:4], [*cargo, 'metadata'])
+                return json.dumps({'packages': [], 'resolve': {'nodes': []}})
+
+            args = [str(SCRIPT), '--build', '--output', str(output), '--cargo-command', *cargo]
+            with patch.object(sys, 'argv', args), patch.object(sys, 'platform', 'linux'), \
+                    patch.object(packaging.platform, 'machine', return_value='x86_64'), \
+                    patch.object(packaging.subprocess, 'run', side_effect=build), \
+                    patch.object(packaging.subprocess, 'check_output', side_effect=metadata), \
+                    patch.object(packaging, 'write_build_report', side_effect=packaging.metadata):
+                packaging.main()
+            self.assertTrue((output / 'pdf-viewer.json').is_file())
+
     def test_exact_binary_descriptor_and_target_aliases(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

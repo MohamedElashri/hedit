@@ -18,6 +18,12 @@ cargo build --locked --workspace --no-default-features  # omit terminal and Zig
 cargo build --release --locked -p hedit-remote
 ```
 
+`make dev` and `make build` include the PDF viewer worker. On macOS these
+commands require Xcode tools and both Rust targets
+(`rustup target add aarch64-apple-darwin x86_64-apple-darwin`).
+Plain Cargo builds include the worker when `HEDIT_BUNDLED_PDF` points to a
+[staged worker and manifest](docs/extensions.md#package-the-pdf-viewer).
+
 Default builds include the opt-in terminal. Ghostty needs Zig 0.15.2; Cargo finds
 it or installs an isolated copy under `target/ghostty-toolchain` (`RUNNER_TEMP` in
 CI). Override with `ZIG` or select the setup interpreter with `PYTHON`. First setup
@@ -69,7 +75,7 @@ an investigation; they are not automatically deleted.
 
 Disabling incremental compilation trades some edit/rebuild speed for disk space.
 Use `CARGO_INCREMENTAL=1 make dev` when that cache is worthwhile, then clear it
-afterwards. Routine development builds only the host architecture; `make macos`
+afterwards. Routine editor builds use the host architecture. `make macos`
 remains the universal release build. Prefer focused crate tests while iterating,
 and run the full platform checks before submitting application changes.
 
@@ -583,6 +589,8 @@ accessibility, dialogs, and windows.
 Use x86-64 MSVC Rust and Visual Studio C++ tools for Windows 10+ with OpenGL:
 
 ```powershell
+python scripts/package-pdf-viewer.py --build --output target/bundled-pdf
+$env:HEDIT_BUNDLED_PDF = "target/bundled-pdf"
 cargo build --release --locked --workspace
 python scripts/package-windows.py --smoke
 ```
