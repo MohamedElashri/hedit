@@ -73,50 +73,6 @@ printf 'keep this note\n' | hedit -
 **Ctrl+P** finds files; **Ctrl+Shift+P** runs commands (**Cmd** on macOS).
 **F1** opens the offline guide. Enable **Settings → Terminal** for an integrated shell.
 
-## Features
-
-Check the [release notes](CHANGELOG.md) for feature availability in stable downloads.
-Improvements awaiting a release can be tried by [building from source](DEVELOPER_GUIDE.md).
-
-- **Resume unfinished work.** Restore tabs, unsaved notes, and undo history;
-  recover closed notes from Closed Files. Checkpoints run every few seconds,
-  so save important work. [Recovery details](USER_GUIDE.md#recovery).
-- **Move between local and remote projects.** Click SSH-config hosts or saved
-  workspaces in Remote Explorer to connect, with automatic user-local helper
-  installation, connection status, and automatic reconnect. Edit and search over SSH, review Git,
-  and run builds or shells with explicit execution trust. Remote document content
-  stays out of Hedit's local recovery. SSH is experimental; matching helpers are installed automatically for non-root
-  accounts. [Setup, privacy, and limits](USER_GUIDE.md#ssh-remote-workspaces).
-- **Arrange your workspace.** Keep independent editor groups beside persistent
-  Explorer, Search and Source Control sidebars. Use one resizable panel for
-  Problems, Output and Terminal, file breadcrumbs and an optional Outline.
-  [Layout controls](USER_GUIDE.md#views-and-layout).
-- **Keep code and technical notes together.** Stage Git changes by file, hunk, or
-  line. Write Markdown beside a synchronized preview with local images, LaTeX
-  equations, and Mermaid diagrams. [Git](USER_GUIDE.md#source-control) ·
-  [Markdown](USER_GUIDE.md#markdown-preview).
-- **Extend local editing.** Add editing commands, language providers, syntax/theme
-  packs and scoped project integrations. Review document, folder, endpoint and
-  native-tool permissions; inspect proposed edits before applying them.
-  Author and test signed bundles with the built-in CLI.
-  [Extensions](USER_GUIDE.md#extensions) · [Authoring reference](docs/extensions.md).
-
-Multiple cursors, snippets, word completion, folding, split panes, background
-project search, and paged log viewing support everyday editing. Customize themes,
-fonts, and keys; edit Arabic/Hebrew and legacy encodings. CUDA highlighting works
-everywhere, with local CUDA tools on Linux.
-Search Settings by name or key, filter modified values, and reset individual preferences.
-Choose UI fonts and density independently of editor and terminal typography.
-[Settings preview](docs/images/settings.png).
-
-Language servers can be installed, configured, restarted, and removed in
-**Settings → Language Servers**. Managed Rust, C/C++, Python, Lua and TOML servers
-and external-server presets provide completion, diagnostics, navigation, hover information, and
-formatting for local or trusted SSH workspaces. Review symbol renames and quick
-fixes before applying undoable edits across files.
-[Setup and supported features](USER_GUIDE.md#language-servers). Terminal fonts and
-colors can optionally be customized separately from the app.
-
 ## Looks
 
 Real Hedit views from a small sample project. Open a screenshot for the full-size view.
