@@ -148,7 +148,10 @@ fn custom_build_systems_load_without_a_false_unknown_setting_warning() {
     )
     .unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(settings.build_system, "Custom build");
+    assert_eq!(settings.build_systems.len(), 1);
     assert_eq!(settings.build_systems[0].name, "Custom build");
+    assert_eq!(settings.build_systems[0].shell_cmd, "echo custom");
     assert_eq!(
         Settings::parse(&settings.to_json()).unwrap(),
         (settings, vec![])
@@ -161,7 +164,7 @@ fn formatting_settings_map_to_editorconfig_rules() {
         tab_size: Some(2),
         translate_tabs_to_spaces: Some(false),
         trim_trailing_white_space_on_save: Some(true),
-        ensure_newline_at_eof_on_save: Some(true),
+        ensure_newline_at_eof_on_save: Some(false),
         line_ending: Some("crlf".into()),
         encoding: Some("utf-8".into()),
     };
@@ -169,14 +172,23 @@ fn formatting_settings_map_to_editorconfig_rules() {
     assert_eq!(rules.indent_style.as_deref(), Some("tabs"));
     assert_eq!(rules.indent_size, Some(2));
     assert_eq!(rules.end_of_line.as_deref(), Some("crlf"));
+    assert_eq!(rules.insert_final_newline, Some(false));
+    assert_eq!(rules.trim_trailing_whitespace, Some(true));
+    assert_eq!(rules.charset.as_deref(), Some("utf-8"));
     assert_eq!(FormatSettings::from_formatting(&rules), format);
-    let mut settings = Settings::default();
-    settings
-        .syntax_specific
-        .insert("python".into(), format.clone());
+    let mut settings = Settings {
+        format: FormatSettings {
+            tab_size: Some(4),
+            ensure_newline_at_eof_on_save: Some(true),
+            ..FormatSettings::default()
+        },
+        ..Settings::default()
+    };
+    settings.syntax_specific.insert("python".into(), format);
     let defaults = settings.defaults();
     let mut restored = Settings::default();
     restored.set_defaults(&defaults);
+    assert_eq!(restored.format, settings.format);
     assert_eq!(restored.syntax_specific, settings.syntax_specific);
 }
 
@@ -352,13 +364,7 @@ fn saving_settings_to_a_basename_prepares_and_syncs_the_current_directory() {
         ..Default::default()
     };
     settings.save(basename).unwrap();
-    assert_eq!(
-        hedit::settings::Settings::load(basename)
-            .unwrap()
-            .0
-            .font_size,
-        18.0
-    );
+    assert_eq!(Settings::load(basename).unwrap(), (settings, vec![]));
 }
 #[test]
 fn a_relative_font_path_is_opened_as_a_file() {

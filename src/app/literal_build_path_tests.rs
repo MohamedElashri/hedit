@@ -52,6 +52,11 @@ fn a_recovered_save_builds_its_document_after_the_foreground_job_finishes() {
     }));
     app.receive(&ctx);
     assert!(app.build.pending.is_some());
+    assert!(app
+        .error
+        .take()
+        .unwrap()
+        .contains("Save remains unconfirmed"));
 
     app.tx
         .send(Ok(Action::Saved {
@@ -86,7 +91,7 @@ fn a_recovered_save_builds_its_document_after_the_foreground_job_finishes() {
     assert!(!app.build.running());
     app.send_test_job_result(Ok(Action::Nothing));
     app.receive(&ctx);
-    assert!(app.build.running());
+    tests::approve_local_run(&ctx, &mut app, "Run build");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.build.running() {
@@ -124,6 +129,7 @@ fn build_variables_treat_filename_characters_as_data() {
         app.open(&ctx, Some(path.clone()));
         tests::finish_app_job(&mut app, &ctx);
         app.build(&ctx);
+        tests::approve_local_run(&ctx, &mut app, "Run build");
         let started = Instant::now();
         while app.build.running() {
             assert!(started.elapsed() < Duration::from_secs(5));

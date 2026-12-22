@@ -1,100 +1,9 @@
 //! LSP coordinates are negotiated independently of the editor's scalar offsets.
+use hedit_protocol::text::line_content;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Position {
-    pub line: u32,
-    pub character: u32,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Range {
-    pub start: Position,
-    pub end: Position,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Encoding {
-    Utf8,
-    #[default]
-    Utf16,
-    Utf32,
-}
-impl Encoding {
-    pub fn parse(value: Option<&str>) -> Result<Self, String> {
-        match value.unwrap_or("utf-16") {
-            "utf-8" => Ok(Self::Utf8),
-            "utf-16" => Ok(Self::Utf16),
-            "utf-32" => Ok(Self::Utf32),
-            other => Err(format!("Unsupported LSP position encoding: {other}")),
-        }
-    }
-    fn width(self, ch: char) -> usize {
-        match self {
-            Self::Utf8 => ch.len_utf8(),
-            Self::Utf16 => ch.len_utf16(),
-            Self::Utf32 => 1,
-        }
-    }
-    pub fn position(self, text: &str, scalar: usize) -> Result<Position, String> {
-        let mut p = Position::default();
-        let mut count = 0;
-        for ch in text.chars().take(scalar) {
-            if ch == '\n' {
-                p.line += 1;
-                p.character = 0;
-            } else {
-                p.character += self.width(ch) as u32;
-            }
-            count += 1;
-        }
-        if count != scalar {
-            return Err("Cursor is outside the document.".into());
-        }
-        Ok(p)
-    }
-    /// Reject split UTF-8 scalars, UTF-16 surrogates, and out-of-range positions.
-    /// CRLF is one line break; its CR is never part of the content column.
-    pub fn byte(self, text: &str, p: Position) -> Result<usize, String> {
-        let mut start = 0;
-        for _ in 0..p.line {
-            start += text[start..]
-                .find('\n')
-                .ok_or("LSP line is outside the document.")?
-                + 1;
-        }
-        let end = text[start..].find('\n').map_or(text.len(), |n| start + n);
-        self.byte_in_line(text, start, end, p.character)
-    }
-
-    fn byte_in_line(
-        self,
-        text: &str,
-        start: usize,
-        end: usize,
-        column: u32,
-    ) -> Result<usize, String> {
-        let end = if end < text.len() && end > start && text.as_bytes()[end - 1] == b'\r' {
-            end - 1
-        } else {
-            end
-        };
-        let mut units = 0;
-        for (at, ch) in text[start..end].char_indices() {
-            if units == column as usize {
-                return Ok(start + at);
-            }
-            units += self.width(ch);
-            if units > column as usize {
-                return Err("LSP position splits a Unicode character.".into());
-            }
-        }
-        if units == column as usize {
-            Ok(end)
-        } else {
-            Err("LSP column is outside the line.".into())
-        }
-    }
-}
+pub use hedit_protocol::text::{Encoding, Position, Range};
 
 pub(crate) const SEMANTIC_TYPES: &[&str] = &[
     "namespace",
@@ -178,14 +87,9 @@ pub(crate) fn semantic_tokens(
     if legend.len() > 256 || data.len() > 100_000 || !data.len().is_multiple_of(5) {
         return Err(invalid());
     }
-    fn content(line: &str) -> &str {
-        line.strip_suffix("\r\n")
-            .or_else(|| line.strip_suffix('\n'))
-            .unwrap_or(line)
-    }
     let mut lines = source.split_inclusive('\n');
     let mut line = lines.next().unwrap_or("");
-    let mut chars = content(line).chars();
+    let mut chars = line_content(line).chars();
     let mut previous_column = 0u32;
     let mut units = 0u32;
     let mut scalar = 0;
@@ -204,7 +108,7 @@ pub(crate) fn semantic_tokens(
                 line_start += line.chars().count();
                 line = lines.next().ok_or_else(invalid)?;
             }
-            chars = content(line).chars();
+            chars = line_content(line).chars();
             previous_column = 0;
             units = 0;
             scalar = line_start;
@@ -289,12 +193,10 @@ impl<'a> EditValidator<'a> {
             .lines
             .get(line)
             .ok_or("LSP line is outside the document.")?;
-        let end = self
-            .lines
-            .get(line + 1)
-            .map_or(self.text.len(), |next| next - 1);
+        let end = self.lines.get(line + 1).copied().unwrap_or(self.text.len());
         self.encoding
-            .byte_in_line(self.text, start, end, position.character)
+            .byte_in_line(&self.text[start..end], position.character)
+            .map(|byte| start + byte)
     }
 
     pub fn validate(&self, edits: &[TextEdit]) -> Result<(), String> {

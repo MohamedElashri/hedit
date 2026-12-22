@@ -1,8 +1,10 @@
 //! Re-exec before creating GUI threads; only the child owns the session lock.
+use hedit::ipc::{LAUNCH_PREFIX, STARTUP_REPORT, STDIN_LIMIT, STDIN_SPOOL, WAIT_MARKER};
+use hedit_core::file_io;
 use std::{
     ffi::OsString,
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -11,6 +13,9 @@ use std::{
 
 const CHILD_ARGUMENT: &str = "--__hedit-detached";
 const LOG_NAME: &str = "hedit.log";
+const REPORT_LIMIT: u64 = 64 * 1024;
+// Even if every byte needs JSON escaping, the report fits in REPORT_LIMIT.
+const ERROR_TEXT_LIMIT: usize = 8 * 1024;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Report {
@@ -22,6 +27,7 @@ enum Report {
 pub struct Startup {
     status: Option<PathBuf>,
     stdin: Option<PathBuf>,
+    validated: bool,
     ready: bool,
 }
 
@@ -39,6 +45,7 @@ impl Startup {
         Ok(Self {
             status: Some(internal[1].clone().into()),
             stdin: (!internal[2].is_empty()).then(|| internal[2].clone().into()),
+            validated: false,
             ready: false,
         })
     }
@@ -51,22 +58,56 @@ impl Startup {
         self.stdin.as_deref()
     }
 
+    pub fn validate(
+        &mut self,
+        directory: &Path,
+        wait: Option<&Path>,
+    ) -> io::Result<Option<hedit::ipc::WaitHandoff>> {
+        let status = self
+            .status
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Missing startup report path."))?;
+        hedit::ipc::validate_launch_path(directory, status, STARTUP_REPORT)?;
+        for path in [self.stdin.as_deref(), wait].into_iter().flatten() {
+            if path.parent() != status.parent() {
+                return Err(io::Error::other(
+                    "Launch handoff paths must share their launch directory.",
+                ));
+            }
+        }
+        if let Some(stdin) = self.stdin.as_deref() {
+            hedit::ipc::validate_launch_path(directory, stdin, STDIN_SPOOL)?;
+        }
+        let wait = wait
+            .map(|path| hedit::ipc::WaitHandoff::open(directory, path))
+            .transpose()?;
+        self.validated = true;
+        Ok(wait)
+    }
+
     pub fn ready(&mut self) -> io::Result<()> {
         self.report(&Report::Ready)?;
         self.ready = true;
         Ok(())
     }
 
-    pub fn failed(&self, error: String) {
+    pub fn failed(&self, mut error: String) {
         if !self.ready {
+            if error.len() > ERROR_TEXT_LIMIT {
+                error.truncate(error.floor_char_boundary(ERROR_TEXT_LIMIT));
+                error.push_str(" [startup error shortened. See the session log for details.]");
+            }
             let _ = self.report(&Report::Failed(error));
         }
     }
 
     fn report(&self, report: &Report) -> io::Result<()> {
-        if let Some(path) = &self.status {
+        if let Some(path) = self.status.as_ref().filter(|_| self.validated) {
             // Publish atomically so the launcher never reads a partial report.
-            let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| io::Error::other("Invalid startup report path."))?;
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
             serde_json::to_writer(&mut file, report)?;
             file.persist(path).map_err(|error| error.error)?;
         }
@@ -109,27 +150,26 @@ fn launch_executable(
     stdin: bool,
     wait: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let status_directory = tempfile::Builder::new().prefix("hedit-launch-").tempdir()?;
-    let status = status_directory.path().join("status.json");
+    let directory = &std::path::absolute(directory)?;
+    let _session = hedit::session::open_private_directory(directory, true)?;
+    let status_directory = hedit_core::private_io::temp_directory(directory, LAUNCH_PREFIX)?;
+    let status = status_directory.path().join(STARTUP_REPORT);
+    hedit::ipc::validate_launch_path(directory, &status, STARTUP_REPORT)?;
+    let log = directory.join(LOG_NAME);
+    // Validate the log before consuming anything from the caller's stdin.
+    let diagnostics = open_session_log(&log)?;
     // Capture a pipe or interactive input before releasing the terminal. The
     // child consumes this private spool using the normal stdin recovery path.
     let spool = if stdin {
-        let mut file = tempfile::Builder::new().prefix("hedit-stdin-").tempfile()?;
-        io::copy(&mut io::stdin().lock(), &mut file)?;
+        let path = status_directory.path().join(STDIN_SPOOL);
+        let mut file = tempfile::NamedTempFile::new_in(status_directory.path())?;
+        copy_stdin(&mut io::stdin().lock(), &mut file, STDIN_LIMIT)?;
         file.flush()?;
-        Some(file.into_temp_path())
+        file.persist_noclobber(&path)?;
+        Some(path)
     } else {
         None
     };
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(directory)?;
-    let log = directory.join(LOG_NAME);
     let mut command = Command::new(executable);
     command
         .arg(CHILD_ARGUMENT)
@@ -138,18 +178,21 @@ fn launch_executable(
         .args(args)
         .env_remove(WAIT_VARIABLE)
         .env_remove(STARTUP_CANCEL_VARIABLE);
-    let closed = status_directory.path().join("closed");
+    let closed = status_directory.path().join(WAIT_MARKER);
+    let waiter = wait
+        .then(|| hedit::ipc::WaitHandoff::open(directory, &closed))
+        .transpose()?;
     if wait {
         command.env(WAIT_VARIABLE, &closed);
     }
-    let mut child = spawn_detached(&mut command, &log)?;
+    let mut child = spawn_detached(&mut command, diagnostics)?;
     let cancel = std::env::var_os(STARTUP_CANCEL_VARIABLE).map(PathBuf::from);
     wait_for_startup(&mut child, &status, &log, cancel.as_deref())?;
-    if wait {
+    if let Some(waiter) = waiter {
         // The window creates the file when the files are closed or it exits.
         // Stop waiting too if the window goes away without doing so.
         let mut absent = 0;
-        while !closed.exists() {
+        while !waiter.completed() {
             absent = if hedit::ipc::is_running(directory) {
                 0
             } else {
@@ -164,11 +207,28 @@ fn launch_executable(
     Ok(())
 }
 
-fn spawn_detached(command: &mut Command, log: &Path) -> io::Result<Child> {
+fn copy_stdin(input: &mut impl Read, file: &mut impl Write, limit: u64) -> io::Result<()> {
+    let size = io::copy(&mut input.take(limit + 1), file)?;
+    if size > limit {
+        return Err(io::Error::other("Stdin exceeds the 64 MiB handoff limit."));
+    }
+    Ok(())
+}
+
+fn open_session_log(log: &Path) -> io::Result<fs::File> {
+    file_io::open_append_regular_nofollow(log).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Cannot open the session log at {}: {error}", log.display()),
+        )
+    })
+}
+
+fn spawn_detached(command: &mut Command, diagnostics: fs::File) -> io::Result<Child> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(OpenOptions::new().create(true).append(true).open(log)?);
+        .stderr(diagnostics);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::process::CommandExt;
@@ -195,19 +255,22 @@ fn wait_for_startup(
     cancel: Option<&Path>,
 ) -> io::Result<()> {
     loop {
-        if let Some(report) = read_report(status) {
-            return match report {
-                Report::Ready => Ok(()),
-                Report::Failed(error) => {
-                    // Wait for the failed child to release its recovery lock.
-                    child.wait()?;
-                    Err(io::Error::other(error))
-                }
-            };
+        match read_report(status) {
+            Ok(Some(Report::Ready)) => return Ok(()),
+            Ok(Some(Report::Failed(error))) => {
+                // Wait for the failed child to release its recovery lock.
+                child.wait()?;
+                return Err(io::Error::other(error));
+            }
+            Ok(None) => (),
+            Err(error) => {
+                stop_starting_child(child)?;
+                return Err(error);
+            }
         }
         if let Some(exit) = child.try_wait()? {
             // The child may have published an error between the read and exit.
-            let error = match read_report(status) {
+            let error = match read_report(status)? {
                 Some(Report::Failed(error)) => error,
                 Some(Report::Ready) if exit.success() => return Ok(()),
                 _ => format!(
@@ -220,29 +283,55 @@ fn wait_for_startup(
         if cancel.is_some_and(Path::exists) {
             // Handle cancellation in the process that owns the detached window.
             // Return success above if the ready report was already published.
-            return match child.kill() {
-                Ok(()) => {
-                    child.wait()?;
-                    Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "SSH window startup cancelled.",
-                    ))
-                }
-                Err(error) => Err(error),
-            };
+            stop_starting_child(child)?;
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "SSH window startup cancelled.",
+            ));
         }
         thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn read_report(path: &Path) -> Option<Report> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+fn stop_starting_child(child: &mut Child) -> io::Result<()> {
+    if let Err(error) = child.kill() {
+        if child.try_wait()?.is_none() {
+            return Err(error);
+        }
+    }
+    child.wait()?;
+    Ok(())
+}
+
+fn read_report(path: &Path) -> io::Result<Option<Report>> {
+    match file_io::open_regular_nofollow(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result
+            .and_then(|file| file_io::read_bounded(file, REPORT_LIMIT))
+            .and_then(|bytes| serde_json::from_slice(&bytes).map(Some).map_err(Into::into))
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("Cannot read the startup report: {error}"),
+                )
+            }),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn stdin_spooling_accepts_the_limit_and_stops_after_one_extra_byte() {
+        let mut spool = Vec::new();
+        copy_stdin(&mut &b"1234"[..], &mut spool, 4).unwrap();
+        assert_eq!(spool, b"1234");
+        spool.clear();
+        assert!(copy_stdin(&mut &b"123456789"[..], &mut spool, 4).is_err());
+        assert_eq!(spool, b"12345");
+    }
 
     #[test]
     fn restart_driver_fixture() {
@@ -274,7 +363,8 @@ mod tests {
             r##"#!/bin/sh
 printf '%s\000' "$@" > "$0.args"
 printf '%s' "${HEDIT_WAIT_FILE-unset}" > "$0.wait"
-printf '%s' '"Ready"' > "$2"
+printf '%s' '"Ready"' > "$2.tmp"
+mv "$2.tmp" "$2"
 "##,
         )
         .unwrap();
@@ -382,6 +472,7 @@ printf '%s' '"Ready"' > "$2"
         assert!(!io::stderr().is_terminal());
         let mut startup = Startup {
             status: Some(directory.join("status.json")),
+            validated: true,
             ..Default::default()
         };
         if std::env::var_os("HEDIT_TEST_LAUNCH_FAIL").is_some() {
@@ -415,7 +506,11 @@ printf '%s' '"Ready"' > "$2"
     fn returns_after_startup_while_child_runs_in_its_own_session() {
         let directory = tempfile::tempdir().unwrap();
         let log = directory.path().join(LOG_NAME);
-        let mut child = spawn_detached(&mut fixture(directory.path()), &log).unwrap();
+        let mut child = spawn_detached(
+            &mut fixture(directory.path()),
+            open_session_log(&log).unwrap(),
+        )
+        .unwrap();
         let start = Instant::now();
         let result = wait_for_startup(
             &mut child,
@@ -441,7 +536,7 @@ printf '%s' '"Ready"' > "$2"
         let log = directory.path().join(LOG_NAME);
         let mut command = fixture(directory.path());
         command.env("HEDIT_TEST_LAUNCH_FAIL", "1");
-        let mut child = spawn_detached(&mut command, &log).unwrap();
+        let mut child = spawn_detached(&mut command, open_session_log(&log).unwrap()).unwrap();
         let error = wait_for_startup(
             &mut child,
             &directory.path().join("status.json"),
@@ -461,7 +556,7 @@ printf '%s' '"Ready"' > "$2"
         let cancel = directory.path().join("cancel");
         let mut command = fixture(directory.path());
         command.env("HEDIT_TEST_LAUNCH_PAUSE", "1");
-        let mut child = spawn_detached(&mut command, &log).unwrap();
+        let mut child = spawn_detached(&mut command, open_session_log(&log).unwrap()).unwrap();
         fs::write(&cancel, "").unwrap();
         let error = wait_for_startup(&mut child, &status, &log, Some(&cancel)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
@@ -470,5 +565,67 @@ printf '%s' '"Ready"' > "$2"
             .unwrap()
             .is_some_and(|exit| !exit.success()));
         assert!(!status.exists());
+    }
+
+    #[test]
+    fn oversized_startup_report_stops_and_reaps_the_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join(LOG_NAME);
+        let status = directory.path().join("status.json");
+        let mut command = fixture(directory.path());
+        command.env("HEDIT_TEST_LAUNCH_PAUSE", "1");
+        let mut child = spawn_detached(&mut command, open_session_log(&log).unwrap()).unwrap();
+        fs::write(&status, vec![b' '; REPORT_LIMIT as usize + 1]).unwrap();
+        let error = wait_for_startup(&mut child, &status, &log, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("Cannot read the startup report"));
+        assert!(error.to_string().contains("byte limit"));
+        assert!(child
+            .try_wait()
+            .unwrap()
+            .is_some_and(|exit| !exit.success()));
+    }
+
+    #[test]
+    fn a_long_startup_error_is_shortened_to_a_valid_report() {
+        let directory = tempfile::tempdir().unwrap();
+        let launch =
+            hedit_core::private_io::temp_directory(directory.path(), LAUNCH_PREFIX).unwrap();
+        let status = launch.path().join(STARTUP_REPORT);
+        let mut startup = Startup {
+            status: Some(status.clone()),
+            ..Default::default()
+        };
+        assert!(startup.validate(directory.path(), None).unwrap().is_none());
+        let prefix = "\0".repeat(ERROR_TEXT_LIMIT - 1);
+        startup.failed(format!("{prefix}\u{2603}"));
+        assert!(fs::metadata(&status).unwrap().len() <= REPORT_LIMIT);
+        let Some(Report::Failed(message)) = read_report(&status).unwrap() else {
+            panic!("expected a startup failure report");
+        };
+        assert_eq!(
+            message.strip_prefix(&prefix),
+            Some(" [startup error shortened. See the session log for details.]")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_log_symlinks_are_rejected_without_writing_the_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join(LOG_NAME);
+        let other = directory.path().join("other.txt");
+        fs::write(&other, "unchanged").unwrap();
+        std::os::unix::fs::symlink(&other, &log).unwrap();
+        let error = launch_executable(
+            &std::env::current_exe().unwrap(),
+            &[],
+            directory.path(),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Cannot open the session log"));
+        assert_eq!(fs::read_to_string(other).unwrap(), "unchanged");
     }
 }

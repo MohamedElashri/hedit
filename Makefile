@@ -83,7 +83,7 @@ clippy: ## Run clippy with warnings denied
 lint: static clippy ## Run all static checks: quick checks first, then clippy
 
 test: ## Run Linux workspace, renderer, installer, and script tests
-	$(CARGO) test --locked --workspace
+	umask 077 && $(CARGO) test --locked --workspace
 	$(MAKE) test-renderer
 	$(MAKE) test-scripts
 	$(PYTHON) scripts/test-install.py
@@ -91,7 +91,7 @@ test: ## Run Linux workspace, renderer, installer, and script tests
 test-macos: ## Run the tests that apply on macOS (Rust tests and the app bundle checks)
 	$(CARGO) build --locked --bin hedit
 	$(PYTHON) scripts/macos_plugin_helper.py --editor target/debug/hedit
-	$(CARGO) test --locked --workspace --no-fail-fast
+	umask 077 && $(CARGO) test --locked --workspace --no-fail-fast
 	$(MAKE) test-renderer
 	$(MAKE) test-scripts
 
@@ -110,6 +110,7 @@ test-scripts: ## Run offline Python toolchain and package tests (Linux/macOS)
 
 test-renderer: ## Test the patched native text renderer and widget library
 	$(CARGO) test --locked -p egui -p epaint --lib
+	$(CARGO) test --locked -p egui --test drop_zone --test ime --test sizing_pass
 
 test-remote: ## Test the SSH workspace helper and recovery engine
 	$(CARGO) test --locked -p hedit-remote

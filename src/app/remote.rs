@@ -20,6 +20,29 @@ use host_import::ImportHosts;
 use host_watch::HostWatch;
 use workspace_picker::WorkspacePicker;
 
+pub(super) struct MenuStatus<'a> {
+    pub host: &'a str,
+    pub root: &'a str,
+    pub connected: bool,
+    pub trusted: bool,
+    pub pending: usize,
+    pub detail: String,
+}
+
+impl<'a> From<&'a hedit::remote::Connection> for MenuStatus<'a> {
+    fn from(remote: &'a hedit::remote::Connection) -> Self {
+        let (connected, trusted, pending, detail) = remote.status();
+        Self {
+            host: &remote.config.target.host,
+            root: &remote.config.root,
+            connected,
+            trusted,
+            pending,
+            detail,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RemoteUi {
     dialog: bool,
@@ -783,7 +806,9 @@ impl HeditApp {
         if self.remote_ui.saving.is_some() {
             ui.label("Saving SSH settings…");
         }
-        if ui.button("Show SSH Output").clicked() {
+        let output = ui.button("Show SSH Output");
+        workbench_navigation::focus_sidebar_control(workbench_navigation::Sidebar::Remote, &output);
+        if output.clicked() {
             self.show_ssh_output();
         }
         if let Some(remote) = self.workspace.remote.clone() {
@@ -920,26 +945,18 @@ impl HeditApp {
             let path = hedit_core::wire_path::from_bytes(path.clone());
             let root = PathBuf::from(&remote.config.root)
                 .join(path.parent().unwrap_or(std::path::Path::new("")));
-            root.join(&review.task.working_dir)
+            format!(
+                "{}:{}",
+                remote.config.target.host,
+                root.join(&review.task.working_dir).display()
+            )
         });
-        let modal = egui::Modal::new(egui::Id::unique("ssh-project-task-review")).show(ctx, |ui| {
-            ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 550.0));
-            ui.heading(&review.task.name);
-            if let Some(location) = &location {
-                ui.label(format!(
-                    "{} · {}",
-                    remote.config.target.host,
-                    location.display()
-                ));
-            }
-            egui::ScrollArea::vertical()
-                .max_height(240.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(&review.task.shell_cmd).monospace()).wrap(),
-                    );
-                });
-            ui.horizontal(|ui| {
+        let modal = controls::command_review(
+            ctx,
+            &review.task.name,
+            location.as_deref(),
+            &review.task.shell_cmd,
+            |ui| {
                 let run = ui
                     .add_enabled(
                         connected && trusted && location.is_some() && !self.jobs.is_running(),
@@ -948,9 +965,8 @@ impl HeditApp {
                     .clicked();
                 let trust = connected && !trusted && ui.button("Trust SSH workspace…").clicked();
                 (run, trust, ui.button("Cancel").clicked())
-            })
-            .inner
-        });
+            },
+        );
         let (run, trust, cancel) = modal.inner;
         if run {
             self.start_remote_project_task(ctx, review);
@@ -1332,13 +1348,17 @@ impl HeditApp {
             cancel.store(true, Ordering::Relaxed);
         }
     }
-    /// Host identity and execution permissions remain visible in the menu bar,
-    /// including distraction-free mode and when the status bar is hidden.
-    pub(super) fn remote_menu(&mut self, ui: &mut egui::Ui) {
-        let Some(remote) = self.workspace.remote.clone() else {
-            return;
-        };
-        let (connected, trusted, pending, status) = remote.status();
+    /// Keep connection state in the menu bar, with the full identity in the menu.
+    pub(super) fn remote_menu(&mut self, ui: &mut egui::Ui, status: &MenuStatus<'_>) {
+        let MenuStatus {
+            host,
+            root,
+            connected,
+            trusted,
+            pending,
+            detail,
+        } = status;
+        let (connected, trusted, pending) = (*connected, *trusted, *pending);
         let state = if !connected {
             "disconnected".to_owned()
         } else if pending > 0 {
@@ -1353,96 +1373,115 @@ impl HeditApp {
         } else {
             self.theme.muted
         };
-        ui.menu_button(
-            RichText::new(format!("SSH · {} · {state}", remote.config.target.host))
-                .size(11.0)
-                .color(color.color()),
-            |ui| {
-                ui.strong(format!("SSH · {}", remote.config.target.host));
-                ui.label(&remote.config.root);
-                ui.label(&status);
-                ui.label(if trusted {
-                    "Execution trusted for this connection"
-                } else {
-                    "Execution restricted"
+        let font = egui::FontId::proportional(11.0);
+        let full_label = format!("SSH · {host} · {state}");
+        let width = ui.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(full_label.clone(), font.clone(), color.color())
+                .size()
+                .x
+        });
+        let label = if width <= ui.available_width() * 0.2 {
+            full_label
+        } else {
+            format!("SSH · {state}")
+        };
+        ui.menu_button(RichText::new(label).font(font).color(color.color()), |ui| {
+            ui.set_width((ui.ctx().viewport_rect().width() - 24.0).clamp(0.0, 320.0));
+            egui::ScrollArea::vertical()
+                .max_height((ui.ctx().viewport_rect().height() * 0.2).min(120.0))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(format!("SSH · {host}")).strong()).wrap(),
+                    );
+                    ui.add(egui::Label::new(*root).wrap());
+                    ui.add(egui::Label::new(detail).wrap());
                 });
-                ui.separator();
-                if !connected
-                    && ui
-                        .add_enabled(
-                            self.remote_ui.pending.is_none(),
-                            egui::Button::new("Reconnect"),
-                        )
-                        .clicked()
-                {
-                    let connection = remote.clone();
-                    self.request_ssh_reconnect(ui.ctx(), connection);
-                    ui.close();
-                }
-                if ui
+            ui.label(if trusted {
+                "Execution trusted for this connection"
+            } else {
+                "Execution restricted"
+            });
+            ui.separator();
+            if !connected
+                && ui
                     .add_enabled(
                         self.remote_ui.pending.is_none(),
-                        egui::Button::new("Disconnect"),
+                        egui::Button::new("Reconnect"),
                     )
                     .clicked()
-                {
-                    let connection = remote.clone();
+            {
+                if let Some(connection) = self.workspace.remote.clone() {
+                    self.request_ssh_reconnect(ui.ctx(), connection);
+                }
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    self.remote_ui.pending.is_none(),
+                    egui::Button::new("Disconnect"),
+                )
+                .clicked()
+            {
+                if let Some(connection) = self.workspace.remote.clone() {
                     self.remote_background(ui.ctx(), move || connection.disconnect());
-                    ui.close();
                 }
-                if ui.button("Remote Explorer").clicked() {
-                    self.show_remote_explorer(ui.ctx());
-                    ui.close();
-                }
-                if ui.button("Show SSH Output").clicked() {
-                    self.show_ssh_output();
-                    ui.close();
-                }
-                if connected
-                    && ui
-                        .add_enabled(
-                            self.remote_ui.pending.is_none(),
-                            egui::Button::new(if trusted {
-                                "Revoke execution trust"
-                            } else {
-                                "Trust for Git, builds and terminal…"
-                            }),
-                        )
-                        .clicked()
-                {
-                    if trusted {
-                        let connection = remote.clone();
+                ui.close();
+            }
+            if ui.button("Remote Explorer").clicked() {
+                self.show_remote_explorer(ui.ctx());
+                ui.close();
+            }
+            if ui.button("Show SSH Output").clicked() {
+                self.show_ssh_output();
+                ui.close();
+            }
+            if connected
+                && ui
+                    .add_enabled(
+                        self.remote_ui.pending.is_none(),
+                        egui::Button::new(if trusted {
+                            "Revoke execution trust"
+                        } else {
+                            "Trust for Git, builds and terminal…"
+                        })
+                        .wrap(),
+                    )
+                    .clicked()
+            {
+                if trusted {
+                    if let Some(connection) = self.workspace.remote.clone() {
                         self.remote_background(ui.ctx(), move || connection.trust(false));
-                    } else {
-                        self.remote_ui.dialog = true;
                     }
-                    ui.close();
+                } else {
+                    self.remote_ui.dialog = true;
                 }
-                if ui
-                    .add_enabled(
-                        connected && !self.jobs.is_running(),
-                        egui::Button::new("New remote file"),
-                    )
-                    .clicked()
-                {
-                    self.remote_new(ui.ctx());
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        connected && !self.jobs.is_running(),
-                        egui::Button::new("Open remote path…"),
-                    )
-                    .clicked()
-                {
-                    self.remote_ui.picker = Some(Picker::Open);
-                    self.remote_ui.path.clear();
-                    ui.close();
-                }
-            },
-        )
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    connected && !self.jobs.is_running(),
+                    egui::Button::new("New remote file"),
+                )
+                .clicked()
+            {
+                self.remote_new(ui.ctx());
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    connected && !self.jobs.is_running(),
+                    egui::Button::new("Open remote path…"),
+                )
+                .clicked()
+            {
+                self.remote_ui.picker = Some(Picker::Open);
+                self.remote_ui.path.clear();
+                ui.close();
+            }
+        })
         .response
-        .on_hover_text(format!("{status}\nRecovery stays on the SSH host."));
+        .on_hover_text(format!("{host}\n{detail}\nRecovery stays on the SSH host."));
     }
     fn remote_background(
         &mut self,

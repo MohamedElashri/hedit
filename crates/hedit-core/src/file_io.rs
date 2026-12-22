@@ -9,18 +9,106 @@ use std::{
 #[cfg(windows)]
 mod windows_local;
 #[cfg(windows)]
-pub use windows_local::open_local_regular;
+pub use windows_local::{local_path_from_handle, open_local_regular};
 
 pub fn open_regular(path: &Path) -> io::Result<File> {
+    open_regular_with(path, OpenOptions::new().read(true), true)
+}
+
+/// Open a regular file without following a link in its final component.
+pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    open_regular_with(path, OpenOptions::new().read(true), false)
+}
+
+/// Open the final component without following links and deny replacement or
+/// writes while held on Windows.
+pub fn open_pinned_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    open_regular_with(path, &mut options, false)
+}
+
+/// Keep the verified native image bound to launch on Linux. Script and other
+/// platform callers must retain their separate path validation.
+pub fn command_for_pinned_file(path: &Path, file: &File) -> std::process::Command {
+    use std::process::Command;
+    #[cfg(target_os = "linux")]
+    {
+        use std::{
+            os::fd::AsRawFd,
+            os::unix::{fs::FileExt, process::CommandExt},
+        };
+        let mut magic = [0; 4];
+        let descriptor = std::path::PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        if file
+            .read_at(&mut magic, 0)
+            .is_ok_and(|size| size == magic.len())
+            && magic == *b"\x7fELF"
+            && descriptor.exists()
+        {
+            let mut command = Command::new(descriptor);
+            command.arg0(path);
+            return command;
+        }
+    }
+    let _ = file;
+    Command::new(path)
+}
+
+/// Open or create an append-only regular file without following a final symlink.
+pub fn open_append_regular_nofollow(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    open_private_regular(path, &mut options)
+}
+
+/// Open a session lock for exclusive locking, creating it only if requested.
+pub fn open_regular_lock(path: &Path, create: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(create);
+    open_private_regular(path, &mut options)
+}
+
+fn open_private_regular(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        options.mode(0o600);
+    }
+    open_regular_with(path, options, false)
+}
+
+fn open_regular_with(path: &Path, options: &mut OpenOptions, follow: bool) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = OFlags::NONBLOCK;
+        flags.set(OFlags::NOFOLLOW, !follow);
+        options.custom_flags(flags.bits() as i32);
+    }
+    #[cfg(windows)]
+    if !follow {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    let regular = metadata.is_file();
+    #[cfg(windows)]
+    let regular = {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        regular && (follow || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    };
+    if !regular {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Choose a regular file.",
@@ -173,6 +261,41 @@ pub fn reject_extended_acl_grants(file: &File) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_open_can_reject_the_final_symlink_without_disabling_existing_readers() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.txt");
+        let link = directory.path().join("link.txt");
+        std::fs::write(&target, b"sample text").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_regular_nofollow(&link).is_err());
+        assert_eq!(
+            read_bounded(open_regular(&link).unwrap(), 11).unwrap(),
+            b"sample text"
+        );
+        assert_eq!(
+            read_bounded(open_regular_nofollow(&target).unwrap(), 11).unwrap(),
+            b"sample text"
+        );
+    }
+
+    #[test]
+    fn lock_open_preserves_existing_bytes_and_only_creates_on_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.lock");
+        assert_eq!(
+            open_regular_lock(&path, false).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        drop(open_regular_lock(&path, true).unwrap());
+        std::fs::write(&path, b"existing bytes").unwrap();
+
+        let lock = open_regular_lock(&path, true).unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(read_bounded(lock, 64).unwrap(), b"existing bytes");
+    }
 
     #[test]
     fn lock_waits_for_a_transient_owner() {

@@ -14,6 +14,8 @@ const CONFLICT: &str = "The destination changed while saving. Your edits are sti
 pub(super) fn create(staged: NamedTempFile, target: &Path) -> Result<File, String> {
     // Acquire the directory before publishing so a permissions failure
     // cannot leave a new file behind with no confirmed save.
+    #[cfg(all(test, unix))]
+    tests::inject_create_error(tests::CreateFault::OpenParent)?;
     #[cfg(unix)]
     let parent = File::open(target.parent().ok_or("Invalid save directory.")?).map_err(err)?;
     let file = staged.persist_noclobber(target).map_err(|failure| {
@@ -23,6 +25,8 @@ pub(super) fn create(staged: NamedTempFile, target: &Path) -> Result<File, Strin
             err(failure)
         }
     })?;
+    #[cfg(all(test, unix))]
+    tests::inject_create_error(tests::CreateFault::SyncParent)?;
     #[cfg(unix)]
     parent.sync_all().map_err(err)?;
     Ok(file)
@@ -303,6 +307,71 @@ fn atomic_replace(_: &Path, _: &Path, _: &Path) -> io::Result<Option<PathBuf>> {
 mod tests {
     use super::*;
     use std::io::{Read, Seek, Write};
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum CreateFault {
+        OpenParent,
+        SyncParent,
+    }
+
+    #[cfg(unix)]
+    thread_local! {
+        static CREATE_FAULT: std::cell::Cell<Option<CreateFault>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(unix)]
+    impl CreateFault {
+        fn message(self) -> &'static str {
+            match self {
+                Self::OpenParent => "Injected failure opening the save directory",
+                Self::SyncParent => "Injected failure syncing the save directory",
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn inject_create_error(stage: CreateFault) -> Result<(), String> {
+        CREATE_FAULT.with(|fault| {
+            if fault.get() == Some(stage) {
+                fault.set(None);
+                return Err(stage.message().into());
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_save_keeps_the_draft_until_the_parent_directory_sync_succeeds() {
+        use super::super::Document;
+
+        for fault in [CreateFault::OpenParent, CreateFault::SyncParent] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("draft.txt");
+            let mut document = Document::empty(1);
+            document.replace(0, 0, "my draft\n".into(), 0).unwrap();
+            let revision = document.info().revision;
+            CREATE_FAULT.with(|state| state.set(Some(fault)));
+            let error = document
+                .save(Some(path.clone()))
+                .err()
+                .expect("save must fail");
+            assert_eq!(error, fault.message());
+            assert!(document.info().dirty);
+            assert!(document.info().path.is_none());
+            assert_eq!(document.info().revision, revision);
+            assert_eq!(document.text(1024).unwrap(), "my draft\n");
+            match fault {
+                CreateFault::OpenParent => assert!(!path.exists()),
+                CreateFault::SyncParent => assert_eq!(fs::read(&path).unwrap(), b"my draft\n"),
+            }
+
+            document.save(Some(path.clone())).unwrap();
+            assert!(!document.info().dirty);
+            assert_eq!(fs::read(&path).unwrap(), b"my draft\n");
+        }
+    }
 
     #[test]
     fn published_handle_keeps_the_saved_object_when_the_path_changes() {

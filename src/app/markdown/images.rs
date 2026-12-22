@@ -195,13 +195,24 @@ impl Images {
     }
 }
 
-fn read_image(path: &Path) -> Result<Vec<u8>, String> {
+fn read_image(root: &Path, relative: &Path) -> Result<Vec<u8>, String> {
     #[cfg(windows)]
-    use hedit_core::file_io::open_local_regular as open;
+    let file = hedit_core::file_io::open_local_regular(&root.join(relative))
+        .map_err(|error| error.to_string())?;
     #[cfg(not(windows))]
-    use hedit_core::file_io::open_regular as open;
-
-    let file = open(path).map_err(|error| error.to_string())?;
+    let file = {
+        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+        let directory = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
+            .map_err(|error| error.to_string())?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No).nonblock(true);
+        let file = directory
+            .open_with(relative, &options)
+            .map_err(|error| error.to_string())?
+            .into_std();
+        hedit_broker::workspace::local_file_identity(&file).map_err(|error| error.to_string())?;
+        file
+    };
     hedit_core::file_io::read_bounded(file, MAX_FILE_BYTES).map_err(|error| {
         if error.kind() == std::io::ErrorKind::InvalidData {
             "The image exceeds 32 MiB.".into()
@@ -265,7 +276,8 @@ impl ImageLoader for Images {
         let document = documents
             .get(&id)
             .ok_or_else(|| LoadError::Loading("The Markdown file is no longer open".into()))?;
-        let path = local_image_path(&document.root, target).map_err(LoadError::Loading)?;
+        let root = document.root.clone();
+        let path = local_image_path(&root, target).map_err(LoadError::Loading)?;
         let mut cache = self.cache.lock().unwrap();
         if cache.entries.get(uri).is_some_and(|entry| {
             matches!(&entry.state, Poll::Ready(Err(error)) if error.can_retry(&cache.pixels))
@@ -309,7 +321,7 @@ impl ImageLoader for Images {
         if let Err(error) = thread::Builder::new()
             .name("hedit-markdown-image".into())
             .spawn(move || {
-                let result = super::super::jobs::run(|| decode(&read_image(&path)?, side));
+                let result = super::super::jobs::run(|| decode(&read_image(&root, &path)?, side));
                 shared
                     .lock()
                     .unwrap()
@@ -486,15 +498,34 @@ mod image_path_tests {
             assert_eq!(images.cache.lock().unwrap().working, 0);
             assert!(images.cache.lock().unwrap().entries.is_empty());
         }
-        for target in [
-            "image.png",
-            "../image.png",
-            "C:/images/a.png",
-            r"\\?\C:\images\a.png",
-        ] {
+        for target in ["image.png", "assets/a.png"] {
             assert!(local_image_path(Path::new(r"C:\notes"), target).is_ok());
         }
+        for target in ["../image.png", "C:/images/a.png", r"\\?\C:\images\a.png"] {
+            assert!(local_image_path(Path::new(r"C:\notes"), target).is_err());
+        }
         assert!(local_image_path(Path::new(r"\\server.invalid\share"), "a.png").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_images_reject_parent_paths_and_links_outside_the_document() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("notes");
+        let images = root.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(images.join("diagram.png"), b"local bytes").unwrap();
+        std::fs::write(outside.join("diagram.png"), b"outside bytes").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+
+        assert!(local_image_path(&root, "%2e%2e/outside/diagram.png").is_err());
+        assert!(local_image_path(&root, outside.join("diagram.png").to_str().unwrap()).is_err());
+        let inside = local_image_path(&root, "images/diagram.png").unwrap();
+        assert_eq!(read_image(&root, &inside).unwrap(), b"local bytes");
+        let linked = local_image_path(&root, "linked/diagram.png").unwrap();
+        assert!(read_image(&root, &linked).is_err());
     }
 
     #[cfg(unix)]
@@ -508,9 +539,10 @@ mod image_path_tests {
             .status()
             .unwrap()
             .success());
-        let input = path.clone();
+        let root = directory.path().to_owned();
         let (tx, rx) = mpsc::channel();
-        let worker = thread::spawn(move || tx.send(read_image(&input)).unwrap());
+        let worker =
+            thread::spawn(move || tx.send(read_image(&root, Path::new("image.png"))).unwrap());
         let result = rx.recv_timeout(Duration::from_secs(2));
         // Release an unfixed reader before asserting, so a failing regression
         // test never leaves a blocked thread behind.

@@ -99,15 +99,7 @@ fn collect(
         let text = match unsaved.remove(&file) {
             Some(text) => text,
             None => {
-                let Ok(file_data) = hedit_core::file_io::open_regular(&file) else {
-                    continue;
-                };
-                let Ok(bytes) = hedit_core::file_io::read_bounded(file_data, FILE_BYTES) else {
-                    continue;
-                };
-                let Ok((text, _)) =
-                    hedit::text_encoding::decode(&bytes, hedit::text_encoding::detect(&bytes))
-                else {
+                let Ok(text) = hedit::text_encoding::read_detected(&file, FILE_BYTES) else {
                     continue;
                 };
                 text

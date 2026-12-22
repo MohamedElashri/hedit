@@ -38,7 +38,6 @@ pub(super) struct CreateEntry {
     pub(super) directory: bool,
     pub(super) name: String,
     pub(super) focus: bool,
-    pub(super) inline: bool,
     pub(super) rename: Option<PathBuf>,
     pub(super) error: Option<String>,
     pub(super) pending: bool,
@@ -294,20 +293,6 @@ impl HeditApp {
         }
         self.changed();
     }
-    #[cfg(test)]
-    fn create_entry(&mut self, parent: String, directory: bool) {
-        self.project.create = Some(CreateEntry {
-            parent,
-            directory,
-            name: String::new(),
-            focus: true,
-            inline: false,
-            rename: None,
-            error: None,
-            pending: false,
-            token: 0,
-        });
-    }
     pub(super) fn folder_tree(&mut self, ui: &mut egui::Ui) {
         if !self.settings.show_folders {
             return;
@@ -411,13 +396,12 @@ impl HeditApp {
                 .project
                 .create
                 .as_ref()
-                .filter(|d| d.inline && d.rename.is_none())
+                .filter(|d| d.rename.is_none())
                 .map(|d| d.parent.as_str()),
             rename: self
                 .project
                 .create
                 .as_ref()
-                .filter(|d| d.inline)
                 .and_then(|d| d.rename.as_ref())
                 .and_then(|p| p.to_str()),
         };
@@ -518,10 +502,9 @@ impl HeditApp {
                 }
                 if matches!(node.kind, tree::Kind::Draft)
                     || self.project.create.as_ref().is_some_and(|d| {
-                        d.inline
-                            && d.rename
-                                .as_ref()
-                                .is_some_and(|p| p == std::path::Path::new(&node.path))
+                        d.rename
+                            .as_ref()
+                            .is_some_and(|p| p == std::path::Path::new(&node.path))
                     })
                 {
                     self.explorer_entry_row(ui, node.depth);
@@ -739,51 +722,6 @@ impl HeditApp {
         {
             self.remove_folder(path);
             ui.close();
-        }
-    }
-
-    pub(super) fn folder_dialog(&mut self, ctx: &egui::Context) {
-        let Some(create) = &mut self.project.create else {
-            return;
-        };
-        if create.inline {
-            return;
-        }
-        let mut open = true;
-        let mut choice = controls::Choice::None;
-        egui::Window::new(if create.directory {
-            "New folder"
-        } else {
-            "New file"
-        })
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(320.0)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            ui.label(&create.parent);
-            let response = ui.add(egui::TextEdit::singleline(&mut create.name).hint_text("Name"));
-            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if create.focus {
-                response.request_focus();
-                create.focus = false;
-            }
-            let named = !create.name.trim().is_empty();
-            choice = controls::dialog_buttons(ui, &self.theme, "Create", named, enter);
-        });
-        if choice == controls::Choice::Confirm && !self.jobs.is_running() && !self.closing {
-            let create = self.project.create.take().unwrap();
-            self.job(ctx, move || {
-                let result = if create.directory {
-                    folder::create_folder(create.parent, create.name)
-                } else {
-                    folder::create_file(create.parent, create.name)
-                };
-                result.map(|path| Action::Created(path, create.directory))
-            });
-        } else if choice == controls::Choice::Cancel || !open {
-            self.project.create = None;
         }
     }
 }
@@ -1048,52 +986,6 @@ mod tests {
             .contains(roots[0].join("src").to_str().unwrap()));
         assert_eq!(app.active().page.text, "unsaved work");
         assert!(roots[0].join("src").is_dir());
-    }
-
-    #[test]
-    fn new_file_dialog_creates_and_opens_a_file_in_the_selected_directory() {
-        let root = tempfile::tempdir().unwrap();
-        let (workspace, _) = Workspace::restore(root.path().join("session")).unwrap();
-        let ctx = egui::Context::default();
-        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
-        app.set_folder(folder::read_directory(root.path().into()).unwrap());
-        app.create_entry(root.path().to_str().unwrap().to_owned(), false);
-        app.project.create.as_mut().unwrap().name = "created.rs".into();
-        let render = |app: &mut HeditApp, events| {
-            let _ = crate::app::tests::run_pass(
-                &ctx,
-                egui::RawInput {
-                    events,
-                    focused: true,
-                    ..Default::default()
-                },
-                |ctx| app.folder_dialog(ctx),
-            );
-        };
-        render(&mut app, vec![]);
-        render(
-            &mut app,
-            vec![egui::Event::Key {
-                key: Key::Enter,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            }],
-        );
-        let started = Instant::now();
-        while app.jobs.is_running() || app.opens.pending() || !app.pending_paths.is_empty() {
-            app.receive(&ctx);
-            assert!(started.elapsed() < Duration::from_secs(5));
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(app.error.is_none(), "{:?}", app.error);
-        assert_eq!(app.active().page.info.name, "created.rs");
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("created.rs")).unwrap(),
-            ""
-        );
-        assert_eq!(app.active().page.text, "");
     }
 }
 

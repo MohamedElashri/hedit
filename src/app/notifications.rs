@@ -159,6 +159,7 @@ struct Log {
 #[derive(Default)]
 pub(super) struct State {
     pub open: bool,
+    focus_requested: bool,
     entries: VecDeque<Entry>,
     bytes: usize,
     next: u64,
@@ -890,6 +891,7 @@ impl HeditApp {
 
     pub(super) fn toggle_notifications(&mut self) {
         self.notifications.open = !self.notifications.open;
+        self.notifications.focus_requested = self.notifications.open;
     }
 
     pub(super) fn notification_action(&mut self, ctx: &egui::Context, action: Action) {

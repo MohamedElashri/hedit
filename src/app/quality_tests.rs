@@ -1,5 +1,6 @@
 use super::tests::{finish_app_job, frame, frame_size, key, text_rect};
 use super::*;
+use hedit::projects;
 
 #[test]
 fn bottom_replace_buttons_stay_visible_and_replace_all_is_one_undo_step() {
@@ -123,7 +124,7 @@ fn projects_reopen_clean_files_in_their_selected_encoding() {
         finish_app_job(&mut app, &ctx);
         drop(app);
 
-        let (ws, _) = Workspace::restore(directory.path().join("fresh-session")).unwrap();
+        let (ws, _) = Workspace::restore(directory.path().join("session")).unwrap();
         let mut app = HeditApp::from_context(&ctx, None, ws, vec![], vec![]);
         app.load_project(&ctx, Some(project));
         finish_app_job(&mut app, &ctx);
@@ -191,8 +192,11 @@ fn projects_restore_unsaved_text_pin_cursor_and_split_and_preserve_other_work() 
     app.quality.project_path = Some(project.clone());
     app.save_project(&ctx, false);
     finish_app_job(&mut app, &ctx);
+    let saved = projects::open_project_for_session(&project, &app.workspace.store).unwrap();
     drop(app);
     let (mut ws, _) = Workspace::restore(directory.path().join("second-session")).unwrap();
+    // Give this session a project snapshot and independent outgoing editor state.
+    projects::save_workspace_for_session(&saved.path, &saved.state.unwrap(), &ws.store).unwrap();
     // Switching projects must also preserve a shelf already full of unsaved notes.
     for n in 0..50 {
         let active = ws.active;
@@ -230,6 +234,106 @@ fn projects_restore_unsaved_text_pin_cursor_and_split_and_preserve_other_work() 
             .unwrap(),
         "unrelated scratch"
     );
+}
+
+#[test]
+fn switching_projects_checkpoints_untitled_drafts_before_loading_the_next_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.hedit-project");
+    let second = directory.path().join("second.hedit-project");
+    projects::save(
+        &first,
+        &projects::Project::default(),
+        &projects::State::default(),
+    )
+    .unwrap();
+    let (mut workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+    workspace.open[0].page.text = "draft from the first project".into();
+    workspace.edit(0, "").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    app.quality.project_path = Some(first.clone());
+    projects::save(
+        &second,
+        &projects::Project::default(),
+        &projects::State::default(),
+    )
+    .unwrap();
+
+    app.start_project_load(&ctx, Some(second.clone())).unwrap();
+    assert!(app.jobs.is_running());
+    finish_app_job(&mut app, &ctx);
+
+    assert_eq!(
+        app.quality.project_path,
+        Some(second.canonicalize().unwrap())
+    );
+    let state = projects::open_project_for_session(&first, &app.workspace.store)
+        .unwrap()
+        .state
+        .unwrap();
+    assert_eq!(
+        state.tabs[0].text.as_deref(),
+        Some("draft from the first project")
+    );
+    assert!(state.tabs[0].path.is_none());
+}
+
+#[test]
+fn double_click_keeps_only_the_target_preview_in_single_and_split_panes() {
+    use super::tests::click_at;
+
+    for (mode, keep_preview) in [(0, true), (0, false), (1, true), (1, false)] {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.settings.show_sidebar = false;
+        app.split(mode);
+        for (name, preview) in [("regular.txt", false), ("preview.txt", true)] {
+            let path = directory.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            app.quality.preview_request = preview;
+            app.open(&ctx, Some(path));
+            finish_app_job(&mut app, &ctx);
+        }
+        let preview = app.active().view.id;
+        assert_eq!(app.quality.preview, Some(preview));
+
+        let size = egui::vec2(1280.0, 820.0);
+        let label = if keep_preview {
+            "preview.txt"
+        } else {
+            "regular.txt"
+        };
+        frame_size(&ctx, &mut app, vec![], size);
+        let output = frame_size(&ctx, &mut app, vec![], size);
+        let position = output
+            .shapes
+            .iter()
+            .find_map(|s| {
+                let rect = text_rect(&s.shape, label)?;
+                s.clip_rect.contains_rect(rect).then_some(rect.center())
+            })
+            .unwrap_or_else(|| panic!("missing visible tab {label} in layout {mode}"));
+        click_at(&ctx, &mut app, position, size);
+        assert_eq!(app.active().page.info.name, label);
+        assert_eq!(app.quality.preview, Some(preview));
+        click_at(&ctx, &mut app, position, size);
+        assert_eq!(app.quality.preview, (!keep_preview).then_some(preview));
+
+        let next = directory.path().join("next.txt");
+        std::fs::write(&next, "next").unwrap();
+        app.quality.preview_request = true;
+        app.open(&ctx, Some(next));
+        finish_app_job(&mut app, &ctx);
+        assert_eq!(app.quality.preview, Some(app.active().view.id));
+        assert_eq!(
+            app.workspace.open.iter().any(|b| b.view.id == preview),
+            keep_preview,
+            "{label} in layout {mode}"
+        );
+    }
 }
 
 #[test]
@@ -327,6 +431,68 @@ fn rename_retargets_open_and_closed_buffers_and_retains_external_save_guard() {
         std::fs::read_to_string(directory.path().join("renamed.txt")).unwrap(),
         "external version"
     );
+}
+
+#[test]
+fn explorer_file_actions_leave_the_active_recovery_directory_in_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("project");
+    let session = parent.join("recovery");
+    let (mut workspace, _) = Workspace::restore(session.clone()).unwrap();
+    let ctx = egui::Context::default();
+    workspace.open[0].page.text = "unsaved work".into();
+    workspace.edit(0, "").unwrap();
+    workspace.checkpoint().unwrap();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    app.settings.confirm_trash = true;
+
+    app.begin_file_action(&ctx, session.clone(), quality::FileOperation::Trash);
+    app.quality
+        .file_action
+        .as_mut()
+        .unwrap()
+        .skip_trash_confirmation = true;
+    app.perform_file_action(&ctx);
+    assert!(app.error.take().unwrap().contains("active recovery data"));
+    assert!(app.settings.confirm_trash);
+
+    for (operation, path) in [
+        (quality::FileOperation::Rename, parent.clone()),
+        (quality::FileOperation::Duplicate, session.clone()),
+    ] {
+        app.begin_file_action(&ctx, path, operation);
+        app.quality.file_name = "unexpected".into();
+        app.perform_file_action(&ctx);
+        let started = Instant::now();
+        while app.jobs.is_running() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            app.receive(&ctx);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.error.take().unwrap().contains("active recovery data"));
+    }
+
+    let lock = session.join("session.lock");
+    app.start_explorer_entry(&ctx, lock.to_string_lossy().into_owned(), false, true);
+    app.project.create.as_mut().unwrap().name = "renamed.lock".into();
+    app.submit_explorer_entry(&ctx);
+    finish_app_job(&mut app, &ctx);
+    let draft = app.project.create.as_ref().unwrap();
+    assert!(draft
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("active recovery data"));
+    assert!(lock.is_file());
+    assert!(!session.join("renamed.lock").exists());
+    assert!(!parent.join("unexpected").exists());
+    assert!(!directory.path().join("unexpected").exists());
+    assert_eq!(app.active().page.text, "unsaved work");
+    drop(app);
+
+    let (restored, errors) = Workspace::restore(session).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(restored.open[restored.active].page.text, "unsaved work");
 }
 
 #[test]
@@ -472,58 +638,184 @@ fn project_replacement_edits_open_buffers_unsaved_and_keeps_newer_text() {
 }
 
 #[test]
-fn quality_dialogs_render_at_minimum_window_size_without_editing_the_buffer() {
-    for command in [
-        Command::FindFiles,
-        Command::KeyBindings,
-        Command::ProjectSettings,
-        Command::Encoding,
-        Command::Complete,
-        Command::Snippets,
-        Command::RecentProjects,
+fn paged_project_replacement_requires_the_reviewed_disk_contents() {
+    use std::io::Write;
+
+    for changed_on_disk in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("large.txt");
+        let line = "unchanged line\n";
+        let text = format!(
+            "needle\n{}",
+            line.repeat(hedit::document::SMALL_LIMIT as usize / line.len() + 1)
+        );
+        std::fs::write(&path, &text).unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.open(&ctx, Some(root));
+        finish_app_job(&mut app, &ctx);
+        app.open(&ctx, Some(path.clone()));
+        finish_app_job(&mut app, &ctx);
+        assert!(app.active().page.info.paged);
+
+        app.quality.folder_query = "needle".into();
+        app.quality.folder_replacement = "reviewed".into();
+        app.folder_search(&ctx, true);
+        finish_app_job(&mut app, &ctx);
+        let [plan] = app.quality.results.plans.as_slice() else {
+            panic!("expected a replacement preview for the paged file");
+        };
+        assert!(!plan.open, "the paged buffer uses a disk-based preview");
+
+        let on_disk = if changed_on_disk {
+            let changed = text.replacen("needle", "newer!", 1);
+            let mut replacement = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+            replacement.write_all(changed.as_bytes()).unwrap();
+            replacement.persist(&path).unwrap();
+            changed
+        } else {
+            text
+        };
+        app.apply_folder_replacements(&ctx);
+        assert!(app.jobs.is_running());
+        let started = Instant::now();
+        while app.jobs.is_running() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            app.receive(&ctx);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), on_disk);
+        if changed_on_disk {
+            assert!(app
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("changed since preview"));
+            assert!(!app.active().page.info.dirty);
+            assert!(app.active().page.text.starts_with("needle\n"));
+        } else {
+            assert!(app.error.is_none(), "{:?}", app.error);
+            assert!(app.active().page.info.dirty);
+            assert!(app.active().page.text.starts_with("reviewed\n"));
+        }
+    }
+}
+
+#[test]
+fn quality_commands_open_visible_controls_and_escape_restores_the_draft_editor() {
+    use super::overlays::Overlay;
+
+    let size = egui::vec2(720.0, 480.0);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let draft = "al alpha alpine\nkeep this \u{3bb}";
+    for (command, overlay, label) in [
+        (Command::FindFiles, None, "Find all"),
+        (
+            Command::KeyBindings,
+            Some(Overlay::Preferences),
+            "Open settings.json",
+        ),
+        (
+            Command::ProjectSettings,
+            Some(Overlay::Preferences),
+            "Save settings",
+        ),
+        (
+            Command::Encoding,
+            Some(Overlay::Encoding),
+            "Use encoding for next save",
+        ),
+        (Command::Complete, Some(Overlay::Completion), "alpha"),
+        (Command::Snippets, Some(Overlay::Snippets), "Insert snippet"),
+        (
+            Command::RecentProjects,
+            Some(Overlay::Recent),
+            "Recent projects",
+        ),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
-        ws.open[0].page.text = "keep this λ".into();
+        ws.open[0].page.text = draft.into();
         ws.edit(0, "").unwrap();
         let ctx = egui::Context::default();
         let mut app = HeditApp::from_context(&ctx, None, ws, vec![], vec![]);
+        frame_size(&ctx, &mut app, vec![], size);
+        let document = app.active().view.id;
+        if command == Command::Complete {
+            app.set_selections(vec![hedit::advanced::Selection::caret(2)]);
+        }
         app.execute(&ctx, command);
         for _ in 0..3 {
-            frame_size(&ctx, &mut app, vec![], egui::vec2(720.0, 480.0));
+            frame_size(&ctx, &mut app, vec![], size);
         }
-        if command == Command::KeyBindings {
-            // Key bindings are a Settings page now; its footer stays reachable.
-            assert!(app.preferences_open);
-            let output = frame_size(&ctx, &mut app, vec![], egui::vec2(720.0, 480.0));
-            assert!(output.shapes.iter().any(|shape| text_rect(
-                &shape.shape,
-                "Open settings.json"
-            )
-            .is_some()));
-        }
-        if command == Command::ProjectSettings {
-            let output = frame_size(&ctx, &mut app, vec![], egui::vec2(720.0, 480.0));
+        let output = frame_size(&ctx, &mut app, vec![], size);
+        assert!(
+            output.shapes.iter().any(|shape| {
+                text_rect(&shape.shape, label).is_some_and(|rect| {
+                    screen.contains_rect(rect) && shape.clip_rect.contains_rect(rect)
+                })
+            }),
+            "{label} must be visible at minimum window size",
+        );
+        if let Some(overlay) = overlay {
             assert!(
-                output
-                    .shapes
-                    .iter()
-                    .any(
-                        |shape| text_rect(&shape.shape, "Save settings")
-                            .is_some_and(
-                                |rect| shape.clip_rect.contains_rect(rect) && rect.bottom() < 480.0
-                            )
-                    ),
-                "Save settings must remain visible at minimum size"
+                app.overlay_open(overlay),
+                "{command:?} must open {overlay:?}"
             );
         }
-        assert_eq!(app.active().page.text, "keep this λ");
+        match command {
+            Command::FindFiles => {
+                assert_eq!(app.sidebar, workbench_navigation::Sidebar::Search);
+                frame_size(
+                    &ctx,
+                    &mut app,
+                    vec![egui::Event::Text("needle".into())],
+                    size,
+                );
+                assert_eq!(app.quality.folder_query, "needle");
+            }
+            Command::KeyBindings => assert_eq!(app.preferences_page, PreferencesPage::Keys),
+            Command::ProjectSettings => {
+                assert_eq!(app.preferences_page, PreferencesPage::Formatting);
+                assert!(app.settings_scope.scope == settings_scope::Scope::Project);
+            }
+            Command::Snippets => {
+                frame_size(
+                    &ctx,
+                    &mut app,
+                    vec![egui::Event::Text("snippet".into())],
+                    size,
+                );
+                assert_eq!(app.quality.snippet_query, "snippet");
+            }
+            _ => {}
+        }
         frame_size(
             &ctx,
             &mut app,
             vec![key(Key::Escape, Modifiers::NONE)],
-            egui::vec2(720.0, 480.0),
+            size,
         );
+        frame_size(&ctx, &mut app, vec![], size);
+        if let Some(overlay) = overlay {
+            assert!(
+                !app.overlay_open(overlay),
+                "Escape must dismiss {overlay:?}"
+            );
+        } else {
+            assert_eq!(app.sidebar, workbench_navigation::Sidebar::Search);
+        }
+        assert!(
+            ctx.memory(|memory| memory.has_focus(app.editor_id())),
+            "Escape must restore editor focus after {command:?}",
+        );
+        assert_eq!(app.active().view.id, document);
+        assert_eq!(app.active().page.text, draft);
+        assert!(app.active().page.info.dirty);
     }
 }
 

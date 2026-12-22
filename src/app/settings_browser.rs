@@ -1090,7 +1090,7 @@ mod tests {
         app.set_browser_value("terminal_enabled", json!(true))
             .unwrap();
         assert!(app.settings.terminal_onboarding_complete);
-        assert!(!app.terminal.open);
+        assert_ne!(app.active_panel(), Some(workbench_panel::Panel::Terminal));
     }
     #[test]
     fn modified_filter_and_reset_work_from_search_at_minimum_size() {

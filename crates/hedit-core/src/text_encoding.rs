@@ -80,6 +80,14 @@ pub fn detect(bytes: &[u8]) -> &'static str {
     }
 }
 
+/// Read a regular source file within its byte budget and decode its detected encoding.
+pub fn read_detected(path: &std::path::Path, limit: u64) -> Result<String, String> {
+    let bytes = crate::file_io::open_regular(path)
+        .and_then(|file| crate::file_io::read_bounded(file, limit))
+        .map_err(|error| error.to_string())?;
+    decode(&bytes, detect(&bytes)).map(|(text, _)| text)
+}
+
 pub fn encode(text: &str, label: &str, bom: bool) -> Result<Vec<u8>, String> {
     if text.contains('\0') {
         return Err("Text files cannot contain NUL characters.".into());

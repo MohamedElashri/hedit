@@ -2,8 +2,12 @@
 use std::{
     fs::File,
     io,
-    os::windows::{ffi::OsStrExt, fs::MetadataExt, io::FromRawHandle},
-    path::{Component, Path, Prefix},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::{Component, Path, PathBuf, Prefix},
     ptr,
 };
 use windows_sys::{
@@ -19,8 +23,8 @@ use windows_sys::{
             STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
         },
         Storage::FileSystem::{
-            QueryDosDeviceW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFinalPathNameByHandleW, QueryDosDeviceW, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -151,6 +155,27 @@ pub fn open_local_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Read the resolved local path without reopening the named path.
+pub fn local_path_from_handle(file: &File) -> io::Result<PathBuf> {
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: the file handle is live and the output buffer covers its stated length.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            0,
+        )
+    } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= buffer.len() {
+        return Err(denied());
+    }
+    Ok(std::ffi::OsString::from_wide(&buffer[..len]).into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,10 +194,38 @@ mod tests {
 
         let link = directory.path().join("image.png");
         match symlink_file(&path, &link) {
-            Ok(()) => assert!(open_local_regular(&link).is_err()),
-            // Some Windows accounts cannot create symbolic links.
-            Err(error) if error.raw_os_error() == Some(1314) => (),
+            Ok(()) => assert_eq!(
+                open_local_regular(&link).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            ),
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                eprintln!("Skipped the file symlink check because this account cannot create symlinks. The directory junction test covers reparse rejection without this privilege.");
+            }
             Err(error) => panic!("could not create fixture link: {error}"),
         }
+    }
+
+    #[test]
+    fn a_local_volume_rejects_files_reached_through_a_directory_junction() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("notes.png"), b"local fixture").unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J", "linked", "real"])
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "could not create fixture junction: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let junction = directory.path().join("linked");
+        let through_junction = junction.join("notes.png");
+        assert_eq!(fs::read(&through_junction).unwrap(), b"local fixture");
+        let result = open_local_regular(&through_junction);
+        fs::remove_dir(&junction).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 }

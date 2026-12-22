@@ -30,6 +30,34 @@ fn configuration_reads_enforce_byte_limits() {
 }
 
 #[test]
+fn detected_source_read_bounds_bytes_and_rejects_non_text_inputs() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("source.rs");
+    let text = "// \u{03bb}\r\nfn example() {}\r\n";
+    let bytes = hedit::text_encoding::encode(text, "UTF-16LE", true).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    let limit = bytes.len() as u64;
+    assert_eq!(
+        hedit::text_encoding::read_detected(&file, limit).unwrap(),
+        text
+    );
+    assert!(hedit::text_encoding::read_detected(&file, limit - 1).is_err());
+    assert!(hedit::text_encoding::read_detected(directory.path(), limit).is_err());
+    fs::write(&file, b"binary\0input").unwrap();
+    assert!(hedit::text_encoding::read_detected(&file, limit).is_err());
+}
+
+#[test]
+fn selecting_a_font_rejects_files_over_the_byte_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("large.ttf");
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    let error = hedit::fonts::load(path.to_str().unwrap()).unwrap_err();
+    assert!(error.contains("67108864-byte limit"), "{error}");
+}
+
+#[test]
 fn opening_and_saving_each_supported_encoding_keeps_all_initial_bytes() {
     let directory = tempfile::tempdir().unwrap();
     for (index, label) in ["UTF-8", "UTF-16LE", "UTF-16BE", "windows-1252"]
@@ -127,6 +155,21 @@ fn fifo_fixture_with_setup(
 #[test]
 fn configuration_fifo_is_rejected_without_waiting() {
     fifo_fixture(|path| projects::read_text(path, 1024).is_err(), false);
+}
+
+#[cfg(unix)]
+#[test]
+fn theme_import_rejects_fifos_without_waiting() {
+    for extension in ["json", "tmTheme"] {
+        fifo_fixture(
+            move |path| {
+                let theme = path.with_extension(extension);
+                std::os::unix::fs::symlink(path, &theme).unwrap();
+                hedit::theme::Theme::load_import(&theme).is_err()
+            },
+            false,
+        );
+    }
 }
 
 #[cfg(unix)]

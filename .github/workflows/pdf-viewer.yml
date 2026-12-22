@@ -39,6 +39,11 @@ on:
       - 'tests/fixtures/viewer/**'
       - '.github/workflows/pdf-viewer.yml'
   workflow_dispatch:
+    inputs:
+      validation_only:
+        description: Run native PDF tests without uploading development packages
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -59,6 +64,9 @@ jobs:
           - {runner: windows-2025, target: windows-x86_64, binary: hedit-pdf-worker.exe}
     env:
       CARGO_BUILD_JOBS: 4
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_TARGET_DIR: target/pdf-worker-ci
       RUSTFLAGS: ${{ matrix.target == 'windows-x86_64' && '-C target-feature=+crt-static' || '' }}
       MACOSX_DEPLOYMENT_TARGET: '11.0'
@@ -95,6 +103,8 @@ jobs:
             cp "target/pdf-worker-ci/release/$BINARY" "dist/pdf-worker/$BINARY"
           fi
       - name: Verify native viewer limits and cancellation
+        # CI covers the synthetic worker on the shared runner matrix.
+        if: matrix.runner == 'macos-15-intel' || (github.event_name == 'workflow_dispatch' && !inputs.validation_only)
         run: cargo test --locked -p hedit-broker --test native_viewer
       - name: Run actual PDF fixtures through the production broker
         env:
@@ -111,16 +121,18 @@ jobs:
           BINARY: ${{ matrix.binary }}
         run: python scripts/package-pdf-viewer.py --artifact "$TARGET=dist/pdf-worker/$BINARY" --license-target "$TARGET" --output dist/pdf-worker
       - name: Check signed and bundled imports, native tabs, reload and revocation
-        if: runner.os == 'Linux'
+        if: runner.os != 'Windows'
         env:
           BINARY: ${{ matrix.binary }}
           HEDIT_BUNDLED_PDF: dist/pdf-worker
         run: |
+          umask 077
           cargo build --locked --no-default-features --bin hedit
           export HEDIT_PDF_TEST_WORKER="$PWD/dist/pdf-worker/$BINARY"
           export HEDIT_PDF_TEST_EDITOR="$PWD/target/pdf-worker-ci/debug/hedit"
           export TMPDIR="$(mktemp -d "$PWD/target/pdf-test.XXXXXX")"
           cargo test --locked --no-default-features --bin hedit bundled_
+          cargo test --locked --no-default-features --bin hedit bundled_viewer -- --ignored
           cargo test --locked --no-default-features --bin hedit worker_renders_and_reloads_read_only_tab -- --ignored --test-threads=1
       - name: Verify the development archive after extraction
         env:
@@ -135,6 +147,7 @@ jobs:
             test -x "target/pdf-worker-extracted/$BINARY"
           fi
       - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !inputs.validation_only }}
         with:
           path: dist/unsigned-pdf-viewer-${{ matrix.target }}-${{ matrix.runner }}.tar.gz
           archive: false

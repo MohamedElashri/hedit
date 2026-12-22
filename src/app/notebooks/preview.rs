@@ -259,11 +259,7 @@ fn markdown_preview(source: &str) -> (PreparedMarkdown, Vec<String>) {
             None
         }
         Event::Start(Tag::Link { dest_url, .. }) => {
-            let allowed = in_image == 0
-                && !dest_url.chars().any(char::is_control)
-                && ["https://", "http://", "mailto:"]
-                    .into_iter()
-                    .any(|prefix| dest_url.starts_with(prefix));
+            let allowed = in_image == 0 && crate::app::markdown::web_link(dest_url);
             links.push(allowed);
             allowed.then_some(event)
         }

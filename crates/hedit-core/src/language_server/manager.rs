@@ -307,13 +307,15 @@ pub struct Launch {
     #[serde(default)]
     pub arguments: Vec<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub version: String,
     pub digest: String,
     pub source: String,
     pub directory: String,
     pub executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_digest: Option<String>,
     #[serde(default)]
     pub arguments: Vec<String>,
 }
@@ -398,59 +400,17 @@ impl Manager {
     }
     fn prepare(&self, id: &str) -> Result<PathBuf, String> {
         let dir = self.directory(id)?;
-        let new_root = !self.root.exists();
-        fs::create_dir_all(&self.root).map_err(error)?;
-        let metadata = fs::symlink_metadata(&self.root).map_err(error)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err("Language-server storage must be a real directory.".into());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if new_root {
-                fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
-                    .map_err(error)?;
-            }
-            let metadata = fs::symlink_metadata(&self.root).map_err(error)?;
-            if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0
-            {
-                return Err(
-                    "Language-server storage must be owned by you and not writable by other users."
-                        .into(),
-                );
-            }
-        }
-        let _ = new_root;
-        fs::create_dir_all(&dir).map_err(error)?;
-        // Never operate through a substituted server directory.
-        if fs::symlink_metadata(&dir)
-            .map_err(error)?
-            .file_type()
-            .is_symlink()
-        {
-            return Err("Language-server directory is a symbolic link.".into());
-        }
+        create_server_directories(&self.root)?;
+        let _root = crate::private_io::open_state_directory(&self.root).map_err(error)?;
+        create_server_directories(&dir)?;
+        crate::private_io::open_state_directory(&dir).map_err(error)?;
         Ok(dir)
     }
     fn lock(&self, id: &str, shared: bool) -> Result<File, String> {
         let dir = self.prepare(id)?;
         let lock_path = dir.join("lock");
-        if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err("Language-server lock is a symbolic link.".into());
-        }
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            );
-        }
-        let file = options.open(lock_path).map_err(error)?;
-        if !file.metadata().map_err(error)?.is_file() {
-            return Err("Language-server lock must be a regular file.".into());
-        }
+        let file = crate::file_io::open_regular_lock(&lock_path, true).map_err(error)?;
+        crate::private_io::verify_state_file(&file).map_err(error)?;
         // Concurrent fork/exec briefly inherits other threads' CLOEXEC
         // descriptors. Allow that transient lease to close before reporting a
         // genuinely busy installation; all acquisition happens on workers.
@@ -488,8 +448,9 @@ impl Manager {
     }
     pub fn read(&self, id: &str) -> Result<Option<Registration>, String> {
         let path = self.directory(id)?.join("server.json");
-        match crate::file_io::open_regular(&path) {
+        match crate::file_io::open_regular_nofollow(&path) {
             Ok(file) => {
+                crate::private_io::verify_state_file(&file).map_err(error)?;
                 let data = crate::file_io::read_bounded(file, 1024 * 1024).map_err(error)?;
                 let registration: Registration = serde_json::from_slice(&data)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -521,25 +482,29 @@ impl Manager {
         sync_dir(&dir)
     }
     pub fn launch(&self, id: &str) -> Result<(Launch, File), String> {
+        self.launch_checked(id)
+            .map(|(launch, lease, _)| (launch, lease))
+    }
+
+    pub(crate) fn launch_checked(
+        &self,
+        id: &str,
+    ) -> Result<(Launch, File, Option<ManagedImage>), String> {
         let lease = self.lock(id, true)?;
         let registration = self
             .read(id)?
             .ok_or("Server is not installed or registered.")?;
-        let mut launch = if let Some(external) = registration.external {
-            external
+        let (mut launch, image) = if let Some(external) = registration.external {
+            (external, None)
         } else if let Some(r) = registration.managed {
-            let base = self.directory(id)?.join(&r.directory);
-            if fs::symlink_metadata(&base)
-                .map_err(error)?
-                .file_type()
-                .is_symlink()
-            {
-                return Err("Managed installation is a symbolic link.".into());
-            }
-            Launch {
-                executable: base.join(r.executable),
-                arguments: r.arguments,
-            }
+            let image = self.verified_image(id, &r)?;
+            (
+                Launch {
+                    executable: image.path.clone(),
+                    arguments: r.arguments,
+                },
+                Some(image),
+            )
         } else {
             return Err(
                 "Server is not installed. Select Install or configure an executable.".into(),
@@ -551,13 +516,97 @@ impl Manager {
         if !launch.executable.is_absolute() {
             return Err("Choose an absolute executable path.".into());
         }
-        let metadata = fs::metadata(&launch.executable)
-            .map_err(|e| format!("{}: {e}", launch.executable.display()))?;
-        if !metadata.is_file() {
-            return Err("Language server must be a regular executable file.".into());
+        if image.is_none() {
+            let metadata = fs::metadata(&launch.executable)
+                .map_err(|e| format!("{}: {e}", launch.executable.display()))?;
+            if !metadata.is_file() {
+                return Err("Language server must be a regular executable file.".into());
+            }
         }
-        Ok((launch, lease))
+        Ok((launch, lease, image))
     }
+
+    fn verified_image(&self, id: &str, receipt: &Receipt) -> Result<ManagedImage, String> {
+        let expected = receipt.executable_digest.as_deref().ok_or(
+            "The managed server needs verification. Choose Verify installed version in Language Servers before starting it.",
+        )?;
+        let base = self.directory(id)?.join(&receipt.directory);
+        let image = managed_image(&base, &receipt.executable)?;
+        if image_digest(&image.file)? != expected {
+            return Err(
+                "The managed server executable changed. Reinstall the server before running it."
+                    .into(),
+            );
+        }
+        Ok(image)
+    }
+
+    pub fn verify(
+        &self,
+        id: &str,
+        cancel: &AtomicBool,
+        progress: impl Fn(&str),
+    ) -> Result<(), String> {
+        let lease = self.lock(id, true)?;
+        let receipt = self
+            .read(id)?
+            .and_then(|registration| registration.managed)
+            .ok_or("There is no managed installation to verify.")?;
+        check_cancel(cancel)?;
+        if receipt.executable_digest.is_some() {
+            self.verified_image(id, &receipt)?;
+            return Ok(());
+        }
+        drop(lease);
+        progress("Verifying recorded release…");
+        self.verify_legacy(id, &receipt, cancel, download).map_err(|detail| {
+            format!("Cannot verify the installed language server: {detail} Use Update / Repair to install a verified release.")
+        })
+    }
+
+    fn verify_legacy(
+        &self,
+        id: &str,
+        legacy: &Receipt,
+        cancel: &AtomicBool,
+        fetch: impl FnOnce(&str, &Path, u64, &AtomicBool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        check_cancel(cancel)?;
+        let package = Package::legacy(id, legacy, std::env::consts::OS, std::env::consts::ARCH)?;
+        let directory = self.prepare(id)?;
+        // The installer removes abandoned staging directories. Use a distinct
+        // prefix while fetching without an exclusive registration lock.
+        let stage = crate::private_io::temp_directory(&directory, ".verify-").map_err(error)?;
+        let archive = stage.path().join("package");
+        fetch(&package.url, &archive, DOWNLOAD_LIMIT, cancel)?;
+        verify_archive(&archive, &package.digest, package.size, cancel)?;
+        let unpacked = stage.path().join("files");
+        create_server_directories(&unpacked)?;
+        unpack(&archive, &unpacked, &package, cancel)?;
+        let expected = image_digest(&managed_image(&unpacked, &package.executable)?.file)?;
+
+        let _lock = self.lock(id, false)?;
+        let mut registration = self.read(id)?.ok_or("Server is no longer installed.")?;
+        let current = registration
+            .managed
+            .as_mut()
+            .ok_or("Server is no longer installed.")?;
+        if current.executable_digest.is_some() {
+            self.verified_image(id, current)?;
+            return Ok(());
+        }
+        if current != legacy {
+            return Err("The installation changed during verification.".into());
+        }
+        let image = managed_image(&directory.join(&current.directory), &current.executable)?;
+        if image_digest(&image.file)? != expected {
+            return Err("The installed executable differs from its verified release.".into());
+        }
+        check_cancel(cancel)?;
+        current.executable_digest = Some(expected);
+        self.write(id, &registration)
+    }
+
     pub fn remove(&self, id: &str) -> Result<(), String> {
         let _lock = self.lock(id, false)?;
         let dir = self.directory(id)?;
@@ -584,9 +633,7 @@ impl Manager {
         cancel: &AtomicBool,
         progress: impl Fn(&str),
     ) -> Result<(), String> {
-        let entry = catalog()
-            .into_iter()
-            .find(|e| e.id == id && !e.repository.is_empty())
+        let entry = managed_catalog_entry(id)
             .ok_or("This server has no managed installer; configure an existing executable.")?;
         let _lock = self.lock(id, false)?;
         let dir = self.prepare(id)?;
@@ -597,10 +644,7 @@ impl Manager {
                 fs::remove_dir_all(entry.path()).map_err(error)?;
             }
         }
-        let stage = tempfile::Builder::new()
-            .prefix(".staging-")
-            .tempdir_in(&dir)
-            .map_err(error)?;
+        let stage = crate::private_io::temp_directory(&dir, ".staging-").map_err(error)?;
         progress("Resolving release…");
         let metadata = stage.path().join("release.json");
         download(
@@ -637,41 +681,10 @@ impl Manager {
         cancel: &AtomicBool,
         progress: impl Fn(&str),
     ) -> Result<(), String> {
-        check_cancel(cancel)?;
-        let mut file = File::open(archive).map_err(error)?;
-        let mut hasher = Sha256::new();
-        let mut buffer = [0; 64 * 1024];
-        let mut size = 0;
-        loop {
-            check_cancel(cancel)?;
-            let n = file.read(&mut buffer).map_err(error)?;
-            if n == 0 {
-                break;
-            }
-            size += n as u64;
-            if size > DOWNLOAD_LIMIT {
-                return Err("Server archive is too large.".into());
-            }
-            hasher.update(&buffer[..n]);
-        }
-        if size != package.size
-            || hasher
-                .finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-                != package.digest
-        {
-            return Err(
-                "Language-server archive checksum or size does not match its release.".into(),
-            );
-        }
+        verify_archive(archive, &package.digest, package.size, cancel)?;
         progress("Installing…");
         let dir = self.prepare(id)?;
-        let stage = tempfile::Builder::new()
-            .prefix("install-")
-            .tempdir_in(&dir)
-            .map_err(error)?;
+        let stage = crate::private_io::temp_directory(&dir, "install-").map_err(error)?;
         unpack(archive, stage.path(), package, cancel)?;
         let executable = stage.path().join(&package.executable);
         if !executable.is_file() {
@@ -683,10 +696,18 @@ impl Manager {
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).map_err(error)?;
         }
         check_cancel(cancel)?;
+        let image = managed_image(stage.path(), &package.executable)?;
+        let executable_digest = image_digest(&image.file)?;
         if package.probe {
             progress("Checking executable…");
-            probe_executable(&executable, cancel, Duration::from_secs(10))?;
+            probe_command(
+                image.command()?,
+                &executable,
+                cancel,
+                Duration::from_secs(10),
+            )?;
         }
+        drop(image);
         let mut registration = self.read(id)?.unwrap_or_else(|| preset(id));
         if registration.languages.is_empty() {
             registration.languages = catalog()
@@ -707,6 +728,7 @@ impl Manager {
                 .to_string_lossy()
                 .into_owned(),
             executable: package.executable.clone(),
+            executable_digest: Some(executable_digest),
             arguments: default_arguments(id),
         };
         let previous = registration.managed.as_ref().map(|r| r.directory.clone());
@@ -843,12 +865,143 @@ pub fn validate(registration: &Registration) -> Result<(), String> {
             || Path::new(&r.directory).components().count() != 1
             || !safe_relative(&r.executable)
             || !valid_arguments(&r.arguments)
+            || r.executable_digest.as_ref().is_some_and(|digest| {
+                digest.len() != 64
+                    || !digest
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })
         {
             return Err("Invalid managed installation receipt.".into());
         }
     }
     Ok(())
 }
+
+fn create_server_directories(path: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(error)
+}
+
+pub(crate) struct ManagedImage {
+    path: PathBuf,
+    file: File,
+    _directories: Vec<File>,
+    #[cfg(unix)]
+    stamp: ImageStamp,
+}
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+struct ImageStamp {
+    dev: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+impl ImageStamp {
+    fn read(file: &File) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let view = file.metadata()?;
+        Ok(Self {
+            dev: view.dev(),
+            inode: view.ino(),
+            length: view.len(),
+            modified: (view.mtime(), view.mtime_nsec()),
+            changed: (view.ctime(), view.ctime_nsec()),
+        })
+    }
+}
+
+impl ManagedImage {
+    pub(crate) fn command(&self) -> Result<Command, String> {
+        #[cfg(unix)]
+        {
+            let actual = crate::file_io::open_regular_nofollow(&self.path).map_err(error)?;
+            if ImageStamp::read(&actual).map_err(error)? != self.stamp
+                || ImageStamp::read(&self.file).map_err(error)? != self.stamp
+            {
+                return Err("The managed server executable changed before launch.".into());
+            }
+        }
+        Ok(crate::file_io::command_for_pinned_file(
+            &self.path, &self.file,
+        ))
+    }
+}
+
+fn managed_image(base: &Path, relative: &Path) -> Result<ManagedImage, String> {
+    let mut directory = base.to_owned();
+    let mut directories = vec![crate::private_io::open_state_directory(&directory).map_err(error)?];
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        directory.push(component.as_os_str());
+        directories.push(crate::private_io::open_state_directory(&directory).map_err(error)?);
+    }
+    let path = base.join(relative);
+    let file = crate::file_io::open_pinned_regular(&path).map_err(error)?;
+    crate::private_io::verify_state_file(&file).map_err(error)?;
+    Ok(ManagedImage {
+        path,
+        #[cfg(unix)]
+        stamp: ImageStamp::read(&file).map_err(error)?,
+        file,
+        _directories: directories,
+    })
+}
+
+fn image_digest(file: &File) -> Result<String, String> {
+    let size = file.metadata().map_err(error)?.len();
+    if size == 0 || size > EXPANDED_LIMIT {
+        return Err("The managed server executable exceeds the installation limits.".into());
+    }
+    crate::file_io::sha256(file, size)
+        .map(|digest| digest.iter().map(|byte| format!("{byte:02x}")).collect())
+        .map_err(error)
+}
+
+fn verify_archive(
+    archive: &Path,
+    digest: &str,
+    expected_size: Option<u64>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    check_cancel(cancel)?;
+    let mut file = File::open(archive).map_err(error)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut size = 0;
+    loop {
+        check_cancel(cancel)?;
+        let n = file.read(&mut buffer).map_err(error)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > DOWNLOAD_LIMIT {
+            return Err("Server archive is too large.".into());
+        }
+        hasher.update(&buffer[..n]);
+    }
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if size == 0 || expected_size.is_some_and(|expected| size != expected) || actual != digest {
+        return Err("Language-server archive checksum or size does not match its release.".into());
+    }
+    Ok(())
+}
+
 fn sync_tree_dirs(root: &Path, cancel: &AtomicBool) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -887,14 +1040,87 @@ pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
         Ok(())
     }
 }
-struct ChildProcess(std::process::Child);
-impl Drop for ChildProcess {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+struct ChildProcess {
+    child: std::process::Child,
+    exited: bool,
+    #[cfg(windows)]
+    job: Option<crate::windows_process::Job>,
+}
+impl ChildProcess {
+    fn spawn(mut command: Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        #[cfg(windows)]
+        let job = {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+            crate::windows_process::Job::kill_on_close()?
+        };
+        let process = Self {
+            child: command.spawn()?,
+            exited: false,
+            #[cfg(windows)]
+            job: Some(job),
+        };
+        #[cfg(windows)]
+        {
+            process.job.as_ref().unwrap().assign(&process.child)?;
+            crate::windows_process::InitialThread::open(&process.child)?.resume()?;
+        }
+        Ok(process)
+    }
+
+    fn poll_exit(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let status = {
+            use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
+            let pid = Pid::from_child(&self.child);
+            match waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            ) {
+                Ok(None) | Err(rustix::io::Errno::INTR) => None,
+                Ok(Some(_)) => {
+                    // Keep the leader PID reserved until its group has been signaled.
+                    let _ = kill_process_group(pid, Signal::KILL);
+                    Some(self.child.wait()?)
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let status = self.child.try_wait()?;
+        self.exited = status.is_some();
+        Ok(status)
     }
 }
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.job.take());
+        if self.exited {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = rustix::process::Pid::from_raw(self.child.id() as i32) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+#[cfg(test)]
 fn probe_executable(
+    executable: &Path,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<(), String> {
+    probe_command(Command::new(executable), executable, cancel, timeout)
+}
+
+fn probe_command(
+    mut command: Command,
     executable: &Path,
     cancel: &AtomicBool,
     timeout: Duration,
@@ -902,7 +1128,6 @@ fn probe_executable(
     check_cancel(cancel)?;
     let stdout = tempfile::tempfile().map_err(error)?;
     let mut stderr = tempfile::tempfile().map_err(error)?;
-    let mut command = Command::new(executable);
     command
         .arg("--version")
         .current_dir(
@@ -913,16 +1138,8 @@ fn probe_executable(
         .stdin(Stdio::null())
         .stdout(stdout.try_clone().map_err(error)?)
         .stderr(stderr.try_clone().map_err(error)?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = ChildProcess(
-        command
-            .spawn()
-            .map_err(|e| format!("The downloaded server cannot run on this host: {e}"))?,
-    );
+    let mut child = ChildProcess::spawn(command)
+        .map_err(|e| format!("The downloaded server cannot run on this host: {e}"))?;
     let start = Instant::now();
     loop {
         check_cancel(cancel)?;
@@ -931,7 +1148,7 @@ fn probe_executable(
         if out > 65536 || err > 65536 || start.elapsed() > timeout {
             return Err("Server version check timed out or exceeded its output limit; the active installation was preserved.".into());
         }
-        if let Some(status) = child.0.try_wait().map_err(error)? {
+        if let Some(status) = child.poll_exit().map_err(error)? {
             // The child can finish between the earlier size reads and wait.
             let out = stdout.metadata().map_err(error)?.len();
             let err = stderr.metadata().map_err(error)?.len();
@@ -984,27 +1201,16 @@ fn download(url: &str, path: &Path, limit: u64, cancel: &AtomicBool) -> Result<(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr.try_clone().map_err(error)?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = ChildProcess(
-        command
-            .spawn()
-            .map_err(|e| format!("Cannot run curl: {e}"))?,
-    );
+    let mut child = ChildProcess::spawn(command).map_err(|e| format!("Cannot run curl: {e}"))?;
     let start = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed)
             || start.elapsed() > Duration::from_secs(185)
             || fs::metadata(path).is_ok_and(|m| m.len() > limit)
         {
-            let _ = child.0.kill();
-            let _ = child.0.wait();
             return Err("Download cancelled, timed out, or exceeded its size limit.".into());
         }
-        if let Some(status) = child.0.try_wait().map_err(error)? {
+        if let Some(status) = child.poll_exit().map_err(error)? {
             if status.success() {
                 return Ok(());
             }
@@ -1015,12 +1221,34 @@ fn download(url: &str, path: &Path, limit: u64, cancel: &AtomicBool) -> Result<(
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+fn managed_catalog_entry(id: &str) -> Option<CatalogEntry> {
+    catalog()
+        .into_iter()
+        .find(|entry| entry.id == id && !entry.repository.is_empty())
+}
+
+fn release_asset_source(repository: &str, name: &str, source: &str) -> bool {
+    source.len() <= 4096
+        && !source.contains(['?', '#', '\\'])
+        && !source
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
+        && url::Url::parse(source).is_ok_and(|url| url.as_str() == source)
+        && source
+            .strip_prefix(&format!(
+                "https://github.com/{repository}/releases/download/"
+            ))
+            .and_then(|tail| tail.rsplit_once('/'))
+            .is_some_and(|(tag, asset)| !tag.is_empty() && asset == name)
+}
+
 #[derive(Debug)]
 struct Package {
     version: String,
     url: String,
     digest: String,
-    size: u64,
+    size: Option<u64>,
     executable: PathBuf,
     gzip: bool,
     tar: bool,
@@ -1042,6 +1270,75 @@ impl Package {
             .filter(|s| !s.is_empty() && s.len() < 100)
             .ok_or("Missing release version.")?
             .to_owned();
+        let (name, executable) = Self::asset(id, &version, os, arch)?;
+        let assets = value["assets"]
+            .as_array()
+            .ok_or("Missing release assets.")?;
+        let matching: Vec<_> = assets
+            .iter()
+            .filter(|a| a["name"].as_str() == Some(&name))
+            .collect();
+        if matching.len() != 1 {
+            return Err(format!("Release does not contain exactly one {name}."));
+        }
+        let asset = matching[0];
+        let digest = asset["digest"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("sha256:"))
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("Release asset has no SHA-256 digest; refusing an unverified install.")?
+            .to_ascii_lowercase();
+        let url = asset["browser_download_url"]
+            .as_str()
+            .ok_or("Missing download URL.")?
+            .to_owned();
+        if !release_asset_source(repository, &name, &url) {
+            return Err("Unexpected server download URL.".into());
+        }
+        let size = asset["size"]
+            .as_u64()
+            .filter(|&n| n > 0 && n <= DOWNLOAD_LIMIT)
+            .ok_or("Invalid server archive size.")?;
+        Ok(Self {
+            version,
+            url,
+            digest,
+            size: Some(size),
+            executable,
+            gzip: name.ends_with(".gz"),
+            tar: name.ends_with(".tar.gz"),
+            probe: true,
+        })
+    }
+    fn legacy(id: &str, receipt: &Receipt, os: &str, arch: &str) -> Result<Self, String> {
+        let entry = managed_catalog_entry(id).ok_or("Unknown managed installation.")?;
+        let (name, executable) = Self::asset(id, &receipt.version, os, arch)?;
+        let digest = &receipt.digest;
+        if receipt.executable != executable
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            || !release_asset_source(&entry.repository, &name, &receipt.source)
+        {
+            return Err("The installation receipt has no verified release archive.".into());
+        }
+        Ok(Self {
+            version: receipt.version.clone(),
+            url: receipt.source.clone(),
+            digest: digest.clone(),
+            size: None,
+            executable,
+            gzip: name.ends_with(".gz"),
+            tar: name.ends_with(".tar.gz"),
+            probe: false,
+        })
+    }
+
+    fn asset(id: &str, version: &str, os: &str, arch: &str) -> Result<(String, PathBuf), String> {
+        if version.is_empty() || version.len() >= 100 {
+            return Err("Missing release version.".into());
+        }
         let (name, executable) = match (id, os, arch) {
             ("rust-analyzer", os, "x86_64" | "aarch64") => {
                 let target = match os {
@@ -1137,48 +1434,7 @@ impl Package {
         {
             return Err("Unsafe release asset name or executable path.".into());
         }
-        let assets = value["assets"]
-            .as_array()
-            .ok_or("Missing release assets.")?;
-        let matching: Vec<_> = assets
-            .iter()
-            .filter(|a| a["name"].as_str() == Some(&name))
-            .collect();
-        if matching.len() != 1 {
-            return Err(format!("Release does not contain exactly one {name}."));
-        }
-        let asset = matching[0];
-        let digest = asset["digest"]
-            .as_str()
-            .and_then(|s| s.strip_prefix("sha256:"))
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or("Release asset has no SHA-256 digest; refusing an unverified install.")?
-            .to_ascii_lowercase();
-        let url = asset["browser_download_url"]
-            .as_str()
-            .ok_or("Missing download URL.")?
-            .to_owned();
-        let prefix = format!("https://github.com/{repository}/releases/download/");
-        if !url.starts_with(&prefix)
-            || !url.ends_with(&format!("/{name}"))
-            || url.contains(['?', '#'])
-        {
-            return Err("Unexpected server download URL.".into());
-        }
-        let size = asset["size"]
-            .as_u64()
-            .filter(|&n| n > 0 && n <= DOWNLOAD_LIMIT)
-            .ok_or("Invalid server archive size.")?;
-        Ok(Self {
-            version,
-            url,
-            digest,
-            size,
-            executable: executable.into(),
-            gzip: name.ends_with(".gz"),
-            tar: name.ends_with(".tar.gz"),
-            probe: true,
-        })
+        Ok((name, executable.into()))
     }
 }
 fn safe_relative(path: &Path) -> bool {
@@ -1217,10 +1473,10 @@ fn unpack(
             }
             let target = destination.join(path);
             if kind.is_dir() {
-                fs::create_dir_all(target).map_err(error)?;
+                create_server_directories(&target)?;
             } else {
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(error)?;
+                    create_server_directories(parent)?;
                 }
                 remaining -= copy_bounded(&mut entry, &target, remaining, cancel)?;
             }
@@ -1261,11 +1517,11 @@ fn unpack(
         }
         let target = destination.join(path);
         if entry.is_dir() {
-            fs::create_dir_all(target).map_err(error)?;
+            create_server_directories(&target)?;
             continue;
         }
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(error)?;
+            create_server_directories(parent)?;
         }
         let bytes = copy_bounded(&mut entry, &target, remaining, cancel)?;
         remaining -= bytes;
@@ -1376,7 +1632,7 @@ mod tests {
             url: "https://github.com/rust-lang/rust-analyzer/releases/download/fixture/package.gz"
                 .into(),
             digest,
-            size: bytes.len() as u64,
+            size: Some(bytes.len() as u64),
             executable: executable.into(),
             gzip,
             tar: false,
@@ -1403,6 +1659,105 @@ mod tests {
         }
         writer.finish().unwrap();
     }
+
+    #[test]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    fn legacy_verification_requires_the_original_release_and_preserves_settings() {
+        let id = "rust-analyzer";
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Manager::new(dir.path().join("servers"));
+        let (asset, relative) = Package::asset(
+            id,
+            "fixture-1",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
+        .unwrap();
+        let archive = dir.path().join(&asset);
+        let compressed = asset.ends_with(".gz");
+        if compressed {
+            gzip(&archive, b"fixture executable");
+        } else {
+            zip(
+                &archive,
+                &[(relative.to_str().unwrap(), "fixture executable")],
+                false,
+            );
+        }
+        let mut package = package(&archive, relative.to_str().unwrap(), compressed);
+        package.url = format!(
+            "https://github.com/rust-lang/rust-analyzer/releases/download/fixture-1/{asset}"
+        );
+        let cancel = AtomicBool::new(false);
+        manager
+            .activate(id, &package, &archive, &cancel, |_| {})
+            .unwrap();
+        let mut registration = manager.read(id).unwrap().unwrap();
+        let receipt = registration.managed.as_mut().unwrap();
+        receipt.executable_digest = None;
+        let legacy = receipt.clone();
+        let installed = manager
+            .root()
+            .join(id)
+            .join(&legacy.directory)
+            .join(relative);
+        manager.write(id, &registration).unwrap();
+
+        assert!(manager
+            .launch(id)
+            .unwrap_err()
+            .contains("needs verification"));
+
+        let mut untrusted = legacy.clone();
+        untrusted.source = format!(
+            "https://github.com/rust-lang/rust-analyzer/releases/download/../fixture-1/{asset}"
+        );
+        assert!(manager
+            .verify_legacy(id, &untrusted, &cancel, |_, _, _, _| panic!(
+                "untrusted download"
+            ))
+            .is_err());
+        let corrupted_archive = manager.verify_legacy(id, &legacy, &cancel, |_, target, _, _| {
+            fs::write(target, b"not the recorded archive").map_err(error)
+        });
+        assert!(corrupted_archive.unwrap_err().contains("archive checksum"));
+
+        let fetch = |url: &str, target: &Path, limit, _: &AtomicBool| {
+            assert_eq!(url, package.url);
+            assert_eq!(limit, DOWNLOAD_LIMIT);
+            fs::copy(&archive, target).map(|_| ()).map_err(error)
+        };
+        fs::write(&installed, b"locally changed executable").unwrap();
+        assert!(manager
+            .verify_legacy(id, &legacy, &cancel, fetch)
+            .unwrap_err()
+            .contains("differs from its verified release"));
+        assert_eq!(manager.read(id).unwrap().unwrap().managed.unwrap(), legacy);
+
+        fs::write(&installed, b"fixture executable").unwrap();
+        registration.arguments = Some(vec!["--user-preference".into()]);
+        manager
+            .verify_legacy(id, &legacy, &cancel, |url, target, limit, flag| {
+                manager.configure(id, registration.clone())?;
+                fetch(url, target, limit, flag)
+            })
+            .unwrap();
+        let verified = manager.read(id).unwrap().unwrap().managed.unwrap();
+        let mut expected = legacy;
+        expected.executable_digest = Some(image_digest(&File::open(&installed).unwrap()).unwrap());
+        assert_eq!(verified, expected);
+        assert_eq!(fs::read(&installed).unwrap(), b"fixture executable");
+        manager
+            .verify(id, &cancel, |_| panic!("already verified"))
+            .unwrap();
+        let (launch, _) = manager.launch(id).unwrap();
+        assert_eq!(launch.executable, installed);
+        assert_eq!(launch.arguments, ["--user-preference"]);
+    }
+
     #[test]
     fn verified_gzip_install_is_atomic_and_failed_upgrade_keeps_current() {
         let dir = tempfile::tempdir().unwrap();
@@ -1445,7 +1800,20 @@ mod tests {
             .managed
             .unwrap();
         assert_eq!(current.directory, original.directory);
-        assert!(manager.launch("rust-analyzer").is_ok());
+        let (_, lease, image) = manager.launch_checked("rust-analyzer").unwrap();
+        let image = image.unwrap();
+        #[cfg(windows)]
+        assert!(fs::write(&launch.executable, b"changed executable").is_err());
+        #[cfg(unix)]
+        {
+            fs::write(&launch.executable, b"changed executable").unwrap();
+            assert!(image.command().is_err());
+        }
+        drop(image);
+        drop(lease);
+        fs::write(&launch.executable, b"changed executable").unwrap();
+        let error = manager.launch("rust-analyzer").unwrap_err();
+        assert!(error.contains("managed server executable changed"));
     }
     #[cfg(unix)]
     #[test]
@@ -2093,7 +2461,7 @@ mod tests {
                 })
                 .unwrap();
             let r = manager.read(id).unwrap().unwrap();
-            let (launch, lease) = manager.launch(id).unwrap();
+            let (launch, lease, image) = manager.launch_checked(id).unwrap();
             eprintln!("{id}: {:?} {:?}", launch.executable, launch.arguments);
             let settings = ClientSettings {
                 configuration: r.configuration,
@@ -2105,6 +2473,7 @@ mod tests {
             let mut client = Client::start_owned(
                 launch,
                 lease,
+                image,
                 &root,
                 settings,
                 &AtomicBool::new(false),

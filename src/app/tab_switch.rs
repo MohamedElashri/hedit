@@ -59,19 +59,6 @@ fn take_exact_input(
     })
 }
 
-/// The key that selects a tab by position, for tabs 1 to 9.
-pub(super) const TAB_KEYS: [(Command, Key); 9] = [
-    (Command::Tab1, Key::Num1),
-    (Command::Tab2, Key::Num2),
-    (Command::Tab3, Key::Num3),
-    (Command::Tab4, Key::Num4),
-    (Command::Tab5, Key::Num5),
-    (Command::Tab6, Key::Num6),
-    (Command::Tab7, Key::Num7),
-    (Command::Tab8, Key::Num8),
-    (Command::Tab9, Key::Num9),
-];
-
 impl HeditApp {
     /// Make a tab the active one, as clicking it does.
     pub(super) fn select_tab(&mut self, index: usize) {
@@ -198,32 +185,23 @@ impl HeditApp {
         }
     }
     pub(super) fn tab_shortcuts(&mut self, ctx: &egui::Context) {
-        // Control+Tab on every platform, as Cmd+Tab switches applications on macOS.
-        let control = if cfg!(target_os = "macos") {
-            Modifiers::CTRL
-        } else {
-            Modifiers::COMMAND
-        };
-        let control_shift = Modifiers {
-            shift: true,
-            ..control
-        };
-        let position = if cfg!(target_os = "macos") {
-            Modifiers::COMMAND
-        } else {
-            Modifiers::ALT
-        };
-        let mut keys = vec![
-            (control_shift, Key::Tab, Command::RecentTabBack),
-            (control, Key::Tab, Command::RecentTab),
-            (control, Key::PageDown, Command::NextTab),
-            (control, Key::PageUp, Command::PreviousTab),
-        ];
-        keys.extend(TAB_KEYS.map(|(command, key)| (position, key, command)));
-        for (modifiers, key, command) in keys {
-            if !self.overridden(command) && take_exact(ctx, modifiers, key) {
-                self.execute(ctx, command);
-            }
-        }
+        self.dispatch_all_defaults(
+            ctx,
+            &[
+                Command::RecentTabBack,
+                Command::RecentTab,
+                Command::NextTab,
+                Command::PreviousTab,
+                Command::Tab1,
+                Command::Tab2,
+                Command::Tab3,
+                Command::Tab4,
+                Command::Tab5,
+                Command::Tab6,
+                Command::Tab7,
+                Command::Tab8,
+                Command::Tab9,
+            ],
+        );
     }
 }

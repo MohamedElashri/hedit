@@ -2,8 +2,86 @@
 //! cancelling look and behave the same everywhere.
 use super::*;
 
+/// Keep secondary labels readable on the workbench, including custom themes.
+pub(super) fn readable_text(
+    theme: &Theme,
+    preferred: hedit::theme::Rgb,
+    background: hedit::theme::Rgb,
+) -> egui::Color32 {
+    let black = hedit::theme::Rgb::new(0, 0, 0);
+    let white = hedit::theme::Rgb::new(255, 255, 255);
+    [preferred, theme.text]
+        .into_iter()
+        .find(|color| Theme::contrast(*color, background) >= 4.5)
+        .unwrap_or_else(|| {
+            if Theme::contrast(white, background) >= Theme::contrast(black, background) {
+                white
+            } else {
+                black
+            }
+        })
+        .color()
+}
+
+pub(super) fn focus_outline(ui: &egui::Ui, response: &egui::Response) {
+    if response.has_focus() && ui.is_rect_visible(response.rect) {
+        ui.painter().rect_stroke(
+            response.rect.shrink(1.0),
+            3.0,
+            egui::Stroke::new(1.0, ui.visuals().widgets.active.bg_stroke.color),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 pub(super) const TIP_LABEL: &str = "Leave a tip on Ko-fi";
 pub(super) const TIP_URL: &str = "https://ko-fi.com/melashri";
+
+pub(super) fn command_review<T>(
+    ctx: &egui::Context,
+    title: &str,
+    location: Option<&str>,
+    command: &str,
+    buttons: impl FnOnce(&mut egui::Ui) -> T,
+) -> egui::ModalResponse<T> {
+    let visible = |text: &str, multiline: bool| {
+        let mut output = String::new();
+        for ch in text.chars() {
+            if !(multiline && ch == '\n')
+                && (ch.is_control()
+                    || matches!(ch, '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            {
+                output.extend(ch.escape_unicode());
+            } else {
+                output.push(ch);
+            }
+        }
+        output
+    };
+    egui::Modal::new(egui::Id::unique("command-review")).show(ctx, |ui| {
+        ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 550.0));
+        ui.heading(visible(title, false));
+        egui::ScrollArea::vertical()
+            .max_height((ctx.viewport_rect().height() * 0.55).min(260.0))
+            .show(ui, |ui| {
+                if let Some(location) = location {
+                    ui.label("Working directory");
+                    ui.add(
+                        egui::Label::new(visible(location, false))
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                ui.label("Command");
+                ui.add(
+                    egui::Label::new(RichText::new(visible(command, true)).monospace())
+                        .wrap()
+                        .selectable(true),
+                );
+            });
+        ui.horizontal(buttons).inner
+    })
+}
 
 /// A font-independent split-pane icon that remains available when the sidebar
 /// is hidden. Use a regular button for keyboard activation and focus feedback.
@@ -30,6 +108,34 @@ pub(super) fn sidebar_button(
         shown,
     )
     .on_hover_text(format!("{label} · {shortcut}"))
+}
+
+pub(super) fn sidebar_frame(theme: &Theme) -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme.panel.color())
+        .inner_margin(egui::Margin::symmetric(8, 8))
+}
+
+pub(super) fn sidebar_header(
+    ui: &mut egui::Ui,
+    title: Option<&str>,
+    actions: impl FnOnce(&mut egui::Ui),
+) {
+    let metrics = hedit::ui_style::Metrics::for_ui(ui);
+    egui::containers::Sides::new()
+        .height(metrics.control)
+        .shrink_left()
+        .truncate()
+        .show(
+            ui,
+            |ui| {
+                if let Some(title) = title {
+                    ui.strong(title);
+                }
+            },
+            actions,
+        );
+    ui.add_space(metrics.padding);
 }
 
 /// The same workspace selector in Files and Source Control. Labels stay visible
@@ -222,8 +328,8 @@ pub(super) fn close_button(ui: &mut egui::Ui, hint: &str) -> egui::Response {
 
 /// Keep the dirty marker and close icon in the same hit target, without moving
 /// the title when hovering an unsaved tab.
-pub(super) fn tab_close_button(ui: &mut egui::Ui, dirty: bool) -> egui::Response {
-    close_control(ui, "Close tab", dirty)
+pub(super) fn tab_close_button(ui: &mut egui::Ui, dirty: bool, label: &str) -> egui::Response {
+    close_control(ui, label, dirty)
 }
 
 fn close_control(ui: &mut egui::Ui, hint: &str, dirty: bool) -> egui::Response {
@@ -235,6 +341,7 @@ fn close_control(ui: &mut egui::Ui, hint: &str, dirty: bool) -> egui::Response {
         if response.hovered() || response.has_focus() {
             ui.painter().rect_filled(rect, 3.0, visuals.weak_bg_fill);
         }
+        focus_outline(ui, &response);
         let cross = egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0));
         let color = if response.hovered() || response.has_focus() {
             visuals.fg_stroke.color
@@ -311,6 +418,25 @@ pub(super) fn dialog_buttons(
 mod tests {
     use super::*;
 
+    #[test]
+    fn small_workbench_text_uses_a_readable_foreground_on_the_actual_surface() {
+        for theme in [
+            Theme::default(),
+            Theme::paper(),
+            hedit::theme::builtin("Monokai").unwrap(),
+        ] {
+            for background in [theme.panel, theme.selection, theme.accent] {
+                let color = readable_text(&theme, theme.muted, background);
+                assert!(
+                    Theme::contrast(
+                        hedit::theme::Rgb::new(color.r(), color.g(), color.b()),
+                        background
+                    ) >= 4.5
+                );
+            }
+        }
+    }
+
     fn run(
         ctx: &egui::Context,
         events: Vec<egui::Event>,
@@ -363,7 +489,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut rect = egui::Rect::NOTHING;
         let output = run(&ctx, vec![], |ui| {
-            rect = tab_close_button(ui, true).rect;
+            rect = tab_close_button(ui, true, "Close tab").rect;
         });
         let original = rect;
         assert!(
@@ -371,7 +497,7 @@ mod tests {
             egui::Shape::Circle(circle) if circle.center == rect.center() && circle.radius == 3.0))
         );
         let output = run(&ctx, vec![egui::Event::PointerMoved(rect.center())], |ui| {
-            let response = tab_close_button(ui, true);
+            let response = tab_close_button(ui, true, "Close tab");
             assert_eq!(response.rect, original);
             assert!(response.hovered());
         });

@@ -170,7 +170,5 @@ jobs:
         with:
           key: remote-ssh
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test headless helper
-        run: make test-remote
       - name: Real SSH and deterministic client and worker crashes
         run: make test-remote-live

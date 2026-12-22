@@ -3,6 +3,46 @@ use hedit::{intelligence, projects, search};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct FormattingInput {
+    pub path: PathBuf,
+    language: &'static str,
+    user: projects::Defaults,
+    project: projects::Defaults,
+}
+
+impl FormattingInput {
+    pub(super) fn resolve(&self) -> Result<projects::ResolvedFormatting, String> {
+        projects::resolved_formatting(&self.path, self.language, &self.user, Some(&self.project))
+    }
+
+    fn formatting(&self) -> Result<projects::Formatting, String> {
+        projects::formatting(&self.path, self.language, &self.user, Some(&self.project))
+    }
+}
+
+pub(super) struct ProjectSnapshot {
+    state: projects::State,
+    drafts: Vec<(usize, Document)>,
+}
+
+impl ProjectSnapshot {
+    pub(super) fn read(mut self) -> Result<projects::State, String> {
+        let mut size = 0;
+        for (index, mut doc) in self.drafts {
+            let info = doc.info();
+            let text = doc.projection_text(0..info.size, 16 * 1024 * 1024, info.revision)?;
+            size += text.len();
+            if size > 32 * 1024 * 1024 {
+                return Err("Project workspace text exceeds 32 MiB; save some files first.".into());
+            }
+            self.state.tabs[index].text = Some(text);
+            self.state.tabs[index].baseline = doc.draft_baseline();
+        }
+        Ok(self.state)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(super) enum BindingCommand {
@@ -97,6 +137,43 @@ impl FindScope {
     }
 }
 
+struct SymbolDocument {
+    id: u64,
+    revision: u64,
+    page_start: u64,
+    path: Option<String>,
+}
+
+impl SymbolDocument {
+    fn new(buffer: &Buffer) -> Self {
+        Self {
+            id: buffer.view.id,
+            revision: buffer.page.info.revision,
+            page_start: buffer.page.start,
+            path: buffer.page.info.path.clone(),
+        }
+    }
+
+    fn matches(&self, buffer: &Buffer) -> bool {
+        self.id == buffer.view.id
+            && self.revision == buffer.page.info.revision
+            && self.page_start == buffer.page.start
+            && self.path == buffer.page.info.path
+    }
+}
+
+struct SymbolProject {
+    roots: Vec<PathBuf>,
+    open_documents: Vec<SymbolDocument>,
+}
+
+pub(super) struct SymbolLookup {
+    document: SymbolDocument,
+    project: Option<SymbolProject>,
+    pub job: jobs::Id,
+    pub results: Option<Vec<intelligence::Symbol>>,
+}
+
 #[derive(Default)]
 pub(super) struct Quality {
     pub conflict_path: Option<(PathBuf, usize)>,
@@ -144,14 +221,16 @@ pub(super) struct Quality {
     pub recent_open: bool,
     pub settings_project: bool,
     pub project_path: Option<PathBuf>,
+    pub project_switch: Option<jobs::Id>,
     pub project_settings: projects::Defaults,
     pub project_tasks: Vec<projects::Task>,
     pub last_project_task: Option<String>,
+    pub local_run_review: Option<super::build_panel::LocalRunReview>,
     pub last_remote_project_task: Option<(PathBuf, String)>,
     pub project_editor: project_settings::Editor,
     pub recent: Vec<PathBuf>,
     pub symbols_open: bool,
-    pub symbols: Vec<intelligence::Symbol>,
+    pub symbols: Option<SymbolLookup>,
     pub symbol_query: String,
     pub symbols_project: bool,
     pub diff_open: bool,
@@ -194,6 +273,16 @@ pub(super) struct Quality {
     pub incoming_error: Option<String>,
     pub incoming_job: Option<jobs::Id>,
 }
+
+impl Quality {
+    pub(super) fn promote_preview(&mut self, id: u64) {
+        if self.preview == Some(id) {
+            self.preview = None;
+            self.preview_group = None;
+        }
+    }
+}
+
 pub(super) struct LastFind {
     id: u64,
     revision: u64,
@@ -241,13 +330,31 @@ pub(super) struct FileAction {
     pub operation: FileOperation,
     pub skip_trash_confirmation: bool,
 }
+
+/// File actions work on the selected entry, including a symlink itself. Check
+/// both the session's named entry and the directory it resolves to.
+pub(super) fn check_recovery_path(path: &Path, session: &Path) -> Result<(), String> {
+    let overlaps = |root: &Path| root.starts_with(path) || path.starts_with(root);
+    if overlaps(session)
+        || hedit::folder::entry_path(session).is_ok_and(|root| overlaps(&root))
+        || session.canonicalize().is_ok_and(|root| overlaps(&root))
+    {
+        return Err("Hedit protects the active recovery data from file actions.".into());
+    }
+    Ok(())
+}
+
 pub(super) enum DiskVersion {
     Local(String),
     Host { path: PathBuf, digest: [u8; 32] },
 }
 
 pub(super) enum Event {
-    RunRustTests(super::rust_tests::Run),
+    RunRustTests {
+        run: super::rust_tests::Run,
+        document: u64,
+        revision: u64,
+    },
     /// Change markers: view, revision, mode, diff, and the text compared against.
     GitMarkers(u64, u64, String, String, Option<String>),
     Found(u64, Page, usize, usize, usize, String, search::Options),
@@ -267,6 +374,8 @@ pub(super) enum Event {
         Vec<hedit::advanced::Selection>,
     ),
     Diff(u64, u64, Option<DiskVersion>, String, bool),
+    LocalRunReview(super::build_panel::LocalRunReview),
+    LocalRunStarted(super::build_panel::StartedLocalRun),
     RemoteProjectTasks {
         project: PathBuf,
         catalog: hedit_core::project_tasks::Catalog,
@@ -278,13 +387,45 @@ pub(super) enum Event {
     FileChanged(PathBuf, Option<PathBuf>),
     FileRemovalFailed(String, Vec<(u64, hedit::document::RemovalState)>),
     ProjectSaved(PathBuf),
+    ProjectSettingsLoaded(Option<PathBuf>, Result<serde_json::Value, String>),
+    ProjectSettingsSaved(project_settings::SettingsSave, Result<(), String>),
 }
 
 pub(super) struct LoadedProject {
     path: PathBuf,
     project: projects::Project,
     state: Option<projects::State>,
+    legacy_workspace: Option<PathBuf>,
     tabs: Vec<(Document, Page, hedit::session::TabView)>,
+    source: ProjectSwitchSource,
+}
+
+struct ProjectSwitchSource {
+    editor: Arc<hedit::Editor>,
+    project: Option<PathBuf>,
+    open: Vec<(u64, u64)>,
+    closed: Vec<u64>,
+}
+
+impl ProjectSwitchSource {
+    fn open_documents(workspace: &Workspace) -> impl Iterator<Item = (u64, u64)> + '_ {
+        workspace
+            .open
+            .iter()
+            .map(|tab| (tab.view.id, tab.page.info.revision))
+    }
+
+    fn matches(&self, app: &HeditApp) -> bool {
+        Arc::ptr_eq(&self.editor, &app.workspace.editor)
+            && self.project == app.quality.project_path
+            && Self::open_documents(&app.workspace).eq(self.open.iter().copied())
+            && app
+                .workspace
+                .closed
+                .iter()
+                .map(|tab| tab.id)
+                .eq(self.closed.iter().copied())
+    }
 }
 
 /// Save-time cleanup preserves lines and only changes their trailing whitespace
@@ -320,7 +461,7 @@ impl HeditApp {
             .and_then(|s| eframe::get_value(s, "project_settings"))
             .unwrap_or_default();
         if let Some(path) = &self.quality.project_path {
-            if let Ok((project, _)) = projects::load(path) {
+            if let Ok(project) = projects::load_definition(path) {
                 self.quality.project_tasks = project.tasks;
                 self.quality.last_project_task = None;
                 self.quality.project_settings = project.settings;
@@ -329,7 +470,11 @@ impl HeditApp {
     }
     pub(super) fn quality_event(&mut self, ctx: &egui::Context, event: Event) {
         match event {
-            Event::RunRustTests(run) => self.start_rust_tests(ctx, run),
+            Event::RunRustTests {
+                run,
+                document,
+                revision,
+            } => self.start_rust_tests(ctx, run, document, revision),
             Event::Counterparts(view, source, found) => {
                 self.show_counterparts(ctx, view, source, found);
             }
@@ -485,7 +630,13 @@ impl HeditApp {
                 self.refresh_folder();
                 self.error = Some(error);
             }
-            Event::Symbols(symbols) => self.quality.symbols = symbols,
+            Event::Symbols(symbols) => {
+                if self.quality.symbols_open && self.symbols_current() {
+                    if let Some(lookup) = &mut self.quality.symbols {
+                        lookup.results = Some(symbols);
+                    }
+                }
+            }
             Event::Locations(references, name, found) => {
                 self.show_locations(ctx, references, name, found)
             }
@@ -500,6 +651,8 @@ impl HeditApp {
             Event::FileHistoryDiff(id, revision, text, diff) => {
                 self.finish_file_history_diff(id, revision, text, diff)
             }
+            Event::LocalRunReview(review) => self.receive_local_run_review(ctx, review),
+            Event::LocalRunStarted(started) => self.finish_local_run(ctx, started),
             Event::RemoteProjectTasks {
                 project,
                 catalog,
@@ -613,6 +766,12 @@ impl HeditApp {
                 self.recent_project(path);
                 self.notice = "Project and workspace saved.".into();
             }
+            Event::ProjectSettingsSaved(save, result) => {
+                self.finish_project_settings_save(save, result);
+            }
+            Event::ProjectSettingsLoaded(origin, result) => {
+                self.finish_project_settings_load(origin, result);
+            }
         }
         ctx.request_repaint();
     }
@@ -625,14 +784,20 @@ impl HeditApp {
             path,
             project,
             state,
+            legacy_workspace,
             tabs,
+            source,
         } = loaded;
         let saved_layout = state.is_some();
         let state = state.unwrap_or_default();
         self.workspace.editor.check_membership_writable()?;
+        if !source.matches(self) {
+            return Err(
+                "The workspace changed while the project was opening. Open the project again."
+                    .into(),
+            );
+        }
         self.cancel_open_reads();
-        self.workspace.checkpoint()?;
-        self.workspace.editor.check_membership_writable()?;
         self.quality.undo_buffers.clear();
         self.quality.replace_undo.clear();
         self.quality.undo_review = None;
@@ -688,6 +853,7 @@ impl HeditApp {
         self.settings.show_sidebar = true;
         self.quality.project_tasks = project.tasks;
         self.quality.last_project_task = None;
+        self.quality.local_run_review = None;
         self.quality.project_settings = project.settings;
         self.quality.project_path = Some(path.clone());
         self.recent_project(path);
@@ -711,6 +877,21 @@ impl HeditApp {
         }
         self.quality.preview = None;
         self.quality.navigation.clear();
+        if let Some(path) = legacy_workspace {
+            self.notifications.record(
+                notifications::Event {
+                    scope: notifications::Scope::Recovery,
+                    kind: notifications::Kind::Warning,
+                    message: format!(
+                        "Hedit could not determine which project owns the previous workspace. Its drafts are preserved in {}. Open that file to recover the drafts you recognize.",
+                        path.display(),
+                    ),
+                    action: None,
+                    context: None,
+                },
+                None,
+            );
+        }
         self.changed();
         self.focus_editor = true;
         ctx.request_repaint();
@@ -721,21 +902,13 @@ impl HeditApp {
         self.quality.recent.insert(0, path);
         self.quality.recent.truncate(20);
     }
-    pub(super) fn formatting(&self) -> Result<projects::Formatting, String> {
-        self.formatting_for(None)
-    }
     pub(super) fn formatting_for(
         &self,
         target: Option<&Path>,
     ) -> Result<projects::Formatting, String> {
-        self.formatting_with(target, &self.settings.defaults())
+        self.formatting_input(target).formatting()
     }
-    /// Formatting from `defaults`, then the project, then .editorconfig.
-    fn formatting_with(
-        &self,
-        target: Option<&Path>,
-        defaults: &projects::Defaults,
-    ) -> Result<projects::Formatting, String> {
+    pub(super) fn formatting_input(&self, target: Option<&Path>) -> FormattingInput {
         let b = self.active();
         let path = target
             .map(PathBuf::from)
@@ -753,33 +926,65 @@ impl HeditApp {
                 || b.language(),
                 |p| syntax::Language::detect(&p.file_name().unwrap_or_default().to_string_lossy()),
             );
-        projects::formatting(
-            &path,
-            language.id(),
-            defaults,
-            Some(&self.quality.project_settings),
-        )
+        let language = language.id();
+        let user = projects::Defaults {
+            formatting: self.settings.format.to_formatting(),
+            languages: self
+                .settings
+                .syntax_specific
+                .get(language)
+                .map(|value| (language.to_owned(), value.to_formatting()))
+                .into_iter()
+                .collect(),
+        };
+        let project = projects::Defaults {
+            formatting: self.quality.project_settings.formatting.clone(),
+            languages: self
+                .quality
+                .project_settings
+                .languages
+                .get(language)
+                .map(|value| (language.to_owned(), value.clone()))
+                .into_iter()
+                .collect(),
+        };
+        FormattingInput {
+            path,
+            language,
+            user,
+            project,
+        }
     }
     /// Set the active buffer's indentation from settings, the indentation the
     /// file already uses (with `detect_indentation`), and then project and
     /// .editorconfig rules, each overriding the previous.
     pub(super) fn apply_format_preferences(&mut self) {
-        let explicit = self.formatting_with(None, &projects::Defaults::default());
-        match self.formatting() {
-            Ok(mut format) => {
+        match self.formatting_input(None).resolve() {
+            Ok(projects::ResolvedFormatting {
+                mut formatting,
+                sources,
+            }) => {
                 let detected = self
                     .settings
                     .detect_indentation
                     .then(|| hedit::advanced::found_indentation(&self.active().page.text))
                     .flatten();
-                if let (Some((tabs, width)), Ok(explicit)) = (detected, &explicit) {
-                    if explicit.indent_style.is_none() {
-                        format.indent_style = Some(if tabs { "tabs" } else { "spaces" }.into());
+                if let Some((tabs, width)) = detected {
+                    use projects::FormattingSource::{EditorConfig, Project, ProjectLanguage};
+                    let explicit = |key| {
+                        matches!(
+                            sources.get(key),
+                            Some(Project | ProjectLanguage | EditorConfig { unset: false, .. })
+                        )
+                    };
+                    if !explicit("indent_style") {
+                        formatting.indent_style = Some(if tabs { "tabs" } else { "spaces" }.into());
                     }
-                    if explicit.indent_size.is_none() && width.is_some() {
-                        format.indent_size = width;
+                    if !explicit("indent_size") && width.is_some() {
+                        formatting.indent_size = width;
                     }
                 }
+                let format = formatting;
                 let b = &mut self.workspace.open[self.workspace.active];
                 let indentation = format.indent_style.map(|style| {
                     if matches!(style.as_str(), "tab" | "tabs") {
@@ -1009,19 +1214,18 @@ impl HeditApp {
             self.notice = "Find a match inside the selected text before replacing.".into();
             return;
         }
-        let result = (|| {
-            let found = search::matches(text, &self.query, &self.quality.options, scope.clone())?;
-            if !all && (found.len() != 1 || found[0] != scope) {
-                return Err("Find a matching selection before replacing.".into());
-            }
-            search::replace(
-                text,
-                &self.query,
-                &self.replacement,
-                &self.quality.options,
-                scope.clone(),
-            )
-        })();
+        let replace = if all {
+            search::replace
+        } else {
+            search::replace_selection
+        };
+        let result = replace(
+            text,
+            &self.query,
+            &self.replacement,
+            &self.quality.options,
+            scope,
+        );
         match result {
             Ok((text, count)) => {
                 let retained_scope = selection_scope.map(|selection| {
@@ -1254,9 +1458,10 @@ impl HeditApp {
                                 plan.path.display()
                             ));
                         }
-                        let current = std::fs::read(&plan.path).map_err(|e| e.to_string())?;
-                        use sha2::{Digest, Sha256};
-                        if <[u8; 32]>::from(Sha256::digest(current)) != plan.hash {
+                        let current = hedit_core::file_io::open_regular(&plan.path)
+                            .and_then(|file| hedit_core::file_io::sha256(file, search::FILE_LIMIT))
+                            .map_err(|error| error.to_string())?;
+                        if current != plan.hash {
                             return Err("A file changed since preview; search again.".into());
                         }
                         let mut candidate = doc.clone();
@@ -1435,46 +1640,47 @@ impl HeditApp {
             }
         });
     }
-    pub(super) fn project_snapshot(&self) -> Result<projects::State, String> {
+    pub(super) fn project_snapshot(&self) -> Result<ProjectSnapshot, String> {
         if self.workspace.open.len() > 200 {
             return Err("Project workspace snapshots support up to 200 tabs.".into());
         }
         let mut tabs = Vec::new();
-        let mut size = 0;
+        let mut drafts = Vec::new();
         for b in &self.workspace.open {
-            let text = if b.page.info.dirty || b.page.info.path.is_none() {
+            if b.page.info.dirty || b.page.info.path.is_none() {
                 let doc = self.workspace.editor.get(b.view.id)?;
-                let text = doc
-                    .lock()
-                    .map_err(|e| e.to_string())?
-                    .text(16 * 1024 * 1024)?;
-                size += text.len();
-                Some(text)
-            } else {
-                None
-            };
-            if size > 32 * 1024 * 1024 {
-                return Err("Project workspace text exceeds 32 MiB; save some files first.".into());
+                let draft = doc.lock().map_err(|e| e.to_string())?.workspace_snapshot();
+                if draft.is_ephemeral() || draft.revision() != b.page.info.revision {
+                    return Err(
+                        "A project draft changed before it could be captured. Try saving again."
+                            .into(),
+                    );
+                }
+                drafts.push((tabs.len(), draft));
             }
             tabs.push(projects::Tab {
                 path: b.page.info.path.as_ref().map(PathBuf::from),
-                text,
+                text: None,
                 view: b.view.clone(),
                 encoding: b.page.info.encoding.clone(),
                 bom: b.page.info.dirty.then_some(b.page.info.bom),
+                baseline: None,
             });
         }
-        Ok(projects::State {
-            tabs,
-            active: self.workspace.active,
-            pane_mode: self.panes.mode,
-            secondary: self
-                .panes
-                .secondary_id()
-                .and_then(|id| self.workspace.open.iter().position(|b| b.view.id == id)),
-            wrap: self.settings.word_wrap,
-            font_size: self.settings.font_size,
-            pane_views: serde_json::to_value(&self.panes).ok(),
+        Ok(ProjectSnapshot {
+            state: projects::State {
+                tabs,
+                active: self.workspace.active,
+                pane_mode: self.panes.mode,
+                secondary: self
+                    .panes
+                    .secondary_id()
+                    .and_then(|id| self.workspace.open.iter().position(|b| b.view.id == id)),
+                wrap: self.settings.word_wrap,
+                font_size: self.settings.font_size,
+                pane_views: serde_json::to_value(&self.panes).ok(),
+            },
+            drafts,
         })
     }
     pub(super) fn save_project(&mut self, ctx: &egui::Context, choose: bool) {
@@ -1500,6 +1706,8 @@ impl HeditApp {
         } else {
             self.quality.project_path.clone()
         };
+        let checkpoint = self.checkpoint_worker.clone();
+        let project_store = Arc::clone(&self.workspace.store);
         self.job(ctx, move || {
             let path = match path.or_else(|| {
                 rfd::FileDialog::new()
@@ -1524,7 +1732,10 @@ impl HeditApp {
                     }
                 }
             }
-            projects::save(&path, &project, &state)?;
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.wait();
+            }
+            let path = projects::save_for_session(&path, &project, &state.read()?, &project_store)?;
             Ok(Action::Quality(Box::new(Event::ProjectSaved(path))))
         });
     }
@@ -1538,12 +1749,28 @@ impl HeditApp {
         ctx: &egui::Context,
         path: Option<PathBuf>,
     ) -> Result<(), String> {
-        self.cancel_open_reads();
-        if let Some(current) = self.quality.project_path.clone() {
-            let state = self.project_snapshot()?;
-            projects::save_workspace(&current, &state)?;
+        if self.jobs.is_running() || self.closing || self.workspace.remote.is_some() {
+            return Err(
+                "Wait for the local workspace to be ready before opening a project.".into(),
+            );
         }
-        let editor = Arc::clone(&self.workspace.editor);
+        self.workspace.editor.check_membership_writable()?;
+        self.cancel_open_reads();
+        let previous = if let Some(current) = self.quality.project_path.clone() {
+            Some((current, self.project_snapshot()?))
+        } else {
+            None
+        };
+        let store = Arc::clone(&self.workspace.store);
+        let source = ProjectSwitchSource {
+            editor: Arc::clone(&self.workspace.editor),
+            project: self.quality.project_path.clone(),
+            open: ProjectSwitchSource::open_documents(&self.workspace).collect(),
+            closed: self.workspace.closed.iter().map(|tab| tab.id).collect(),
+        };
+        let recovery =
+            hedit::session::SessionSnapshot::capture(&source.editor, self.workspace.view())?;
+        let checkpoint = self.checkpoint_worker.clone();
         self.job(ctx, move || {
             let path = match path.or_else(|| {
                 rfd::FileDialog::new()
@@ -1553,89 +1780,157 @@ impl HeditApp {
                 Some(p) => p,
                 None => return Ok(Action::Nothing),
             };
-            let path = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
-            let (project, state) = projects::load_with_workspace(&path)?;
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.wait();
+            }
+            if let Some((current, snapshot)) = previous {
+                projects::save_workspace_for_session(&current, &snapshot.read()?, &store)?;
+            }
+            let projects::OpenedProject {
+                path,
+                project,
+                mut state,
+                legacy_workspace,
+            } = projects::open_project_for_session(&path, &store)?;
             let mut tabs = Vec::new();
-            for tab in state.iter().flat_map(|state| &state.tabs) {
-                let mut doc = if let Some(path) = &tab.path {
-                    Document::open_or_new_with_encoding(editor.id(), path, &tab.encoding)?
+            for tab in state.iter_mut().flat_map(|state| &mut state.tabs) {
+                let id = source.editor.id();
+                let mut doc = if let Some(text) = tab.text.take() {
+                    Document::restore_draft(
+                        id,
+                        tab.path.clone(),
+                        text,
+                        &tab.encoding,
+                        tab.bom,
+                        tab.baseline.take(),
+                    )?
                 } else {
-                    Document::empty(editor.id())
+                    let mut doc = if let Some(path) = &tab.path {
+                        Document::open_or_new_with_encoding(id, path, &tab.encoding)?
+                    } else {
+                        Document::empty(id)
+                    };
+                    if doc.info().encoding != tab.encoding {
+                        doc.set_encoding(&tab.encoding)?;
+                    }
+                    if let Some(bom) = tab.bom {
+                        doc.set_bom(bom)?;
+                    }
+                    doc
                 };
-                if let Some(text) = &tab.text {
-                    doc.replace(0, doc.info().size, text.clone(), doc.info().revision)?;
-                }
-                if doc.info().encoding != tab.encoding {
-                    doc.set_encoding(&tab.encoding)?;
-                }
-                if let Some(bom) = tab.bom {
-                    doc.set_bom(bom)?;
-                }
                 let page = doc.page(tab.view.page_start)?;
                 tabs.push((doc, page, tab.view.clone()));
             }
+            store.save_snapshot(recovery)?;
             Ok(Action::ProjectLoaded(Box::new(LoadedProject {
                 path,
                 project,
                 state,
+                legacy_workspace,
                 tabs,
+                source,
             })))
         });
+        self.quality.project_switch = self.jobs.active_id();
         Ok(())
     }
+    pub(super) fn project_symbols_available(&self) -> bool {
+        self.workspace.remote.is_none() && !self.workspace.folders.is_empty()
+    }
+
+    fn open_symbol_documents<'a>(
+        &'a self,
+        roots: &'a [PathBuf],
+    ) -> impl Iterator<Item = (&'a Path, &'a Buffer)> {
+        self.workspace.open.iter().filter_map(move |buffer| {
+            let path = Path::new(buffer.page.info.path.as_deref()?);
+            (!buffer.page.info.paged && roots.iter().any(|root| path.starts_with(root)))
+                .then_some((path, buffer))
+        })
+    }
+
+    pub(super) fn symbols_current(&self) -> bool {
+        let Some(lookup) = &self.quality.symbols else {
+            return false;
+        };
+        lookup.document.matches(self.active())
+            && lookup.project.is_some() == self.quality.symbols_project
+            && lookup.project.as_ref().is_none_or(|project| {
+                if !self.project_symbols_available()
+                    || !self
+                        .workspace
+                        .folders
+                        .iter()
+                        .map(|folder| Path::new(&folder.path))
+                        .eq(project.roots.iter().map(PathBuf::as_path))
+                {
+                    return false;
+                }
+                let mut documents = self.open_symbol_documents(&project.roots);
+                project.open_documents.iter().all(|source| {
+                    documents
+                        .next()
+                        .is_some_and(|(_, buffer)| source.matches(buffer))
+                }) && documents.next().is_none()
+            })
+    }
+
     pub(super) fn list_symbols(&mut self, ctx: &egui::Context) {
+        if self.jobs.is_running() || self.closing {
+            return;
+        }
         self.quality.symbols_open = true;
         self.quality.symbol_focus = true;
         self.focus_editor = false;
+        if !self.project_symbols_available() {
+            self.quality.symbols_project = false;
+        }
         let project = self.quality.symbols_project;
-        let roots = self
-            .workspace
-            .folders
-            .iter()
-            .map(|f| PathBuf::from(&f.path))
-            .collect::<Vec<_>>();
-        let current = self.active().page.text.clone();
-        let path = self
-            .active()
-            .page
-            .info
+        let roots = if project {
+            self.workspace
+                .folders
+                .iter()
+                .map(|f| PathBuf::from(&f.path))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let active = self.active();
+        let document = SymbolDocument::new(active);
+        let current = active.page.text.clone();
+        let path = document
             .path
-            .clone()
+            .as_deref()
             .map(PathBuf::from)
             .unwrap_or_default();
+        let mut open_documents = Vec::new();
         let overrides = self
-            .workspace
-            .open
-            .iter()
-            .filter(|b| !b.page.info.paged)
-            .filter_map(|b| {
-                b.page
-                    .info
-                    .path
-                    .as_ref()
-                    .map(|p| (PathBuf::from(p), b.page.text.clone()))
+            .open_symbol_documents(&roots)
+            .map(|(path, buffer)| {
+                open_documents.push(SymbolDocument::new(buffer));
+                (path.to_path_buf(), buffer.page.text.clone())
             })
             .collect::<std::collections::HashMap<_, _>>();
+        let scope = project.then(|| SymbolProject {
+            roots: roots.clone(),
+            open_documents,
+        });
         self.job_with_cancel(ctx, move |cancel| {
             let mut symbols = intelligence::symbols(&current, &path);
             if project {
                 for file in search::walk(&roots, "", &cancel)? {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Search cancelled.".into());
+                    }
                     if file == path {
                         continue;
                     }
                     let text = if let Some(text) = overrides.get(&file) {
                         text.clone()
                     } else {
-                        if std::fs::metadata(&file).map_or(true, |m| m.len() > search::FILE_LIMIT) {
-                            continue;
-                        }
-                        let Ok(bytes) = std::fs::read(&file) else {
-                            continue;
-                        };
-                        let Ok((text, _)) = hedit::text_encoding::decode(
-                            &bytes,
-                            hedit::text_encoding::detect(&bytes),
-                        ) else {
+                        let Ok(text) =
+                            hedit::text_encoding::read_detected(&file, search::FILE_LIMIT)
+                        else {
                             continue;
                         };
                         text
@@ -1647,6 +1942,12 @@ impl HeditApp {
                 }
             }
             Ok(Action::Quality(Box::new(Event::Symbols(symbols))))
+        });
+        self.quality.symbols = self.jobs.active_id().map(|job| SymbolLookup {
+            document,
+            project: scope,
+            job,
+            results: None,
         });
     }
     pub(super) fn navigation_mark(&mut self) {
@@ -1849,6 +2150,17 @@ impl HeditApp {
         else {
             return;
         };
+        let session = self.workspace.store.directory().to_owned();
+        let removal = matches!(operation, FileOperation::Trash | FileOperation::Delete);
+        // Removal must identify affected buffers before staging their recovery.
+        let removal_path =
+            (self.workspace.remote.is_none() && removal).then(|| hedit::folder::entry_path(&path));
+        if let Some(Ok(path)) = &removal_path {
+            if let Err(error) = check_recovery_path(path, &session) {
+                self.error = Some(error);
+                return;
+            }
+        }
         if operation == FileOperation::Trash && skip_trash_confirmation {
             self.settings.confirm_trash = false;
             self.flush_settings();
@@ -1856,6 +2168,13 @@ impl HeditApp {
         if operation != FileOperation::Duplicate {
             self.cancel_open_reads();
         }
+        let path = match removal_path.unwrap_or(Ok(path)) {
+            Ok(path) => path,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
         if let Some(remote) = self.workspace.remote.clone() {
             let name = self.quality.file_name.clone();
             self.job(ctx, move || {
@@ -1890,28 +2209,8 @@ impl HeditApp {
             });
             return;
         }
-        // Documents and roots use resolved paths. Normalize the source before
-        // mutation, while its ancestors still exist (e.g. macOS /var aliases).
-        let path = match hedit::folder::entry_path(&path) {
-            Ok(path) => path,
-            Err(error) => {
-                self.error = Some(error);
-                return;
-            }
-        };
-        if operation == FileOperation::Delete
-            && self
-                .workspace
-                .store
-                .directory()
-                .canonicalize()
-                .is_ok_and(|dir| dir.starts_with(&path) || path.starts_with(&dir))
-        {
-            self.error = Some("This deletion would remove the active recovery data.".into());
-            return;
-        }
         let name = self.quality.file_name.clone();
-        if matches!(operation, FileOperation::Trash | FileOperation::Delete) {
+        if removal {
             let mut preserved = Vec::new();
             let checkpoint = (|| {
                 for view in self
@@ -1968,6 +2267,10 @@ impl HeditApp {
             return;
         }
         self.job(ctx, move || {
+            // Resolve ancestors before the operation changes them, so document
+            // paths and the resulting change event refer to the same entry.
+            let path = hedit::folder::entry_path(&path)?;
+            check_recovery_path(&path, &session)?;
             let to = match operation {
                 FileOperation::Rename => Some(PathBuf::from(hedit::folder::rename_path(
                     path.to_string_lossy().into_owned(),
@@ -1980,10 +2283,11 @@ impl HeditApp {
                     else {
                         return Ok(Action::Nothing);
                     };
-                    Some(hedit::folder::move_path(
-                        &path,
+                    let target = hedit::folder::entry_path(
                         &parent.join(path.file_name().ok_or("Invalid name.")?),
-                    )?)
+                    )?;
+                    check_recovery_path(&target, &session)?;
+                    Some(hedit::folder::move_path(&path, &target)?)
                 }
                 FileOperation::Duplicate => {
                     let target = hedit::folder::duplicate_sibling(&path, &name)?;
@@ -2057,7 +2361,7 @@ impl HeditApp {
         let Some(incoming) = self.requests.take() else {
             return;
         };
-        let incoming = match incoming {
+        let mut incoming = match incoming {
             Ok(i) => i,
             Err(e) => {
                 self.error = Some(e);
@@ -2068,8 +2372,8 @@ impl HeditApp {
         let new_buffer = incoming.request.new_buffer;
         let spool = incoming.request.stdin.as_ref().map(|p| p.path());
         let files: Vec<PathBuf> = incoming.request.files.iter().map(|p| p.path()).collect();
-        if let Some(wait) = &incoming.request.wait {
-            self.wait_for(&files, wait.path());
+        if let Some(wait) = incoming.wait.take() {
+            self.wait_for_handoff(&files, wait);
         }
         self.pending_paths
             .extend(files.into_iter().map(|path| opening::PathRequest {
@@ -2087,8 +2391,9 @@ impl HeditApp {
         self.changed();
         if let Some(path) = spool {
             let editor = Arc::clone(&self.workspace.editor);
+            let session = self.workspace.store.directory().to_owned();
             self.job(ctx, move || {
-                let mut doc = Document::from_stdin(editor.id(), &path)?;
+                let mut doc = hedit::ipc::consume_stdin(&session, &path, editor.id())?;
                 let page = doc.page(0)?;
                 Ok(Action::Add(Box::new(doc), page, None))
             });

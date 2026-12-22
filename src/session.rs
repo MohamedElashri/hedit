@@ -5,14 +5,16 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    fs::{self, File},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
-use tempfile::{Builder, NamedTempFile};
+use tempfile::NamedTempFile;
 
 const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
+const BUFFER_PREFIX: &str = "buffers-";
+const BUFFER_MARKER: &str = ".hedit-buffer-generation";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,6 +131,7 @@ enum LoadState {
 #[derive(Default)]
 struct StoreState {
     lock: Option<File>,
+    _directory: Option<cap_std::fs::Dir>,
     loaded: LoadState,
     unrestored_open: Vec<SavedTab>,
     unrestored_closed: Vec<SavedTab>,
@@ -151,16 +154,8 @@ impl SessionSnapshot {
             .open
             .iter()
             .chain(&view.closed)
-            .map(|tab| Ok((tab.id, editor.get(tab.id)?)))
+            .map(|tab| Ok((tab.id, editor.get_local_checkpoint_document(tab.id)?)))
             .collect::<Result<_, String>>()?;
-        if view
-            .open
-            .iter()
-            .chain(&view.closed)
-            .any(|tab| editor.is_ephemeral(tab.id))
-        {
-            return Err("Remote workspace content cannot be saved to local recovery.".into());
-        }
         Ok(Self { view, documents })
     }
 }
@@ -176,6 +171,58 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Open session state without following a symlink or reparse point at its root.
+/// The returned directory can be used for capability-relative entry operations.
+pub fn open_private_directory(path: &Path, create: bool) -> std::io::Result<cap_std::fs::Dir> {
+    let open = || hedit_core::private_io::open_state_directory(path);
+    let directory = match open() {
+        Ok(directory) => directory,
+        Err(error) if create && error.kind() == ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(path)?;
+            open()?
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    verify_parentage(path)?;
+    Ok(cap_std::fs::Dir::from_std_file(directory))
+}
+
+#[cfg(unix)]
+fn verify_parentage(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = rustix::process::geteuid().as_raw();
+    // Inside a user or mount namespace the filesystem root's owner may not
+    // have ID 0. That owner already controls the path namespace.
+    let system_owner = fs::metadata("/")?.uid();
+    let absolute = std::path::absolute(path)?;
+    let canonical = absolute.canonicalize()?;
+    for candidate in [&absolute, &canonical] {
+        for parent in candidate.ancestors().skip(1) {
+            let directory = File::open(parent)?;
+            let metadata = directory.metadata()?;
+            if !metadata.is_dir()
+                || ![0, uid, system_owner].contains(&metadata.uid())
+                || metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0
+            {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "Session storage has a parent writable by other users.",
+                ));
+            }
+            crate::file_io::reject_extended_acl_grants(&directory)?;
+        }
+    }
+    Ok(())
+}
+
 // Syncing the files alone does not make directory entries durable on Unix.
 pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
@@ -186,17 +233,39 @@ pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {
 }
 
 fn read_manifest(path: &Path) -> Result<SavedSession, String> {
-    let file = crate::file_io::open_regular(path).map_err(err)?;
-    if file.metadata().map_err(err)?.len() > MANIFEST_LIMIT {
-        return Err("The session manifest exceeds 16 MiB.".into());
-    }
-    let saved: SavedSession =
-        serde_json::from_reader(file.take(MANIFEST_LIMIT + 1)).map_err(err)?;
+    let file = crate::file_io::open_regular_nofollow(path).map_err(err)?;
+    let saved: SavedSession = crate::projects::read_json_stream(
+        file,
+        MANIFEST_LIMIT,
+        "The session manifest exceeds 16 MiB.",
+    )?;
     if ![1, 2].contains(&saved.version) {
         return Err("Unrecognized session format.".into());
     }
     Ok(saved)
 }
+
+fn owns_buffer_generation(entry: &fs::DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_string_lossy()
+        .starts_with(BUFFER_PREFIX)
+        && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        && has_marker(&entry.path().join(BUFFER_MARKER))
+}
+
+fn has_marker(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+}
+
+fn session_entry_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(err(error)),
+    }
+}
+
 impl SessionStore {
     pub fn directory(&self) -> &Path {
         &self.directory
@@ -209,45 +278,39 @@ impl SessionStore {
     }
     fn acquire(&self, state: &mut StoreState) -> Result<(), String> {
         if state.lock.is_none() {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(&self.directory).map_err(err)?;
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(self.directory.join("session.lock"))
-                .map_err(err)?;
+            let directory = open_private_directory(&self.directory, true).map_err(err)?;
+            let lock =
+                crate::file_io::open_regular_lock(&self.directory.join("session.lock"), true)
+                    .map_err(err)?;
             lock.try_lock()
                 .map_err(|e| format!("Session storage is in use by another hedit process: {e}"))?;
             state.lock = Some(lock);
+            state._directory = Some(directory);
         }
         Ok(())
     }
-    // Keep each failed session in its own directory, retaining relative paths.
-    // The marker lets startup finish an archive interrupted between renames.
+    // Keep each failed manifest and its marked buffer directories together.
+    // Unmarked legacy buffers remain in place. The archive marker lets startup
+    // finish an interrupted move.
     fn finish_preservation(&self, archive: &Path) -> Result<(), String> {
         let manifest = self.directory.join("session.json");
-        if manifest.try_exists().map_err(err)? {
+        if session_entry_exists(&manifest)? {
             fs::rename(&manifest, archive.join("session.json")).map_err(err)?;
         }
         let backup = self.directory.join("session.previous.json");
-        if backup.try_exists().map_err(err)? {
+        if session_entry_exists(&backup)? {
             fs::rename(&backup, archive.join("session.previous.json")).map_err(err)?;
         }
         for entry in fs::read_dir(&self.directory).map_err(err)? {
             let entry = entry.map_err(err)?;
-            if entry.file_name().to_string_lossy().starts_with("buffers-") {
+            if owns_buffer_generation(&entry) {
                 fs::rename(entry.path(), archive.join(entry.file_name())).map_err(err)?;
             }
         }
-        fs::remove_file(archive.join("preserving")).map_err(err)
+        sync_directory(archive)?;
+        sync_directory(&self.directory)?;
+        fs::remove_file(archive.join("preserving")).map_err(err)?;
+        sync_directory(archive)
     }
     fn finish_pending_preservations(&self) -> Result<(), String> {
         for entry in fs::read_dir(&self.directory).map_err(err)? {
@@ -257,7 +320,7 @@ impl SessionStore {
                 .to_string_lossy()
                 .starts_with("preserved-")
                 && entry.file_type().map_err(err)?.is_dir()
-                && entry.path().join("preserving").try_exists().map_err(err)?
+                && has_marker(&entry.path().join("preserving"))
             {
                 self.finish_preservation(&entry.path())?;
             }
@@ -265,15 +328,15 @@ impl SessionStore {
         Ok(())
     }
     fn preserve_previous(&self, reason: String) -> Result<RestoredSession, String> {
-        let archive = Builder::new()
-            .prefix("preserved-")
-            .tempdir_in(&self.directory)
-            .map_err(err)?;
+        let archive =
+            hedit_core::private_io::temp_directory(&self.directory, "preserved-").map_err(err)?;
         File::create(archive.path().join("preserving"))
             .map_err(err)?
             .sync_all()
             .map_err(err)?;
         let archive = archive.keep();
+        sync_directory(&archive)?;
+        sync_directory(&self.directory)?;
         self.finish_preservation(&archive).map_err(|error| {
             format!(
                 "Could not archive the previous session: {error}. Its data remains in {} and {}.",
@@ -282,7 +345,7 @@ impl SessionStore {
             )
         })?;
         Ok(RestoredSession {
-            errors: vec![format!("{reason} The previous manifest and buffers were preserved in {}. A fresh session has started.", archive.display())],
+            errors: vec![format!("{reason} The previous manifest was preserved in {}. Recovery buffers were retained there or in the session directory. A fresh session has started.", archive.display())],
             ..RestoredSession::default()
         })
     }
@@ -315,8 +378,19 @@ impl SessionStore {
                     // Keep all generations after a fallback: a newer buffer may
                     // still be recoverable even though its manifest is damaged.
                     let archive = self.directory.join("preserved-manifests");
-                    fs::create_dir_all(&archive).map_err(err)?;
-                    if primary.try_exists().map_err(err)? {
+                    match fs::create_dir(&archive) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                            if !fs::symlink_metadata(&archive).map_err(err)?.is_dir() {
+                                return Err(format!(
+                                    "The session archive path {} must be a directory.",
+                                    archive.display()
+                                ));
+                            }
+                        }
+                        Err(error) => return Err(err(error)),
+                    }
+                    if session_entry_exists(&primary)? {
                         let unique = NamedTempFile::new_in(&archive).map_err(err)?;
                         fs::rename(&primary, unique.path()).map_err(err)?;
                         let _ = unique.keep().map_err(err)?;
@@ -326,10 +400,7 @@ impl SessionStore {
                     warnings.push(format!("Latest session unavailable ({error}). Restored the previous checkpoint. All buffer generations were retained for manual recovery in {}.", self.directory.display()));
                     saved
                 }
-                Err(_)
-                    if !primary.try_exists().map_err(err)?
-                        && !backup.try_exists().map_err(err)? =>
-                {
+                Err(_) if !session_entry_exists(&primary)? && !session_entry_exists(&backup)? => {
                     SavedSession {
                         version: 2,
                         open: vec![],
@@ -447,10 +518,8 @@ impl SessionStore {
             }
             LoadState::Pending => return Err("The previous session has not been restored.".into()),
         }
-        let stage = Builder::new()
-            .prefix("buffers-")
-            .tempdir_in(&self.directory)
-            .map_err(err)?;
+        let stage =
+            hedit_core::private_io::temp_directory(&self.directory, BUFFER_PREFIX).map_err(err)?;
         let relative = Path::new(
             stage
                 .path()
@@ -529,19 +598,22 @@ impl SessionStore {
             return Err("The session manifest exceeds 16 MiB. The previous checkpoint was retained; save buffers to files and reduce open/closed history.".into());
         }
         index.as_file().sync_all().map_err(err)?;
+        File::create(stage.path().join(BUFFER_MARKER))
+            .map_err(err)?
+            .sync_all()
+            .map_err(err)?;
         sync_directory(stage.path())?;
         let _kept = stage.keep();
         // Preserve a complete previous manifest before replacing the current one.
         // Its buffer generations participate in reclamation below.
         let previous = read_manifest(&self.directory.join("session.json")).ok();
+        let backup_path = self.directory.join("session.previous.json");
         if let Some(previous) = &previous {
             let mut backup = NamedTempFile::new_in(&self.directory).map_err(err)?;
             serde_json::to_writer(&mut backup, previous).map_err(err)?;
             backup.flush().map_err(err)?;
             backup.as_file().sync_all().map_err(err)?;
-            backup
-                .persist(self.directory.join("session.previous.json"))
-                .map_err(err)?;
+            backup.persist(&backup_path).map_err(err)?;
         }
         sync_directory(&self.directory)?;
         index
@@ -577,34 +649,34 @@ impl SessionStore {
                 failures.join("\n")
             ))
         };
-        // Only reclaim generations absent from the newly committed manifest.
-        let keep: std::collections::HashSet<_> = saved
-            .open
-            .iter()
-            .chain(&saved.closed)
-            .chain(previous.iter().flat_map(|p| p.open.iter().chain(&p.closed)))
-            .chain(
-                read_manifest(&self.directory.join("session.previous.json"))
-                    .ok()
-                    .iter()
-                    .flat_map(|p| p.open.iter().chain(&p.closed)),
-            )
-            .flat_map(|tab| tab.document.buffers())
-            .filter_map(|path| path.components().next())
-            .map(|c| c.as_os_str().to_os_string())
-            .collect();
         if !state.unrestored_open.is_empty()
             || !state.unrestored_closed.is_empty()
             || self.directory.join("preserved-manifests").exists()
         {
             return result;
         }
+        let backup = match previous {
+            Some(previous) => Some(previous),
+            None => match read_manifest(&backup_path) {
+                Ok(backup) => Some(backup),
+                Err(_) if session_entry_exists(&backup_path) == Ok(false) => None,
+                // An unreadable backup may still reference recoverable text.
+                Err(_) => return result,
+            },
+        };
+        // Only reclaim hedit generations absent from both manifests.
+        let keep: std::collections::HashSet<_> = saved
+            .open
+            .iter()
+            .chain(&saved.closed)
+            .chain(backup.iter().flat_map(|p| p.open.iter().chain(&p.closed)))
+            .flat_map(|tab| tab.document.buffers())
+            .filter_map(|path| path.components().next())
+            .map(|c| c.as_os_str().to_os_string())
+            .collect();
         if let Ok(entries) = fs::read_dir(&self.directory) {
             for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with("buffers-")
-                    && !keep.contains(&entry.file_name())
-                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
-                {
+                if !keep.contains(&entry.file_name()) && owns_buffer_generation(&entry) {
                     let _ = fs::remove_dir_all(entry.path());
                 }
             }

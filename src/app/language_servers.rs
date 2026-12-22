@@ -82,7 +82,6 @@ pub(super) struct LanguageServers {
     snapshots: Vec<Snapshot>,
     observed: Option<(Vec<Snapshot>, Instant)>,
     diagnostics: BTreeMap<PathBuf, Vec<Diagnostics>>,
-    pub(super) problems: bool,
     problem_rows: Option<Arc<Vec<ProblemRow>>>,
     problem_build_key: (u64, usize),
     problems_ui: problems::State,
@@ -374,12 +373,9 @@ impl HeditApp {
     }
     fn language_root(&self, path: &Path) -> PathBuf {
         self.workspace
-            .folders
-            .iter()
-            .map(|f| PathBuf::from(&f.path))
-            .filter(|r| path.starts_with(r))
-            .max_by_key(|r| r.components().count())
-            .or_else(|| path.parent().map(PathBuf::from))
+            .containing_root(path)
+            .or_else(|| path.parent())
+            .map(Path::to_path_buf)
             .unwrap_or_default()
     }
 
@@ -1412,6 +1408,15 @@ impl HeditApp {
                 .iter()
                 .find(|e| e.id == id)
                 .cloned();
+            let needs_verification = managed
+                && installed.as_ref().is_some_and(|entry| {
+                    entry.registration.external.is_none()
+                        && entry
+                            .registration
+                            .managed
+                            .as_ref()
+                            .is_some_and(|receipt| receipt.executable_digest.is_none())
+                });
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&id);
                 ui.weak(languages.join(", "));
@@ -1428,6 +1433,9 @@ impl HeditApp {
                     });
                 } else {
                     ui.weak("Available");
+                }
+                if needs_verification {
+                    ui.weak("Verification required");
                 }
             });
             if !requirements.is_empty() {
@@ -1461,6 +1469,9 @@ impl HeditApp {
             let busy = self.languages.managing();
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    if needs_verification && ui.button("Verify installed version").clicked() {
+                        self.manage_language_server(Operation::Verify { id: id.clone() });
+                    }
                     if managed
                         && ui
                             .button(
@@ -2361,6 +2372,9 @@ mod tests {
             Operation::Install {
                 id: "fixture".into(),
             },
+            Operation::Verify {
+                id: "fixture".into(),
+            },
             Operation::Remove {
                 id: "fixture".into(),
             },
@@ -2456,7 +2470,7 @@ mod tests {
                 "severity":2,"message":"unexpected line"
             })],
         });
-        app.languages.problems = true;
+        app.set_panel(workbench_panel::Panel::Problems);
         let draw = |app: &mut HeditApp, events| {
             crate::app::tests::run_pass(
                 &ctx,
@@ -2530,7 +2544,7 @@ mod tests {
         );
         assert_eq!(app.active().page.text, "fo");
         app.execute(&ctx, Command::LanguageProblems);
-        assert!(app.languages.problems);
+        assert_eq!(app.active_panel(), Some(workbench_panel::Panel::Problems));
         assert!(app
             .languages
             .diagnostics

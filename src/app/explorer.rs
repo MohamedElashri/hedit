@@ -152,7 +152,6 @@ impl HeditApp {
             directory,
             name,
             focus: true,
-            inline: true,
             rename: source,
             error: None,
             pending: false,
@@ -212,11 +211,15 @@ impl HeditApp {
             self.notice = error.clone();
         }
         if cancel {
-            self.project.create = None;
-            self.project.tree = None;
+            self.cancel_explorer_entry(ui.ctx());
         } else if submit {
             self.submit_explorer_entry(ui.ctx());
         }
+    }
+    fn cancel_explorer_entry(&mut self, ctx: &egui::Context) {
+        self.project.create = None;
+        self.project.tree = None;
+        self.focus_explorer(ctx);
     }
     pub(super) fn submit_explorer_entry(&mut self, ctx: &egui::Context) {
         if self.jobs.is_running() || self.closing {
@@ -247,10 +250,18 @@ impl HeditApp {
             }
         }
         self.project.create.as_mut().unwrap().pending = true;
+        let session = self
+            .workspace
+            .remote
+            .is_none()
+            .then(|| self.workspace.store.directory().to_owned());
         self.job(ctx, move || {
             let result = (|| {
                 if let Some(path) = rename {
                     let source = hedit::folder::entry_path(&path)?;
+                    if let Some(session) = &session {
+                        quality::check_recovery_path(&source, session)?;
+                    }
                     let target =
                         hedit::folder::rename_path(source.to_string_lossy().into_owned(), name)?;
                     Ok(EntryOutcome::Renamed(source, PathBuf::from(target)))
@@ -351,9 +362,7 @@ impl HeditApp {
         let focused = ctx.memory(|m| m.focused());
         if focused == Some(egui::Id::unique("explorer-entry-name")) {
             if tab_switch::take_exact(ctx, Modifiers::NONE, Key::Escape) {
-                self.project.create = None;
-                self.project.tree = None;
-                self.focus_explorer(ctx);
+                self.cancel_explorer_entry(ctx);
                 return true;
             }
             return false;
@@ -383,19 +392,16 @@ impl HeditApp {
                     || modifiers.alt
                     || configured
                         .iter()
-                        .filter(|b| {
-                            !b.editor_only
-                                && b.command.builtin().is_some_and(|command| {
+                        .filter(|resolved| {
+                            !resolved.binding.editor_only
+                                && resolved.binding.command.builtin().is_some_and(|command| {
                                     command != Command::LanguageRename || personal_rename
                                 })
                         })
-                        .any(|b| {
-                            chords::parse(&b.shortcut)
-                                .ok()
-                                .and_then(|k| k.first().copied())
-                                .is_some_and(|s| {
-                                    s.logical_key == *key && modifiers.matches_exact(s.modifiers)
-                                })
+                        .any(|resolved| {
+                            resolved.keys.first().is_some_and(|s| {
+                                s.logical_key == *key && modifiers.matches_exact(s.modifiers)
+                            })
                         })
             })
         });

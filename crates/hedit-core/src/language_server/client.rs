@@ -1,7 +1,7 @@
 //! One stdio JSON-RPC session. All waits happen on a workspace worker.
 use super::{
     error,
-    manager::{check_cancel, Launch},
+    manager::{check_cancel, Launch, ManagedImage},
     text::{self, Encoding},
     wire::{self, Limits},
 };
@@ -15,6 +15,106 @@ use std::{
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
+
+const DIAGNOSTIC_BYTES: usize = 256 * 1024;
+const NOTIFICATION_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) struct DiagnosticNotification {
+    pub uri: String,
+    pub version: Option<u64>,
+    pub items: Vec<(Value, usize)>,
+    bytes: usize,
+}
+
+impl DiagnosticNotification {
+    fn parse(value: Value) -> Option<Self> {
+        let Value::Object(mut envelope) = value else {
+            return None;
+        };
+        let Value::Object(mut params) = envelope.remove("params")? else {
+            return None;
+        };
+        let Value::String(uri) = params.remove("uri")? else {
+            return None;
+        };
+        if uri.len() > 8192 {
+            return None;
+        }
+        let version = match params.remove("version") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64()?),
+        };
+        let Value::Array(values) = params.remove("diagnostics")? else {
+            return None;
+        };
+        drop(params);
+        let mut remaining = DIAGNOSTIC_BYTES;
+        let items = values
+            .into_iter()
+            .take(1000)
+            .filter_map(|item| {
+                let bytes = serde_json::to_vec(&item).ok()?.len();
+                if bytes > 8192 || bytes > remaining {
+                    return None;
+                }
+                remaining -= bytes;
+                Some((item, bytes))
+            })
+            .collect();
+        let bytes = uri.len() + DIAGNOSTIC_BYTES - remaining;
+        Some(Self {
+            uri,
+            version,
+            items,
+            bytes,
+        })
+    }
+
+    fn enqueue(self, queue: &mut VecDeque<Self>) {
+        queue.retain(|old| old.uri != self.uri);
+        let mut bytes = queue.iter().map(|old| old.bytes).sum::<usize>() + self.bytes;
+        while bytes > NOTIFICATION_BYTES || queue.len() >= 32 {
+            bytes -= queue.pop_front().unwrap().bytes;
+        }
+        queue.push_back(self);
+    }
+}
+
+fn configuration_items<'a>(
+    params: &Value,
+    configuration: &'a Value,
+    section_name: &str,
+) -> Result<Vec<&'a Value>, String> {
+    let mut budget = Limits::BUILTIN.message_bytes() - 32 * 1024;
+    let Some(items) = params["items"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let values = items
+        .iter()
+        .take(128)
+        .map(|item| {
+            let section = item["section"].as_str().unwrap_or("");
+            let value = if section.is_empty() {
+                configuration
+            } else {
+                let value = section.split('.').fold(configuration, |value, key| {
+                    value.get(key).unwrap_or(&Value::Null)
+                });
+                if value.is_null() && section == section_name {
+                    configuration
+                } else {
+                    value
+                }
+            };
+            budget = budget
+                .checked_sub(serde_json::to_vec(value).map_err(error)?.len() + 1)
+                .ok_or("Language-server configuration reply exceeds its size limit.")?;
+            Ok(value)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    wire::check_result_array(&values, Limits::BUILTIN).map_err(error)?;
+    Ok(values)
+}
 
 /// The workspace owner can terminate children immediately when dropped, even
 /// if its worker is waiting for a response. Reaping stays on the worker.
@@ -125,7 +225,7 @@ pub(crate) struct Client {
     output: mpsc::Receiver<Result<Value, String>>,
     pub encoding: Encoding,
     pub capabilities: Value,
-    pub notifications: VecDeque<Value>,
+    pub notifications: VecDeque<DiagnosticNotification>,
     pub logs: Arc<std::sync::Mutex<VecDeque<String>>>,
     next: u64,
     configuration: Value,
@@ -155,6 +255,7 @@ impl Client {
         Self::start_owned(
             launch,
             lease,
+            None,
             root,
             ClientSettings {
                 initialization_options: configuration.clone(),
@@ -170,13 +271,17 @@ impl Client {
     pub fn start_owned(
         launch: Launch,
         lease: File,
+        image: Option<ManagedImage>,
         root: &Path,
         settings: ClientSettings,
         cancel: &AtomicBool,
         processes: Arc<Processes>,
     ) -> Result<Self, String> {
         let root_uri = text::uri(root)?;
-        let mut command = Command::new(&launch.executable);
+        let mut command = match image.as_ref() {
+            Some(image) => image.command()?,
+            None => Command::new(&launch.executable),
+        };
         command
             .args(&launch.arguments)
             .envs(&settings.environment)
@@ -192,6 +297,7 @@ impl Client {
             Ok(())
         };
         let mut child = processes.spawn(command, check_start, &launch.executable)?;
+        drop(image);
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
@@ -386,13 +492,16 @@ impl Client {
             if let Some(id) = value.get("id") {
                 let response = match method {
                     "workspace/configuration" => {
-                        json!({"jsonrpc":"2.0","id":id,"result":value["params"]["items"].as_array().map(|items|items.iter().take(128).map(|i|{
-                        let section=i["section"].as_str().unwrap_or("");
-                        if section.is_empty(){self.configuration.clone()}else{
-                            let value=section.split('.').fold(&self.configuration,|v,k|v.get(k).unwrap_or(&Value::Null));
-                            if value.is_null() && section==self.configuration_section{self.configuration.clone()}else{value.clone()}
+                        match configuration_items(
+                            &value["params"],
+                            &self.configuration,
+                            &self.configuration_section,
+                        ) {
+                            Ok(items) => json!({"jsonrpc":"2.0","id":id,"result":items}),
+                            Err(message) => {
+                                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":message}})
+                            }
                         }
-                    }).collect::<Vec<_>>()).unwrap_or_default()})
                     }
                     "workspace/workspaceFolders" => {
                         json!({"jsonrpc":"2.0","id":id,"result":[{"uri":self.root,"name":"workspace"}]})
@@ -409,24 +518,9 @@ impl Client {
                 };
                 self.send(response)?;
             } else if method == "textDocument/publishDiagnostics" {
-                let mut value = value;
-                let mut remaining = 256 * 1024;
-                if let Some(items) = value["params"]["diagnostics"].as_array_mut() {
-                    items.truncate(1000);
-                    items.retain(|item| match serde_json::to_vec(item) {
-                        Ok(bytes) if bytes.len() <= 8192 && bytes.len() <= remaining => {
-                            remaining -= bytes.len();
-                            true
-                        }
-                        _ => false,
-                    });
+                if let Some(notification) = DiagnosticNotification::parse(value) {
+                    notification.enqueue(&mut self.notifications);
                 }
-                let uri = value["params"]["uri"].clone();
-                self.notifications.retain(|old| old["params"]["uri"] != uri);
-                if self.notifications.len() == 32 {
-                    self.notifications.pop_front();
-                }
-                self.notifications.push_back(value);
             } else if matches!(method, "window/logMessage" | "window/showMessage") {
                 if let Some(message) = value["params"]["message"].as_str() {
                     if let Ok(mut logs) = self.logs.lock() {
@@ -512,4 +606,63 @@ pub(crate) fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>, S
 fn write_frame(out: &mut impl Write, frame: &[u8]) -> Result<(), String> {
     out.write_all(frame).map_err(error)?;
     out.flush().map_err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_retain_the_latest_uri_under_the_aggregate_limit() {
+        let diagnostic = json!({"message": "a".repeat(4096)});
+        let envelope = |index| {
+            json!({"params":{
+                "uri":format!("file:///workspace/{index}"),
+                "version":index,
+                "diagnostics":vec![diagnostic.clone(); 64],
+            }})
+        };
+        let mut queue = VecDeque::new();
+        for index in 0..10 {
+            DiagnosticNotification::parse(envelope(index))
+                .unwrap()
+                .enqueue(&mut queue);
+        }
+        assert!(queue.iter().map(|item| item.bytes).sum::<usize>() <= NOTIFICATION_BYTES);
+        assert!(queue.len() < 10);
+        DiagnosticNotification::parse(json!({"params":{
+            "uri":"file:///workspace/9",
+            "version":10,
+            "diagnostics":[],
+        }}))
+        .unwrap()
+        .enqueue(&mut queue);
+        assert_eq!(
+            queue
+                .iter()
+                .filter(|item| item.uri == "file:///workspace/9")
+                .count(),
+            1
+        );
+        let last = queue.back().unwrap();
+        assert_eq!(last.version, Some(10));
+        assert!(last.items.is_empty());
+    }
+
+    #[test]
+    fn configuration_reply_checks_repeated_values_before_building_the_envelope() {
+        let configuration = json!({"language":{"value":"x".repeat(200 * 1024)}});
+        let its_section = json!({"items":[{"section":"language"}]});
+        assert_eq!(
+            configuration_items(&its_section, &configuration, "").unwrap(),
+            vec![&configuration["language"]]
+        );
+        let many = json!({"items":vec![json!({}); 128]});
+        assert!(configuration_items(&many, &configuration, "")
+            .unwrap_err()
+            .contains("size limit"));
+
+        let many_nodes = json!({"values":vec![Value::Null; 4096]});
+        assert!(configuration_items(&many, &many_nodes, "").is_err());
+    }
 }

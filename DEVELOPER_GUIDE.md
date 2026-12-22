@@ -30,9 +30,10 @@ CI). Override with `ZIG` or select the setup interpreter with `PYTHON`. First se
 needs network access and pip. Offline builds can supply `GHOSTTY_SOURCE_DIR` and
 `GHOSTTY_ZIG_SYSTEM_DIR`; see the [bindings build instructions](https://github.com/Uzaaft/libghostty-rs#building).
 
-Launches detach after window readiness; later errors go to the session's
-`hedit.log`. Isolate GUI tests with a fresh session and temporary XDG
-config/data/cache/state roots.
+The launcher returns once the window is ready. It opens the session's
+`hedit.log` as a regular file before reading stdin. The child writes diagnostics
+there. Isolate GUI tests with a fresh session and temporary XDG config, data,
+cache, and state roots.
 
 ## Build storage and cleanup
 
@@ -97,7 +98,7 @@ required platform checks.
 | `make test-renderer` | Patched egui/epaint tests |
 | `make test-remote` | Headless helper and recovery tests |
 | `make test-remote-live` | Disposable SSH, crashes, reconnects; requires `sshd` |
-| `cargo test --locked --no-default-features` | Without terminal support |
+| `(umask 077 && cargo test --locked --no-default-features)` | Without terminal support on Unix, with private session fixtures |
 | `make test-macos` | macOS-applicable tests |
 | `make workflow-lint` | Actions checks; requires `actionlint` |
 | `make help` | Targets and overrides |

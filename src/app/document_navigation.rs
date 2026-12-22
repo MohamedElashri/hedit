@@ -119,13 +119,7 @@ impl HeditApp {
             }
             return;
         }
-        let root = self
-            .workspace
-            .folders
-            .iter()
-            .filter(|f| Path::new(path).starts_with(&f.path))
-            .max_by_key(|f| f.path.len())
-            .map(|f| Path::new(&f.path));
+        let root = self.workspace.containing_root(Path::new(path));
         let can_reveal = root.is_some();
         let group = self.panes.focused_id();
         let (crumbs, fresh) = self

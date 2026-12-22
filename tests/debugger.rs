@@ -80,6 +80,7 @@ for command in sys.stdin:
     if 'flood' in command:
         for i in range(50):
             print('x'*20000, flush=True)
+        print('FLOOD_COMPLETE', flush=True)
     print('^done', flush=True)
 "##,
     )
@@ -102,11 +103,13 @@ for command in sys.stdin:
     }
     assert_eq!(session.state, State::Stopped);
     session.console("flood").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !session.transcript.contains("FLOOD_COMPLETE") && Instant::now() < deadline {
         session.poll();
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert!(session.transcript.contains("FLOOD_COMPLETE"));
+    assert!(session.transcript.len() > OUTPUT_LIMIT / 2);
     assert!(session.transcript.len() <= OUTPUT_LIMIT);
     session.stop();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -116,6 +119,92 @@ for command in sys.stdin:
     }
     assert_eq!(session.state, State::Exited);
     assert!(!Path::new("forbidden").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn debugger_stop_and_drop_do_not_wait_for_blocked_input_and_clean_up_children() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let running = |pid: u32| {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")
+                    .map(|(_, rest)| !rest.starts_with("Z "))
+            })
+            .unwrap_or(false)
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let fake = directory.path().join("fake-cuda-gdb");
+    fs::write(
+        &fake,
+        r#"#!/usr/bin/env python3
+import os, subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])
+Path('pids.tmp').write_text(f'{os.getpid()} {child.pid}')
+Path('pids.tmp').rename('pids')
+time.sleep(15)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let program = directory.path().join("program");
+    fs::write(&program, "fixture").unwrap();
+
+    for stop in [true, false] {
+        let run = tempfile::tempdir_in(directory.path()).unwrap();
+        let mut session =
+            DebugSession::launch(fake.to_str().unwrap(), &program, &[], Some(run.path())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pids = loop {
+            match fs::read_to_string(run.path().join("pids")) {
+                Ok(pids) => break pids,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    assert!(Instant::now() < deadline, "debugger did not start");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("cannot read fixture process IDs: {error}"),
+            }
+        };
+        let pids: Vec<u32> = pids
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2);
+        assert!(pids.iter().copied().all(running));
+        let command = format!("-gdb-show {}", "x".repeat(8000));
+        let started = Instant::now();
+        let error = (0..256)
+            .find_map(|_| session.send(&command).err())
+            .expect("a debugger that never reads must fill its command queue");
+        assert!(error.contains("queue is full"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "queueing blocked"
+        );
+
+        let started = Instant::now();
+        if stop {
+            session.stop();
+            assert!(started.elapsed() < Duration::from_secs(1), "Stop blocked");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while session.state != State::Exited {
+                assert!(Instant::now() < deadline, "debugger did not stop");
+                session.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            drop(session);
+            assert!(started.elapsed() < Duration::from_secs(1), "Drop blocked");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pids.iter().copied().any(running) {
+            assert!(Instant::now() < deadline, "debugger process group survived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 #[test]

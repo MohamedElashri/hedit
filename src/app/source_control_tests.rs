@@ -1,5 +1,5 @@
 use super::super::tests::{
-    click_at, click_label, finish_app_job, frame, frame_size, key, text_rect,
+    click_at, click_label, finish_app_job, frame, frame_size, key, sidebar_options_rect, text_rect,
 };
 use super::*;
 
@@ -345,20 +345,7 @@ fn sidebar_bounds(ctx: &egui::Context) -> egui::Rect {
 
 fn open_git_menu(ctx: &egui::Context, app: &mut HeditApp, items: &[&str]) {
     let output = frame(ctx, app, vec![]);
-    let pos = output
-        .shapes
-        .iter()
-        .filter_map(|shape| match &shape.shape {
-            egui::Shape::Mesh(mesh)
-                if hedit::icons::Icon::More.matches_texture(ctx, mesh.texture_id) =>
-            {
-                Some(mesh.calc_bounds().center())
-            }
-            _ => None,
-        })
-        .filter(|pos| sidebar_bounds(ctx).contains(*pos))
-        .min_by(|a, b| a.y.total_cmp(&b.y))
-        .expect("Source Control More Actions");
+    let pos = sidebar_options_rect(ctx, &output, "source-control").center();
     click_at(ctx, app, pos, egui::vec2(1280.0, 820.0));
     for item in items {
         let output = frame(ctx, app, vec![]);
@@ -1014,12 +1001,11 @@ fn diff_font_changes_and_zoom_stay_in_sync_with_the_editor() {
         app.settings.font_face = face.clone();
         frame(&ctx, &mut app, vec![]);
         let start = Instant::now();
-        while !face.is_empty() && app.editor_font.is_none() {
+        while app.font_applied != face || app.editor_font.is_none() != face.is_empty() {
             assert!(
                 start.elapsed() < Duration::from_secs(10),
                 "Font did not load"
             );
-            app.receive(&ctx);
             frame(&ctx, &mut app, vec![]);
             thread::sleep(Duration::from_millis(5));
         }

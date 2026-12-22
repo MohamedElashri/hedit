@@ -1,8 +1,18 @@
 use super::*;
-use std::path::Path;
 
 /// The Find bar's query field, which keeps focus while stepping through matches.
 pub(super) const FIND_INPUT: &str = "find-input";
+pub(super) const REPLACE_INPUT: &str = "replace-input";
+
+fn find_field_step(ctx: &egui::Context, id: egui::Id) -> Option<bool> {
+    if !ctx.memory(|memory| memory.has_focus(id)) {
+        return None;
+    }
+    [Modifiers::SHIFT, Modifiers::NONE]
+        .into_iter()
+        .find(|&modifiers| tab_switch::take_exact(ctx, modifiers, Key::Enter))
+        .map(|modifiers| modifiers.shift)
+}
 
 fn menu_item(ui: &mut egui::Ui, app: &HeditApp, command: Command) -> bool {
     if matches!(command, Command::Gpu | Command::ToolSettings)
@@ -42,22 +52,37 @@ impl HeditApp {
         self.sync_review_group();
         self.apply_workbench_style(ctx);
         root.reset_style();
-        let theme = self.theme.clone();
+        let remote = self.workspace.remote.clone();
+        let status = remote.as_deref().map(super::remote::MenuStatus::from);
+        self.top_menu_bar(root, status.as_ref());
+        self.status_bar(root);
+        self.activity_bar(root);
+        self.buffer_sidebar(root);
+        self.tabs(root);
+        self.document_outline(root);
+    }
+    pub(super) fn top_menu_bar(
+        &mut self,
+        root: &mut egui::Ui,
+        ssh: Option<&super::remote::MenuStatus<'_>>,
+    ) {
+        let ctx = root.ctx().clone();
         let mut action = None;
         let mut open_menu = None;
+        let mut menu_opener = None;
         egui::Panel::top("menu-bar")
             .frame(
                 egui::Frame::new()
-                    .fill(theme.panel.color())
+                    .fill(self.theme.panel.color())
                     .inner_margin(egui::Margin::symmetric(8, 1)),
             )
             .show(root, |ui| {
-                egui::MenuBar::new().ui(ui, |ui| {
+                self.menu_band(ui, ssh, |app, ui| {
                     if controls::sidebar_button(
                         ui,
-                        &theme,
-                        self.command_selected(Command::Sidebar),
-                        &self.shortcut_text(Command::Sidebar),
+                        &app.theme,
+                        app.command_selected(Command::Sidebar),
+                        &app.shortcut_text(Command::Sidebar),
                     )
                     .clicked()
                     {
@@ -221,60 +246,63 @@ impl HeditApp {
                     ] {
                         // egui does not mark the open menu's title, so keep it filled
                         // like a hovered title while its menu is showing.
-                        let mut button = egui::Button::new(title);
-                        if self.open_menu == Some(title) {
-                            button = button.fill(theme.hover().color());
+                        let mut button =
+                            egui::Button::new(title).wrap_mode(egui::TextWrapMode::Extend);
+                        if app.open_menu == Some(title) {
+                            button = button.fill(app.theme.hover().color());
                         }
-                        egui::menu::MenuButton::from_button(button).ui(ui, |ui| {
-                            // Contents run only while this menu is open.
-                            open_menu = Some(title);
-                            ui.set_min_width(245.0);
-                            if title == "Edit" {
-                                self.edit_menu(ui, &mut action);
-                                return;
-                            }
-                            if title == "View" {
-                                self.view_menu(ui, &mut action);
-                                return;
-                            }
-                            for (index, group) in
-                                groups.iter().filter(|g| !g.is_empty()).enumerate()
-                            {
-                                if index > 0 {
-                                    ui.separator();
+                        let before = action;
+                        let (response, _) =
+                            egui::menu::MenuButton::from_button(button).ui(ui, |ui| {
+                                // Contents run only while this menu is open.
+                                open_menu = Some(title);
+                                ui.set_min_width(245.0);
+                                if title == "Edit" {
+                                    app.edit_menu(ui, &mut action);
+                                    return;
                                 }
-                                if group.contains(&Command::LanguageHover) {
-                                    ui.menu_button("Language server", |ui| {
-                                        for &command in group {
-                                            if menu_item(ui, self, command) {
-                                                action = Some(command);
-                                                ui.close();
+                                if title == "View" {
+                                    app.view_menu(ui, &mut action);
+                                    return;
+                                }
+                                for (index, group) in
+                                    groups.iter().filter(|g| !g.is_empty()).enumerate()
+                                {
+                                    if index > 0 {
+                                        ui.separator();
+                                    }
+                                    if group.contains(&Command::LanguageHover) {
+                                        ui.menu_button("Language server", |ui| {
+                                            for &command in group {
+                                                if menu_item(ui, app, command) {
+                                                    action = Some(command);
+                                                    ui.close();
+                                                }
                                             }
+                                        });
+                                        continue;
+                                    }
+                                    for &command in group {
+                                        if menu_item(ui, app, command) {
+                                            action = Some(command);
+                                            ui.close();
                                         }
-                                    });
-                                    continue;
+                                    }
                                 }
-                                for &command in group {
-                                    if menu_item(ui, self, command) {
-                                        action = Some(command);
+                                if title == "Help" {
+                                    ui.separator();
+                                    if ui
+                                        .hyperlink_to(controls::TIP_LABEL, controls::TIP_URL)
+                                        .clicked()
+                                    {
                                         ui.close();
                                     }
                                 }
-                            }
-                            if title == "Help" {
-                                ui.separator();
-                                if ui
-                                    .hyperlink_to(controls::TIP_LABEL, controls::TIP_URL)
-                                    .clicked()
-                                {
-                                    ui.close();
-                                }
-                            }
-                        });
+                            });
+                        if action != before {
+                            menu_opener = Some(response.id);
+                        }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.remote_menu(ui)
-                    });
                 });
             });
         if self.open_menu != open_menu {
@@ -282,29 +310,57 @@ impl HeditApp {
             ctx.request_repaint();
         }
         if let Some(command) = action {
-            self.execute(ctx, command);
+            if let Some(opener) = menu_opener {
+                self.execute_from_menu(&ctx, command, opener);
+            } else {
+                self.execute(&ctx, command);
+            }
         }
-        self.status_bar(root);
-        self.activity_bar(root);
-        self.buffer_sidebar(root);
-        self.tabs(root);
-        self.document_outline(root);
     }
+
+    fn menu_band(
+        &mut self,
+        ui: &mut egui::Ui,
+        ssh: Option<&super::remote::MenuStatus<'_>>,
+        titles: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            if let Some(ssh) = ssh {
+                // Reserve space for SSH status before laying out the ordinary menus.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    let row_height = ui.spacing().interact_size.y;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), row_height),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| self.remote_menu(ui, ssh),
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), row_height),
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| titles(self, ui),
+                    );
+                });
+            } else {
+                titles(self, ui);
+            }
+        });
+    }
+
     fn tabs(&mut self, root: &mut egui::Ui) {
         let context = root.ctx().clone();
         let ctx = &context;
         if !self.settings.show_tab_bar || self.distraction_free || self.panes.mode != 0 {
             return;
         }
-        let theme = self.theme.clone();
         let mut select = None;
         let mut close = None;
         let mut action = None;
         let mut reorder = None;
+        let mut promote = None;
         egui::Panel::top("tabs")
             .frame(
                 egui::Frame::new()
-                    .fill(theme.panel.color())
+                    .fill(self.theme.panel.color())
                     .inner_margin(egui::Margin {
                         left: 6,
                         right: 6,
@@ -356,257 +412,44 @@ impl HeditApp {
                             ui.add_space(self.tab_strip.offset(visible.start));
                             for index in visible.clone() {
                                 let buffer = &self.workspace.open[index];
+                                let id = buffer.view.id;
                                 let active = index == self.workspace.active
                                     && !self.source_control.open
                                     && !pdf_selected
                                     && !self.showing_pinned_search();
-                                let can_close = self.workspace.can_close(index);
-                                let button = self.tab_strip.button(
-                                    ui,
-                                    index,
-                                    if active {
-                                        theme.text.color()
-                                    } else {
-                                        theme.muted.color()
-                                    },
-                                    theme.muted.color(),
-                                    self.quality.preview == Some(buffer.view.id),
-                                );
-                                let label = self.tab_strip.label(index).to_owned();
-                                let tooltip = buffer.page.info.path.as_deref().map_or_else(
-                                    || "Unsaved file · included in recovery".to_owned(),
-                                    |path| {
-                                        self.workspace
-                                            .remote
-                                            .as_ref()
-                                            .and_then(|remote| {
-                                                remote.relative(Path::new(path)).ok().map(
-                                                    |relative| {
-                                                        format!(
-                                                            "{}:{}/{}",
-                                                            remote.config.target.host,
-                                                            remote
-                                                                .config
-                                                                .root
-                                                                .trim_end_matches('/'),
-                                                            String::from_utf8_lossy(&relative)
-                                                        )
-                                                    },
-                                                )
-                                            })
-                                            .unwrap_or_else(|| path.to_owned())
-                                    },
-                                );
-                                let shown = ui.push_id(buffer.view.id, |ui| {
-                                    egui::Frame::new()
-                                        .fill(if active {
-                                            theme.background.color()
-                                        } else {
-                                            theme.panel.color()
-                                        })
-                                        .corner_radius(0)
-                                        .inner_margin(egui::Margin::symmetric(10, 3))
-                                        .show(ui, |ui| {
-                                            ui.push_id(buffer.page.info.id, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    let response =
-                                                        ui.add(button).on_hover_text(tooltip);
-                                                    response.widget_info(|| {
-                                                        egui::WidgetInfo::labeled(
-                                                            egui::Role::Button,
-                                                            ui.is_enabled(),
-                                                            &label,
-                                                        )
-                                                    });
-                                                    #[cfg(target_os = "macos")]
-                                                    ui.ctx().accesskit_node_builder(
-                                                        response.id,
-                                                        |node| {
-                                                            node.set_role(
-                                                                egui::accesskit::Role::Tab,
-                                                            );
-                                                            node.set_selected(active);
-                                                            node.set_label(label.clone());
-                                                            if buffer.view.pinned
-                                                                && (buffer.page.info.dirty
-                                                                    || self
-                                                                        .notebooks
-                                                                        .dirty(buffer.view.id))
-                                                            {
-                                                                node.set_description(
-                                                                    "Pinned; unsaved changes",
-                                                                );
-                                                            } else if buffer.view.pinned {
-                                                                node.set_description("Pinned");
-                                                            } else if buffer.page.info.dirty
-                                                                || self
-                                                                    .notebooks
-                                                                    .dirty(buffer.view.id)
-                                                            {
-                                                                node.set_description(
-                                                                    "Unsaved changes",
-                                                                );
-                                                            }
-                                                        },
-                                                    );
-                                                    if response.drag_started() {
-                                                        self.quality.tab_drag =
-                                                            Some(buffer.view.id);
-                                                    }
-                                                    if response.contains_pointer()
-                                                        && ui.input(|i| i.pointer.any_released())
-                                                    {
-                                                        if let Some(id) =
-                                                            self.quality.tab_drag.take()
-                                                        {
-                                                            reorder = Some((id, index));
-                                                        }
-                                                    }
-                                                    if response.double_clicked() {
-                                                        self.quality.preview = None;
-                                                    }
-                                                    if response.clicked() {
-                                                        select = Some(index);
-                                                    }
-                                                    if response
-                                                        .clicked_by(egui::PointerButton::Middle)
-                                                        && can_close
-                                                    {
-                                                        close = Some(index);
-                                                    }
-                                                    response.context_menu(|ui| {
-                                                        for command in [
-                                                            Command::PinTab,
-                                                            Command::CloseOthers,
-                                                            Command::CloseRight,
-                                                            Command::CopyPath,
-                                                            Command::CopyFileLocation,
-                                                            Command::FileHistory,
-                                                            Command::RevealInSidebar,
-                                                        ] {
-                                                            if matches!(
-                                                                command,
-                                                                Command::CopyPath
-                                                                    | Command::CopyFileLocation
-                                                                    | Command::RevealInSidebar
-                                                            ) && buffer.page.info.path.is_none()
-                                                            {
-                                                                continue;
-                                                            }
-                                                            if command == Command::FileHistory
-                                                                && (self.workspace.remote.is_some()
-                                                                    || buffer
-                                                                        .page
-                                                                        .info
-                                                                        .path
-                                                                        .is_none()
-                                                                    || buffer.page.info.paged
-                                                                    || buffer.follow)
-                                                            {
-                                                                continue;
-                                                            }
-                                                            if command == Command::CopyFileLocation
-                                                                && buffer.page.start != 0
-                                                            {
-                                                                continue;
-                                                            }
-                                                            if ui.button(command.label()).clicked()
-                                                            {
-                                                                select = Some(index);
-                                                                action = Some(command);
-                                                                ui.close();
-                                                            }
-                                                        }
-                                                        if let Some(path) =
-                                                            buffer.page.info.path.as_deref().filter(
-                                                                |_| self.workspace.remote.is_none(),
-                                                            )
-                                                        {
-                                                            let first = self
-                                                                .quality
-                                                                .compare_source
-                                                                .as_deref();
-                                                            for command in [
-                                                                Command::SelectForCompare,
-                                                                Command::CompareWithSelected,
-                                                            ] {
-                                                                if (command
-                                                                    == Command::SelectForCompare
-                                                                    || first.is_some_and(|p| {
-                                                                        p != std::path::Path::new(
-                                                                            path,
-                                                                        )
-                                                                    }))
-                                                                    && ui
-                                                                        .button(command.label())
-                                                                        .clicked()
-                                                                {
-                                                                    select = Some(index);
-                                                                    action = Some(command);
-                                                                    ui.close();
-                                                                }
-                                                            }
-                                                        }
-                                                        if ui
-                                                            .add_enabled(
-                                                                can_close,
-                                                                egui::Button::new("Close tab"),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            close = Some(index);
-                                                            ui.close();
-                                                        }
-                                                        if ui.button("Name unsaved file…").clicked()
-                                                        {
-                                                            select = Some(index);
-                                                            action = Some(Command::Rename);
-                                                            ui.close();
-                                                        }
-                                                        if ui
-                                                            .button("Browse closed files…")
-                                                            .clicked()
-                                                        {
-                                                            action = Some(Command::Shelf);
-                                                            ui.close();
-                                                        }
-                                                    });
-                                                    if can_close {
-                                                        let close_response =
-                                                            controls::tab_close_button(
-                                                                ui,
-                                                                buffer.page.info.dirty
-                                                                    || self
-                                                                        .notebooks
-                                                                        .dirty(buffer.view.id),
-                                                            )
-                                                            .on_hover_text(format!(
-                                                                "Close {}",
-                                                                label
-                                                            ));
-                                                        close_response.widget_info(|| {
-                                                            egui::WidgetInfo::labeled(
-                                                                egui::Role::Button,
-                                                                ui.is_enabled(),
-                                                                format!("Close {}", label),
-                                                            )
-                                                        });
-                                                        if close_response.clicked() {
-                                                            close = Some(index);
-                                                        }
-                                                    }
-                                                });
-                                            });
-                                        });
-                                });
-                                if active {
-                                    ui.painter().hline(
-                                        shown.response.rect.x_range(),
-                                        shown.response.rect.top() + 0.5,
-                                        egui::Stroke::new(1.0_f32, theme.accent.color()),
-                                    );
+                                let shown = ui
+                                    .push_id((id, buffer.page.info.id), |ui| {
+                                        self.document_tab(
+                                            ui,
+                                            index,
+                                            active,
+                                            self.workspace.can_close(index),
+                                            false,
+                                        )
+                                    })
+                                    .inner;
+                                if shown.dragged {
+                                    self.quality.tab_drag = Some(id);
                                 }
-                                if self.tab_strip.measured(index, shown.response.rect.width()) {
+                                if shown.promoted {
+                                    promote = Some(id);
+                                }
+                                if shown.selected {
+                                    select = Some(index);
+                                }
+                                if shown.closed {
+                                    close = Some(index);
+                                }
+                                if let Some(command) = shown.command {
+                                    if command != Command::Shelf {
+                                        select = Some(index);
+                                    }
+                                    action = Some(command);
+                                }
+                                if let Some((id, _)) = self.take_tab_drop_at(ui, shown.rect) {
+                                    reorder = Some((id, index));
+                                }
+                                if self.tab_strip.measured(index, shown.rect.width()) {
                                     ui.ctx().request_repaint();
                                 }
                             }
@@ -649,6 +492,9 @@ impl HeditApp {
                     });
             });
         if !self.jobs.is_running() && !self.closing {
+            if let Some(id) = promote {
+                self.quality.promote_preview(id);
+            }
             if let Some((id, target)) = reorder {
                 let active = self.active().view.id;
                 if let Some(source) = self.workspace.open.iter().position(|b| b.view.id == id) {
@@ -679,187 +525,184 @@ impl HeditApp {
         }
     }
     fn status_bar(&mut self, root: &mut egui::Ui) {
-        let context = root.ctx().clone();
-        let ctx = &context;
         if !self.settings.show_status_bar || self.distraction_free {
             return;
         }
-        let font = (self.settings.ui_font_size - 1.0).max(10.0);
+        let ctx = root.ctx().clone();
+        let metrics = hedit::ui_style::Metrics::for_ui(root);
         let mut status_action = None;
-        let theme = self.theme.clone();
         let notebook = self.notebook_visible();
         egui::Panel::bottom("status")
             .frame(
                 egui::Frame::new()
-                    .fill(theme.panel.color())
+                    .fill(self.theme.panel.color())
                     .inner_margin(egui::Margin::symmetric(10, 0)),
             )
             .show(root, |ui| {
-                ui.horizontal(|ui| {
-                    let right = (340.0 * font / 11.0).min(ui.available_width() * 0.75);
-                    let left =
-                        (ui.available_width() - right - ui.spacing().item_spacing.x).max(60.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(left, 0.0),
-                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
-                        |ui| {
-                            self.git_status_controls(ui, ctx);
-                            let buffer = &self.workspace.open[self.workspace.active];
-                            if notebook {
-                                ui.label(RichText::new("Notebook").size(font))
-                                    .on_hover_text(format!(
-                                        "{} · {}",
-                                        buffer.view.name,
-                                        format_bytes(buffer.page.info.size)
-                                    ));
-                            } else {
-                                let source_index = self.projections[self.panes.focused]
-                                    .source_index(&buffer.page.text);
-                                let (line, col) = source_index.line_column(
-                                    &buffer.page.text,
-                                    buffer.view.head,
-                                    buffer.view.tab_size.unwrap_or(4) as usize,
-                                );
-                                let (line, col) = (line + 1, col + 1);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}Line {line}, Column {col}",
-                                        if buffer.page.info.paged { "Page " } else { "" }
-                                    ))
-                                    .size(font),
-                                )
-                                .on_hover_text(format!(
-                                    "{} · {}",
-                                    buffer.view.name,
-                                    format_bytes(buffer.page.info.size)
-                                ));
-                                if let Some((characters, lines)) = source_index.selection_counts(
-                                    hedit::advanced::Selection {
-                                        anchor: buffer.view.anchor,
-                                        head: buffer.view.head,
-                                    },
-                                    &buffer.view.selections,
-                                ) {
-                                    let character_label = if characters == 1 {
-                                        "character"
-                                    } else {
-                                        "characters"
-                                    };
-                                    let line_label = if lines == 1 { "line" } else { "lines" };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{characters} {character_label} · {lines} {line_label}"
-                                        ))
-                                        .size(font),
-                                    );
-                                }
-                                if !buffer.view.selections.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} cursors",
-                                            buffer.view.selections.len() + 1
-                                        ))
-                                        .size((font - 1.0).max(10.0))
-                                        .color(theme.accent.color()),
-                                    );
-                                }
+                let compact = ui.available_width() < 65.0 * metrics.font;
+                let icon_only = ui.available_width() < 46.0 * metrics.font;
+                ui.spacing_mut().item_spacing.x = metrics.gap;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.recovery_status(ui, icon_only);
+                    if !notebook {
+                        self.language_menu(ui);
+                        self.status_menus(ui, &mut status_action);
+                    }
+                    if !compact {
+                        self.status_services(ui, notebook);
+                    }
+                    let leading = ui.available_rect_before_wrap();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        // Selection in a truncated label must stay within the
+                        // space left by the encoding, indentation, and EOL controls.
+                        ui.set_clip_rect(ui.clip_rect().intersect(leading));
+                        ui.set_min_height(metrics.control);
+                        self.notification_button(ui);
+                        if self.jobs.is_running() {
+                            ui.spinner();
+                            if ui.small_button("Cancel").clicked() {
+                                self.jobs.cancel();
                             }
-                            if buffer.follow {
-                                ui.label(
-                                    RichText::new("READ ONLY · FOLLOWING")
-                                        .size((font - 1.0).max(10.0))
-                                        .color(theme.accent.color()),
-                                );
-                            }
-                            self.notification_button(ui);
+                        }
+                        if self.notice_shown.0 != self.notice {
+                            self.notice_shown = (self.notice.clone(), Instant::now());
+                        }
+                        let age = self.notice_shown.1.elapsed();
+                        let notice_visible = age < NOTICE_TIME && self.notice != "Ready.";
+                        if notice_visible {
+                            ctx.request_repaint_after(NOTICE_TIME - age);
+                        }
+                        if compact {
+                            ui.menu_button("Status", |ui| {
+                                self.git_status_controls(ui, &ctx);
+                                self.problem_status(ui);
+                                self.status_services(ui, notebook);
+                                if notice_visible {
+                                    ui.label(&self.notice);
+                                }
+                            });
+                        } else {
+                            self.git_status_controls(ui, &ctx);
                             self.problem_status(ui);
-                            if self.jobs.is_running() {
-                                ui.spinner();
-                                if ui.small_button("Cancel").clicked() {
-                                    self.jobs.cancel();
+                        }
+                        let buffer = &self.workspace.open[self.workspace.active];
+                        let mut detail = format!(
+                            "{} · {}",
+                            buffer.view.name,
+                            format_bytes(buffer.page.info.size)
+                        );
+                        let mut selection = String::new();
+                        let position = if notebook {
+                            "Notebook".to_owned()
+                        } else {
+                            let source = self.projections[self.panes.focused]
+                                .source_index(&buffer.page.text);
+                            let (line, col) = source.line_column(
+                                &buffer.page.text,
+                                buffer.view.head,
+                                buffer.view.tab_size.unwrap_or(4) as usize,
+                            );
+                            if let Some((characters, lines)) = source.selection_counts(
+                                hedit::advanced::Selection {
+                                    anchor: buffer.view.anchor,
+                                    head: buffer.view.head,
+                                },
+                                &buffer.view.selections,
+                            ) {
+                                detail.push_str(&format!(
+                                    "\nSelected: {characters} characters, {lines} lines"
+                                ));
+                                if !compact {
+                                    selection = format!(" · {characters} chars, {lines} lines");
                                 }
                             }
-                            // Show each new notice briefly, like Sublime's status messages.
-                            if self.notice_shown.0 != self.notice {
-                                self.notice_shown = (self.notice.clone(), Instant::now());
+                            if !buffer.view.selections.is_empty() {
+                                detail.push_str(&format!(
+                                    "\n{} cursors",
+                                    buffer.view.selections.len() + 1
+                                ));
                             }
-                            let age = self.notice_shown.1.elapsed();
-                            if age < NOTICE_TIME && self.notice != "Ready." {
-                                ui.separator();
-                                let width = ui.available_width().max(0.0);
-                                ui.add_sized(
-                                    [width, font + 8.0],
-                                    egui::Label::new(
-                                        RichText::new(&self.notice)
-                                            .size(font)
-                                            .color(theme.muted.color()),
-                                    )
-                                    .truncate(),
+                            let (line, col) = (line + 1, col + 1);
+                            let prefix = if buffer.page.info.paged { "Page " } else { "" };
+                            format!("{prefix}Ln {line}, Col {col}{selection}")
+                        };
+                        if buffer.follow {
+                            ui.label(RichText::new("Read only").size(metrics.small))
+                                .on_hover_text("Following updates from disk");
+                        }
+                        ui.add(
+                            egui::Label::new(RichText::new(position).size(metrics.small))
+                                .truncate(),
+                        )
+                        .on_hover_text(detail);
+                        if notice_visible && !compact {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.notice).size(metrics.small).weak(),
                                 )
-                                .on_hover_text(&self.notice);
-                                ctx.request_repaint_after(NOTICE_TIME - age);
-                            }
-                        },
-                    );
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
-                        |ui| {
-                            let remote = self.workspace.remote.as_ref().map(|r| r.status());
-                            let (label, color) = if let Some((connected, _, pending, _)) = &remote {
-                                if !connected {
-                                    (
-                                        "Disconnected · pending edits remain in memory",
-                                        theme.warning,
-                                    )
-                                } else if *pending > 0 {
-                                    ("Waiting for durable SSH host receipts", theme.warning)
-                                } else {
-                                    ("Recovery durable on SSH host", theme.muted)
-                                }
-                            } else if self.closing {
-                                ("Finishing recovery…", theme.warning)
-                            } else if self.checkpoint_pending {
-                                ("Checkpointing…", theme.warning)
-                            } else if self.persisted == self.generation {
-                                ("Recovery up to date", theme.muted)
-                            } else {
-                                ("Recovery pending", theme.warning)
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("●").size(9.0).color(color.color()),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text(format!("{label} · Recovery settings"))
-                                .clicked()
-                            {
-                                self.open_preferences(PreferencesPage::Recovery);
-                            }
-                            if !notebook {
-                                self.language_menu(ui);
-                            }
-                            if let Some(count) = self.plugin_services.summary() {
-                                if ui.small_button(format!("Extensions · {count}")).clicked() {
-                                    self.plugin_services.open = true;
-                                }
-                            }
-                            if !notebook {
-                                self.language_status_button(ui);
-                                self.status_menus(ui, &mut status_action);
-                            }
-                        },
-                    );
+                                .truncate(),
+                            )
+                            .on_hover_text(&self.notice);
+                        }
+                    });
                 });
             });
         if let Some(command) = status_action {
-            self.execute(ctx, command);
+            self.execute(&ctx, command);
+        }
+    }
+
+    fn status_services(&mut self, ui: &mut egui::Ui, notebook: bool) {
+        if let Some(count) = self.plugin_services.summary() {
+            if ui.small_button(format!("Extensions · {count}")).clicked() {
+                self.plugin_services.open = true;
+            }
+        }
+        if !notebook {
+            self.language_status_button(ui);
+        }
+    }
+
+    fn recovery_status(&mut self, ui: &mut egui::Ui, icon_only: bool) {
+        use hedit::icons::{self, Icon};
+        let (label, warning) = match self.workspace.remote.as_ref().map(|remote| remote.status()) {
+            Some((false, _, pending, _)) if pending > 0 => {
+                ("SSH disconnected, pending edits remain in memory", true)
+            }
+            Some((false, _, _, _)) => ("SSH disconnected", true),
+            Some((true, _, pending, _)) if pending > 0 => {
+                ("Waiting for durable SSH host receipts", true)
+            }
+            Some(_) => ("Recovery durable on SSH host", false),
+            None if self.checkpoint_error.is_some() => ("Recovery failed, retry needed", true),
+            None if self.closing => ("Finishing recovery", true),
+            None if self.checkpoint_pending => ("Checkpointing", true),
+            None if self.persisted == self.generation => ("Recovery up to date", false),
+            None => ("Recovery pending", true),
+        };
+        let icon = if warning { Icon::Warning } else { Icon::Check };
+        let hint = format!("{label}. Open Recovery settings.");
+        let response = if icon_only {
+            icons::button(ui, icon, &hint)
+        } else {
+            let texture = icon.texture(ui.ctx(), 14.0);
+            let image = egui::Image::new((texture.id(), egui::Vec2::splat(14.0)));
+            ui.add(egui::Button::image_and_text(image, "Recovery").frame(false))
+                .on_hover_text(&hint)
+        };
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &hint));
+        if response.has_focus() && !response.hovered() {
+            egui::Tooltip::for_widget(&response).show(|ui| ui.label(&hint));
+        }
+        if response.clicked() {
+            overlays::record_opener(&response, overlays::Overlay::Preferences);
+            self.open_preferences(PreferencesPage::Recovery);
         }
     }
     /// Indentation, line ending, and encoding, each clickable, like Sublime.
     fn status_menus(&self, ui: &mut egui::Ui, action: &mut Option<Command>) {
-        let muted = self.theme.muted.color();
+        let muted = controls::readable_text(&self.theme, self.theme.muted, self.theme.panel);
         let small = |text: String| {
             egui::Button::new(
                 RichText::new(text)
@@ -958,8 +801,8 @@ impl HeditApp {
             self.theme.accent
         } else {
             self.theme.muted
-        }
-        .color();
+        };
+        let color = controls::readable_text(&self.theme, color, self.theme.panel);
         let icon = hedit::icons::Icon::ChevronDown.texture(ui.ctx(), 12.0);
         let chevron = egui::Image::new((icon.id(), egui::Vec2::splat(12.0))).tint(color);
         let response = ui.add(
@@ -1151,11 +994,7 @@ impl HeditApp {
             .default_size(220.0)
             .min_size(140.0)
             .max_size(360.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.panel.color())
-                    .inner_margin(egui::Margin::symmetric(8, 10)),
-            )
+            .frame(controls::sidebar_frame(&theme))
             .show(root, |ui| {
                 ui.set_min_width(ui.available_width());
                 if self.sidebar == workbench_navigation::Sidebar::Remote {
@@ -1171,7 +1010,6 @@ impl HeditApp {
                 if self.workspace_header(ui, false) == Some(true) {
                     self.show_git_sidebar(ctx);
                 }
-                ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if ui
                     .add(
@@ -1195,6 +1033,18 @@ impl HeditApp {
                 });
             });
     }
+
+    fn step_find_from_panel(&mut self, ctx: &egui::Context, previous: bool) {
+        if self.jobs.is_running() || self.closing {
+            return;
+        }
+        if previous {
+            self.find_advanced(ctx, true);
+        } else {
+            self.find(ctx);
+        }
+    }
+
     pub(super) fn search_panel(&mut self, root: &mut egui::Ui) {
         let context = root.ctx().clone();
         let ctx = &context;
@@ -1216,14 +1066,10 @@ impl HeditApp {
                     ui.label("Find");
                     let width = (ui.available_width() - 225.0).max(100.0);
                     let input_id = egui::Id::unique(FIND_INPUT);
-                    let focused = ctx.memory(|m| m.has_focus(input_id));
-                    // Shift+Enter searches backwards, like Sublime Text.
-                    let previous =
-                        focused && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter));
-                    let enter =
-                        focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                    let step = find_field_step(ctx, input_id);
                     let response = bidi_view::field(ui, &mut self.query, |edit| {
                         edit.id(input_id)
+                            .return_key(None)
                             .desired_width(width)
                             .hint_text("Search text or regular expression")
                     });
@@ -1241,15 +1087,12 @@ impl HeditApp {
                             egui::Button::new("Find next"),
                         )
                         .clicked();
-                    if (clicked || enter) && !self.jobs.is_running() && !self.closing {
-                        self.find(ctx);
-                    } else if previous && !self.jobs.is_running() && !self.closing {
-                        self.find_advanced(ctx, true);
+                    if let Some(previous) = clicked.then_some(false).or(step) {
+                        self.step_find_from_panel(ctx, previous);
                     }
                     ui.toggle_value(&mut self.replace_open, "Replace");
                     if controls::close_button(ui, "Close search · Esc").clicked() {
-                        self.find_open = false;
-                        self.focus_editor = true;
+                        self.close_overlay(ctx, overlays::Overlay::Find);
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -1275,10 +1118,13 @@ impl HeditApp {
                     }
                     wrap_search_control(ui, "Previous", 0.0);
                     if ui
-                        .add_enabled(!self.jobs.is_running(), egui::Button::new("Previous"))
+                        .add_enabled(
+                            !self.jobs.is_running() && !self.closing,
+                            egui::Button::new("Previous"),
+                        )
                         .clicked()
                     {
-                        self.find_advanced(ctx, true);
+                        self.step_find_from_panel(ctx, true);
                     }
                     let status = ui.label(&self.quality.match_status);
                     if let Some(error) = &self.live_find.error {
@@ -1306,18 +1152,17 @@ impl HeditApp {
                             - 2.0 * ui.spacing().item_spacing.x
                             - margin.sum().x)
                             .max(100.0);
-                        let response = bidi_view::field(ui, &mut self.replacement, |edit| {
-                            edit.desired_width(width)
+                        let input_id = egui::Id::unique(REPLACE_INPUT);
+                        let step = find_field_step(ctx, input_id);
+                        bidi_view::field(ui, &mut self.replacement, |edit| {
+                            edit.id(input_id)
+                                .return_key(None)
+                                .desired_width(width)
                                 .margin(margin)
                                 .hint_text("Replacement text")
                         });
-                        if response.lost_focus()
-                            && ui.input(|i| i.key_pressed(Key::Enter))
-                            && !self.jobs.is_running()
-                            && !self.closing
-                        {
-                            self.find(ctx);
-                            response.request_focus();
+                        if let Some(previous) = step {
+                            self.step_find_from_panel(ctx, previous);
                         }
                         wrap_search_control(ui, "Replace selected", 0.0);
                         if ui

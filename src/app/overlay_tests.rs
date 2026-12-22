@@ -20,6 +20,25 @@ fn escape(ctx: &egui::Context, app: &mut HeditApp) {
 }
 
 #[test]
+fn recovery_settings_restore_focus_to_the_button_that_opened_them() {
+    let (_directory, ctx, mut app) = app_with("notes");
+    frame(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "Recovery");
+    assert!(app.preferences_open);
+    assert_eq!(app.preferences_page, PreferencesPage::Recovery);
+    let opener = ctx
+        .interaction_snapshot(|snapshot| snapshot.clicked)
+        .expect("pointer activated the recovery button");
+    frame(&ctx, &mut app, vec![]);
+    assert!(!ctx.memory(|memory| memory.has_focus(opener)));
+    escape(&ctx, &mut app);
+    assert!(!app.preferences_open);
+    assert!(ctx.memory(|memory| memory.has_focus(opener)));
+    frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(app.preferences_open);
+}
+
+#[test]
 fn quick_pickers_close_when_clicking_elsewhere_but_survive_the_opening_click() {
     let (_directory, ctx, mut app) = app_with("notes");
     let away = egui::pos2(900.0, 600.0);
@@ -380,22 +399,49 @@ fn dialogs_offer_cancel_and_confirm_with_enter() {
 }
 
 #[test]
-fn panels_and_banners_share_one_close_button() {
+fn panels_and_banners_have_one_visible_working_close_button_each() {
     let (_directory, ctx, mut app) = app_with("notes");
     app.error = Some("Something failed.".into());
     app.find_open = true;
-    app.build.open = true;
-    let output = frame(&ctx, &mut app, vec![]);
-    // The old text buttons are gone; each surface draws the same ×.
-    for label in ["Dismiss", "×", "Close panel", "Done"] {
+    app.show_build_output();
+    frame(&ctx, &mut app, vec![]);
+
+    let close = |app: &mut HeditApp, panel| {
+        let output = frame(&ctx, app, vec![]);
+        let bounds = egui::containers::panel::PanelState::load(
+            &ctx,
+            ctx.viewport_id().root_ui_id().with(panel),
+        )
+        .unwrap()
+        .outer_rect;
+        let mut buttons = output.shapes.iter().filter_map(|shape| {
+            let egui::Shape::Mesh(mesh) = &shape.shape else {
+                return None;
+            };
+            let rect = mesh.calc_bounds();
+            (hedit::icons::Icon::Close.matches_texture(&ctx, mesh.texture_id)
+                && bounds.contains_rect(rect)
+                && shape.clip_rect.contains_rect(rect))
+            .then_some(rect.center())
+        });
+        let button = buttons
+            .next()
+            .unwrap_or_else(|| panic!("missing close button in {panel}"));
         assert!(
-            !output
-                .shapes
-                .iter()
-                .any(|shape| text_rect(&shape.shape, label).is_some()),
-            "{label}"
+            buttons.next().is_none(),
+            "multiple close buttons in {panel}"
         );
-    }
+        click_at(&ctx, app, button, SIZE);
+    };
+    close(&mut app, "editor-alert");
+    assert!(app.error.is_none());
+    assert!(app.active_panel().is_some() && app.find_open);
+    close(&mut app, "workbench-panel");
+    assert!(app.active_panel().is_none() && app.find_open);
+    close(&mut app, "find-panel");
+    assert!(!app.find_open);
+    frame(&ctx, &mut app, vec![egui::Event::Text("!".into())]);
+    assert_eq!(app.active().page.text, "!notes");
 }
 
 #[test]

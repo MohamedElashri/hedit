@@ -86,7 +86,10 @@ jobs:
         run: cargo test --locked --workspace --no-fail-fast
       - name: Patched renderer tests
         if: ${{ !inputs.package_only }}
-        run: cargo test --locked -p egui -p epaint --lib
+        run: |
+          cargo test --locked -p egui -p epaint --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p egui --test drop_zone --test ime --test sizing_pass
       - name: Numeric native trace tests
         if: ${{ !inputs.package_only }}
         run: python scripts/test-native-trace.py

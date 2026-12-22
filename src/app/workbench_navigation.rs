@@ -12,7 +12,30 @@ pub(super) enum Sidebar {
     Remote,
 }
 
+fn focus_request_id() -> egui::Id {
+    egui::Id::unique("focus-sidebar-control")
+}
+
+pub(in crate::app) fn focus_sidebar_control(sidebar: Sidebar, response: &egui::Response) {
+    let frame = response.ctx.cumulative_frame_nr();
+    let requested = response.enabled()
+        && response.ctx.data_mut(|data| {
+            let id = focus_request_id();
+            data.remove_temp::<(Sidebar, u64)>(id)
+                .is_some_and(|(requested, at)| {
+                    requested == sidebar && frame.saturating_sub(at) <= 1
+                })
+        });
+    if requested {
+        response.request_focus();
+    }
+}
+
 impl HeditApp {
+    pub(super) fn sidebar_visible(&self, sidebar: Sidebar) -> bool {
+        self.command_selected(Command::Sidebar) && self.sidebar == sidebar
+    }
+
     pub(super) fn show_git_sidebar(&mut self, ctx: &egui::Context) {
         self.sidebar = Sidebar::SourceControl;
         self.settings.show_sidebar = true;
@@ -34,6 +57,25 @@ impl HeditApp {
         self.focus_editor = false;
     }
 
+    pub(super) fn focus_sidebar(&mut self, ctx: &egui::Context) {
+        self.terminal.release_input();
+        match self.sidebar {
+            Sidebar::Files => {
+                self.focus_explorer(ctx);
+                return;
+            }
+            Sidebar::Search => {
+                self.show_search_sidebar();
+                return;
+            }
+            Sidebar::SourceControl => self.show_git_sidebar(ctx),
+            Sidebar::Remote => self.show_remote_explorer(ctx),
+        }
+        self.focus_editor = false;
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|data| data.insert_temp(focus_request_id(), (self.sidebar, frame)));
+    }
+
     pub(super) fn activity_bar(&mut self, root: &mut egui::Ui) {
         let context = root.ctx().clone();
         let ctx = &context;
@@ -41,9 +83,7 @@ impl HeditApp {
             return;
         }
         enum Action {
-            Files,
-            Git,
-            Remote,
+            Sidebar(Sidebar),
             Command(Command),
         }
         let mut action = None;
@@ -62,11 +102,11 @@ impl HeditApp {
                         ui,
                         Icon::Files,
                         "Files",
-                        self.sidebar == Sidebar::Files && self.settings.show_sidebar,
+                        self.sidebar_visible(Sidebar::Files),
                     )
                     .clicked()
                     {
-                        action = Some(Action::Files);
+                        action = Some(Action::Sidebar(Sidebar::Files));
                     }
                     let git = ui
                         .add_enabled_ui(self.command_enabled(Command::SourceControl), |ui| {
@@ -74,8 +114,7 @@ impl HeditApp {
                                 ui,
                                 Icon::SourceControl,
                                 "Source Control",
-                                self.sidebar == Sidebar::SourceControl
-                                    && self.settings.show_sidebar,
+                                self.sidebar_visible(Sidebar::SourceControl),
                             )
                         })
                         .inner;
@@ -87,22 +126,19 @@ impl HeditApp {
                             count.to_string()
                         };
                         let painter = ui.painter();
+                        let foreground = self.theme.accent_text().color();
                         let text = painter.layout_no_wrap(
                             label,
                             egui::FontId::proportional(10.0),
-                            ui.visuals().selection.stroke.color,
+                            foreground,
                         );
                         let size = text.size() + egui::vec2(7.0, 2.0);
                         let badge = egui::Rect::from_min_size(git.rect.right_bottom() - size, size);
                         painter.rect_filled(badge, 7.0, self.theme.accent.color());
-                        painter.galley(
-                            badge.center() - text.size() / 2.0,
-                            text,
-                            egui::Color32::WHITE,
-                        );
+                        painter.galley(badge.center() - text.size() / 2.0, text, foreground);
                     }
                     if git.clicked() {
-                        action = Some(Action::Git);
+                        action = Some(Action::Sidebar(Sidebar::SourceControl));
                     }
                     if ui
                         .add_enabled_ui(self.command_enabled(Command::FindFiles), |ui| {
@@ -110,56 +146,53 @@ impl HeditApp {
                                 ui,
                                 Icon::Search,
                                 "Find in files",
-                                self.sidebar == Sidebar::Search && self.settings.show_sidebar,
+                                self.sidebar_visible(Sidebar::Search),
                             )
                         })
                         .inner
                         .clicked()
                     {
-                        action = Some(Action::Command(Command::FindFiles));
+                        action = Some(Action::Sidebar(Sidebar::Search));
                     }
                     if icons::navigation(
                         ui,
                         Icon::Remote,
                         "Remote Explorer",
-                        self.sidebar == Sidebar::Remote && self.settings.show_sidebar,
+                        self.sidebar_visible(Sidebar::Remote),
                     )
                     .clicked()
                     {
-                        action = Some(Action::Remote);
+                        action = Some(Action::Sidebar(Sidebar::Remote));
                     }
                 });
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    if ui
+                    let settings = ui
                         .add_enabled_ui(self.command_enabled(Command::Settings), |ui| {
                             icons::navigation(ui, Icon::Settings, "Settings", false)
                         })
-                        .inner
-                        .clicked()
-                    {
+                        .inner;
+                    if settings.clicked() {
+                        overlays::record_opener(&settings, overlays::Overlay::Preferences);
                         action = Some(Action::Command(Command::Settings));
                     }
                 });
             });
         match action {
-            Some(Action::Files) => {
-                if self.sidebar == Sidebar::Files && self.settings.show_sidebar {
+            Some(Action::Sidebar(sidebar)) => {
+                if self.sidebar_visible(sidebar) {
                     self.execute(ctx, Command::Sidebar);
-                } else {
-                    self.sidebar = Sidebar::Files;
-                    self.settings.show_sidebar = true;
-                    self.focus_editor = true;
+                    return;
                 }
-            }
-            Some(Action::Git) => {
-                if self.sidebar == Sidebar::SourceControl && self.settings.show_sidebar {
-                    self.execute(ctx, Command::Sidebar);
-                } else {
-                    self.show_git_sidebar(ctx);
+                match sidebar {
+                    Sidebar::Files => {
+                        self.sidebar = sidebar;
+                        self.settings.show_sidebar = true;
+                        self.focus_editor = true;
+                    }
+                    Sidebar::Search => self.execute(ctx, Command::FindFiles),
+                    Sidebar::SourceControl => self.show_git_sidebar(ctx),
+                    Sidebar::Remote => self.show_remote_explorer(ctx),
                 }
-            }
-            Some(Action::Remote) => {
-                self.show_remote_explorer(ctx);
             }
             Some(Action::Command(command)) => self.execute(ctx, command),
             None => {}
@@ -208,17 +241,11 @@ impl HeditApp {
             }
             return selected;
         }
-        let m = hedit::ui_style::Metrics::for_ui(ui);
-        ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(if git { "Source Control" } else { "Files" })
-                    .size(m.small)
-                    .strong(),
-            )
-            .truncate(),
+        controls::sidebar_header(
+            ui,
+            Some(if git { "Source Control" } else { "Files" }),
+            |_| {},
         );
-        ui.add_space(6.0);
         None
     }
 }
@@ -285,6 +312,38 @@ mod tests {
         assert!(!app.source_control.open);
         assert_eq!(app.active().page.text, "Keep this unsaved note");
     }
+    #[test]
+    fn active_search_button_hides_and_restores_the_search_sidebar() {
+        let (_dir, ctx, mut app) = app();
+        let size = egui::vec2(720.0, 480.0);
+        app.show_search_sidebar();
+        app.quality.folder_query = "saved query".into();
+        for expected in [false, true] {
+            let out = frame_size(&ctx, &mut app, vec![], size);
+            click_at(
+                &ctx,
+                &mut app,
+                icon(&out, &ctx, Icon::Search).center(),
+                size,
+            );
+            assert_eq!(app.sidebar_visible(Sidebar::Search), expected);
+            assert_eq!(app.quality.folder_query, "saved query");
+        }
+    }
+
+    #[test]
+    fn focus_sidebar_reopens_the_selected_view_and_focuses_its_filter() {
+        let (_dir, ctx, mut app) = app();
+        let size = egui::vec2(720.0, 480.0);
+        app.show_search_sidebar();
+        app.execute(&ctx, Command::Sidebar);
+        assert!(!app.sidebar_visible(Sidebar::Search));
+        app.execute(&ctx, Command::FocusSidebar);
+        frame_size(&ctx, &mut app, vec![], size);
+        assert!(app.sidebar_visible(Sidebar::Search));
+        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::unique(folder_search::FIELDS[0]))));
+    }
+
     #[test]
     fn activity_bar_can_be_hidden_and_distraction_free_keeps_the_preference() {
         let (_dir, ctx, mut app) = app();

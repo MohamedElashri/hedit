@@ -80,7 +80,8 @@ pub(super) struct Markdown {
     installed: bool,
     links: HashMap<u64, Links>,
     anchor: Option<(u64, String)>,
-    pending_link: Option<String>,
+    pending_link: Option<(PathBuf, String)>,
+    pub(super) link_review: Option<LinkReview>,
     pub(super) media: Arc<Media>,
     pub(super) pixels: Arc<PixelBudget>,
     pub(super) scroll: markdown_scroll::Sync,
@@ -96,10 +97,45 @@ impl Default for Markdown {
             links: HashMap::new(),
             anchor: None,
             pending_link: None,
+            link_review: None,
             media: Arc::new(Media::with_budget(pixels.clone())),
             pixels,
             scroll: markdown_scroll::Sync::default(),
         }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct LinkOrigin {
+    view: u64,
+    revision: u64,
+    path: Option<String>,
+    pane: u64,
+    view_mode: MarkdownView,
+}
+
+pub(super) struct LinkReview {
+    origin: LinkOrigin,
+    pub(super) file: FileLink,
+    fragment: String,
+    outside: bool,
+}
+
+pub(super) struct FileLink {
+    pub(super) path: PathBuf,
+    file: std::fs::File,
+}
+
+impl FileLink {
+    pub(super) fn verified_open(&self) -> Result<std::fs::File, String> {
+        let current = open_link_file(&self.path).map_err(|error| error.to_string())?;
+        let identity = |file: &std::fs::File| {
+            hedit_broker::workspace::local_file_identity(file).map_err(|error| error.to_string())
+        };
+        if identity(&current)? != identity(&self.file)? {
+            return Err("The Markdown link target changed. Review the link again.".into());
+        }
+        Ok(current)
     }
 }
 
@@ -282,11 +318,10 @@ fn local_path(root: &std::path::Path, target: &str) -> Result<PathBuf, String> {
     let decoded = percent_encoding::percent_decode_str(target)
         .decode_utf8()
         .map_err(|e| e.to_string())?;
-    Ok(root.join(decoded.as_ref()))
-}
-
-fn local_image_path(root: &std::path::Path, target: &str) -> Result<PathBuf, String> {
-    let path = local_path(root, target)?;
+    if decoded.chars().any(char::is_control) {
+        return Err("File link contains a control character.".into());
+    }
+    let path = root.join(decoded.as_ref());
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -297,12 +332,59 @@ fn local_image_path(root: &std::path::Path, target: &str) -> Result<PathBuf, Str
         if matches!(path.components().next(), Some(Component::Prefix(prefix))
             if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
         {
-            return Err(
-                "Network shares and device paths are not loaded as Markdown images.".into(),
-            );
+            return Err("Network shares and device paths are not opened from Markdown.".into());
         }
     }
     Ok(path)
+}
+
+fn local_image_path(root: &std::path::Path, target: &str) -> Result<PathBuf, String> {
+    let path = local_path(root, target)?;
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| "Markdown images must be inside the document's folder.")?;
+    if relative.as_os_str().is_empty()
+        || relative.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+            )
+        })
+    {
+        return Err("Markdown images must be inside the document's folder.".into());
+    }
+    Ok(relative.to_path_buf())
+}
+
+#[cfg(windows)]
+use hedit_core::file_io::open_local_regular as open_link_file;
+#[cfg(not(windows))]
+use hedit_core::file_io::open_regular_nofollow as open_link_file;
+
+fn resolve_file_link(root: &std::path::Path, path: PathBuf) -> std::io::Result<(FileLink, bool)> {
+    #[cfg(windows)]
+    let (path, file) = {
+        let file = open_link_file(&path)?;
+        (hedit_core::file_io::local_path_from_handle(&file)?, file)
+    };
+    #[cfg(not(windows))]
+    let (path, file) = {
+        let path = path.canonicalize()?;
+        let file = open_link_file(&path)?;
+        (path, file)
+    };
+    hedit_broker::workspace::local_file_identity(&file)?;
+    let outside = !path.starts_with(root);
+    Ok((FileLink { path, file }, outside))
+}
+
+pub(super) fn web_link(target: &str) -> bool {
+    !target.chars().any(char::is_control)
+        && ["https://", "http://", "mailto:"]
+            .iter()
+            .any(|prefix| target.starts_with(prefix))
 }
 
 fn document_root(path: Option<&str>) -> PathBuf {
@@ -332,10 +414,21 @@ impl HeditApp {
     }
 
     pub(super) fn finish_markdown_link(&mut self, ctx: &egui::Context, opened: bool) {
-        let Some(fragment) = self.markdown.pending_link.take() else {
+        let Some((path, fragment)) = self.markdown.pending_link.take() else {
             return;
         };
-        if opened && !self.closing && self.markdown_available() {
+        if opened
+            && !self.closing
+            && self.markdown_available()
+            && self
+                .active()
+                .page
+                .info
+                .path
+                .as_deref()
+                .map(std::path::Path::new)
+                == Some(path.as_path())
+        {
             self.set_markdown_view(ctx, MarkdownView::Preview);
             self.markdown.anchor = Some((self.active().view.id, fragment));
             ctx.request_repaint();
@@ -848,13 +941,10 @@ impl HeditApp {
     }
 
     fn markdown_link(&mut self, ctx: &egui::Context, root: &std::path::Path, target: &str) {
-        if self.jobs.is_running() || self.closing {
+        if self.jobs.is_running() || self.opens.pending() || self.closing {
             return;
         }
-        if target.starts_with("https://")
-            || target.starts_with("http://")
-            || target.starts_with("mailto:")
-        {
+        if web_link(target) {
             ctx.open_url(egui::OpenUrl::new_tab(target));
         } else if let Some(fragment) = target.strip_prefix('#') {
             self.markdown.anchor = Some((self.active().view.id, fragment.to_owned()));
@@ -868,11 +958,100 @@ impl HeditApp {
             let path = path.split('?').next().unwrap_or(path);
             match local_path(root, path) {
                 Ok(path) => {
-                    self.markdown.pending_link = Some(fragment.unwrap_or("").to_owned());
-                    self.open(ctx, Some(path));
+                    let root = root.to_owned();
+                    let origin = self.markdown_link_origin();
+                    let fragment = fragment.unwrap_or("").to_owned();
+                    self.job(ctx, move || {
+                        let result = resolve_file_link(&root, path)
+                            .map(|(file, outside)| LinkReview {
+                                origin: origin.clone(),
+                                file,
+                                fragment,
+                                outside,
+                            })
+                            .map_err(|error| format!("Could not open Markdown link: {error}"));
+                        Ok(Action::MarkdownLinkResolved(origin, result))
+                    });
                 }
                 Err(error) => self.error = Some(error),
             }
+        }
+    }
+
+    fn markdown_link_origin(&self) -> LinkOrigin {
+        let document = self.active();
+        LinkOrigin {
+            view: document.view.id,
+            revision: document.page.info.revision,
+            path: document.page.info.path.clone(),
+            pane: self.panes.focused_id(),
+            view_mode: document.view.markdown_view,
+        }
+    }
+
+    fn can_open_markdown_link(&self, review: &LinkReview) -> bool {
+        !self.closing && self.markdown_available() && review.origin == self.markdown_link_origin()
+    }
+
+    pub(super) fn receive_markdown_link(
+        &mut self,
+        ctx: &egui::Context,
+        origin: LinkOrigin,
+        result: Result<LinkReview, String>,
+    ) {
+        if self.closing || !self.markdown_available() || origin != self.markdown_link_origin() {
+            return;
+        }
+        let review = match result {
+            Ok(review) => review,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        if review.outside {
+            self.close_transient(ctx);
+            self.markdown.link_review = Some(review);
+        } else {
+            self.open_markdown_link(ctx, review);
+        }
+    }
+
+    fn open_markdown_link(&mut self, ctx: &egui::Context, review: LinkReview) {
+        self.markdown.pending_link = Some((review.file.path.clone(), review.fragment));
+        self.open_markdown_file(ctx, review.file);
+    }
+
+    pub(super) fn review_markdown_link(&mut self, ctx: &egui::Context) {
+        let Some(review) = self.markdown.link_review.take() else {
+            return;
+        };
+        if !self.can_open_markdown_link(&review) {
+            return;
+        }
+        let modal = egui::Modal::new(egui::Id::unique("markdown-link-review")).show(ctx, |ui| {
+            ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 480.0));
+            ui.heading("Open a file outside this folder?");
+            ui.add(
+                egui::Label::new(format!("{:?}", review.file.path))
+                    .wrap()
+                    .selectable(true),
+            );
+            ui.horizontal(|ui| {
+                let open = ui
+                    .add_enabled(!self.jobs.is_running(), egui::Button::new("Open file"))
+                    .clicked();
+                (open, ui.button("Cancel").clicked())
+            })
+            .inner
+        });
+        let (open, cancel) = modal.inner;
+        if open {
+            self.open_markdown_link(ctx, review);
+        } else if cancel || modal.should_close() {
+            self.restore_transient_focus(ctx, super::overlays::Overlay::MarkdownLink);
+        } else {
+            self.markdown.link_review = Some(review);
         }
     }
 }

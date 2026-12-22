@@ -362,7 +362,7 @@ impl HeditApp {
             let mut seen = std::collections::HashSet::new();
             let effective = self.configured_bindings();
             // Include saved extension bindings even while their target is unavailable.
-            for binding in effective.iter().chain(
+            for binding in effective.iter().map(|resolved| &resolved.binding).chain(
                 self.quality
                     .config
                     .keybindings

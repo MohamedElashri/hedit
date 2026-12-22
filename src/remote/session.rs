@@ -384,15 +384,18 @@ fn control_call(
     client: &mut Client,
     shared: &Mutex<State>,
     request: Request,
-    epoch: u64,
+    authority: (u64, Option<ExecutionAuthority>),
     deadline: Instant,
     reply: Reply,
     schedule: &mut dyn DownloadSchedule,
 ) {
+    let (epoch, execution) = authority;
     let starts_process = request.starts_process();
     let current = {
         let state = shared.lock().unwrap();
-        state.connected && state.epoch == epoch
+        state.connected
+            && state.epoch == epoch
+            && (!starts_process || execution.is_some() && state.execution_authority() == execution)
     };
     let result = if !current {
         Err("The SSH session changed before sending this request.".into())
@@ -421,7 +424,7 @@ fn control_call(
                 .unwrap()
                 .record_connection_loss(result.as_ref().err().cloned());
         } else if let (Some(allow), Ok(Response::Pong {})) = (trust, &result) {
-            shared.lock().unwrap().trusted = allow;
+            shared.lock().unwrap().set_execution_trust(allow);
         }
         result
     };
@@ -475,6 +478,7 @@ impl DownloadSchedule for TransferTurn<'_> {
                     epoch,
                     deadline,
                     reply,
+                    ..
                 } if process_control(request) => {
                     if *epoch != state.epoch || Instant::now() >= *deadline {
                         let _ = reply.send(Err(
@@ -660,6 +664,7 @@ pub(super) fn run(
             Work::Call {
                 request,
                 epoch,
+                execution,
                 deadline,
                 reply,
             } => {
@@ -667,7 +672,7 @@ pub(super) fn run(
                     &mut client,
                     &shared,
                     request,
-                    epoch,
+                    (epoch, execution),
                     deadline,
                     reply,
                     &mut schedule,
@@ -689,7 +694,7 @@ pub(super) fn run(
                 client.disconnect();
                 let mut state = shared.lock().unwrap();
                 state.connected = false;
-                state.trusted = false;
+                state.set_execution_trust(false);
                 state.watch = None;
                 state.retry.enabled = false;
                 state.retry.next = None;
@@ -761,6 +766,7 @@ mod tests {
             .send(Work::Call {
                 request: Request::ProcessPoll { id: 2 },
                 epoch: 0,
+                execution: None,
                 deadline: Instant::now() + Duration::from_secs(10),
                 reply: poll_reply,
             })

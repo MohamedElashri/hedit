@@ -3,7 +3,7 @@ use hedit::{
     document::Document,
     remote::{Config, Connection},
 };
-use hedit_core::backend::{Backend, Call, FsQuery, PtyEvent};
+use hedit_core::backend::{Backend, Call, FsQuery, PtyEvent, RemoteBuild};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -19,6 +19,22 @@ fn main() {
         std::process::exit(1)
     }
 }
+
+fn build_result(build: RemoteBuild) -> Result<(String, Option<i32>), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut output = String::new();
+    loop {
+        match build
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| error.to_string())?
+        {
+            hedit::build::Event::Output(text) => output.push_str(&text),
+            hedit::build::Event::Finished(code, _) => return Ok((output, code)),
+        }
+    }
+}
+
 fn run() -> Result<(), String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if ![5, 6].contains(&args.len()) {
@@ -130,22 +146,20 @@ fn run() -> Result<(), String> {
             None,
             Box::new(|| {}),
         )?;
-        let mut output = String::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match build
-                .events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|error| error.to_string())?
-            {
-                hedit::build::Event::Output(text) => output.push_str(&text),
-                hedit::build::Event::Finished(code, _) => {
-                    assert_eq!(code, Some(0), "{output}");
-                    break;
-                }
-            }
-        }
+        let (output, code) = build_result(build)?;
+        assert_eq!(code, Some(0), "{output}");
         assert!(output.contains("SESSION_BUILD_RERUN"));
+
+        let build = remote.run_builtin_build(
+            remote.execution_authority()?,
+            &remote.root(),
+            hedit::build::BuiltinBuild::Python,
+            &remote.path("build report.py")?,
+            Box::new(|| {}),
+        )?;
+        let (output, code) = build_result(build)?;
+        assert_eq!(code, Some(7), "{output}");
+        assert_eq!(output, "build report.py\n");
         remote.disconnect()?;
         println!("SESSION_BUILD_OK");
         return Ok(());

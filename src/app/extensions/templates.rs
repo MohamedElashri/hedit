@@ -140,7 +140,7 @@ mod tests {
         assert!(app.snippet.is_none());
         assert_eq!(app.active().view.head, 33);
         if let Some(worker) = app.checkpoint_worker.take() {
-            worker.join().unwrap();
+            worker.wait();
         }
         app.workspace.checkpoint().unwrap();
         let expected = app.active().page.text.clone();

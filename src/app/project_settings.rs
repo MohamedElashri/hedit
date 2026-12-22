@@ -18,15 +18,41 @@ pub(super) struct Editor {
     pub error: Option<String>,
     pub dirty: bool,
     pub saved: bool,
-    baseline: Option<u64>,
+    pub loading: bool,
+    baseline: Option<Value>,
     origin: Option<PathBuf>,
 }
 
-fn settings_fingerprint(value: &Value) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    value.to_string().hash(&mut hasher);
-    hasher.finish()
+pub(super) struct SettingsSave {
+    origin: Option<PathBuf>,
+    submitted: String,
+    draft: Defaults,
+    settings: Value,
+    expected: Option<Value>,
+    dirty_paths: Vec<PathBuf>,
+}
+
+impl SettingsSave {
+    fn persist(&self) -> Result<(), String> {
+        if let Some(path) = &self.origin {
+            let path = path.canonicalize().map_err(|error| error.to_string())?;
+            if self
+                .dirty_paths
+                .iter()
+                .any(|dirty| dirty == &path || dirty.canonicalize().ok().as_ref() == Some(&path))
+            {
+                return Err(
+                    "Save or discard edits in the project file before applying this draft.".into(),
+                );
+            }
+            projects::save_settings(
+                &path,
+                self.expected.as_ref().unwrap_or(&Value::Null),
+                &self.settings,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 fn parse(text: &str) -> Result<Defaults, String> {
@@ -271,30 +297,41 @@ fn formatting_fields(ui: &mut egui::Ui, f: &mut Formatting) -> bool {
 }
 
 impl HeditApp {
-    pub(super) fn open_project_settings(&mut self) {
+    pub(super) fn open_project_settings(&mut self, ctx: &egui::Context) {
         self.quality.settings_project = true;
         self.quality.settings_open = true;
         self.focus_editor = false;
-        let mut error = None;
-        let mut baseline = None;
-        let value = self
-            .quality
-            .project_path
-            .as_ref()
-            .and_then(
-                |path| match projects::read_json::<Value>(path, 1024 * 1024) {
-                    Ok(value) => {
-                        baseline = Some(settings_fingerprint(
-                            value.get("settings").unwrap_or(&Value::Null),
-                        ));
-                        value.get("settings").cloned()
-                    }
-                    Err(e) => {
-                        error = Some(e);
-                        None
-                    }
-                },
-            )
+        let origin = self.quality.project_path.clone();
+        let Some(path) = origin.as_ref() else {
+            self.finish_project_settings_load(origin, Ok(Value::Null));
+            return;
+        };
+        let path = path.clone();
+        self.quality.project_editor.loading = true;
+        self.job(ctx, move || {
+            let result = projects::read_project_settings(&path);
+            Ok(Action::Quality(Box::new(
+                quality::Event::ProjectSettingsLoaded(origin, result),
+            )))
+        });
+    }
+
+    pub(super) fn finish_project_settings_load(
+        &mut self,
+        origin: Option<PathBuf>,
+        result: Result<Value, String>,
+    ) {
+        self.quality.project_editor.loading = false;
+        if self.quality.project_path != origin {
+            return;
+        }
+        let (settings, error) = match result {
+            Ok(settings) => (Some(settings), None),
+            Err(error) => (None, Some(error)),
+        };
+        let baseline = origin.as_ref().and(settings.clone());
+        let value = settings
+            .filter(|value| !value.is_null())
             .unwrap_or_else(|| serde_json::to_value(&self.quality.project_settings).unwrap());
         self.quality.settings_json = serde_json::to_string_pretty(&value).unwrap();
         self.quality.project_editor = match parse(&self.quality.settings_json) {
@@ -310,7 +347,7 @@ impl HeditApp {
             },
         };
         self.quality.project_editor.baseline = baseline;
-        self.quality.project_editor.origin = self.quality.project_path.clone();
+        self.quality.project_editor.origin = origin;
     }
 
     pub(super) fn switch_project_settings_view(&mut self, view: View) -> bool {
@@ -353,55 +390,90 @@ impl HeditApp {
         }
     }
 
-    pub(super) fn save_project_settings_draft(&mut self) -> Result<(), String> {
-        let draft = parse(&self.quality.settings_json)?;
-        if self.quality.project_editor.origin != self.quality.project_path {
+    fn prepare_project_settings_save(&self) -> Result<SettingsSave, String> {
+        let submitted = self.quality.settings_json.clone();
+        let draft = parse(&submitted)?;
+        let origin = self.quality.project_path.clone();
+        let editor = &self.quality.project_editor;
+        if editor.origin != origin {
             return Err(
                 "The active project changed. Reload its settings before saving this draft.".into(),
             );
         }
-        if let Some(path) = &self.quality.project_path {
-            if self.quality.project_editor.baseline.is_none() {
-                return Err("Reload the saved project settings before applying this draft.".into());
-            }
-            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            if self.workspace.open.iter().any(|b| {
-                b.page.info.dirty
-                    && b.page.info.path.as_deref().is_some_and(|p| {
-                        std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)) == resolved
-                    })
-            }) {
-                return Err(
-                    "Save or discard edits in the project file before applying this draft.".into(),
-                );
-            }
-            let mut definition: Value = projects::read_json(path, 1024 * 1024)?;
-            if self.quality.project_editor.baseline.is_some_and(|base| {
-                base != settings_fingerprint(definition.get("settings").unwrap_or(&Value::Null))
-            }) {
-                return Err("Project settings changed on disk. Reload the saved values before applying this draft.".into());
-            }
-            let settings =
-                serde_json::from_str(&self.quality.settings_json).map_err(|e| e.to_string())?;
-            definition
-                .as_object_mut()
-                .ok_or("The project must be a JSON object.")?
-                .insert("settings".into(), settings);
-            // Validate the updated document, preserving unrelated project keys.
-            serde_json::from_value::<projects::Project>(definition.clone())
-                .map_err(|e| e.to_string())?;
-            projects::atomic_json(path, &definition)?;
-            self.quality.project_editor.baseline =
-                Some(settings_fingerprint(&definition["settings"]));
+        if origin.is_some() && editor.baseline.is_none() {
+            return Err("Reload the saved project settings before applying this draft.".into());
         }
-        self.quality.project_settings = draft.clone();
-        self.quality.project_editor.draft = draft;
-        self.quality.project_editor.error = None;
-        self.quality.project_editor.dirty = false;
-        self.quality.project_editor.saved = true;
+        let settings = serde_json::from_str(&submitted).map_err(|error| error.to_string())?;
+        let dirty_paths = self
+            .workspace
+            .open
+            .iter()
+            .filter(|buffer| buffer.page.info.dirty)
+            .filter_map(|buffer| buffer.page.info.path.as_deref().map(PathBuf::from))
+            .collect();
+        Ok(SettingsSave {
+            origin,
+            submitted,
+            draft,
+            settings,
+            expected: editor.baseline.clone(),
+            dirty_paths,
+        })
+    }
+
+    pub(super) fn start_project_settings_save(&mut self, ctx: &egui::Context) {
+        let save = match self.prepare_project_settings_save() {
+            Ok(save) => save,
+            Err(error) => {
+                self.quality.project_editor.error = Some(error);
+                return;
+            }
+        };
+        if save.origin.is_none() {
+            self.finish_project_settings_save(save, Ok(()));
+            return;
+        }
+        self.job(ctx, move || {
+            let result = save.persist();
+            Ok(Action::Quality(Box::new(
+                quality::Event::ProjectSettingsSaved(save, result),
+            )))
+        });
+    }
+
+    pub(super) fn finish_project_settings_save(
+        &mut self,
+        save: SettingsSave,
+        result: Result<(), String>,
+    ) {
+        if self.quality.project_path != save.origin {
+            return;
+        }
+        let editor = &mut self.quality.project_editor;
+        if let Err(error) = result {
+            editor.error = Some(error);
+            return;
+        }
+        self.quality.project_settings = save.draft.clone();
+        if editor.origin == save.origin {
+            editor.baseline = save.origin.as_ref().map(|_| save.settings);
+            if self.quality.settings_json == save.submitted {
+                editor.draft = save.draft;
+                editor.error = None;
+                editor.dirty = false;
+                editor.saved = true;
+            }
+        }
         self.changed();
         self.apply_format_preferences();
         self.notice = "Project settings saved.".into();
+    }
+
+    #[cfg(test)]
+    pub(super) fn save_project_settings_draft(&mut self) -> Result<(), String> {
+        let save = self.prepare_project_settings_save()?;
+        save.persist()?;
+        self.finish_project_settings_save(save, Ok(()));
         Ok(())
     }
 
@@ -434,6 +506,13 @@ impl HeditApp {
         }
     }
     pub(super) fn project_settings_contents(&mut self, ui: &mut egui::Ui, inline: bool) -> bool {
+        if self.quality.project_editor.loading && self.jobs.is_running() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading project settings...");
+            });
+            return false;
+        }
         let mut close = false;
         let mut save = false;
         ui.horizontal(|ui| {
@@ -446,17 +525,21 @@ impl HeditApp {
                 }
             }
             if ui
-                .small_button(if self.quality.project_editor.dirty {
-                    "Discard draft and reload"
-                } else {
-                    "Reload draft"
-                })
+                .add_enabled(
+                    !self.jobs.is_running(),
+                    egui::Button::new(if self.quality.project_editor.dirty {
+                        "Discard draft and reload"
+                    } else {
+                        "Reload draft"
+                    })
+                    .small(),
+                )
                 .on_hover_text(
                     "Replace this draft with saved values. Choose Save settings to apply them.",
                 )
                 .clicked()
             {
-                self.open_project_settings();
+                self.open_project_settings(ui.ctx());
                 self.quality.settings_open = !inline;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -544,9 +627,7 @@ impl HeditApp {
         });
 
         if save {
-            if let Err(error) = self.save_project_settings_draft() {
-                self.quality.project_editor.error = Some(error);
-            }
+            self.start_project_settings_save(ui.ctx());
         }
         close
     }

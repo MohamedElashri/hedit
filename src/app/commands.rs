@@ -4,6 +4,7 @@ use super::*;
 #[serde(rename_all = "snake_case")]
 pub(super) enum Command {
     Notifications,
+    FocusSidebar,
     FocusExplorer,
     FocusEditor,
     FocusSearch,
@@ -285,6 +286,7 @@ impl Command {
     }
     pub(super) const ALL: &'static [Self] = &[
         Self::Notifications,
+        Self::FocusSidebar,
         Self::FocusExplorer,
         Self::FocusEditor,
         Self::FocusSearch,
@@ -620,6 +622,7 @@ impl Command {
             Self::GitDiff => "Compare file with Git HEAD…",
             Self::FocusEditor => "Focus editor",
             Self::FocusSearch => "Focus Search",
+            Self::FocusSidebar => "Focus Sidebar",
             Self::FocusTerminal => "Focus terminal",
             Self::TogglePanel => "Toggle last used panel",
             Self::MaximizePanel => "Maximize or restore panel",
@@ -853,7 +856,7 @@ impl Command {
             shortcut.to_owned()
         }
     }
-    fn shortcut_label(self) -> &'static str {
+    pub(super) fn shortcut_label(self) -> &'static str {
         match self {
             Self::Terminal if cfg!(target_os = "macos") => "Control+`",
             Self::Terminal => "Ctrl+`",
@@ -1249,6 +1252,7 @@ impl HeditApp {
                     | Command::FindFiles
                     | Command::FolderSidebar
                     | Command::FocusExplorer
+                    | Command::FocusSidebar
                     | Command::Notifications
             );
         }
@@ -1491,8 +1495,7 @@ impl HeditApp {
     pub(super) fn command_selected(&self, command: Command) -> bool {
         match command {
             Command::SourceControl => {
-                self.sidebar == workbench_navigation::Sidebar::SourceControl
-                    && self.settings.show_sidebar
+                self.sidebar_visible(workbench_navigation::Sidebar::SourceControl)
             }
             Command::MarkdownSource => {
                 self.active().view.markdown_view == hedit::session::MarkdownView::Source
@@ -1521,7 +1524,10 @@ impl HeditApp {
             Command::Breadcrumbs => self.settings.show_breadcrumbs && !self.distraction_free,
             Command::Outline => self.settings.show_outline && !self.distraction_free,
             Command::Sidebar => self.settings.show_sidebar && !self.distraction_free,
-            Command::FolderSidebar => self.settings.show_sidebar && self.settings.show_folders,
+            Command::FolderSidebar => {
+                self.sidebar_visible(workbench_navigation::Sidebar::Files)
+                    && self.settings.show_folders
+            }
             Command::Tabs => self.settings.show_tab_bar,
             Command::StatusBar => self.settings.show_status_bar,
             Command::CurrentLine => self.settings.highlight_line,
@@ -1549,20 +1555,20 @@ impl HeditApp {
             Command::LineNumbers => self.settings.line_numbers,
             Command::Follow => self.active().follow,
             Command::Gpu => self.gpu_open,
-            Command::BuildResults => self.build.open,
-            Command::Terminal => self.terminal.open,
+            Command::BuildResults => self.active_panel() == Some(workbench_panel::Panel::Output),
+            Command::Terminal => self.active_panel() == Some(workbench_panel::Panel::Terminal),
             _ => false,
         }
     }
     pub(super) fn execute(&mut self, ctx: &egui::Context, command: Command) {
         if self.preferences_open {
             if command == Command::Save {
-                self.save_scope_settings();
+                self.save_scope_settings(ctx);
                 return;
             }
             if command == Command::Close {
                 self.preferences_open = false;
-                self.focus_editor = true;
+                self.restore_transient_focus(ctx, overlays::Overlay::Preferences);
                 return;
             }
             if self.settings_scope.scope == settings_scope::Scope::Project
@@ -1619,6 +1625,7 @@ impl HeditApp {
                 Command::SourceControl
                     | Command::Notifications
                     | Command::FocusExplorer
+                    | Command::FocusSidebar
                     | Command::FocusEditor
                     | Command::FocusSearch
                     | Command::FocusTerminal
@@ -1721,7 +1728,7 @@ impl HeditApp {
             Command::RecentProjects => self.quality.recent_open = true,
             Command::ProjectSettings => {
                 self.open_preferences(PreferencesPage::Formatting);
-                self.prepare_project_scope();
+                self.prepare_project_scope(ctx);
             }
             Command::Symbols => self.list_symbols(ctx),
             Command::WorkspaceSymbols => {
@@ -1753,6 +1760,7 @@ impl HeditApp {
             Command::FileHistory => self.open_file_history(ctx),
             Command::GitDiff => self.compare_disk(ctx, true),
             Command::Notifications => self.toggle_notifications(),
+            Command::FocusSidebar => self.focus_sidebar(ctx),
             Command::FocusExplorer => self.focus_explorer(ctx),
             Command::FocusEditor => self.focus_editor_command(ctx),
             Command::FocusSearch => {
@@ -1844,7 +1852,7 @@ impl HeditApp {
                         self.load_remote_project_tasks(ctx, project, Some(task));
                     }
                 } else if let Some(task) = self.quality.last_project_task.clone() {
-                    self.run_project_task(ctx, &task);
+                    self.request_local_project_task(ctx, task);
                 }
             }
             Command::TestAtCursor | Command::TestFile => {
@@ -2172,11 +2180,13 @@ impl HeditApp {
                 self.focus_editor = true;
             }
             Command::FolderSidebar => {
-                self.settings.show_folders =
-                    !(self.settings.show_sidebar && self.settings.show_folders);
+                self.settings.show_folders = !self.command_selected(Command::FolderSidebar);
                 if self.settings.show_folders {
+                    self.sidebar = workbench_navigation::Sidebar::Files;
                     self.settings.show_sidebar = true;
+                    self.distraction_free = false;
                 }
+                self.focus_editor = true;
                 self.sync_folder_view();
             }
             Command::Breadcrumbs => {
@@ -2731,7 +2741,7 @@ impl HeditApp {
                     self.run_extension_by_id(ctx, &id);
                 }
                 Item::Pick(Pick::Location(location)) => self.open_location(ctx, location),
-                Item::Pick(Pick::ProjectTask(name)) => self.run_project_task(ctx, &name),
+                Item::Pick(Pick::ProjectTask(name)) => self.request_local_project_task(ctx, name),
                 Item::Pick(Pick::RemoteTask(review)) => self.remote_ui.task_review = Some(*review),
                 Item::Syntax(language) => self.set_syntax(Some(language)),
                 Item::BuildWith(name) => {

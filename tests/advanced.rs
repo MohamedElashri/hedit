@@ -214,6 +214,7 @@ fn line_commands_indent_a_shared_line_once_and_case_edits_keep_separate_ranges()
         None,
     );
     assert_eq!(edit.text, "  one\ntwo\n");
+    assert_eq!(edit.selections, [S::caret(2), S::caret(4)]);
     let edit = a::transform(
         "ß and λ",
         &[S { anchor: 0, head: 1 }, S { anchor: 6, head: 7 }],
@@ -223,24 +224,45 @@ fn line_commands_indent_a_shared_line_once_and_case_edits_keep_separate_ranges()
         None,
     );
     assert_eq!(edit.text, "SS and Λ");
-    assert_eq!(edit.selections.len(), 2);
+    assert_eq!(
+        edit.selections,
+        [S { anchor: 0, head: 2 }, S { anchor: 7, head: 8 }]
+    );
 }
 #[test]
 fn occurrences_wrap_skip_selected_ranges_and_support_unicode_words() {
-    let first = a::occurrences("α_name α_name α_name", &[S::caret(2)], false);
-    assert_eq!(first, vec![S { anchor: 0, head: 6 }]);
-    let next = a::occurrences("α_name α_name α_name", &first, false);
-    assert_eq!(next.len(), 2);
-    assert_eq!(a::occurrences("α_name α_name α_name", &next, true).len(), 3);
+    let text = "α_name α_name α_name";
+    let first = S { anchor: 0, head: 6 };
+    let middle = S {
+        anchor: 7,
+        head: 13,
+    };
+    let last = S {
+        anchor: 14,
+        head: 20,
+    };
+    let initial = a::occurrences(text, &[S::caret(16)], false);
+    assert_eq!(initial, [last]);
+    let wrapped = a::occurrences(text, &initial, false);
+    assert_eq!(wrapped, [first, last]);
+    assert_eq!(a::occurrences(text, &wrapped, false), [first, middle, last]);
+    assert_eq!(a::occurrences(text, &wrapped, true), [first, middle, last]);
 }
 #[test]
 fn rectangular_selection_uses_tab_stops_and_clamps_short_lines() {
-    let source = "  α🦀z\n\tβxyz\nx\n";
+    let source = "  α🦀z\nx\n\tβxyz\n";
     let ranges = a::rectangle(source, 2, 11, 4);
-    assert!(ranges.len() >= 2);
-    for s in ranges {
-        assert!(s.end() <= source.chars().count());
-    }
+    assert_eq!(
+        ranges,
+        [
+            S { anchor: 2, head: 5 },
+            S::caret(7),
+            S {
+                anchor: 9,
+                head: 11
+            },
+        ]
+    );
     assert_eq!(a::at_column("\tx", 0, 4, 4), 1);
 }
 #[test]

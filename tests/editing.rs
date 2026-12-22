@@ -18,6 +18,7 @@ fn uncomment_uses_the_same_unicode_indentation_as_comment_detection() {
 fn select_line_keeps_a_backward_selection_backward() {
     let edit = apply("abc\ndef", 2, 1, SelectLine, 4, false, None);
     assert_eq!((edit.anchor, edit.head), (4, 0));
+    assert_eq!(edit.text, "abc\ndef");
 }
 
 #[test]
@@ -157,8 +158,16 @@ fn commands_never_split_unicode_or_leave_a_cursor_outside_the_text() {
                     ToCrlf,
                 ] {
                     let edit = apply(text, a, b, operation, 4, false, Some("//"));
-                    assert!(edit.anchor <= edit.text.chars().count(), "{operation:?}");
-                    assert!(edit.head <= edit.text.chars().count(), "{operation:?}");
+                    let length = edit.text.chars().count();
+                    assert!(
+                        edit.anchor <= length && edit.head <= length,
+                        "{operation:?} on {text:?} at {a}..{b} returned {}..{} for a {length}-character buffer",
+                        edit.anchor,
+                        edit.head
+                    );
+                    if operation == SelectLine {
+                        assert_eq!(edit.text, text, "selecting a line changed the buffer");
+                    }
                 }
             }
         }

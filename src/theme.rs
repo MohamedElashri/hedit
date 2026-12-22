@@ -1,7 +1,18 @@
 //! Native, portable color themes. Serialized colors are ordinary #RRGGBB strings.
 use eframe::egui::{self, Color32, Stroke};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, path::Path};
+use std::{fs, io, path::Path};
+
+fn read_theme_file(path: &Path, limit: u64, size_error: &str) -> Result<Vec<u8>, String> {
+    let file = hedit_core::file_io::open_regular(path).map_err(|e| e.to_string())?;
+    hedit_core::file_io::read_bounded(file, limit).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            size_error.to_owned()
+        } else {
+            error.to_string()
+        }
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -487,31 +498,24 @@ impl Theme {
         serde_json::to_string_pretty(&theme).map_err(|e| e.to_string())
     }
     pub fn load(path: &Path) -> Result<Self, String> {
-        use std::io::Read;
-        let file = fs::File::open(path).map_err(|e| e.to_string())?;
-        if file.metadata().map_err(|e| e.to_string())?.len() > 64 * 1024 {
-            return Err("Theme files must be at most 64 KiB.".into());
+        let bytes = read_theme_file(path, 64 * 1024, "Theme files must be at most 64 KiB.")?;
+        let json = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+        Self::from_json(json)
+    }
+    pub fn load_import(path: &Path) -> Result<Self, String> {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tmtheme"))
+        {
+            let bytes = read_theme_file(path, 1024 * 1024, "Color schemes must be at most 1 MiB.")?;
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            crate::syntax::grammar::import_tm_theme(&bytes, &stem)
+        } else {
+            Self::load(path)
         }
-        let mut json = String::new();
-        file.take(64 * 1024 + 1)
-            .read_to_string(&mut json)
-            .map_err(|e| e.to_string())?;
-        if json.len() > 64 * 1024 {
-            return Err("Theme files must be at most 64 KiB.".into());
-        }
-        Self::from_json(&json)
     }
     pub fn export(&self, path: &Path) -> Result<(), String> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-        file.write_all(self.to_json()?.as_bytes())
-            .map_err(|e| e.to_string())?;
-        file.as_file().sync_all().map_err(|e| e.to_string())?;
-        file.persist(path).map_err(|e| e.to_string())?;
-        crate::session::sync_directory(parent)
+        crate::projects::write_durable(path, self.to_json()?.as_bytes())
     }
     /// Neutral control and menu hover surface, shared across the workbench.
     pub fn hover(&self) -> Rgb {
