@@ -315,14 +315,18 @@ impl Markdown {
     }
 }
 
-fn local_path(root: &std::path::Path, target: &str) -> Result<PathBuf, String> {
+fn decode_local_target(target: &str) -> Result<std::borrow::Cow<'_, str>, String> {
     let decoded = percent_encoding::percent_decode_str(target)
         .decode_utf8()
         .map_err(|e| e.to_string())?;
     if decoded.chars().any(char::is_control) {
         return Err("File link contains a control character.".into());
     }
-    let path = root.join(decoded.as_ref());
+    Ok(decoded)
+}
+
+fn local_path(root: &std::path::Path, target: &str) -> Result<PathBuf, String> {
+    let path = root.join(target);
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -342,7 +346,15 @@ fn local_path(root: &std::path::Path, target: &str) -> Result<PathBuf, String> {
 fn local_image_path(root: &std::path::Path, target: &str) -> Result<PathBuf, String> {
     use std::path::Component;
 
-    let path = local_path(root, target)?;
+    let target = decode_local_target(target)?;
+    #[cfg(windows)]
+    if std::path::Path::new(target.as_ref())
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        return Err(IMAGE_OUTSIDE_DOCUMENT.into());
+    }
+    let path = local_path(root, &target)?;
     let (path_to_open, relative) = match path.strip_prefix(root) {
         Ok(relative) => (relative, relative),
         #[cfg(target_os = "macos")]
@@ -353,11 +365,13 @@ fn local_image_path(root: &std::path::Path, target: &str) -> Result<PathBuf, Str
                 .1,
         ),
         #[cfg(windows)]
-        Err(_) => {
-            let relative = windows_image_relative(root, &path).ok_or(IMAGE_OUTSIDE_DOCUMENT)?;
-            (relative, relative)
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        Err(_) if std::path::Path::new(target.as_ref()).is_absolute() => (
+            path.as_path(),
+            windows_image_alias(root, &path)
+                .ok_or(IMAGE_OUTSIDE_DOCUMENT)?
+                .1,
+        ),
+        #[cfg(not(target_os = "macos"))]
         Err(_) => return Err(IMAGE_OUTSIDE_DOCUMENT.into()),
     };
     if relative.as_os_str().is_empty()
@@ -388,36 +402,44 @@ fn macos_image_alias<'a>(
 }
 
 #[cfg(windows)]
-fn windows_image_relative<'a>(
+fn windows_image_alias<'a>(
     root: &std::path::Path,
     path: &'a std::path::Path,
-) -> Option<&'a std::path::Path> {
+) -> Option<(&'a std::path::Path, &'a std::path::Path)> {
     use std::path::{Component, Prefix};
 
-    // Windows canonicalization uses a verbatim drive prefix. Treat only the
-    // two spellings of the same drive as equivalent and match the folder as is.
     let mut root = root.components();
-    let mut path = path.components();
+    let mut relative = path.components();
     let (Some(Component::Prefix(root_prefix)), Some(Component::Prefix(path_prefix))) =
-        (root.next(), path.next())
+        (root.next(), relative.next())
     else {
         return None;
     };
     match (root_prefix.kind(), path_prefix.kind()) {
-        (Prefix::Disk(drive), Prefix::VerbatimDisk(other))
-        | (Prefix::VerbatimDisk(drive), Prefix::Disk(other))
-            if drive == other => {}
+        (
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive),
+            Prefix::Disk(other) | Prefix::VerbatimDisk(other),
+        ) if drive == other => {}
         _ => return None,
     }
-    if root.next() != Some(Component::RootDir) || path.next() != Some(Component::RootDir) {
+    if root.next() != Some(Component::RootDir)
+        || relative.next() != Some(Component::RootDir)
+        || !relative
+            .clone()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
         return None;
     }
-    for folder in root {
-        if path.next()? != folder {
-            return None;
-        }
+    // A drive, casing or short-name alias has the same directory depth.
+    // Split off the folder so the worker can verify only that directory.
+    for _ in root {
+        relative.next()?;
     }
-    Some(path.as_path())
+    let mut directory = path.components();
+    for _ in relative.clone() {
+        directory.next_back()?;
+    }
+    Some((directory.as_path(), relative.as_path()))
 }
 
 #[cfg(windows)]
@@ -1018,7 +1040,7 @@ impl HeditApp {
                 .split_once('#')
                 .map_or((target, None), |(path, fragment)| (path, Some(fragment)));
             let path = path.split('?').next().unwrap_or(path);
-            match local_path(root, path) {
+            match decode_local_target(path).and_then(|path| local_path(root, &path)) {
                 Ok(path) => {
                     let root = root.to_owned();
                     let origin = self.markdown_link_origin();

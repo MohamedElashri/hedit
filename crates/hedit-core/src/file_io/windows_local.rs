@@ -1,4 +1,4 @@
-//! Open ordinary files on a local Windows volume without traversing reparse points.
+//! Open ordinary files and directory metadata without traversing reparse points.
 use std::{
     fs::File,
     io,
@@ -14,7 +14,8 @@ use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            NtCreateFile, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT,
+            NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT,
         },
     },
     Win32::{
@@ -24,7 +25,8 @@ use windows_sys::{
         },
         Storage::FileSystem::{
             GetFinalPathNameByHandleW, QueryDosDeviceW, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -72,6 +74,20 @@ fn local_device(drive: u8) -> io::Result<Vec<u16>> {
 }
 
 pub fn open_local_regular(path: &Path) -> io::Result<File> {
+    open_local(path, FILE_GENERIC_READ, FILE_NON_DIRECTORY_FILE)
+}
+
+/// Resolve an ordinary local directory from a metadata-only, no-reparse handle.
+pub fn local_directory_path(path: &Path) -> io::Result<PathBuf> {
+    let file = open_local(
+        path,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_DIRECTORY_FILE,
+    )?;
+    local_path_from_handle(&file)
+}
+
+fn open_local(path: &Path, access: u32, kind: u32) -> io::Result<File> {
     // This Windows path normalization is lexical and does not open the target.
     let absolute = std::path::absolute(path)?;
     let mut components = absolute.components();
@@ -93,10 +109,13 @@ pub fn open_local_regular(path: &Path) -> io::Result<File> {
             _ => return Err(denied()),
         }
     }
-    if parts.is_empty() {
+    if parts.is_empty() && kind != FILE_DIRECTORY_FILE {
         return Err(denied());
     }
     let mut native_path = local_device(drive)?;
+    if parts.is_empty() {
+        native_path.push(u16::from(b'\\'));
+    }
     for part in parts {
         native_path.push(u16::from(b'\\'));
         for unit in part.encode_wide() {
@@ -125,14 +144,14 @@ pub fn open_local_regular(path: &Path) -> io::Result<File> {
     let status = unsafe {
         NtCreateFile(
             &mut file,
-            FILE_GENERIC_READ,
+            access,
             &attributes,
             &mut result,
             ptr::null(),
             0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            kind | FILE_SYNCHRONOUS_IO_NONALERT,
             ptr::null(),
             0,
         )
@@ -149,7 +168,12 @@ pub fn open_local_regular(path: &Path) -> io::Result<File> {
     // SAFETY: on success NtCreateFile transfers an owned file handle.
     let file = unsafe { File::from_raw_handle(file) };
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let expected_kind = if kind == FILE_DIRECTORY_FILE {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    if !expected_kind || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(denied());
     }
     Ok(file)

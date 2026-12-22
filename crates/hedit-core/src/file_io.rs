@@ -9,7 +9,7 @@ use std::{
 #[cfg(windows)]
 mod windows_local;
 #[cfg(windows)]
-pub use windows_local::{local_path_from_handle, open_local_regular};
+pub use windows_local::{local_directory_path, local_path_from_handle, open_local_regular};
 
 pub fn open_regular(path: &Path) -> io::Result<File> {
     open_regular_with(path, OpenOptions::new().read(true), true)

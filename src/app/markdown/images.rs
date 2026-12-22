@@ -197,8 +197,23 @@ impl Images {
 
 fn read_image(root: &Path, relative: &Path) -> Result<Vec<u8>, String> {
     #[cfg(windows)]
-    let file = hedit_core::file_io::open_local_regular(&root.join(relative))
-        .map_err(|error| error.to_string())?;
+    let file = {
+        use super::{windows_image_alias, IMAGE_OUTSIDE_DOCUMENT};
+        use hedit_core::file_io::{local_directory_path, open_local_regular};
+
+        let relative = if relative.is_absolute() {
+            let (alias, relative) =
+                windows_image_alias(root, relative).ok_or(IMAGE_OUTSIDE_DOCUMENT)?;
+            let folder = local_directory_path(root).map_err(|_| IMAGE_OUTSIDE_DOCUMENT)?;
+            if !local_directory_path(alias).is_ok_and(|alias| alias == folder) {
+                return Err(IMAGE_OUTSIDE_DOCUMENT.into());
+            }
+            relative
+        } else {
+            relative
+        };
+        open_local_regular(&root.join(relative)).map_err(|error| error.to_string())?
+    };
     #[cfg(not(windows))]
     let file = {
         use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
@@ -514,28 +529,54 @@ mod image_path_tests {
         for target in ["image.png", "assets/a.png"] {
             assert!(local_image_path(Path::new(r"C:\notes"), target).is_ok());
         }
-        for target in ["../image.png", "C:/images/a.png", r"\\?\C:\images\a.png"] {
+        for target in ["../image.png", "D:/images/a.png", r"\\?\D:\images\a.png"] {
             assert!(local_image_path(Path::new(r"C:\notes"), target).is_err());
         }
         assert!(local_image_path(Path::new(r"\\server.invalid\share"), "a.png").is_err());
 
-        let canonical_root = Path::new(r"\\?\C:\notes");
+        let canonical_root = Path::new(r"\\?\C:\Users\runneradmin\notes");
+        let short_target = r"C:\Users\RUNNER~1\notes\image.png";
         assert_eq!(
-            local_image_path(canonical_root, r"C:\notes\image.png").unwrap(),
-            Path::new("image.png")
+            local_image_path(canonical_root, short_target).unwrap(),
+            Path::new(short_target)
         );
         for target in [
-            r"D:\notes\image.png",
-            r"C:notes\image.png",
-            r"C:\NOTES\image.png",
-            r"C:\notes-other\image.png",
-            r"C:\notes\..\image.png",
+            r"D:\Users\runneradmin\notes\image.png",
+            r"C:Users\runneradmin\notes\image.png",
+            r"C:\Users\RUNNER~1\notes\..\image.png",
+            r"C:\Users\RUNNER~1\..\runneradmin\notes\image.png",
+            "assets/../image.png",
         ] {
             assert!(
                 local_image_path(canonical_root, target).is_err(),
                 "{target}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn absolute_windows_images_verify_the_folder_before_reading() {
+        use super::super::IMAGE_OUTSIDE_DOCUMENT;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("notes");
+        let other = directory.path().join("notes-other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let inside = root.join("image.png");
+        let outside = other.join("image.png");
+        std::fs::write(&inside, b"local bytes").unwrap();
+        std::fs::write(&outside, b"outside bytes").unwrap();
+
+        let root = root.canonicalize().unwrap();
+        let inside = local_image_path(&root, inside.to_str().unwrap()).unwrap();
+        assert_eq!(read_image(&root, &inside).unwrap(), b"local bytes");
+        let outside = local_image_path(&root, outside.to_str().unwrap()).unwrap();
+        assert_eq!(
+            read_image(&root, &outside).unwrap_err(),
+            IMAGE_OUTSIDE_DOCUMENT
+        );
     }
 
     #[cfg(unix)]

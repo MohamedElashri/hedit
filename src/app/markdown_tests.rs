@@ -429,7 +429,13 @@ fn markdown_local_images_resolve_relative_and_absolute_paths_without_blocking() 
         path.to_string_lossy().into_owned(),
     ] {
         let uri = format!("hedit-markdown://{}/{target}", app.active().view.id);
-        assert_eq!(loaded_image(&ctx, &uri).unwrap().resolution(), [12, 12]);
+        let image = loaded_image(&ctx, &uri).unwrap_or_else(|error| {
+            panic!(
+                "loading image target {target:?} for {:?}: {error:?}",
+                app.active().page.info.path
+            )
+        });
+        assert_eq!(image.resolution(), [12, 12]);
     }
     let moved = directory.path().join("moved");
     std::fs::create_dir(&moved).unwrap();
