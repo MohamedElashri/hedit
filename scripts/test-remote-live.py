@@ -1124,14 +1124,19 @@ class LiveTests(unittest.TestCase):
         arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(uname.machine, uname.machine)
         helper = LAB.remote_home / f".local/share/hedit/remote/{version}/{system}-{arch}/hedit-remote"
         self.assertEqual(int(run(str(helper), "--setup-version").stdout), setup_version)
-        helper.write_text(f"""#!/bin/sh
+        # A warm worker can still be running the installed image. Replace its
+        # directory entry just as SSH setup does, without writing to that inode.
+        with tempfile.TemporaryDirectory(dir=helper.parent) as stage:
+            replacement = Path(stage) / helper.name
+            replacement.write_text(f"""#!/bin/sh
 case "$1" in
     --version) printf '%s\\n' {shlex.quote(version_line)} ;;
     --setup-version) printf '%s\\n' {setup_version - 1} ;;
     *) exit 1 ;;
 esac
 """)
-        helper.chmod(0o700)
+            replacement.chmod(0o700)
+            replacement.replace(helper)
         self.assertEqual(int(run(str(helper), "--setup-version").stdout), setup_version - 1)
         self.managed_ssh_probe()
         self.assertEqual(int(run(str(helper), "--setup-version").stdout), setup_version)
