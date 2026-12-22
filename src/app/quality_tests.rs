@@ -677,7 +677,10 @@ fn paged_project_replacement_requires_the_reviewed_disk_contents() {
             let changed = text.replacen("needle", "newer!", 1);
             let mut replacement = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
             replacement.write_all(changed.as_bytes()).unwrap();
-            replacement.persist(&path).unwrap();
+            // Windows cannot overwrite the open paged file with MoveFileExW.
+            // Keep its old handle readable and publish a new file at the path.
+            std::fs::rename(&path, directory.path().join("original.txt")).unwrap();
+            replacement.persist_noclobber(&path).unwrap();
             changed
         } else {
             text

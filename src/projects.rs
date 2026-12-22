@@ -149,8 +149,39 @@ fn prepare_json(
     value: &impl Serialize,
     limit: u64,
 ) -> Result<tempfile::NamedTempFile, String> {
-    let mut temp =
+    let temp =
         tempfile::NamedTempFile::new_in(parent_directory(path)).map_err(|e| e.to_string())?;
+    write_staged_json(temp, path, value, limit)
+}
+
+fn prepare_definition(
+    path: &Path,
+    value: &impl Serialize,
+) -> Result<tempfile::NamedTempFile, String> {
+    #[cfg(windows)]
+    {
+        // std::fs::rename does not clear the Windows temporary attribute.
+        let stage = tempfile::Builder::new()
+            .make_in(parent_directory(path), |file| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(file)
+            })
+            .map_err(|error| error.to_string())?;
+        write_staged_json(stage, path, value, PROJECT_LIMIT)
+    }
+    #[cfg(not(windows))]
+    prepare_json(path, value, PROJECT_LIMIT)
+}
+
+fn write_staged_json(
+    mut temp: tempfile::NamedTempFile,
+    path: &Path,
+    value: &impl Serialize,
+    limit: u64,
+) -> Result<tempfile::NamedTempFile, String> {
     {
         let mut writer = BufWriter::new(&mut temp);
         serde_json::to_writer_pretty(&mut writer, value).map_err(|e| e.to_string())?;
@@ -347,14 +378,14 @@ fn save_at(path: &Path, project: &Project, state: &State, state_path: &Path) -> 
             }
         }
     }
-    let definition = prepare_json(path, project, PROJECT_LIMIT)?;
+    let definition = prepare_definition(path, project)?;
     let workspace = stage_workspace(state_path, state)?;
     let replace = check_workspace_destination(state_path)?;
     // The companion is independently recoverable. Keep the previous one
     // until publishing the definition has succeeded.
     if let Some(file) = &existing {
         check_definition_identity(path, file)?;
-        publish_file(definition, path)?;
+        publish_definition(definition, path)?;
     } else {
         definition
             .persist_noclobber(path)
@@ -369,6 +400,20 @@ fn save_at(path: &Path, project: &Project, state: &State, state_path: &Path) -> 
 fn publish_file(stage: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
     stage.persist(path).map_err(|e| e.to_string())?;
     crate::session::sync_directory(parent_directory(path))
+}
+
+#[cfg(windows)]
+fn publish_definition(mut stage: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
+    // Rust falls back to a rename that allows replacement with an open
+    // destination. Keep the definition lock held throughout publication.
+    std::fs::rename(stage.path(), path).map_err(|error| error.to_string())?;
+    stage.disable_cleanup(true);
+    crate::session::sync_directory(parent_directory(path))
+}
+
+#[cfg(not(windows))]
+fn publish_definition(stage: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
+    publish_file(stage, path)
 }
 
 pub(crate) fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -443,12 +488,34 @@ pub fn save_settings(
     let project: Project =
         serde_json::from_value(definition.clone()).map_err(|error| error.to_string())?;
     validate_project(&project)?;
-    let stage = prepare_json(path, &definition, PROJECT_LIMIT)?;
+    let stage = prepare_definition(path, &definition)?;
     if read()? != original {
         return Err(changed());
     }
     check_definition_identity(path, &file)?;
-    publish_file(stage, path)
+    publish_definition(stage, path)
+}
+
+#[cfg(test)]
+#[test]
+fn saving_project_settings_preserves_an_open_reader_of_the_previous_definition() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("demo.hedit-project");
+    let original = br#"{"settings": {"formatting": {"indent_size": 2}}, "name": "demo"}"#;
+    std::fs::write(&path, original).unwrap();
+    let previous = crate::file_io::open_regular_nofollow(&path).unwrap();
+
+    let baseline = serde_json::json!({"formatting": {"indent_size": 2}});
+    let updated = serde_json::json!({"formatting": {"indent_size": 4}});
+    save_settings(&path, &baseline, &updated).unwrap();
+
+    let saved: serde_json::Value = read_json(&path, PROJECT_LIMIT).unwrap();
+    assert_eq!(saved["settings"], updated);
+    assert_eq!(saved["name"], "demo");
+    assert_eq!(
+        crate::file_io::read_bounded(previous, PROJECT_LIMIT).unwrap(),
+        original.as_slice()
+    );
 }
 
 pub fn load(path: &Path) -> Result<(Project, State), String> {

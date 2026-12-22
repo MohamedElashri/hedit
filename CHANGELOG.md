@@ -20,6 +20,7 @@
 
 - Validate ownership and permissions before accepting session handoffs. Bind stdin and wait files to their private launch directory and limit stdin to 64 MiB.
 - Keep project settings reads and writes off the UI thread, retain drafts on conflicts, and enforce the project size limit before publishing.
+- Save project definitions on Windows while a reader still holds the previous version open.
 - Bound retained language-server diagnostics and configuration replies. Keep text coordinates consistent across language-service backends.
 - Require verification before starting a managed language server installed without an executable digest. Verify its recorded release in Settings or with `--lsp verify ID` to keep the installed version.
 - Use the checked executable when starting managed language servers and probing adjacent SSH helpers where the platform supports it.
