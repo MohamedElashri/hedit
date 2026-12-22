@@ -1110,7 +1110,7 @@ impl Drop for ChildProcess {
         let _ = self.child.wait();
     }
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn probe_executable(
     executable: &Path,
     cancel: &AtomicBool,
