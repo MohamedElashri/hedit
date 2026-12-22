@@ -352,7 +352,12 @@ fn local_image_path(root: &std::path::Path, target: &str) -> Result<PathBuf, Str
                 .ok_or(IMAGE_OUTSIDE_DOCUMENT)?
                 .1,
         ),
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        Err(_) => {
+            let relative = windows_image_relative(root, &path).ok_or(IMAGE_OUTSIDE_DOCUMENT)?;
+            (relative, relative)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         Err(_) => return Err(IMAGE_OUTSIDE_DOCUMENT.into()),
     };
     if relative.as_os_str().is_empty()
@@ -380,6 +385,39 @@ fn macos_image_alias<'a>(
     let alias = std::path::Path::new("/").join(private);
     let relative = path.strip_prefix(&alias).ok()?;
     Some((alias, relative))
+}
+
+#[cfg(windows)]
+fn windows_image_relative<'a>(
+    root: &std::path::Path,
+    path: &'a std::path::Path,
+) -> Option<&'a std::path::Path> {
+    use std::path::{Component, Prefix};
+
+    // Windows canonicalization uses a verbatim drive prefix. Treat only the
+    // two spellings of the same drive as equivalent and match the folder as is.
+    let mut root = root.components();
+    let mut path = path.components();
+    let (Some(Component::Prefix(root_prefix)), Some(Component::Prefix(path_prefix))) =
+        (root.next(), path.next())
+    else {
+        return None;
+    };
+    match (root_prefix.kind(), path_prefix.kind()) {
+        (Prefix::Disk(drive), Prefix::VerbatimDisk(other))
+        | (Prefix::VerbatimDisk(drive), Prefix::Disk(other))
+            if drive == other => {}
+        _ => return None,
+    }
+    if root.next() != Some(Component::RootDir) || path.next() != Some(Component::RootDir) {
+        return None;
+    }
+    for folder in root {
+        if path.next()? != folder {
+            return None;
+        }
+    }
+    Some(path.as_path())
 }
 
 #[cfg(windows)]

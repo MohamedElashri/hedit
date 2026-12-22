@@ -28,7 +28,7 @@
 - Keep CUDA debugger input, output, and process cleanup off the UI thread.
 - Reject unsafe extension storage permissions without rewriting the access policy on existing Windows directories.
 - Reject non-regular theme files and enforce import size limits while reading both Hedit and TextMate themes.
-- Resolve macOS `/tmp` and `/var` aliases for Markdown images inside the document folder.
+- Resolve macOS `/tmp` and `/var` aliases and Windows drive prefix variants for Markdown images inside the document folder.
 - Keep preview tabs open when double-clicked in any pane. Double-clicking another tab leaves the current preview eligible for replacement.
 - Keep SSH execution status and menu actions reachable in narrow windows.
 - Enforce file-read limits during local symbol and reference lookup and while verifying search replacements in open paged files.

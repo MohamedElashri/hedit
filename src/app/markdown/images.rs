@@ -518,6 +518,24 @@ mod image_path_tests {
             assert!(local_image_path(Path::new(r"C:\notes"), target).is_err());
         }
         assert!(local_image_path(Path::new(r"\\server.invalid\share"), "a.png").is_err());
+
+        let canonical_root = Path::new(r"\\?\C:\notes");
+        assert_eq!(
+            local_image_path(canonical_root, r"C:\notes\image.png").unwrap(),
+            Path::new("image.png")
+        );
+        for target in [
+            r"D:\notes\image.png",
+            r"C:notes\image.png",
+            r"C:\NOTES\image.png",
+            r"C:\notes-other\image.png",
+            r"C:\notes\..\image.png",
+        ] {
+            assert!(
+                local_image_path(canonical_root, target).is_err(),
+                "{target}"
+            );
+        }
     }
 
     #[cfg(unix)]
