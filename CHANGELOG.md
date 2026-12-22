@@ -23,10 +23,12 @@
 - Bound retained language-server diagnostics and configuration replies. Keep text coordinates consistent across language-service backends.
 - Require verification before starting a managed language server installed without an executable digest. Verify its recorded release in Settings or with `--lsp verify ID` to keep the installed version.
 - Use the checked executable when starting managed language servers and probing adjacent SSH helpers where the platform supports it.
+- Drain pending PDF replies when macOS reports a worker exit during resource accounting.
 - Return focus to the control that opened a transient surface. Use the same shortcut definitions for labels, conflict detection, and dispatch.
 - Keep CUDA debugger input, output, and process cleanup off the UI thread.
 - Reject unsafe extension storage permissions without rewriting the access policy on existing Windows directories.
 - Reject non-regular theme files and enforce import size limits while reading both Hedit and TextMate themes.
+- Resolve macOS `/tmp` and `/var` aliases for Markdown images inside the document folder.
 - Keep preview tabs open when double-clicked in any pane. Double-clicking another tab leaves the current preview eligible for replacement.
 - Keep SSH execution status and menu actions reachable in narrow windows.
 - Enforce file-read limits during local symbol and reference lookup and while verifying search replacements in open paged files.

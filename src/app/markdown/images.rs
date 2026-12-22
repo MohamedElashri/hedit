@@ -204,6 +204,19 @@ fn read_image(root: &Path, relative: &Path) -> Result<Vec<u8>, String> {
         use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
         let directory = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
             .map_err(|error| error.to_string())?;
+        #[cfg(target_os = "macos")]
+        let relative = if relative.is_absolute() {
+            use super::{macos_image_alias, IMAGE_OUTSIDE_DOCUMENT};
+            let (alias, relative) =
+                macos_image_alias(root, relative).ok_or(IMAGE_OUTSIDE_DOCUMENT)?;
+            // Confirm the folder alias before opening the original relative path.
+            if !alias.canonicalize().is_ok_and(|folder| folder == root) {
+                return Err(IMAGE_OUTSIDE_DOCUMENT.into());
+            }
+            relative
+        } else {
+            relative
+        };
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No).nonblock(true);
         let file = directory

@@ -247,12 +247,14 @@ fn switching_projects_checkpoints_untitled_drafts_before_loading_the_next_projec
         &projects::State::default(),
     )
     .unwrap();
-    let (mut workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
-    workspace.open[0].page.text = "draft from the first project".into();
-    workspace.edit(0, "").unwrap();
+    let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
     let ctx = egui::Context::default();
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
-    app.quality.project_path = Some(first.clone());
+    app.start_project_load(&ctx, Some(first.clone())).unwrap();
+    finish_app_job(&mut app, &ctx);
+    let active = app.workspace.active;
+    app.workspace.open[active].page.text = "draft from the first project".into();
+    app.workspace.edit(active, "").unwrap();
     projects::save(
         &second,
         &projects::Project::default(),
@@ -272,6 +274,7 @@ fn switching_projects_checkpoints_untitled_drafts_before_loading_the_next_projec
         .unwrap()
         .state
         .unwrap();
+    assert_eq!(state.tabs.len(), 1);
     assert_eq!(
         state.tabs[0].text.as_deref(),
         Some("draft from the first project")

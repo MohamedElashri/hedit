@@ -47,8 +47,13 @@ pub(super) fn check_resources(pid: u32, role: Role) -> io::Result<std::time::Dur
             std::mem::size_of_val(&task) as i32,
         )
     };
-    if bytes as usize != std::mem::size_of_val(&task) {
+    if bytes == 0 {
         return Err(io::Error::last_os_error());
+    }
+    if bytes as usize != std::mem::size_of_val(&task) {
+        return Err(io::Error::other(
+            "Tool CPU accounting returned incomplete data.",
+        ));
     }
     let task = unsafe { task.assume_init() };
     if task.pti_threadnum > 32 {

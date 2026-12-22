@@ -282,7 +282,7 @@ fn an_older_checkpoint_cannot_overwrite_a_project_save_or_switch() {
         finish_app_job(&mut app, &ctx);
 
         let older = app.project_snapshot().unwrap().read().unwrap();
-        let checkpoint_path = project.clone();
+        let checkpoint_path = app.quality.project_path.clone().unwrap();
         let store = Arc::clone(&app.workspace.store);
         let (release, delay) = mpsc::channel();
         app.checkpoint_job(&ctx, app.generation, move || {

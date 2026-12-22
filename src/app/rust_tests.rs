@@ -249,13 +249,14 @@ fn prepared_rust_tests_cannot_start_after_quit_or_a_document_change() {
         let (workspace, _) = Workspace::restore(root.join("session")).unwrap();
         let ctx = egui::Context::default();
         let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
-        app.open(&ctx, Some(file.clone()));
+        app.open(&ctx, Some(file));
         finish_app_job(&mut app, &ctx);
 
-        let mut run = prepare(file, source, None).unwrap();
+        let info = &app.active().page.info;
+        let mut run = prepare(PathBuf::from(info.path.as_deref().unwrap()), source, None).unwrap();
         run.command = "echo unexpected test run".into();
-        let document = app.active().page.info.id;
-        let revision = app.active().page.info.revision;
+        let document = info.id;
+        let revision = info.revision;
         let build = app.build.run_id;
         app.start_test_job(None);
         if quitting {
@@ -293,12 +294,12 @@ fn prepared_rust_tests_require_approval_before_starting_the_command() {
     let (workspace, _) = Workspace::restore(root.join("session")).unwrap();
     let ctx = egui::Context::default();
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
-    app.open(&ctx, Some(file.clone()));
+    app.open(&ctx, Some(file));
     finish_app_job(&mut app, &ctx);
 
-    let mut run = prepare(file, source, None).unwrap();
-    run.command = "echo approved test run".into();
     let info = &app.active().page.info;
+    let mut run = prepare(PathBuf::from(info.path.as_deref().unwrap()), source, None).unwrap();
+    run.command = "echo approved test run".into();
     app.start_rust_tests(&ctx, run, info.id, info.revision);
     approve_local_run(&ctx, &mut app, "Run tests");
 

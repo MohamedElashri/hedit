@@ -14,6 +14,7 @@ use images::Images;
 // Rendering is deliberately bounded; large and paged files remain editable.
 const PREVIEW_LIMIT: usize = hedit::document::SMALL_LIMIT as usize;
 const IMAGE_SCHEME: &str = "hedit-markdown://";
+const IMAGE_OUTSIDE_DOCUMENT: &str = "Markdown images must be inside the document's folder.";
 
 // Uploaded textures are bounded by the same pixels as their retained rasters.
 const RETAINED_PIXELS: usize = 16 * 1024 * 1024;
@@ -339,23 +340,46 @@ fn local_path(root: &std::path::Path, target: &str) -> Result<PathBuf, String> {
 }
 
 fn local_image_path(root: &std::path::Path, target: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+
     let path = local_path(root, target)?;
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| "Markdown images must be inside the document's folder.")?;
+    let (path_to_open, relative) = match path.strip_prefix(root) {
+        Ok(relative) => (relative, relative),
+        #[cfg(target_os = "macos")]
+        Err(_) => (
+            path.as_path(),
+            macos_image_alias(root, &path)
+                .ok_or(IMAGE_OUTSIDE_DOCUMENT)?
+                .1,
+        ),
+        #[cfg(not(target_os = "macos"))]
+        Err(_) => return Err(IMAGE_OUTSIDE_DOCUMENT.into()),
+    };
     if relative.as_os_str().is_empty()
         || relative.components().any(|part| {
             matches!(
                 part,
-                std::path::Component::ParentDir
-                    | std::path::Component::Prefix(_)
-                    | std::path::Component::RootDir
+                Component::ParentDir | Component::Prefix(_) | Component::RootDir
             )
         })
     {
-        return Err("Markdown images must be inside the document's folder.".into());
+        return Err(IMAGE_OUTSIDE_DOCUMENT.into());
     }
-    Ok(relative.to_path_buf())
+    Ok(path_to_open.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_image_alias<'a>(
+    root: &std::path::Path,
+    path: &'a std::path::Path,
+) -> Option<(PathBuf, &'a std::path::Path)> {
+    let private = root.strip_prefix("/private").ok()?;
+    if !private.starts_with("tmp") && !private.starts_with("var") {
+        return None;
+    }
+    let alias = std::path::Path::new("/").join(private);
+    let relative = path.strip_prefix(&alias).ok()?;
+    Some((alias, relative))
 }
 
 #[cfg(windows)]
