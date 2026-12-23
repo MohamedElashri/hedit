@@ -70,7 +70,7 @@ impl Fixture {
         app(&package, VERSION);
         let archive = directory
             .path()
-            .join(format!("hedit-{VERSION}-macos-universal.zip"));
+            .join(format!("hedit-{VERSION}-macos-aarch64.zip"));
         run(Command::new("/usr/bin/ditto")
             .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
             .arg(&package)
@@ -128,16 +128,17 @@ sys.stdout.buffer.write(path.read_bytes())
 }
 
 #[test]
-fn universal_assets_support_both_architectures_and_reject_bad_metadata() {
+fn release_assets_require_apple_silicon_and_reject_bad_metadata() {
     let fixture = Fixture::new();
     let json = fs::read_to_string(fixture.directory.path().join("release.json")).unwrap();
-    for arch in ["aarch64", "x86_64"] {
-        let release = Release::from_json(&json, arch).unwrap();
-        assert_eq!(release.package, format!("hedit-{VERSION}-macos-universal"));
-        assert!(release.newer_than("0.1.0").unwrap());
-        assert!(!release.newer_than(VERSION).unwrap());
-        assert!(!release.newer_than("10.0.0").unwrap());
-    }
+    let release = Release::from_json(&json, "aarch64").unwrap();
+    assert_eq!(release.package, format!("hedit-{VERSION}-macos-aarch64"));
+    assert!(release.newer_than("0.1.0").unwrap());
+    assert!(!release.newer_than(VERSION).unwrap());
+    assert!(!release.newer_than("10.0.0").unwrap());
+    assert!(Release::from_json(&json, "x86_64")
+        .unwrap_err()
+        .contains("Apple Silicon"));
     assert!(Release::from_json(&json, "riscv64").is_err());
     let mut json: serde_json::Value = serde_json::from_str(&json).unwrap();
     for key in ["draft", "prerelease"] {
@@ -414,25 +415,19 @@ fn production_macos_package_is_accepted_by_updater() {
             ),
         )
         .unwrap();
-        for arch in ["arm64", "x86_64"] {
-            let directory = work.path().join(arch);
-            fs::create_dir_all(&directory).unwrap();
-            run(Command::new("/usr/bin/clang")
-                .args(["-arch", arch])
-                .arg(&source)
-                .arg("-o")
-                .arg(directory.join(name)));
-        }
+        run(Command::new("/usr/bin/clang")
+            .args(["-arch", "arm64"])
+            .arg(&source)
+            .arg("-o")
+            .arg(work.path().join(name)));
     }
     run(Command::new("python3")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/package-macos.py"))
         .arg("--arm64")
-        .arg(work.path().join("arm64/hedit"))
-        .arg("--intel")
-        .arg(work.path().join("x86_64/hedit"))
+        .arg(work.path().join("hedit"))
         .arg("--out-dir")
         .arg(work.path()));
-    let name = format!("hedit-{}-macos-universal.zip", env!("CARGO_PKG_VERSION"));
+    let name = format!("hedit-{}-macos-aarch64.zip", env!("CARGO_PKG_VERSION"));
     let archive = work.path().join(&name);
     verify_checksum(
         &archive,
@@ -453,11 +448,16 @@ fn production_macos_package_is_accepted_by_updater() {
     assert!(verify_bundle(&app, &other).unwrap_err().contains("version"));
     install::verify_binary(&app.join("Contents/MacOS/hedit"), env!("CARGO_PKG_VERSION")).unwrap();
     let tool = app.join("Contents/MacOS/hedit-json-tools");
-    for arch in ["arm64", "x86_64"] {
-        run(Command::new("/usr/bin/lipo")
-            .arg(&tool)
-            .args(["-verify_arch", arch]));
-    }
+    let architectures = Command::new("/usr/bin/lipo")
+        .arg("-archs")
+        .arg(&tool)
+        .output()
+        .unwrap();
+    assert!(architectures.status.success());
+    assert_eq!(
+        std::str::from_utf8(&architectures.stdout).unwrap().trim(),
+        "arm64"
+    );
     let output = Command::new(&tool).arg("--version").output().unwrap();
     assert!(output.status.success());
     assert_eq!(

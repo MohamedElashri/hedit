@@ -4,6 +4,7 @@
 
 ### Changed
 
+- macOS releases, bundled PDF workers, and managed SSH helpers now require Apple Silicon. Upgrade from a universal app on Apple Silicon using the installer or the new ZIP.
 - Keep project drafts in private, per-session recovery. Read existing adjacent drafts when needed and preserve their original files.
 - Review SSH builds before launch and run built-in tools with direct arguments on local and SSH workspaces. Reject queued SSH process starts when the session or execution grant has changed.
 - Upgrade the SSH helper to protocol 16. Managed connections install the matching helper automatically. Replace a manually installed helper before reconnecting.

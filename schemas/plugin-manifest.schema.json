@@ -989,6 +989,20 @@
                     }
                   ]
                 },
+                "macos-aarch64": {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/viewerArtifact"
+                    },
+                    {
+                      "properties": {
+                        "file_name": {
+                          "const": "hedit-pdf-worker"
+                        }
+                      }
+                    }
+                  ]
+                },
                 "macos-universal": {
                   "allOf": [
                     {

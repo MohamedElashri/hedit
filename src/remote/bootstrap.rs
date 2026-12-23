@@ -49,6 +49,9 @@ impl Account {
             "aarch64" | "arm64" => "aarch64",
             _ => return Err("SSH helpers support x86-64 and ARM64 hosts.".into()),
         };
+        if os == "macos" && arch != "aarch64" {
+            return Err("Automatic SSH setup on macOS requires Apple Silicon.".into());
+        }
         absolute(lines[4])?;
         if lines[4] == "/" {
             return Err("The remote account needs its own home directory.".into());
@@ -67,11 +70,7 @@ impl Account {
         )
     }
     fn asset(&self) -> String {
-        if self.os == "macos" {
-            format!("hedit-remote-{VERSION}-macos-universal")
-        } else {
-            format!("hedit-remote-{VERSION}-linux-{}", self.arch)
-        }
+        format!("hedit-remote-{VERSION}-{}-{}", self.os, self.arch)
     }
     fn resolve(&self, mut config: Config, output: &str) -> Result<Config, String> {
         let info: SetupInfo =
@@ -429,6 +428,16 @@ mod tests {
         let account = Account::parse("HEDIT_SETUP_V1\n1000\nLinux\naarch64\n/home/me").unwrap();
         assert_eq!(account.os, "linux");
         assert_eq!(account.arch, "aarch64");
+        let account = Account::parse("HEDIT_SETUP_V1\n1000\nDarwin\narm64\n/Users/me").unwrap();
+        assert_eq!(
+            account.asset(),
+            format!("hedit-remote-{VERSION}-macos-aarch64")
+        );
+        assert!(
+            Account::parse("HEDIT_SETUP_V1\n1000\nDarwin\nx86_64\n/Users/me")
+                .unwrap_err()
+                .contains("Apple Silicon")
+        );
         assert!(Account::parse("HEDIT_SETUP_V1\n0\nLinux\nx86_64\n/root")
             .unwrap_err()
             .contains("non-root"));

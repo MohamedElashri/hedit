@@ -114,7 +114,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: Build universal macOS app
+    name: Build Apple Silicon macOS app
     uses: ./.github/workflows/macos.yml
     with:
       package_only: true
@@ -162,7 +162,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for checksum in dist/hedit-remote-*.sha256 dist/hedit-*-linux-*.tar.gz.sha256 dist/hedit-*-macos-universal.zip.sha256; do
+          for checksum in dist/hedit-remote-*.sha256 dist/hedit-*-linux-*.tar.gz.sha256 dist/hedit-*-macos-aarch64.zip.sha256; do
             gh attestation verify "$checksum" --repo "$REPOSITORY" --hostname github.com \
               --bundle "dist/hedit-$RELEASE_TAG.provenance.json" \
               --cert-identity "https://github.com/$REPOSITORY/.github/workflows/release.yml@refs/tags/$RELEASE_TAG" \

@@ -56,14 +56,8 @@ class PdfPackage(unittest.TestCase):
         return data
 
     @staticmethod
-    def universal(cpu_types):
-        data = bytearray(struct.pack('>II', 0xCAFEBABE, len(cpu_types)))
-        offset = 8 + 20 * len(cpu_types)
-        for index, cpu in enumerate(cpu_types):
-            data.extend(struct.pack('>IIIII', cpu, 0, offset + 32 * index, 32, 0))
-        for cpu in cpu_types:
-            data.extend(struct.pack('<IIII', 0xFEEDFACF, cpu, 0, 2) + bytes(16))
-        return data
+    def macho(cpu, file_type=2):
+        return struct.pack('<IIII', 0xFEEDFACF, cpu, 0, file_type) + bytes(16)
 
     def test_build_passes_cargo_command_arguments_to_build_and_metadata(self):
         with tempfile.TemporaryDirectory() as work:
@@ -111,20 +105,22 @@ class PdfPackage(unittest.TestCase):
                            ['--artifact', f'linux-aarch64={worker}']):
                 self.assertNotEqual(subprocess.run(command + params, capture_output=True).returncode, 0)
 
-    def test_universal_requires_both_slices_and_rejection_preserves_manifest(self):
+    def test_macos_requires_a_thin_arm64_executable_and_rejection_preserves_manifest(self):
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)
             worker = directory / 'hedit-pdf-worker'
             output = directory / 'output'
             command = [sys.executable, str(SCRIPT), '--output', str(output),
-                       '--artifact', f'macos-universal={worker}']
-            worker.write_bytes(self.universal((0x01000007, 0x0100000C)))
+                       '--artifact', f'macos-aarch64={worker}']
+            worker.write_bytes(self.macho(0x0100000C))
             subprocess.run(command, check=True)
             manifest = output / 'pdf-viewer.json'
             before = manifest.read_bytes()
-            worker.write_bytes(self.universal((0x01000007, 0x01000007)))
-            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
-            self.assertEqual(manifest.read_bytes(), before)
+            for wrong_header in (self.macho(0x01000007), self.macho(0x0100000C, file_type=6),
+                                 self.macho(0x0100000C)[:16], b'\xca\xfe\xba\xbe' + bytes(28)):
+                worker.write_bytes(wrong_header)
+                self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+                self.assertEqual(manifest.read_bytes(), before)
 
     def test_windows_descriptor_requires_the_x86_64_pe32_plus_executable(self):
         with tempfile.TemporaryDirectory() as work:
@@ -144,7 +140,7 @@ class PdfPackage(unittest.TestCase):
             worker.write_bytes(header)
             self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
 
-    def test_universal_inventory_includes_dependencies_from_both_platforms(self):
+    def test_macos_inventory_includes_arm64_dependencies(self):
         with tempfile.TemporaryDirectory() as work:
             output = Path(work)
 
@@ -165,11 +161,11 @@ class PdfPackage(unittest.TestCase):
                 })
 
             with patch.object(packaging.subprocess, 'check_output', side_effect=graph):
-                packaging.metadata('macos-universal', output)
+                packaging.metadata('macos-aarch64', output)
             sbom = json.loads((output / 'worker.cdx.json').read_text())
             edges = {item['ref']: item['dependsOn'] for item in sbom['dependencies']}
             self.assertEqual(edges['pkg:cargo/worker@1.0.0'], [
-                'pkg:cargo/aarch64-apple-darwin@1.0.0', 'pkg:cargo/x86_64-apple-darwin@1.0.0',
+                'pkg:cargo/aarch64-apple-darwin@1.0.0',
             ])
 
     def test_in_place_worker_is_verified_after_collecting_notices(self):

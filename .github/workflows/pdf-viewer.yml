@@ -63,8 +63,7 @@ jobs:
         include:
           - {runner: ubuntu-24.04, target: linux-x86_64, binary: hedit-pdf-worker}
           - {runner: ubuntu-24.04-arm, target: linux-aarch64, binary: hedit-pdf-worker}
-          - {runner: macos-15, target: macos-universal, binary: hedit-pdf-worker}
-          - {runner: macos-15-intel, target: macos-universal, binary: hedit-pdf-worker}
+          - {runner: macos-15, target: macos-aarch64, binary: hedit-pdf-worker}
           - {runner: windows-2025, target: windows-x86_64, binary: hedit-pdf-worker.exe}
     env:
       CARGO_BUILD_JOBS: 4
@@ -94,21 +93,16 @@ jobs:
           BINARY: ${{ matrix.binary }}
         run: |
           mkdir -p dist/pdf-worker
+          cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml
+          cp "target/pdf-worker-ci/release/$BINARY" "dist/pdf-worker/$BINARY"
           if [[ "$RUNNER_OS" == macOS ]]; then
-            rustup target add aarch64-apple-darwin x86_64-apple-darwin
-            cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml --target aarch64-apple-darwin
-            cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml --target x86_64-apple-darwin
-            lipo -create "target/pdf-worker-ci/aarch64-apple-darwin/release/$BINARY" "target/pdf-worker-ci/x86_64-apple-darwin/release/$BINARY" -output "dist/pdf-worker/$BINARY"
-            lipo "dist/pdf-worker/$BINARY" -verify_arch arm64 x86_64
+            test "$(lipo -archs "dist/pdf-worker/$BINARY")" = arm64
             codesign --force --sign - "dist/pdf-worker/$BINARY"
             codesign --verify --strict "dist/pdf-worker/$BINARY"
-          else
-            cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml
-            cp "target/pdf-worker-ci/release/$BINARY" "dist/pdf-worker/$BINARY"
           fi
       - name: Verify native viewer limits and cancellation
         # PR CI covers the shared runners. A manual run can run on its own.
-        if: matrix.runner == 'macos-15-intel' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch'
         run: cargo test --locked -p hedit-broker --test native_viewer
       - name: Run actual PDF fixtures through the production broker
         env:

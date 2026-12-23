@@ -81,7 +81,10 @@ impl Release {
             return Err("In-app updates support x86-64 and ARM64.".into());
         }
         let (package, extension) = if cfg!(target_os = "macos") {
-            (format!("hedit-{version}-macos-universal"), "zip")
+            if arch != "aarch64" {
+                return Err("macOS updates require Apple Silicon.".into());
+            }
+            (format!("hedit-{version}-macos-aarch64"), "zip")
         } else {
             (format!("hedit-{version}-linux-{arch}"), "tar.gz")
         };
@@ -142,7 +145,7 @@ impl Client {
         let allowed = [
             format!("hedit-remote-{version}-linux-x86_64"),
             format!("hedit-remote-{version}-linux-aarch64"),
-            format!("hedit-remote-{version}-macos-universal"),
+            format!("hedit-remote-{version}-macos-aarch64"),
         ];
         if !allowed.iter().any(|n| n == name) {
             return Err("Invalid SSH helper asset name.".into());

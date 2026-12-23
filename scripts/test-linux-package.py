@@ -31,8 +31,8 @@ class LinuxRelease(unittest.TestCase):
     def write_release_assets(self, directory):
         names = [f'hedit-1.2.3-linux-{arch}.{kind}' for arch in ['x86_64', 'aarch64']
                  for kind in ['tar.gz', 'deb', 'rpm', 'AppImage']]
-        names += ['hedit-1.2.3-macos-universal.zip', 'hedit-1.2.3-windows-x86_64.zip']
-        names += [f'hedit-remote-1.2.3-{platform}' for platform in ['linux-x86_64', 'linux-aarch64', 'macos-universal']]
+        names += ['hedit-1.2.3-macos-aarch64.zip', 'hedit-1.2.3-windows-x86_64.zip']
+        names += [f'hedit-remote-1.2.3-{platform}' for platform in ['linux-x86_64', 'linux-aarch64', 'macos-aarch64']]
         for name in names:
             (directory / name).write_bytes(name.encode())
             digest = hashlib.sha256(name.encode()).hexdigest()

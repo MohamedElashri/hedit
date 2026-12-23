@@ -26,7 +26,7 @@ Download packages and their `.sha256` checksums from
 | Platform | Requirements | Package |
 | --- | --- | --- |
 | Linux | X11 or Wayland desktop, OpenGL; releases built on Ubuntu 24.04 | x86-64 or ARM64 DEB, RPM, AppImage, or tarball |
-| macOS | macOS 11+, Apple Silicon or Intel | Universal app ZIP |
+| macOS | macOS 11+ on Apple Silicon | Apple Silicon app ZIP |
 | Windows | Windows 10+, x86-64, OpenGL-capable graphics driver | Portable ZIP |
 
 ### Linux and macOS
@@ -51,6 +51,10 @@ verify with `sha256sum -c ARCHIVE.sha256` (Linux) or `shasum -a 256 -c ARCHIVE.s
 (macOS), then extract the archive. On Linux, run the included `install.sh` or
 `./hedit`; on macOS, move **hedit.app** to Applications. The app is not notarized;
 use **Open Anyway** in Privacy & Security only for a download you trust.
+
+When upgrading from a universal build on Apple Silicon, use the installer or
+replace `hedit.app` with the Apple Silicon release. Older in-app updaters look for
+the universal archive name.
 
 ### Linux packages
 

@@ -24,19 +24,17 @@ class MacPackage(unittest.TestCase):
             root = Path(work)
             with patch.object(packager.sys, 'platform', 'linux'):
                 with self.assertRaisesRegex(ValueError, 'macOS'):
-                    packager.package(root / 'arm', root / 'intel', root / 'out')
+                    packager.package(root / 'arm', root / 'out')
             with patch.object(packager.sys, 'platform', 'darwin'):
                 with self.assertRaisesRegex(ValueError, 'arm64'):
-                    packager.package(root / 'arm', root / 'intel', root / 'out')
+                    packager.package(root / 'arm', root / 'out')
             self.assertFalse((root / 'out').exists())
 
-    def test_universal_bundle_layout_version_signature_and_checksum_contract(self):
+    def test_apple_silicon_bundle_layout_version_signature_and_checksum_contract(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             arm = root / 'arm'
-            intel = root / 'intel'
             arm.write_bytes(b'arm fixture')
-            intel.write_bytes(b'intel fixture')
             (root / 'hedit-remote').write_bytes(b'helper fixture')
             (root / 'hedit-json-tools').write_bytes(b'json fixture')
             project = root / 'source'
@@ -58,9 +56,9 @@ class MacPackage(unittest.TestCase):
                 calls.append(arguments)
                 if '--entitlements' in arguments:
                     worker_entitlements.append(plistlib.loads(Path(arguments[arguments.index('--entitlements') + 1]).read_bytes()))
-                if arguments[:2] == ['lipo', '-create']:
-                    Path(arguments[-1]).write_bytes(b'universal fixture')
-                elif arguments[0] == 'sips':
+                if arguments[:2] == ['lipo', '-archs']:
+                    return subprocess.CompletedProcess(arguments, 0, stdout='arm64\n')
+                if arguments[0] == 'sips':
                     Path(arguments[-1]).write_bytes(b'icon fixture')
                 elif arguments[0] == 'iconutil':
                     Path(arguments[-1]).write_bytes(b'icns fixture')
@@ -73,20 +71,20 @@ class MacPackage(unittest.TestCase):
                 version = tomllib.loads((packager.ROOT / 'Cargo.toml').read_text())['package']['version']
                 return subprocess.CompletedProcess(arguments, 0, stdout=f'{Path(arguments[0]).name if Path(arguments[0]).name in {"hedit-remote", "hedit-json-tools"} else "hedit"} {version}\n')
             with patch.object(packager, 'ROOT', project), patch.object(packager.sys, 'platform', 'darwin'), patch.object(packager.subprocess, 'run', side_effect=run):
-                archive = packager.package(arm, intel, root / 'out')
+                archive = packager.package(arm, root / 'out')
             with zipfile.ZipFile(archive) as bundle:
                 info = plistlib.loads(bundle.read('hedit.app/Contents/Info.plist'))
                 self.assertEqual(info['CFBundleIdentifier'], 'hedit.hedit')
                 version = tomllib.loads((project / 'Cargo.toml').read_text())['package']['version']
-                self.assertEqual(archive.name, f'hedit-{version}-macos-universal.zip')
+                self.assertEqual(archive.name, f'hedit-{version}-macos-aarch64.zip')
                 self.assertEqual(info['CFBundleShortVersionString'], '1.2.3')
                 self.assertEqual(info['CFBundleVersion'], '1.2.3')
                 self.assertEqual(info['HeditReleaseVersion'], '1.2.3-rc.4')
-                self.assertEqual(bundle.read('hedit.app/Contents/MacOS/hedit'), b'universal fixture')
-                self.assertEqual(bundle.read('hedit.app/Contents/MacOS/hedit-remote'), b'universal fixture')
-                self.assertEqual(bundle.read('hedit.app/Contents/MacOS/hedit-json-tools'), b'universal fixture')
+                self.assertEqual(bundle.read('hedit.app/Contents/MacOS/hedit'), b'arm fixture')
+                self.assertEqual(bundle.read('hedit.app/Contents/MacOS/hedit-remote'), b'helper fixture')
+                self.assertEqual(bundle.read('hedit.app/Contents/MacOS/hedit-json-tools'), b'json fixture')
                 worker = 'hedit.app/Contents/Helpers/hedit-plugin.app/Contents/'
-                self.assertEqual(bundle.read(worker + 'MacOS/hedit'), b'universal fixture')
+                self.assertEqual(bundle.read(worker + 'MacOS/hedit'), b'arm fixture')
                 worker_info = plistlib.loads(bundle.read(worker + 'Info.plist'))
                 self.assertEqual(worker_info['CFBundleIdentifier'], 'hedit.hedit.plugin-worker')
                 self.assertEqual(worker_info['LSMinimumSystemVersion'], '11.0')
@@ -106,11 +104,13 @@ class MacPackage(unittest.TestCase):
                 self.assertEqual(examples, {'hedit.app/Contents/Resources/examples/cuda/vector_add.cu'})
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             self.assertEqual(archive.with_name(archive.name + '.sha256').read_text(), f'{digest}  {archive.name}\n')
-            self.assertIn(['lipo', str(arm), '-verify_arch', 'arm64'], calls)
-            self.assertIn(['lipo', str(intel), '-verify_arch', 'x86_64'], calls)
-            for architecture in ['arm64', 'x86_64']:
-                self.assertTrue(any(call[:1] == ['lipo'] and '/hedit.app/' in call[1] and
-                                    call[2:] == ['-verify_arch', architecture] for call in calls))
+            helper = archive.with_name(f'hedit-remote-{version}-macos-aarch64')
+            self.assertEqual(helper.read_bytes(), b'helper fixture')
+            digest = hashlib.sha256(helper.read_bytes()).hexdigest()
+            self.assertEqual(helper.with_name(helper.name + '.sha256').read_text(), f'{digest}  {helper.name}\n')
+            self.assertEqual([call for call in calls if call[0] == 'lipo'],
+                             [['lipo', '-archs', str(path)] for path in
+                              [arm, root / 'hedit-remote', root / 'hedit-json-tools']])
             self.assertTrue(any(call[:4] == ['codesign', '--force', '--sign', '-'] for call in calls))
             self.assertTrue(any(call[:4] == ['codesign', '--verify', '--deep', '--strict'] for call in calls))
             self.assertEqual(worker_entitlements, [{'com.apple.security.app-sandbox': True}])
@@ -121,25 +121,35 @@ class MacPackage(unittest.TestCase):
     def test_tool_failure_keeps_previous_archive(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
-            arm, intel = root / 'arm', root / 'intel'
+            arm = root / 'arm'
             arm.touch()
-            intel.touch()
             (root / 'hedit-remote').touch()
             (root / 'hedit-json-tools').touch()
             output = root / 'out'
             output.mkdir()
             version = tomllib.loads((packager.ROOT / 'Cargo.toml').read_text())['package']['version']
-            existing = output / f'hedit-{version}-macos-universal.zip'
+            existing = output / f'hedit-{version}-macos-aarch64.zip'
             existing.write_bytes(b'keep')
-            def fail_on_merge(arguments, **kwargs):
-                if arguments[:2] == ['lipo', '-create']:
-                    raise subprocess.CalledProcessError(1, 'lipo')
-                return subprocess.CompletedProcess(arguments, 0)
-            with patch.object(packager.sys, 'platform', 'darwin'), patch.object(packager.subprocess, 'run', side_effect=fail_on_merge):
+            def fail_on_sign(arguments, **kwargs):
+                if arguments[0] == 'codesign':
+                    raise subprocess.CalledProcessError(1, 'codesign')
+                return subprocess.CompletedProcess(arguments, 0, stdout='arm64\n')
+            with patch.object(packager.sys, 'platform', 'darwin'), patch.object(packager.subprocess, 'run', side_effect=fail_on_sign):
                 with self.assertRaises(subprocess.CalledProcessError):
-                    packager.package(arm, intel, output)
+                    packager.package(arm, output)
             self.assertEqual(existing.read_bytes(), b'keep')
             self.assertEqual(list(output.iterdir()), [existing])
+
+    def test_package_rejects_an_intel_slice(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            executable = root / 'hedit'
+            executable.touch()
+            with patch.object(packager.sys, 'platform', 'darwin'), \
+                    patch.object(packager.subprocess, 'check_output', return_value='arm64 x86_64\n'):
+                with self.assertRaisesRegex(ValueError, 'arm64-only'):
+                    packager.package(executable, root / 'out')
+            self.assertFalse((root / 'out').exists())
 
     def test_icon_has_rgba_png_header_and_transparent_corners(self):
         with tempfile.TemporaryDirectory() as work:

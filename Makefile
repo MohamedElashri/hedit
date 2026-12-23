@@ -164,7 +164,7 @@ clean: ## Remove this worktree's compiler output; retain tools and validation ev
 clean-dev: ## Remove this worktree's dev/test/debugging compiler output
 	$(PYTHON) scripts/build-storage.py clean --kind dev --apply
 
-clean-release: ## Remove this worktree's release output, including universal architecture slices
+clean-release: ## Remove this worktree's release output, including target-specific builds
 	$(PYTHON) scripts/build-storage.py clean --kind release --apply
 
 clean-incremental: ## Remove only this worktree's incremental compiler caches
@@ -177,7 +177,6 @@ clean-shared: ## Preview shared intermediate cleanup; APPLY=1 deletes it
 	$(PYTHON) scripts/build-storage.py clean --target-dir "$(shell $(PYTHON) scripts/build-storage.py shared-dir)" --kind $(CLEAN_KIND) $(if $(filter 1,$(APPLY)),--apply,)
 
 macos: export MACOSX_DEPLOYMENT_TARGET=11.0
-macos: bundled-pdf ## Build and package one universal macOS app (requires macOS and Xcode)
+macos: bundled-pdf ## Build and package the Apple Silicon macOS app (requires macOS and Xcode)
 	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) build --release --locked --workspace --target aarch64-apple-darwin
-	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) build --release --locked --workspace --target x86_64-apple-darwin
 	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(PYTHON) scripts/package-macos.py
