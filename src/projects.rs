@@ -211,7 +211,7 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Res
     serde_json::from_slice(&read_bytes(path, limit)?).map_err(|e| e.to_string())
 }
 pub(crate) fn read_json_stream<T: serde::de::DeserializeOwned>(
-    file: File,
+    file: &File,
     limit: u64,
     limit_error: &str,
 ) -> Result<T, String> {
@@ -636,7 +636,7 @@ fn read_legacy_workspace(file: File) -> Result<Option<State>, String> {
             .map_err(|error| error.to_string());
     }
     read_json_stream(
-        file,
+        &file,
         WORKSPACE_LIMIT,
         "Project workspace exceeds its file size limit.",
     )
@@ -671,7 +671,8 @@ fn open_project_with_store(
         None => open_workspace(&workspace_path(&path))?,
     };
     let state = if let Some(file) = companion {
-        let workspace: WorkspaceFile<State> = read_json_stream(file, WORKSPACE_LIMIT, LIMIT_ERROR)?;
+        let workspace: WorkspaceFile<State> =
+            read_json_stream(&file, WORKSPACE_LIMIT, LIMIT_ERROR)?;
         if workspace.hedit_workspace != WORKSPACE_VERSION {
             return Err("Unrecognized project workspace format.".into());
         }

@@ -76,14 +76,16 @@ impl HeditApp {
     }
 
     pub(super) fn toggle_panel(&mut self, panel: Panel) {
-        if self.active_panel() == Some(panel) {
+        if self.visible_panel() == Some(panel) {
             self.hide_panel();
         } else {
+            self.distraction_free = false;
             self.set_panel(panel);
         }
     }
 
     pub(super) fn show_ssh_output(&mut self) {
+        self.distraction_free = false;
         self.panel_state.output = OutputChannel::Ssh;
         self.set_panel(Panel::Output);
     }
@@ -106,8 +108,12 @@ impl HeditApp {
     }
 
     pub(super) fn toggle_last_panel(&mut self, ctx: &egui::Context) {
-        if self.active_panel().is_some() {
+        if self.visible_panel().is_some() {
             self.hide_panel();
+            return;
+        }
+        self.distraction_free = false;
+        if self.active_panel().is_some() {
             return;
         }
         match self.panel_state.last {
@@ -119,6 +125,7 @@ impl HeditApp {
         }
     }
     pub(super) fn maximize_panel(&mut self, ctx: &egui::Context) {
+        self.distraction_free = false;
         if self.active_panel().is_none() {
             self.toggle_last_panel(ctx);
         }
@@ -192,6 +199,10 @@ impl HeditApp {
                 ui.set_min_height(ui.available_height());
                 let metrics = hedit::ui_style::Metrics::for_ui(ui);
                 let compact = ui.available_width() < 36.0 * metrics.font;
+                let wrap_toolbar = compact
+                    && ui.available_width()
+                        < ui.spacing().combo_width
+                            + 2.0 * (metrics.control + ui.spacing().item_spacing.x);
                 let maximize_label = if maximized {
                     "Restore panel"
                 } else {
@@ -223,62 +234,68 @@ impl HeditApp {
                         }
                     }
                 };
-                egui::containers::Sides::new()
-                    .shrink_left()
-                    .truncate()
-                    .show(
-                        ui,
-                        |ui| {
-                            if compact {
-                                let choices = egui::ComboBox::from_id_salt("workbench-panel-tabs")
-                                    .selected_text(panel.label())
-                                    .show_ui(ui, |ui| {
-                                        let selection = choose_tab(ui);
-                                        if selection.is_some() {
-                                            ui.close();
-                                        }
-                                        selection
-                                    });
-                                select = choices.inner.flatten();
-                                if matches!(select, Some((_, false))) {
-                                    choices.response.request_focus();
+                let show_tabs = |ui: &mut egui::Ui| {
+                    if compact {
+                        let choices = egui::ComboBox::from_id_salt("workbench-panel-tabs")
+                            .selected_text(panel.label())
+                            .width(ui.available_width().min(ui.spacing().combo_width))
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                let selection = choose_tab(ui);
+                                if selection.is_some() {
+                                    ui.close();
                                 }
-                                choices.response.on_hover_text("Workbench panel");
-                            } else {
-                                select = choose_tab(ui);
+                                selection
+                            });
+                        select = choices.inner.flatten();
+                        if matches!(select, Some((_, false))) {
+                            choices.response.request_focus();
+                        }
+                        choices.response.on_hover_text("Workbench panel");
+                    } else {
+                        select = choose_tab(ui);
+                    }
+                };
+                let show_actions = |ui: &mut egui::Ui| {
+                    hide = controls::close_button(ui, "Hide panel").clicked();
+                    if compact {
+                        let menu =
+                            hedit::icons::button(ui, hedit::icons::Icon::More, "Panel options");
+                        egui::Popup::menu(&menu).show(|ui| {
+                            maximize = ui.button(maximize_label).clicked();
+                            if maximize {
+                                ui.close();
                             }
-                        },
-                        |ui| {
-                            hide = controls::close_button(ui, "Hide panel").clicked();
-                            if compact {
-                                let menu = hedit::icons::button(
-                                    ui,
-                                    hedit::icons::Icon::More,
-                                    "Panel options",
-                                );
-                                egui::Popup::menu(&menu).show(|ui| {
-                                    maximize = ui.button(maximize_label).clicked();
-                                    if maximize {
-                                        ui.close();
-                                    }
-                                    if panel == Panel::Output {
-                                        ui.separator();
-                                        ui.label("Output channel");
-                                        choose_channel(ui, &mut output);
-                                    }
-                                });
-                                return;
-                            }
-                            maximize = ui.small_button(maximize_label).clicked();
                             if panel == Panel::Output {
-                                egui::ComboBox::from_id_salt("output-channel")
-                                    .selected_text(output.label())
-                                    .show_ui(ui, |ui| choose_channel(ui, &mut output))
-                                    .response
-                                    .on_hover_text("Output channel");
+                                ui.separator();
+                                ui.label("Output channel");
+                                choose_channel(ui, &mut output);
                             }
-                        },
+                        });
+                        return;
+                    }
+                    maximize = ui.small_button(maximize_label).clicked();
+                    if panel == Panel::Output {
+                        egui::ComboBox::from_id_salt("output-channel")
+                            .selected_text(output.label())
+                            .show_ui(ui, |ui| choose_channel(ui, &mut output))
+                            .response
+                            .on_hover_text("Output channel");
+                    }
+                };
+                if wrap_toolbar {
+                    ui.horizontal(show_tabs);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), metrics.control),
+                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                        show_actions,
                     );
+                } else {
+                    egui::containers::Sides::new()
+                        .shrink_left()
+                        .truncate()
+                        .show(ui, show_tabs, show_actions);
+                }
                 ui.separator();
                 match panel {
                     Panel::Output => {
@@ -416,11 +433,26 @@ mod interaction_tests {
                 .any(|shape| text_rect(&shape.shape, "retained workbench output").is_some())
         };
         assert!(has_output(&frame(&ctx, &mut app, vec![])));
+        assert!(app.command_selected(Command::BuildResults));
         app.execute(&ctx, Command::DistractionFree);
         assert!(!has_output(&frame(&ctx, &mut app, vec![])));
         assert_eq!(app.active_panel(), Some(Panel::Output));
+        assert!(!app.command_selected(Command::BuildResults));
         app.execute(&ctx, Command::DistractionFree);
         assert!(has_output(&frame(&ctx, &mut app, vec![])));
+
+        for command in [
+            Command::TogglePanel,
+            Command::BuildResults,
+            Command::MaximizePanel,
+        ] {
+            app.execute(&ctx, Command::DistractionFree);
+            assert!(!has_output(&frame(&ctx, &mut app, vec![])));
+            app.execute(&ctx, command);
+            assert!(has_output(&frame(&ctx, &mut app, vec![])), "{command:?}");
+            assert!(!app.distraction_free);
+        }
+        assert!(app.panel_state.maximized);
     }
 
     #[test]
@@ -443,8 +475,13 @@ mod interaction_tests {
         let (_dir, ctx, mut app) = fixture();
         let size = egui::vec2(720.0, 480.0);
         app.settings.ui_font_size = 20.0;
+        app.settings.show_outline = true;
         app.show_build_output();
         frame_size(&ctx, &mut app, vec![], size);
+        let sidebar_id = ctx.viewport_id().root_ui_id().with("buffers");
+        let mut sidebar = egui::containers::panel::PanelState::load(&ctx, sidebar_id).unwrap();
+        sidebar.outer_rect.max.x = sidebar.outer_rect.min.x + 360.0;
+        ctx.data_mut(|d| d.insert_persisted(sidebar_id, sidebar));
         let output = frame_size(&ctx, &mut app, vec![], size);
         let panel = egui::containers::panel::PanelState::load(
             &ctx,
@@ -452,6 +489,10 @@ mod interaction_tests {
         )
         .unwrap()
         .outer_rect;
+        assert!(
+            panel.width() <= 100.0,
+            "expected a very narrow panel: {panel:?}"
+        );
         let options = output
             .shapes
             .iter()
@@ -466,6 +507,30 @@ mod interaction_tests {
                 .then_some(bounds.center())
             })
             .expect("visible panel options");
+        let picker = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                text_rect(&shape.shape, "Output").filter(|&rect| {
+                    panel.contains_rect(rect) && shape.clip_rect.contains_rect(rect)
+                })
+            })
+            .expect("visible panel picker");
+        assert!(picker.bottom() < options.y);
+        click_at(&ctx, &mut app, picker.center(), size);
+        let output = frame_size(&ctx, &mut app, vec![], size);
+        let problems = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                text_rect(&shape.shape, "Problems")
+                    .filter(|&rect| shape.clip_rect.contains_rect(rect))
+            })
+            .expect("Problems choice fits in the panel picker");
+        click_at(&ctx, &mut app, problems.center(), size);
+        assert_eq!(app.visible_panel(), Some(Panel::Problems));
+        app.execute(&ctx, Command::BuildResults);
+        frame_size(&ctx, &mut app, vec![], size);
         click_at(&ctx, &mut app, options, size);
         let output = frame_size(&ctx, &mut app, vec![], size);
         let maximize = output

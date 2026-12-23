@@ -11,7 +11,10 @@ on:
       - 'crates/hedit-protocol/**'
       - 'crates/hedit-broker/**'
       - 'crates/hedit-plugin/**'
+      - 'crates/hedit-core/src/file_io.rs'
       - 'crates/hedit-core/src/file_io/**'
+      - 'crates/hedit-core/src/private_io.rs'
+      - 'crates/hedit-core/src/private_io/**'
       - 'schemas/plugin-manifest.schema.json'
       - 'src/app.rs'
       - 'src/app/pdf_viewer.rs'
@@ -21,6 +24,7 @@ on:
       - 'src/app/extensions.rs'
       - 'src/app/extensions/distribution.rs'
       - 'src/app/extensions/manager.rs'
+      - 'src/app/extensions/manager/tests.rs'
       - 'src/app/extensions/manifest.rs'
       - 'src/app/extensions/viewer.rs'
       - 'src/app/extensions/catalog.rs'
@@ -103,8 +107,8 @@ jobs:
             cp "target/pdf-worker-ci/release/$BINARY" "dist/pdf-worker/$BINARY"
           fi
       - name: Verify native viewer limits and cancellation
-        # CI covers the synthetic worker on the shared runner matrix.
-        if: matrix.runner == 'macos-15-intel' || (github.event_name == 'workflow_dispatch' && !inputs.validation_only)
+        # PR CI covers the shared runners. A manual run can run on its own.
+        if: matrix.runner == 'macos-15-intel' || github.event_name == 'workflow_dispatch'
         run: cargo test --locked -p hedit-broker --test native_viewer
       - name: Run actual PDF fixtures through the production broker
         env:
@@ -130,10 +134,15 @@ jobs:
           cargo build --locked --no-default-features --bin hedit
           export HEDIT_PDF_TEST_WORKER="$PWD/dist/pdf-worker/$BINARY"
           export HEDIT_PDF_TEST_EDITOR="$PWD/target/pdf-worker-ci/debug/hedit"
-          export TMPDIR="$(mktemp -d "$PWD/target/pdf-test.XXXXXX")"
-          cargo test --locked --no-default-features --bin hedit bundled_
-          cargo test --locked --no-default-features --bin hedit bundled_viewer -- --ignored
-          cargo test --locked --no-default-features --bin hedit worker_renders_and_reloads_read_only_tab -- --ignored --test-threads=1
+          TMPDIR="$(mktemp -d "$PWD/target/pdf-test.XXXXXX")"
+          export TMPDIR
+          cargo test --locked --no-default-features --bin hedit -- \
+            --include-ignored --exact --test-threads=1 \
+            app::extensions::catalog::viewer::tests::bundled_worker_requires_review_and_a_current_descriptor \
+            app::extensions::manager::tests::settings_installs_and_uninstalls_the_bundled_viewer \
+            app::extensions::manager::tests::failed_bundled_viewer_change_preserves_the_active_approval \
+            app::pdf_viewer::tests::signed_worker_renders_and_reloads_read_only_tab \
+            app::pdf_viewer::tests::bundled_worker_renders_and_reloads_read_only_tab
       - name: Verify the development archive after extraction
         env:
           BINARY: ${{ matrix.binary }}

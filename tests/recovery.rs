@@ -204,6 +204,18 @@ fn second_process_cannot_write_the_same_session() {
 }
 
 #[test]
+fn session_restore_rejects_a_hard_linked_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("notes.txt");
+    fs::write(&original, b"keep these bytes").unwrap();
+    fs::hard_link(&original, directory.path().join("session.lock")).unwrap();
+
+    assert!(Workspace::restore(directory.path().into()).is_err());
+    assert_eq!(fs::read(original).unwrap(), b"keep these bytes");
+    assert!(!directory.path().join("session.json").exists());
+}
+
+#[test]
 fn invalid_checkpoint_leaves_previous_manifest_intact() {
     let directory = tempfile::tempdir().unwrap();
     let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
@@ -298,6 +310,57 @@ fn corrupt_latest_manifest_falls_back_without_deleting_newer_buffers() {
         .iter()
         .flat_map(|g| fs::read_dir(g.path()).unwrap().flatten())
         .any(|e| fs::read_to_string(e.path()).is_ok_and(|s| s == "latest generation")));
+}
+
+#[test]
+fn fallback_restores_the_backup_when_the_primary_manifest_is_a_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
+    edit(&mut ws, "previous generation");
+    ws.checkpoint().unwrap();
+    edit(&mut ws, "latest generation");
+    ws.checkpoint().unwrap();
+    drop(ws);
+
+    let primary = directory.path().join("session.json");
+    fs::rename(&primary, directory.path().join("saved-latest.json")).unwrap();
+    fs::create_dir(&primary).unwrap();
+    fs::write(primary.join("notes.txt"), "preserve this entry").unwrap();
+
+    let (ws, warnings) = Workspace::restore(directory.path().into()).unwrap();
+    assert!(warnings
+        .iter()
+        .any(|message| message.contains("previous checkpoint")));
+    assert_eq!(ws.open[0].page.text, "previous generation");
+    let mut archives = fs::read_dir(directory.path().join("preserved-manifests")).unwrap();
+    let archived = archives.next().unwrap().unwrap().path();
+    assert!(archives.next().is_none());
+    assert_eq!(
+        fs::read_to_string(archived.join("session.json").join("notes.txt")).unwrap(),
+        "preserve this entry"
+    );
+    ws.checkpoint().unwrap();
+    assert!(primary.is_file());
+}
+
+#[test]
+fn checkpoint_keeps_the_previous_manifest_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
+    edit(&mut ws, "previous generation");
+    ws.checkpoint().unwrap();
+
+    let primary = directory.path().join("session.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&primary).unwrap()).unwrap();
+    manifest["additionalMetadata"] = serde_json::json!({"note": "kept for recovery"});
+    let previous = serde_json::to_vec_pretty(&manifest).unwrap();
+    fs::write(&primary, &previous).unwrap();
+
+    edit(&mut ws, "latest generation");
+    ws.checkpoint().unwrap();
+    let backup = fs::read(directory.path().join("session.previous.json")).unwrap();
+    assert!(backup == previous, "backup changed the original manifest");
 }
 
 #[test]

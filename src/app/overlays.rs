@@ -287,17 +287,28 @@ impl HeditApp {
             }
         }
     }
-    fn sidebar_filter_focused(&self, ctx: &egui::Context) -> bool {
+    fn sidebar_control_focused(&self, ctx: &egui::Context) -> bool {
+        use workbench_navigation::Sidebar;
+
+        let primary = workbench_navigation::sidebar_control(ctx, self.sidebar);
         ctx.memory(|memory| {
-            let focused = |name| {
-                let id = egui::Id::unique(name);
+            let focused = |id| {
                 memory
                     .focused()
                     .map_or_else(|| memory.had_focus_last_frame(id), |current| current == id)
             };
-            (self.sidebar_visible(workbench_navigation::Sidebar::Search)
-                && folder_search::FIELDS.into_iter().any(focused))
-                || (self.command_selected(Command::Outline) && focused("outline-filter"))
+            let sidebar = self.sidebar_visible(self.sidebar)
+                && match self.sidebar {
+                    Sidebar::Files => focused(egui::Id::unique("explorer-tree")),
+                    Sidebar::Search => folder_search::FIELDS
+                        .into_iter()
+                        .map(egui::Id::unique)
+                        .any(focused),
+                    Sidebar::SourceControl | Sidebar::Remote => primary.is_some_and(focused),
+                };
+            sidebar
+                || (self.command_selected(Command::Outline)
+                    && focused(egui::Id::unique("outline-filter")))
         })
     }
 
@@ -325,7 +336,7 @@ impl HeditApp {
         let overlay =
             previous_top.or_else(|| Overlay::ALL.into_iter().find(|&o| self.overlay_open(o)));
         if matches!(overlay, None | Some(Overlay::Find | Overlay::Build))
-            && self.sidebar_filter_focused(ctx)
+            && self.sidebar_control_focused(ctx)
         {
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
             self.focus_editor = true;

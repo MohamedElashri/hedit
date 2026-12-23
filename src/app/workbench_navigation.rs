@@ -16,10 +16,20 @@ fn focus_request_id() -> egui::Id {
     egui::Id::unique("focus-sidebar-control")
 }
 
+fn sidebar_control_id() -> egui::Id {
+    egui::Id::unique("sidebar-primary-control")
+}
+
+pub(super) fn sidebar_control(ctx: &egui::Context, sidebar: Sidebar) -> Option<egui::Id> {
+    ctx.data(|data| data.get_temp::<(Sidebar, egui::Id)>(sidebar_control_id()))
+        .and_then(|(view, id)| (view == sidebar).then_some(id))
+}
+
 pub(in crate::app) fn focus_sidebar_control(sidebar: Sidebar, response: &egui::Response) {
     let frame = response.ctx.cumulative_frame_nr();
     let requested = response.enabled()
         && response.ctx.data_mut(|data| {
+            data.insert_temp(sidebar_control_id(), (sidebar, response.id));
             let id = focus_request_id();
             data.remove_temp::<(Sidebar, u64)>(id)
                 .is_some_and(|(requested, at)| {

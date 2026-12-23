@@ -1,7 +1,7 @@
 //! Per-session file mailbox. The recovery lock remains the authority for liveness.
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::{Dir, OpenOptions};
-use hedit_core::file_io::{open_regular_lock, read_bounded};
+use hedit_core::file_io::read_bounded;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs,
@@ -76,13 +76,52 @@ pub fn validate_launch_path(directory: &Path, path: &Path, filename: &str) -> io
     )
 }
 
-fn read_regular(directory: &Dir, name: &Path) -> io::Result<fs::File> {
-    let mut options = OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No).nonblock(true);
-    let file = directory.open_with(name, &options)?.into_std();
+fn open_state_file(
+    directory: &Dir,
+    name: &Path,
+    options: &mut OpenOptions,
+) -> io::Result<fs::File> {
+    options.follow(FollowSymlinks::No).nonblock(true);
+    let file = directory.open_with(name, options)?.into_std();
     hedit_broker::workspace::local_file_identity(&file)?;
     hedit_core::private_io::verify_state_file(&file)?;
     Ok(file)
+}
+
+fn read_regular(directory: &Dir, name: &Path) -> io::Result<fs::File> {
+    open_state_file(directory, name, OpenOptions::new().read(true))
+}
+
+pub(crate) fn open_session_lock(directory: &Dir, create: bool) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(create);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    open_state_file(directory, Path::new("session.lock"), &mut options)
+}
+
+/// Keep startup reports bound to the launch directory checked by each process.
+pub struct StartupReport(Dir);
+
+impl StartupReport {
+    pub fn open(directory: &Path, path: &Path) -> io::Result<Self> {
+        validate_launch_path(directory, path, STARTUP_REPORT).map(Self)
+    }
+
+    pub fn publish(&self, bytes: &[u8]) -> io::Result<()> {
+        publish(&self.0, Path::new(STARTUP_REPORT), bytes)
+    }
+
+    pub fn read(&self, limit: u64) -> io::Result<Option<Vec<u8>>> {
+        match read_regular(&self.0, Path::new(STARTUP_REPORT)) {
+            Ok(file) => read_bounded(file, limit).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 pub fn consume_stdin(
@@ -283,12 +322,12 @@ pub fn is_running(directory: &Path) -> bool {
     running(directory).unwrap_or(false)
 }
 fn running(directory: &Path) -> Result<bool, String> {
-    match crate::session::open_private_directory(directory, false) {
-        Ok(_) => (),
+    let session = match crate::session::open_private_directory(directory, false) {
+        Ok(session) => session,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.to_string()),
-    }
-    let lock = match open_regular_lock(&directory.join("session.lock"), false) {
+    };
+    let lock = match open_session_lock(&session, false) {
         Ok(lock) => lock,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.to_string()),
@@ -549,12 +588,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn wait_completion_stays_with_the_original_launch_directory() {
+    fn startup_and_wait_stay_with_the_original_launch_directory() {
         let session = tempfile::tempdir().unwrap();
         let launch = hedit_core::private_io::temp_directory(session.path(), LAUNCH_PREFIX).unwrap();
         let marker = launch.path().join(WAIT_MARKER);
         let waiter = WaitHandoff::open(session.path(), &marker).unwrap();
         let receiver = WaitHandoff::open(session.path(), &marker).unwrap();
+        let report_path = launch.path().join(STARTUP_REPORT);
+        let report_writer = StartupReport::open(session.path(), &report_path).unwrap();
+        let report_reader = StartupReport::open(session.path(), &report_path).unwrap();
 
         assert!(!waiter.completed());
         let original = session.path().join("original-launch");
@@ -564,8 +606,14 @@ mod tests {
         assert!(receiver.complete());
         assert!(waiter.completed());
         assert!(receiver.complete());
+        report_writer.publish(b"ready").unwrap();
+        assert_eq!(
+            report_reader.read(16).unwrap().as_deref(),
+            Some(&b"ready"[..])
+        );
         assert_eq!(fs::read(original.join(WAIT_MARKER)).unwrap(), WAIT_CONTENTS);
         assert!(!marker.exists());
+        assert!(!report_path.exists());
     }
 
     #[cfg(unix)]

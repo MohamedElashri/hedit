@@ -10,7 +10,7 @@
 - Keep automatic Markdown images inside the document folder. Confirm links that open an existing file outside that folder.
 - Share tab actions between single and split views. Use the same activity-bar behavior across sidebars, add Focus Sidebar, and support dragging a two-pane divider.
 - Keep the selected bottom panel and its output when entering and leaving distraction-free mode. Put secondary status actions in a compact menu when space is limited.
-- Keep the panel selector and close action available at narrow widths. Show the full path of a Search result on keyboard focus.
+- Reveal the bottom panel when invoking its commands from distraction-free mode. Keep the panel selector and close action available at narrow widths. Show the full path of a Search result on keyboard focus.
 
 - Review the command and working directory before each local project task run, including reruns. Changes to the project definition or working directory require a fresh review.
 - Review the command and working directory before each local build or Rust test run.
@@ -43,14 +43,17 @@
 - Validate regular source files when opening them for duplication.
 - Return keyboard focus to the Files tree when clicking Cancel on an inline name field.
 - Reject linked session logs before reading stdin and enforce a size limit on detached startup reports.
+- Keep startup reports bound to their verified directory. Reject hardlinked session logs and recovery locks.
+- Retry cleanup of completed Windows launch handoffs while the editor releases its directory handle.
 - Focus the Notifications filter on open and after returning from a captured log.
 - Preserve unrelated directories during session recovery. Validate session locks and manifests as regular files, and retain recovery data when a backup cannot be read.
+- Preserve the previous session manifest byte for byte and restore valid backups when the latest manifest path is unusable.
 - Keep session directories when empty windows close and skip those windows during automatic restore. Keep named notes eligible for restore.
 - Use exclusive creation for command-line wait markers and enforce matching read and write limits on launcher handoffs.
 - Validate project and workspace settings before publishing them. Read drafts and save the outgoing project workspace in the background when switching projects.
 - Check both output streams when SSH setup and update tools finish, and reap their subprocesses on timeout, cancellation, or error.
 - Keep edits outside a stale widget range and leave the document revision unchanged when the text is identical.
-- Restore the Files tree when using Show folders from another sidebar or distraction-free mode. Keep Find and Output open when leaving a Search or Outline filter with Escape.
+- Restore the Files tree when using Show folders from another sidebar or distraction-free mode. Keep Find and Output open when leaving a sidebar control with Escape.
 - Focus the file name on Rename and Duplicate, and return focus to the editor on cancel. Clear Replace mode when closing Find.
 - Keep Go to Symbol results tied to their source tab, page, and project scope. Discard stale results after switching or editing documents.
 - Give same-stem projects separate workspace files. Preserve legacy drafts and report their location when more than one project could own them.

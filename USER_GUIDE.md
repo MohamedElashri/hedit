@@ -765,7 +765,7 @@ jump to the source. Edits in the source update the table.
 | Panes | **Alt+Shift+1–4**: columns; **Alt+Shift+5**: four-pane grid; **Alt+Shift+8/9**: two/three rows. Drag the divider to resize a two-pane split. **Ctrl+1–4** focuses a group; **Ctrl+Alt+Shift+Right** moves a file. Shared files keep separate cursor/scroll positions |
 | Folding | Gutter arrows or **Ctrl+Shift+[/]** fold/unfold. **View → Code folding** includes nesting levels and Fold all. **Ctrl+K, Ctrl+1/2/3** folds a level; **Ctrl+K, Ctrl+J** unfolds all |
 | Wrap/rulers | **Ctrl+Shift+W** toggles wrapping; View sets wrap column/rulers (up to eight) |
-| Focus | **F11** full screen; **Shift+F11** distraction-free. Distraction-free mode hides the bottom panel and restores its previous state on exit. |
+| Focus | **F11** full screen; **Shift+F11** distraction-free. Distraction-free mode hides the bottom panel and restores its previous state on exit. Opening a panel exits distraction-free mode. |
 | Font | **Preferences → Editor font…** filters installed fonts by family/script. **Ctrl++ / Ctrl+- / Ctrl+0** changes/resets size |
 | Editor details | **View → Editor** toggles numbers, current-line highlight, whitespace, guides, minimap, tabs, and status bar |
 

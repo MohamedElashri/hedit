@@ -710,20 +710,29 @@ fn close_find_button_clears_replace_and_returns_focus_to_the_editor() {
 }
 
 #[test]
-fn escape_from_sidebar_filters_keeps_find_and_output_open() {
+fn escape_from_sidebar_controls_keeps_find_and_output_open() {
     for (command, filter) in [
-        (Command::FindFiles, folder_search::FIELDS[0]),
-        (Command::Outline, "outline-filter"),
+        (Command::FindFiles, Some(folder_search::FIELDS[0])),
+        (Command::Outline, Some("outline-filter")),
+        (Command::FocusExplorer, Some("explorer-tree")),
+        (Command::SourceControl, None),
     ] {
         let (_directory, ctx, mut app) = app();
         app.execute(&ctx, Command::BuildResults);
         app.execute(&ctx, Command::Find);
         frame_size(&ctx, &mut app, vec![], SIZE);
         app.execute(&ctx, command);
+        if command == Command::SourceControl {
+            app.execute(&ctx, Command::FocusSidebar);
+        }
         for _ in 0..3 {
             frame_size(&ctx, &mut app, vec![], SIZE);
         }
-        assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(filter))));
+        let control = filter.map_or_else(
+            || workbench_navigation::sidebar_control(&ctx, app.sidebar).unwrap(),
+            egui::Id::unique,
+        );
+        assert!(ctx.memory(|m| m.has_focus(control)), "{command:?}");
         frame_size(
             &ctx,
             &mut app,

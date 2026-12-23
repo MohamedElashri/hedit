@@ -6,7 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -234,6 +234,10 @@ pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {
 
 fn read_manifest(path: &Path) -> Result<SavedSession, String> {
     let file = crate::file_io::open_regular_nofollow(path).map_err(err)?;
+    read_manifest_file(&file)
+}
+
+fn read_manifest_file(file: &File) -> Result<SavedSession, String> {
     let saved: SavedSession = crate::projects::read_json_stream(
         file,
         MANIFEST_LIMIT,
@@ -243,6 +247,31 @@ fn read_manifest(path: &Path) -> Result<SavedSession, String> {
         return Err("Unrecognized session format.".into());
     }
     Ok(saved)
+}
+
+fn backup_manifest(directory: &Path) -> Result<Option<SavedSession>, String> {
+    let Ok(source) = crate::file_io::open_regular_nofollow(&directory.join("session.json")) else {
+        return Ok(None);
+    };
+    if source.metadata().map_err(err)?.len() > MANIFEST_LIMIT {
+        return Ok(None);
+    }
+
+    // Validate the copy to be published and retain its original bytes.
+    let mut backup = NamedTempFile::new_in(directory).map_err(err)?;
+    let copied = io::copy(&mut source.take(MANIFEST_LIMIT + 1), &mut backup).map_err(err)?;
+    if copied > MANIFEST_LIMIT {
+        return Ok(None);
+    }
+    backup.rewind().map_err(err)?;
+    let Ok(previous) = read_manifest_file(backup.as_file()) else {
+        return Ok(None);
+    };
+    backup.as_file().sync_all().map_err(err)?;
+    backup
+        .persist(directory.join("session.previous.json"))
+        .map_err(err)?;
+    Ok(Some(previous))
 }
 
 fn owns_buffer_generation(entry: &fs::DirEntry) -> bool {
@@ -279,9 +308,7 @@ impl SessionStore {
     fn acquire(&self, state: &mut StoreState) -> Result<(), String> {
         if state.lock.is_none() {
             let directory = open_private_directory(&self.directory, true).map_err(err)?;
-            let lock =
-                crate::file_io::open_regular_lock(&self.directory.join("session.lock"), true)
-                    .map_err(err)?;
+            let lock = crate::ipc::open_session_lock(&directory, true).map_err(err)?;
             lock.try_lock()
                 .map_err(|e| format!("Session storage is in use by another hedit process: {e}"))?;
             state.lock = Some(lock);
@@ -391,9 +418,12 @@ impl SessionStore {
                         Err(error) => return Err(err(error)),
                     }
                     if session_entry_exists(&primary)? {
-                        let unique = NamedTempFile::new_in(&archive).map_err(err)?;
-                        fs::rename(&primary, unique.path()).map_err(err)?;
-                        let _ = unique.keep().map_err(err)?;
+                        let destination =
+                            hedit_core::private_io::temp_directory(&archive, "checkpoint-")
+                                .map_err(err)?;
+                        fs::rename(&primary, destination.path().join("session.json"))
+                            .map_err(err)?;
+                        sync_directory(&destination.keep())?;
                         sync_directory(&archive)?;
                     }
                     sync_directory(&self.directory)?;
@@ -603,18 +633,11 @@ impl SessionStore {
             .sync_all()
             .map_err(err)?;
         sync_directory(stage.path())?;
-        let _kept = stage.keep();
         // Preserve a complete previous manifest before replacing the current one.
         // Its buffer generations participate in reclamation below.
-        let previous = read_manifest(&self.directory.join("session.json")).ok();
+        let previous = backup_manifest(&self.directory)?;
         let backup_path = self.directory.join("session.previous.json");
-        if let Some(previous) = &previous {
-            let mut backup = NamedTempFile::new_in(&self.directory).map_err(err)?;
-            serde_json::to_writer(&mut backup, previous).map_err(err)?;
-            backup.flush().map_err(err)?;
-            backup.as_file().sync_all().map_err(err)?;
-            backup.persist(&backup_path).map_err(err)?;
-        }
+        let _kept = stage.keep();
         sync_directory(&self.directory)?;
         index
             .persist(self.directory.join("session.json"))

@@ -1555,8 +1555,8 @@ impl HeditApp {
             Command::LineNumbers => self.settings.line_numbers,
             Command::Follow => self.active().follow,
             Command::Gpu => self.gpu_open,
-            Command::BuildResults => self.active_panel() == Some(workbench_panel::Panel::Output),
-            Command::Terminal => self.active_panel() == Some(workbench_panel::Panel::Terminal),
+            Command::BuildResults => self.visible_panel() == Some(workbench_panel::Panel::Output),
+            Command::Terminal => self.visible_panel() == Some(workbench_panel::Panel::Terminal),
             _ => false,
         }
     }
