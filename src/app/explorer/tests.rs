@@ -6,17 +6,19 @@ fn paint(ctx: &egui::Context, app: &mut HeditApp, events: Vec<egui::Event>) {
 }
 fn settle(ctx: &egui::Context, app: &mut HeditApp) {
     let at = Instant::now();
+    let mut previous_frame_complete = false;
     loop {
         paint(ctx, app, vec![]);
-        if app
+        let complete = app
             .project
             .tree
             .as_ref()
-            .is_some_and(|t| t.missing.is_empty())
-        {
-            paint(ctx, app, vec![]);
+            .is_some_and(|t| t.missing.is_empty());
+        // A directory notification may invalidate the tree during the next frame.
+        if previous_frame_complete && complete {
             return;
         }
+        previous_frame_complete = complete;
         assert!(at.elapsed() < Duration::from_secs(10));
         thread::sleep(Duration::from_millis(5));
     }
