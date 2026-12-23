@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Restore keyboard focus to the Explorer rename field when a folder refresh temporarily hides its row.
 - Validate ownership and permissions before accepting session handoffs. Bind stdin and wait files to their private launch directory and limit stdin to 64 MiB.
 - Keep project settings reads and writes off the UI thread, retain drafts on conflicts, and enforce the project size limit before publishing.
 - Save project definitions on Windows while a reader still holds the previous version open.

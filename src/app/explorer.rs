@@ -3,6 +3,9 @@ use super::*;
 use project::tree::Kind;
 use std::path::Path;
 mod badges;
+
+pub(super) const ENTRY_NAME_ID: &str = "explorer-entry-name";
+
 #[derive(Default)]
 pub(super) struct State {
     pub selected: Option<String>,
@@ -171,7 +174,7 @@ impl HeditApp {
             ui.add_space((depth.min(2) * 12) as f32);
             let invalid = draft.error.is_some();
             let mut input = egui::TextEdit::singleline(&mut draft.name)
-                .id(egui::Id::unique("explorer-entry-name"))
+                .id(egui::Id::unique(ENTRY_NAME_ID))
                 .hint_text("Name")
                 .desired_width((ui.available_width() - 98.0).max(48.0));
             if invalid {
@@ -360,7 +363,7 @@ impl HeditApp {
             return false;
         }
         let focused = ctx.memory(|m| m.focused());
-        if focused == Some(egui::Id::unique("explorer-entry-name")) {
+        if focused == Some(egui::Id::unique(ENTRY_NAME_ID)) {
             if tab_switch::take_exact(ctx, Modifiers::NONE, Key::Escape) {
                 self.cancel_explorer_entry(ctx);
                 return true;

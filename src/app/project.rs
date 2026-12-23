@@ -448,6 +448,20 @@ impl HeditApp {
             }
         }
         let tree = self.project.tree.as_ref().unwrap().clone();
+        if let Some(draft) = self.project.create.as_mut() {
+            if !tree.missing.is_empty()
+                && ui.memory(|m| m.has_focus(egui::Id::unique(explorer::ENTRY_NAME_ID)))
+                && draft.rename.as_deref().is_some_and(|path| {
+                    !tree.rows.iter().any(|row| {
+                        !matches!(row.kind, tree::Kind::Message { .. })
+                            && Path::new(&row.path) == path
+                    })
+                })
+            {
+                // egui releases focus when the in-flight listing omits the row.
+                draft.focus = true;
+            }
+        }
         for path in &tree.missing {
             if self.project.active_listings >= 4 {
                 break;

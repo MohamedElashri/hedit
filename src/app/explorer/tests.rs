@@ -79,7 +79,7 @@ fn inline_creation_preserves_existing_unsaved_text_and_opens_the_new_file() {
     let original = app.active().view.id;
     app.execute(&ctx, Command::ExplorerNewFile);
     settle(&ctx, &mut app);
-    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("explorer-entry-name"))));
+    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(ENTRY_NAME_ID))));
     paint(&ctx, &mut app, vec![egui::Event::Text("new.rs".into())]);
     paint(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
     finish_app_job(&mut app, &ctx);
@@ -370,7 +370,12 @@ fn compact_folder_refresh_keeps_selection_and_an_inline_rename_target() {
         .rows
         .iter()
         .any(|n| n.path == nested.to_string_lossy()));
-    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("explorer-entry-name"))));
+    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(ENTRY_NAME_ID))));
+
+    app.refresh_folder();
+    paint(&ctx, &mut app, vec![]);
+    settle(&ctx, &mut app);
+    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(ENTRY_NAME_ID))));
 }
 #[test]
 fn vscode_f2_renames_files_when_explorer_has_focus() {
