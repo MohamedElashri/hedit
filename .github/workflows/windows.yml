@@ -19,7 +19,7 @@ jobs:
   windows:
     name: Windows x86-64
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 50
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
