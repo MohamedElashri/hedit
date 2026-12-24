@@ -61,6 +61,52 @@ fn typing_pairs_brackets_and_backspace_removes_both() {
 }
 
 #[test]
+fn matching_brackets_do_not_draw_a_second_caret() {
+    for pair in ["[]", "()"] {
+        let (_directory, ctx, mut app) = app_with(pair);
+        app.settings.caret_blink = false;
+        app.set_selections(vec![hedit::advanced::Selection::caret(2)]);
+        let output = frame(&ctx, &mut app, vec![]);
+        let caret = app.caret_screen.unwrap();
+        let accent = app.theme.accent.color();
+
+        assert!(
+            !output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.stroke.color == accent && rect.stroke.width > 0.0
+                    && caret.y_range().contains(rect.rect.center().y)
+                    && rect.rect.right() <= caret.center().x + 1.0)
+            }),
+            "{pair} has a vertical bracket outline near the caret"
+        );
+        let lines: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::LineSegment {
+                    points: [a, b],
+                    stroke,
+                } if stroke.color == accent && caret.y_range().contains((a.y + b.y) / 2.0) => {
+                    Some([*a, *b])
+                }
+                _ => None,
+            })
+            .collect();
+        let vertical: Vec<_> = lines.iter().filter(|[a, b]| a.x == b.x).collect();
+        assert_eq!(vertical.len(), 1, "{pair} must have one caret");
+        assert!((vertical[0][0].x - caret.center().x).abs() < 1.0);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|[a, b]| a.y == b.y && b.x <= caret.center().x + 1.0)
+                .count(),
+            2,
+            "both brackets in {pair} should remain highlighted"
+        );
+    }
+}
+
+#[test]
 fn opening_a_file_uses_its_own_indentation() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("tabs.c");

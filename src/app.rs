@@ -2729,6 +2729,12 @@ impl HeditApp {
         })
         .collect();
         let mut context_command = None;
+        let git_markers_fresh = self.editor_mini_diff_ready();
+        let blame_menu = self.editor_blame_menu();
+        let blame_rows = (pane_id == self.panes.focused)
+            .then(|| self.editor_blame_rows(ctx))
+            .flatten();
+        let mut toggle_blame = false;
         let mut spell_choice = None;
         let active_view = self.active().view.id;
         let misspelled: Vec<std::ops::Range<usize>> = if self.settings.spell_check {
@@ -3008,6 +3014,7 @@ impl HeditApp {
             && self.sticky_scopes[pane_id].refresh(buffer);
         let mut sticky_top = None;
         let mut fold_click: Option<(hedit::advanced::Fold, bool)> = None;
+        let mut git_hunk_click = None;
         // Move the text out for this frame instead of copying a page of up to
         // 2 MiB; it goes back, possibly edited, right after the editor is drawn.
         let old = std::mem::take(&mut buffer.page.text);
@@ -3306,11 +3313,11 @@ impl HeditApp {
                                 let glyph = bidi_view::glyph_rect(&output.galley, display)
                                     .filter(|r| r.width() > 0.0);
                                 if let Some(glyph) = glyph {
-                                    ui.painter().rect_stroke(
-                                        glyph.translate(output.galley_pos.to_vec2()),
-                                        2.0,
+                                    let glyph = glyph.translate(output.galley_pos.to_vec2());
+                                    ui.painter().hline(
+                                        glyph.x_range(),
+                                        glyph.bottom() - 1.0,
                                         egui::Stroke::new(1.0_f32, self.theme.accent.color()),
-                                        egui::StrokeKind::Inside,
                                     );
                                 }
                             }
@@ -3393,6 +3400,26 @@ impl HeditApp {
                                 }
                             }
                         }
+                        if let Some(blame) =
+                            blame_rows.as_ref().filter(|_| !output.response.changed())
+                        {
+                            for r in visible_rows.clone() {
+                                let line = row_index.row(r).line;
+                                if projection.source_lines.get(line) == Some(&current_line)
+                                    && (r + 1 == output.galley.rows.len()
+                                        || row_index.row(r + 1).line != line)
+                                {
+                                    let row = &output.galley.rows[r];
+                                    let position = output.galley_pos
+                                        + egui::vec2(
+                                            row.rect().right() + 16.0,
+                                            row.rect().center().y,
+                                        );
+                                    blame.paint(ui, current_line, position, theme.muted.color());
+                                    break;
+                                }
+                            }
+                        }
                         if gutter > 0.0 {
                             gutter_painter.rect_filled(gutter_rect, 0.0, gutter_background);
                             // The text's row is clipped to the text, which would
@@ -3436,22 +3463,41 @@ impl HeditApp {
                                             if let Some(diff) =
                                                 self.quality.git_cache.get(&buffer.view.id)
                                             {
-                                                let hunk =
-                                                    hedit::intelligence::hunk_at(diff, source_line);
-                                                gutter_ui
+                                                let sense = if git_markers_fresh {
+                                                    egui::Sense::click()
+                                                } else {
+                                                    egui::Sense::hover()
+                                                };
+                                                let marker = gutter_ui
                                                     .interact(
-                                                        mark,
+                                                        mark.expand2(egui::vec2(3.0, 0.0)),
                                                         gutter_ui.scope_id().with((
                                                             "git-hunk",
                                                             buffer.view.id,
                                                             source_line,
                                                         )),
-                                                        egui::Sense::hover(),
+                                                        sense,
                                                     )
                                                     .on_hover_ui(|ui| {
                                                         ui.set_max_width(620.0);
+                                                        if git_markers_fresh {
+                                                            ui.strong("Click to inspect changes");
+                                                        }
+                                                        let hunk = hedit::intelligence::hunk_at(
+                                                            diff,
+                                                            source_line,
+                                                        );
                                                         ui.label(RichText::new(hunk).monospace());
                                                     });
+                                                if git_markers_fresh && marker.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if marker.clicked() {
+                                                    git_hunk_click =
+                                                        Some((source_line, mark.right_bottom()));
+                                                }
                                             }
                                         }
                                         let folded = folded_heads
@@ -3859,6 +3905,13 @@ impl HeditApp {
                                     }
                                 }
                             }
+                            if let Some(label) = blame_menu {
+                                ui.separator();
+                                if ui.button(label).clicked() {
+                                    toggle_blame = true;
+                                    ui.close();
+                                }
+                            }
                         });
                         // Backend history is authoritative across pages. Do not retain a
                         // second, potentially large TextEdit undo history.
@@ -4028,6 +4081,14 @@ impl HeditApp {
             self.focus_editor = true;
             self.execute(ui.ctx(), command);
         }
+        if toggle_blame {
+            self.focus_editor = true;
+            self.toggle_editor_blame(ctx);
+        }
+        if let Some((line, position)) = git_hunk_click {
+            self.open_editor_mini_diff(pane_id, line, position);
+        }
+        self.editor_mini_diff(ctx, pane_id);
     }
     fn gpu(&mut self, root: &mut egui::Ui) {
         let context = root.ctx().clone();

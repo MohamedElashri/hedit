@@ -84,9 +84,7 @@ impl HeditApp {
         let mut focus = false;
         let pdf_selected = self.showing_pdf();
         let review_here = self.source_control.review_tab
-            && self.source_control.review_group == Some(self.panes.focused_id());
-        let mut review = false;
-        let mut close_review = false;
+            && self.source_control.review_group == Some(self.panes.group_id(group));
         let bar = ui
             .horizontal(|ui| {
                 focus |= ui
@@ -97,13 +95,19 @@ impl HeditApp {
                     .max_height(metrics.tab)
                     .auto_shrink([false, false])
                     .show_viewport(ui, |ui, viewport| {
+                        let prefix = if review_here {
+                            self.git_pinned_tabs_width()
+                        } else {
+                            0.0
+                        };
+                        let viewport = viewport.translate(egui::vec2(-prefix, 0.0));
                         let first = offsets
                             .partition_point(|x| *x < viewport.left())
                             .saturating_sub(2)
                             .min(indices.len());
                         let end = (offsets.partition_point(|x| *x <= viewport.right()) + 1)
                             .min(indices.len());
-                        let origin = ui.cursor().min;
+                        let origin = ui.cursor().min + egui::vec2(prefix, 0.0);
                         if group == focused && !pdf_selected {
                             if let Some(position) =
                                 indices.iter().position(|i| *i == self.workspace.active)
@@ -124,11 +128,20 @@ impl HeditApp {
                             }
                         }
                         ui.set_min_size(egui::vec2(
-                            total + metrics.control + if review_here { 160.0 } else { 0.0 },
+                            total
+                                + metrics.control
+                                + if review_here {
+                                    self.git_review_tabs_width()
+                                } else {
+                                    0.0
+                                },
                             metrics.tab,
                         ));
                         ui.spacing_mut().item_spacing.x = 2.0;
                         ui.horizontal(|ui| {
+                            if prefix > 0.0 {
+                                focus |= self.git_review_tabs(ui, group, true);
+                            }
                             ui.add_space(offsets[first]);
                             for (position, &index) in
                                 indices.iter().enumerate().take(end).skip(first)
@@ -179,18 +192,7 @@ impl HeditApp {
                             focus |= self.pdf_tabs(ui, group);
                             focus |= self.pinned_search_tab_strip(ui);
                             if review_here {
-                                ui.horizontal(|ui| {
-                                    let tab = ui.selectable_label(
-                                        self.source_control.review_selected,
-                                        "Git review",
-                                    );
-                                    if std::mem::take(&mut self.source_control.reveal_review) {
-                                        tab.scroll_to_me(Some(egui::Align::Max));
-                                    }
-                                    review = tab.clicked();
-                                    close_review =
-                                        controls::close_button(ui, "Close Git review").clicked();
-                                });
+                                focus |= self.git_review_tabs(ui, group, false);
                             }
                             if icons::button(ui, Icon::Add, "New file in this group").clicked() {
                                 action = Some(Command::New);
@@ -210,16 +212,6 @@ impl HeditApp {
         }
         if let Some(id) = promote {
             self.quality.promote_preview(id);
-        }
-        if review {
-            self.activate_review();
-            focus = true;
-        }
-        if close_review {
-            self.source_control.review_tab = false;
-            self.leave_review();
-            self.focus_editor = true;
-            focus = true;
         }
         if let Some((source, id, position)) = drop {
             self.move_group_tab(source, group, id, position);

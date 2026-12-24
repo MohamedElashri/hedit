@@ -1332,15 +1332,18 @@ fn undo_and_reflog_recovery_preserve_the_index_worktree_and_checkout() {
     stage(&git, root, "file");
     commit(&git, root, "One");
     let first = git.resolve_commit(root, "HEAD").unwrap();
+    git.command(root, &["switch", "--detach", &first]).unwrap();
     assert!(git
         .execute(
             root,
             &Operation::UndoCommit {
                 expected: first.clone(),
-                branch: "main".into()
+                branch: "(detached)".into()
             }
         )
         .is_err());
+    assert_eq!(git.resolve_commit(root, "HEAD").unwrap(), first);
+    git.command(root, &["switch", "main"]).unwrap();
     write(root, "file", "two\n");
     stage(&git, root, "file");
     commit(&git, root, "Two");
@@ -2625,7 +2628,10 @@ fn undo_availability_uses_head_instead_of_the_first_graph_entry() {
     write(root, "first", "one\n");
     stage(&git, root, "first");
     commit(&git, root, "First");
+    assert!(git.snapshot(root, 1).unwrap().can_undo);
+    git.command(root, &["switch", "--detach"]).unwrap();
     assert!(!git.snapshot(root, 1).unwrap().can_undo);
+    git.command(root, &["switch", "main"]).unwrap();
     write(root, "first", "two\n");
     stage(&git, root, "first");
     commit(&git, root, "Second");
@@ -2639,7 +2645,7 @@ fn undo_availability_uses_head_instead_of_the_first_graph_entry() {
         .output()
         .unwrap();
     assert!(new_root.status.success());
-    git.command(root, &["switch", "main"]).unwrap();
+    git.command(root, &["switch", "--detach", "main"]).unwrap();
     let snapshot = git.snapshot(root, 1).unwrap();
     assert_eq!(snapshot.commits[0].subject, "Unrelated root");
     assert!(snapshot.commits[0].parents.is_empty());

@@ -23,6 +23,10 @@ pub(super) struct Version {
 }
 
 impl Version {
+    pub(super) fn timestamp(&self) -> u128 {
+        self.timestamp
+    }
+
     fn text(&self) -> Result<String, String> {
         let parent = self.path.parent().ok_or("Missing history directory.")?;
         let dir = hedit::session::open_private_directory(parent, false)
@@ -51,6 +55,15 @@ impl Version {
         }
         String::from_utf8(bytes).map_err(|error| error.to_string())
     }
+}
+
+pub(super) fn versions_for(root: &Path, path: &Path) -> Result<Vec<Version>, String> {
+    let identity = key(path);
+    Ok(read(root)?
+        .into_iter()
+        .filter(|version| version.key == identity)
+        .take(PER_FILE)
+        .collect())
 }
 
 pub(super) struct Review {
@@ -149,6 +162,16 @@ fn now() -> u128 {
         .as_nanos()
 }
 
+pub(super) fn age(timestamp: u128) -> String {
+    let minutes = now().saturating_sub(timestamp) / 60_000_000_000;
+    match minutes {
+        0 => "just now".into(),
+        1..=59 => format!("{minutes} min ago"),
+        60..=1439 => format!("{} hr ago", minutes / 60),
+        _ => format!("{} days ago", minutes / 1440),
+    }
+}
+
 fn record(root: &Path, path: &Path, prior: Option<&str>, saved: &str) -> Result<(), String> {
     let dir =
         hedit::session::open_private_directory(root, true).map_err(|error| error.to_string())?;
@@ -241,12 +264,7 @@ impl HeditApp {
         };
         let (id, revision) = (buffer.view.id, buffer.page.info.revision);
         self.job(ctx, move || {
-            let identity = key(&path);
-            let versions = read(&root)?
-                .into_iter()
-                .filter(|version| version.key == identity)
-                .take(PER_FILE)
-                .collect();
+            let versions = versions_for(&root, &path)?;
             Ok(Action::Quality(Box::new(quality::Event::FileHistory(
                 Review {
                     id,
@@ -255,6 +273,64 @@ impl HeditApp {
                     versions,
                     selected: None,
                 },
+            ))))
+        });
+    }
+
+    pub(super) fn open_saved_version(
+        &mut self,
+        ctx: &egui::Context,
+        version: Version,
+        versions: Vec<Version>,
+    ) {
+        let buffer = self.active();
+        let Some(path) = buffer.page.info.path.as_ref().map(PathBuf::from) else {
+            return;
+        };
+        if self.jobs.is_running()
+            || self.closing
+            || buffer.follow
+            || buffer.page.info.paged
+            || self.workspace.remote.is_some()
+            || key(&path) != version.key
+        {
+            return;
+        }
+        let (id, revision) = (buffer.view.id, buffer.page.info.revision);
+        self.quality.file_history = Some(Review {
+            id,
+            revision,
+            path: path.clone(),
+            versions,
+            selected: None,
+        });
+        self.compare_saved_version(ctx, id, revision, path, version);
+    }
+
+    fn compare_saved_version(
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        revision: u64,
+        source: PathBuf,
+        version: Version,
+    ) {
+        let editor = Arc::clone(&self.workspace.editor);
+        self.job(ctx, move || {
+            let text = version.text()?;
+            let shared = editor.get(id)?;
+            let doc = shared.lock().map_err(|error| error.to_string())?;
+            let info = doc.info();
+            if info.revision != revision
+                || info.path.as_deref().is_none_or(|p| Path::new(p) != source)
+            {
+                return Err("The file changed. Reopen File History to compare versions.".into());
+            }
+            let current = doc.text(TEXT_LIMIT)?;
+            drop(doc);
+            let diff = hedit::search::diff(&text, &current, &source);
+            Ok(Action::Quality(Box::new(quality::Event::FileHistoryDiff(
+                id, revision, text, diff,
             ))))
         });
     }
@@ -298,13 +374,7 @@ impl HeditApp {
                     .max_height(130.0)
                     .show(ui, |ui| {
                         for (index, version) in review.versions.iter().enumerate() {
-                            let minutes = now().saturating_sub(version.timestamp) / 60_000_000_000;
-                            let when = match minutes {
-                                0 => "just now".into(),
-                                1..=59 => format!("{minutes} min ago"),
-                                60..=1439 => format!("{} hr ago", minutes / 60),
-                                _ => format!("{} days ago", minutes / 1440),
-                            };
+                            let when = age(version.timestamp);
                             if ui
                                 .add_enabled(
                                     ready,
@@ -350,31 +420,15 @@ impl HeditApp {
         }
         let (id, revision) = (review.id, review.revision);
         let source = review.path.clone();
-        let editor = Arc::clone(&self.workspace.editor);
         if let Some(version) = pick {
             review.selected = None;
-            self.job(ctx, move || {
-                let text = version.text()?;
-                let shared = editor.get(id)?;
-                let doc = shared.lock().map_err(|error| error.to_string())?;
-                let info = doc.info();
-                if info.revision != revision
-                    || info.path.as_deref().is_none_or(|p| Path::new(p) != source)
-                {
-                    return Err("The file changed. Reopen File History to compare versions.".into());
-                }
-                let current = doc.text(TEXT_LIMIT)?;
-                drop(doc);
-                let diff = hedit::search::diff(&text, &current, &source);
-                Ok(Action::Quality(Box::new(quality::Event::FileHistoryDiff(
-                    id, revision, text, diff,
-                ))))
-            });
+            self.compare_saved_version(ctx, id, revision, source, version);
         } else if restore {
             let Some((text, _)) = review.selected.take() else {
                 return;
             };
             self.quality.file_history = None;
+            let editor = Arc::clone(&self.workspace.editor);
             self.job(ctx, move || {
                 let shared = editor.get(id)?;
                 let mut doc = shared.lock().map_err(|error| error.to_string())?;
@@ -399,6 +453,18 @@ impl HeditApp {
         text: String,
         diff: String,
     ) {
+        let active = self.active();
+        if active.view.id != id
+            || active.page.info.revision != revision
+            || active.page.info.path.as_deref().map(Path::new)
+                != self
+                    .quality
+                    .file_history
+                    .as_ref()
+                    .map(|review| review.path.as_path())
+        {
+            return;
+        }
         if let Some(review) = self
             .quality
             .file_history

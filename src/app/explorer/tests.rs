@@ -206,6 +206,8 @@ fn clicking_inline_cancel_returns_keyboard_focus_to_explorer() {
     assert!(app.project.create.is_none());
     assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("explorer-tree"))));
     paint(&ctx, &mut app, vec![]);
+    // A watcher refresh can invalidate the tree just before keyboard input.
+    app.project.invalidate();
     paint(&ctx, &mut app, vec![key(Key::ArrowUp, Modifiers::NONE)]);
     assert_eq!(
         app.explorer.selected.as_deref(),

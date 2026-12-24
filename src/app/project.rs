@@ -353,6 +353,7 @@ impl HeditApp {
         if !self.settings.show_folders {
             return;
         }
+        self.explorer_timeline(ui);
         let tree_focus = ui.interact(
             ui.available_rect_before_wrap(),
             egui::Id::unique("explorer-tree"),
@@ -448,6 +449,9 @@ impl HeditApp {
             }
         }
         let tree = self.project.tree.as_ref().unwrap().clone();
+        if tree.missing.is_empty() && self.project.create.is_none() {
+            self.explorer.last_complete_tree = Some(tree.clone());
+        }
         if let Some(draft) = self.project.create.as_mut() {
             if !tree.missing.is_empty()
                 && ui.memory(|m| m.has_focus(egui::Id::unique(explorer::ENTRY_NAME_ID)))
