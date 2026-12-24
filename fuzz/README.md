@@ -2,8 +2,8 @@
 
 The native validation workflow runs a ten-minute sanitizer campaign twice weekly
 on the default branch. Dispatch `macos.yml` with `protocol_security=true` to run it
-on a review branch; ordinary dispatches and release callers retain universal macOS
-packaging. Campaign artifacts retain source snapshots/hashes, metadata, logs, and
+on a review branch. Ordinary dispatches and release callers build the Apple Silicon
+package. Campaign artifacts retain source snapshots/hashes, metadata, logs, and
 corpus for 14 days.
 
 This target exercises legacy, editing, provider, and broker request decoders; legacy replacement replies;

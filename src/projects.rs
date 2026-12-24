@@ -4,7 +4,8 @@ use hedit_core::project_tasks::{validate_tasks, DEFINITION_LIMIT as PROJECT_LIMI
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::{BufReader, BufWriter, Read, Write},
+    fs::File,
+    io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -80,6 +81,8 @@ pub struct Tab {
     pub encoding: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bom: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<crate::document::DraftBaseline>,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -93,20 +96,92 @@ pub struct State {
     pub pane_views: Option<serde_json::Value>,
 }
 
+pub struct OpenedProject {
+    pub path: PathBuf,
+    pub project: Project,
+    pub state: Option<State>,
+    pub legacy_workspace: Option<PathBuf>,
+}
+
 // A 32 MiB workspace can grow to 192 MiB when JSON escapes control
 // characters. Reserve additional space for tab and pane metadata.
 const WORKSPACE_LIMIT: u64 = 256 * 1024 * 1024;
+const WORKSPACE_VERSION: u32 = 1;
+const WORKSPACE_SUFFIX: &str = ".hedit-workspace.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceFile<T> {
+    hedit_workspace: u32,
+    state: T,
+}
+
+fn validate_project(project: &Project) -> Result<(), String> {
+    validate_tasks(&project.tasks)?;
+    project.settings.formatting.validate()?;
+    for formatting in project.settings.languages.values() {
+        formatting.validate()?;
+    }
+    Ok(())
+}
+
+fn validate_workspace(state: &State) -> Result<(), String> {
+    if state.tabs.len() > 200
+        || state.tabs.iter().any(|tab| {
+            tab.text
+                .as_ref()
+                .is_some_and(|text| text.len() > 16 * 1024 * 1024)
+        })
+    {
+        return Err("Project workspace exceeds supported tab/text limits.".into());
+    }
+    Ok(())
+}
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
 
 fn prepare_json(
     path: &Path,
     value: &impl Serialize,
     limit: u64,
 ) -> Result<tempfile::NamedTempFile, String> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let temp =
+        tempfile::NamedTempFile::new_in(parent_directory(path)).map_err(|e| e.to_string())?;
+    write_staged_json(temp, path, value, limit)
+}
+
+fn prepare_definition(
+    path: &Path,
+    value: &impl Serialize,
+) -> Result<tempfile::NamedTempFile, String> {
+    #[cfg(windows)]
+    {
+        // std::fs::rename does not clear the Windows temporary attribute.
+        let stage = tempfile::Builder::new()
+            .make_in(parent_directory(path), |file| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(file)
+            })
+            .map_err(|error| error.to_string())?;
+        write_staged_json(stage, path, value, PROJECT_LIMIT)
+    }
+    #[cfg(not(windows))]
+    prepare_json(path, value, PROJECT_LIMIT)
+}
+
+fn write_staged_json(
+    mut temp: tempfile::NamedTempFile,
+    path: &Path,
+    value: &impl Serialize,
+    limit: u64,
+) -> Result<tempfile::NamedTempFile, String> {
     {
         let mut writer = BufWriter::new(&mut temp);
         serde_json::to_writer_pretty(&mut writer, value).map_err(|e| e.to_string())?;
@@ -135,11 +210,32 @@ pub fn read_text(path: &Path, limit: u64) -> Result<String, String> {
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<T, String> {
     serde_json::from_slice(&read_bytes(path, limit)?).map_err(|e| e.to_string())
 }
+pub(crate) fn read_json_stream<T: serde::de::DeserializeOwned>(
+    file: &File,
+    limit: u64,
+    limit_error: &str,
+) -> Result<T, String> {
+    if file.metadata().map_err(|e| e.to_string())?.len() > limit {
+        return Err(limit_error.into());
+    }
+    let mut reader = BufReader::new(file.take(limit + 1));
+    let parsed = serde_json::from_reader(&mut reader);
+    if reader.get_ref().limit() == 0 {
+        return Err(limit_error.into());
+    }
+    parsed.map_err(|e| e.to_string())
+}
 fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let file = crate::file_io::open_regular(path).map_err(|e| e.to_string())?;
     crate::file_io::read_bounded(file, limit).map_err(|e| e.to_string())
 }
 pub fn workspace_path(project: &Path) -> PathBuf {
+    let mut name = project.as_os_str().to_owned();
+    name.push(WORKSPACE_SUFFIX);
+    name.into()
+}
+
+fn legacy_workspace_path(project: &Path) -> PathBuf {
     let reserved_extension = project
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("hedit-workspace"));
@@ -151,26 +247,275 @@ pub fn workspace_path(project: &Path) -> PathBuf {
     distinct.into()
 }
 
+fn open_workspace(path: &Path) -> Result<Option<File>, String> {
+    match crate::file_io::open_regular_nofollow(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+// The version is the first field of WorkspaceFile. Read just that field when
+// checking a destination so each autosave need not parse the previous drafts.
+fn workspace_version(reader: impl Read) -> std::io::Result<Option<u32>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Header {
+        hedit_workspace: u32,
+    }
+    let mut field = Vec::new();
+    BufReader::new(reader)
+        .take(128)
+        .read_until(b',', &mut field)?;
+    if field.pop() != Some(b',') {
+        return Ok(None);
+    }
+    field.push(b'}');
+    Ok(serde_json::from_slice::<Header>(&field)
+        .ok()
+        .map(|header| header.hedit_workspace))
+}
+
+fn check_workspace_destination(path: &Path) -> Result<bool, String> {
+    let Some(file) = open_workspace(path)? else {
+        return Ok(false);
+    };
+    if workspace_version(file).map_err(|error| error.to_string())? == Some(WORKSPACE_VERSION) {
+        return Ok(true);
+    }
+    Err(format!("The project workspace path {} contains an unrelated or unsupported file. Its contents were preserved.", path.display()))
+}
+
+fn stage_workspace(path: &Path, state: &State) -> Result<tempfile::NamedTempFile, String> {
+    validate_workspace(state)?;
+    prepare_json(
+        path,
+        &WorkspaceFile {
+            hedit_workspace: WORKSPACE_VERSION,
+            state,
+        },
+        WORKSPACE_LIMIT,
+    )
+}
+
+fn publish_workspace(
+    stage: tempfile::NamedTempFile,
+    path: &Path,
+    replace: bool,
+) -> Result<(), String> {
+    if replace {
+        stage.persist(path)
+    } else {
+        stage.persist_noclobber(path)
+    }
+    .map_err(|error| error.to_string())?;
+    crate::session::sync_directory(parent_directory(path))
+}
+
 pub fn save_workspace(project: &Path, state: &State) -> Result<(), String> {
-    let path = workspace_path(project);
-    prepare_json(&path, state, WORKSPACE_LIMIT)?
-        .persist(path)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    save_workspace_at(&workspace_path(project), state)
+}
+
+fn save_workspace_at(path: &Path, state: &State) -> Result<(), String> {
+    let stage = stage_workspace(path, state)?;
+    let replace = check_workspace_destination(path)?;
+    publish_workspace(stage, path, replace)
+}
+
+fn session_workspace_path(project: &Path, store: &crate::session::SessionStore) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(project.as_os_str().as_encoded_bytes());
+    store
+        .directory()
+        .join(format!("project-{}.json", hex::encode(digest)))
+}
+
+pub fn save_workspace_for_session(
+    project: &Path,
+    state: &State,
+    store: &crate::session::SessionStore,
+) -> Result<(), String> {
+    // Keep recovery writable if the project definition has since disappeared.
+    // App callers retain the canonical project path after opening or saving.
+    save_workspace_at(&session_workspace_path(project, store), state)
+}
+
+pub fn save_for_session(
+    path: &Path,
+    project: &Project,
+    state: &State,
+    store: &crate::session::SessionStore,
+) -> Result<PathBuf, String> {
+    let parent = parent_directory(path)
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let path = parent.join(path.file_name().ok_or("Project needs a filename.")?);
+    save_at(&path, project, state, &session_workspace_path(&path, store))?;
+    Ok(path)
 }
 
 pub fn save(path: &Path, project: &Project, state: &State) -> Result<(), String> {
-    validate_tasks(&project.tasks)?;
-    let state_path = workspace_path(path);
-    let definition = prepare_json(path, project, PROJECT_LIMIT)?;
-    let workspace = prepare_json(&state_path, state, WORKSPACE_LIMIT)?;
+    save_at(path, project, state, &workspace_path(path))
+}
+
+fn save_at(path: &Path, project: &Project, state: &State, state_path: &Path) -> Result<(), String> {
+    validate_project(project)?;
+    let existing = lock_definition(path)?;
+    if path.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(WORKSPACE_SUFFIX)
+    }) {
+        if let Some(file) = open_workspace(path)? {
+            if workspace_version(file)
+                .map_err(|error| error.to_string())?
+                .is_some()
+            {
+                return Err(format!(
+                    "{} is another project's workspace file.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let definition = prepare_definition(path, project)?;
+    let workspace = stage_workspace(state_path, state)?;
+    let replace = check_workspace_destination(state_path)?;
     // The companion is independently recoverable. Keep the previous one
     // until publishing the definition has succeeded.
-    definition.persist(path).map_err(|e| e.to_string())?;
-    workspace
-        .persist(&state_path)
+    if let Some(file) = &existing {
+        check_definition_identity(path, file)?;
+        publish_definition(definition, path)?;
+    } else {
+        definition
+            .persist_noclobber(path)
+            .map_err(|error| error.to_string())?;
+        crate::session::sync_directory(parent_directory(path))?;
+    }
+    publish_workspace(workspace, state_path, replace)
         .map_err(|e| format!("Project saved. Could not save its workspace snapshot: {e}"))?;
     Ok(())
+}
+
+fn publish_file(stage: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
+    stage.persist(path).map_err(|e| e.to_string())?;
+    crate::session::sync_directory(parent_directory(path))
+}
+
+#[cfg(windows)]
+fn publish_definition(mut stage: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
+    // Rust falls back to a rename that allows replacement with an open
+    // destination. Keep the definition lock held throughout publication.
+    std::fs::rename(stage.path(), path).map_err(|error| error.to_string())?;
+    stage.disable_cleanup(true);
+    crate::session::sync_directory(parent_directory(path))
+}
+
+#[cfg(not(windows))]
+fn publish_definition(stage: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
+    publish_file(stage, path)
+}
+
+pub(crate) fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut stage = tempfile::NamedTempFile::new_in(parent_directory(path))
+        .map_err(|error| error.to_string())?;
+    stage.write_all(bytes).map_err(|error| error.to_string())?;
+    stage
+        .as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    publish_file(stage, path)
+}
+
+pub fn read_project_settings(path: &Path) -> Result<serde_json::Value, String> {
+    let definition: serde_json::Value = read_json(path, PROJECT_LIMIT)?;
+    Ok(definition
+        .get("settings")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null))
+}
+
+fn check_definition_identity(path: &Path, file: &File) -> Result<(), String> {
+    let current = crate::file_io::open_regular_nofollow(path).map_err(|error| error.to_string())?;
+    let identity = |file| {
+        hedit_broker::workspace::local_file_identity(file).map_err(|error| error.to_string())
+    };
+    if identity(file)? != identity(&current)? {
+        return Err("The project file changed on disk while saving.".into());
+    }
+    Ok(())
+}
+
+fn lock_definition(path: &Path) -> Result<Option<File>, String> {
+    let Some(file) = open_workspace(path)? else {
+        return Ok(None);
+    };
+    crate::file_io::lock_with_timeout(&file, std::time::Duration::from_millis(250))
+        .map_err(|error| format!("Could not lock the project file: {error}"))?;
+    check_definition_identity(path, &file)?;
+    Ok(Some(file))
+}
+
+pub fn save_settings(
+    path: &Path,
+    expected: &serde_json::Value,
+    settings: &serde_json::Value,
+) -> Result<(), String> {
+    let mut file = lock_definition(path)?.ok_or("The project file no longer exists.")?;
+    let mut read = || {
+        file.rewind().map_err(|error| error.to_string())?;
+        let reader = file.try_clone().map_err(|error| error.to_string())?;
+        crate::file_io::read_bounded(reader, PROJECT_LIMIT).map_err(|error| error.to_string())
+    };
+    let original = read()?;
+    let mut definition: serde_json::Value =
+        serde_json::from_slice(&original).map_err(|error| error.to_string())?;
+    let changed = || {
+        "Project settings changed on disk. Reload the saved values before applying this draft."
+            .to_owned()
+    };
+    if definition
+        .get("settings")
+        .unwrap_or(&serde_json::Value::Null)
+        != expected
+    {
+        return Err(changed());
+    }
+    definition
+        .as_object_mut()
+        .ok_or("The project must be a JSON object.")?
+        .insert("settings".into(), settings.clone());
+    let project: Project =
+        serde_json::from_value(definition.clone()).map_err(|error| error.to_string())?;
+    validate_project(&project)?;
+    let stage = prepare_definition(path, &definition)?;
+    if read()? != original {
+        return Err(changed());
+    }
+    check_definition_identity(path, &file)?;
+    publish_definition(stage, path)
+}
+
+#[cfg(test)]
+#[test]
+fn saving_project_settings_preserves_an_open_reader_of_the_previous_definition() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("demo.hedit-project");
+    let original = br#"{"settings": {"formatting": {"indent_size": 2}}, "name": "demo"}"#;
+    std::fs::write(&path, original).unwrap();
+    let previous = crate::file_io::open_regular_nofollow(&path).unwrap();
+
+    let baseline = serde_json::json!({"formatting": {"indent_size": 2}});
+    let updated = serde_json::json!({"formatting": {"indent_size": 4}});
+    save_settings(&path, &baseline, &updated).unwrap();
+
+    let saved: serde_json::Value = read_json(&path, PROJECT_LIMIT).unwrap();
+    assert_eq!(saved["settings"], updated);
+    assert_eq!(saved["name"], "demo");
+    assert_eq!(
+        crate::file_io::read_bounded(previous, PROJECT_LIMIT).unwrap(),
+        original.as_slice()
+    );
 }
 
 pub fn load(path: &Path) -> Result<(Project, State), String> {
@@ -178,10 +523,20 @@ pub fn load(path: &Path) -> Result<(Project, State), String> {
     Ok((project, state.unwrap_or_default()))
 }
 
-pub fn load_with_workspace(path: &Path) -> Result<(Project, Option<State>), String> {
-    let mut project: Project = read_json(path, PROJECT_LIMIT)?;
-    validate_tasks(&project.tasks)?;
-    let parent = path.parent().unwrap_or(Path::new("."));
+pub fn load_definition(path: &Path) -> Result<Project, String> {
+    let bytes = read_bytes(path, PROJECT_LIMIT)?;
+    if workspace_version(bytes.as_slice())
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err(format!(
+            "{} is a workspace file. Open its project definition instead.",
+            path.display()
+        ));
+    }
+    let mut project: Project = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    validate_project(&project)?;
+    let parent = parent_directory(path);
     for folder in &mut project.folders {
         if folder.is_relative() {
             *folder = parent.join(&*folder);
@@ -194,33 +549,156 @@ pub fn load_with_workspace(path: &Path) -> Result<(Project, Option<State>), Stri
     }
     let mut seen = std::collections::HashSet::new();
     project.folders.retain(|folder| seen.insert(folder.clone()));
-    project.settings.formatting.validate()?;
-    for f in project.settings.languages.values() {
-        f.validate()?;
+    Ok(project)
+}
+
+pub fn load_with_workspace(path: &Path) -> Result<(Project, Option<State>), String> {
+    let loaded = open_project(path)?;
+    Ok((loaded.project, loaded.state))
+}
+
+fn legacy_workspace_is_shared(project: &Path, legacy: &Path, file: &File) -> Result<bool, String> {
+    use hedit_broker::workspace::local_file_identity;
+    let legacy_identity = local_file_identity(file).ok();
+    for entry in std::fs::read_dir(parent_directory(project)).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        if project.file_name() == Some(name.as_os_str())
+            || legacy.file_name() == Some(name.as_os_str())
+            || entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_dir()
+        {
+            continue;
+        }
+        let candidate = entry.path();
+        let companion = legacy_workspace_path(&candidate);
+        let (Some(candidate_name), Some(legacy_name)) = (companion.file_name(), legacy.file_name())
+        else {
+            continue;
+        };
+        if candidate_name != legacy_name {
+            if candidate_name.as_encoded_bytes().is_ascii()
+                && legacy_name.as_encoded_bytes().is_ascii()
+                && !candidate_name.eq_ignore_ascii_case(legacy_name)
+            {
+                continue;
+            }
+            // Check the actual file when case or Unicode spelling differs.
+            let Some(other) = open_workspace(&companion).ok().flatten() else {
+                continue;
+            };
+            if let (Some(expected), Ok(actual)) = (legacy_identity, local_file_identity(&other)) {
+                if actual != expected {
+                    continue;
+                }
+            }
+        }
+        if candidate.canonicalize().ok().as_deref() == Some(project) {
+            continue;
+        }
+        if candidate
+            .extension()
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("hedit-project"))
+        {
+            if let Ok(file) = crate::file_io::open_regular(&candidate) {
+                let bytes = crate::file_io::read_bounded(file, PROJECT_LIMIT);
+                if bytes.is_ok_and(|bytes| {
+                    workspace_version(bytes.as_slice()).ok().flatten().is_some()
+                        || serde_json::from_slice::<Project>(&bytes).is_err()
+                }) {
+                    // A plain source file sharing the stem does not claim a workspace.
+                    continue;
+                }
+            }
+        }
+        return Ok(true);
     }
-    let state_path = workspace_path(path);
-    let file = match crate::file_io::open_regular(&state_path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((project, None)),
-        Err(error) => return Err(error.to_string()),
-    };
-    if file.metadata().map_err(|e| e.to_string())?.len() > WORKSPACE_LIMIT {
-        return Err("Project workspace exceeds its file size limit.".into());
-    }
-    let mut reader = BufReader::new(file.take(WORKSPACE_LIMIT + 1));
-    let state: State = serde_json::from_reader(&mut reader).map_err(|e| e.to_string())?;
-    if reader.get_ref().limit() == 0 {
-        return Err("Project workspace exceeds its file size limit.".into());
-    }
-    if state.tabs.len() > 200
-        || state
-            .tabs
+    Ok(false)
+}
+
+fn read_legacy_workspace(file: File) -> Result<Option<State>, String> {
+    if file.metadata().map_err(|error| error.to_string())?.len() <= PROJECT_LIMIT {
+        let bytes =
+            crate::file_io::read_bounded(file, PROJECT_LIMIT).map_err(|error| error.to_string())?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        if ["folders", "settings", "tasks"]
             .iter()
-            .any(|t| t.text.as_ref().is_some_and(|s| s.len() > 16 * 1024 * 1024))
-    {
-        return Err("Project workspace exceeds supported tab/text limits.".into());
+            .any(|key| value.get(key).is_some())
+        {
+            // Older versions also allowed a definition ending in .hedit-workspace.
+            return Ok(None);
+        }
+        return serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| error.to_string());
     }
-    Ok((project, Some(state)))
+    read_json_stream(
+        &file,
+        WORKSPACE_LIMIT,
+        "Project workspace exceeds its file size limit.",
+    )
+    .map(Some)
+}
+
+pub fn open_project(path: &Path) -> Result<OpenedProject, String> {
+    open_project_with_store(path, None)
+}
+
+pub fn open_project_for_session(
+    path: &Path,
+    store: &crate::session::SessionStore,
+) -> Result<OpenedProject, String> {
+    open_project_with_store(path, Some(store))
+}
+
+fn open_project_with_store(
+    path: &Path,
+    store: Option<&crate::session::SessionStore>,
+) -> Result<OpenedProject, String> {
+    let path = path.canonicalize().map_err(|error| error.to_string())?;
+    let project = load_definition(&path)?;
+    const LIMIT_ERROR: &str = "Project workspace exceeds its file size limit.";
+    let mut legacy_workspace = None;
+    let private = store
+        .map(|store| open_workspace(&session_workspace_path(&path, store)))
+        .transpose()?
+        .flatten();
+    let companion = match private {
+        Some(file) => Some(file),
+        None => open_workspace(&workspace_path(&path))?,
+    };
+    let state = if let Some(file) = companion {
+        let workspace: WorkspaceFile<State> =
+            read_json_stream(&file, WORKSPACE_LIMIT, LIMIT_ERROR)?;
+        if workspace.hedit_workspace != WORKSPACE_VERSION {
+            return Err("Unrecognized project workspace format.".into());
+        }
+        Some(workspace.state)
+    } else {
+        let legacy = legacy_workspace_path(&path);
+        if let Some(file) = open_workspace(&legacy)? {
+            if legacy_workspace_is_shared(&path, &legacy, &file).unwrap_or(true) {
+                legacy_workspace = Some(legacy);
+                None
+            } else {
+                read_legacy_workspace(file)?
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(state) = &state {
+        validate_workspace(state)?;
+    }
+    Ok(OpenedProject {
+        path,
+        project,
+        state,
+        legacy_workspace,
+    })
 }
 
 /// The saved scope responsible for one resolved formatting property.

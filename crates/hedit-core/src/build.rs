@@ -1,6 +1,7 @@
 //! Build systems in the style of Sublime Text: a shell command per syntax, its
 //! output streamed into a panel, and errors found with a `file_regex`.
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -30,6 +31,112 @@ pub struct BuildSystem {
 
 const GCC_ERRORS: &str = r"^(.+?):(\d+)(?::(\d+))?: (.*)$";
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinBuild {
+    Cuda,
+    Cpp,
+    C,
+    Rust,
+    Python,
+    Make,
+}
+
+impl BuiltinBuild {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cuda => "CUDA (nvcc)",
+            Self::Cpp => "C++ (g++)",
+            Self::C => "C (gcc)",
+            Self::Rust => "Rust (cargo build)",
+            Self::Python => "Python",
+            Self::Make => "Make",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        [
+            Self::Cuda,
+            Self::Cpp,
+            Self::C,
+            Self::Rust,
+            Self::Python,
+            Self::Make,
+        ]
+        .into_iter()
+        .find(|build| build.name() == name)
+    }
+
+    fn command(self, file: &OsStr, stem: &OsStr, windows: bool) -> Command {
+        let compile = |program: &str, flags: &[&str]| {
+            let mut command = Command::new(program);
+            command.args(flags).arg(file).arg("-o").arg(stem);
+            command
+        };
+        match self {
+            Self::Cuda => compile("nvcc", &["-g", "-G"]),
+            Self::Cpp => compile("g++", &["-g", "-Wall"]),
+            Self::C => compile("gcc", &["-g", "-Wall"]),
+            Self::Rust => {
+                let mut command = Command::new("cargo");
+                command.arg("build");
+                command
+            }
+            Self::Python => {
+                let mut command = Command::new(if windows { "python" } else { "python3" });
+                command.arg("-u").arg(file);
+                command
+            }
+            Self::Make => Command::new("make"),
+        }
+    }
+
+    pub fn display_command(self, variables: &Variables) -> String {
+        Self::display(self.native_command(variables))
+    }
+
+    pub fn display_unix_command(self, file: &[u8]) -> String {
+        let filename = file
+            .rsplit(|&byte| byte == b'/')
+            .find(|part| !part.is_empty() && *part != b".")
+            .filter(|part| *part != b"..")
+            .unwrap_or_default();
+        let stem = filename
+            .iter()
+            .rposition(|&byte| byte == b'.')
+            .filter(|&dot| dot > 0)
+            .map_or(filename, |dot| &filename[..dot]);
+        #[cfg(unix)]
+        let command = {
+            use std::os::unix::ffi::OsStrExt;
+            self.command(OsStr::from_bytes(file), OsStr::from_bytes(stem), false)
+        };
+        #[cfg(not(unix))]
+        let command = self.command(
+            OsStr::new(String::from_utf8_lossy(file).as_ref()),
+            OsStr::new(String::from_utf8_lossy(stem).as_ref()),
+            false,
+        );
+        Self::display(command)
+    }
+
+    fn native_command(self, variables: &Variables) -> Command {
+        self.command(
+            variables.file.as_os_str(),
+            variables.file.file_stem().unwrap_or_default(),
+            cfg!(windows),
+        )
+    }
+
+    fn display(command: Command) -> String {
+        std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|argument| format!("{argument:?}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 /// The built-in build systems; settings can add more or replace these by name.
 pub fn defaults() -> Vec<BuildSystem> {
     let system = |name: &str, cmd: &str, dir: &str, regex: &str, selector: &[&str]| BuildSystem {
@@ -41,35 +148,35 @@ pub fn defaults() -> Vec<BuildSystem> {
     };
     vec![
         system(
-            "CUDA (nvcc)",
+            BuiltinBuild::Cuda.name(),
             r#"nvcc -g -G "$file" -o "$file_base_name""#,
             "",
             r"^(.+?)\((\d+)\): (.*)$",
             &["cuda"],
         ),
         system(
-            "C++ (g++)",
+            BuiltinBuild::Cpp.name(),
             r#"g++ -g -Wall "$file" -o "$file_base_name""#,
             "",
             GCC_ERRORS,
             &["cpp"],
         ),
         system(
-            "C (gcc)",
+            BuiltinBuild::C.name(),
             r#"gcc -g -Wall "$file" -o "$file_base_name""#,
             "",
             GCC_ERRORS,
             &["c"],
         ),
         system(
-            "Rust (cargo build)",
+            BuiltinBuild::Rust.name(),
             "cargo build",
             "$folder",
             r"^\s*--> (.+?):(\d+):(\d+)$",
             &["rust", "toml"],
         ),
         system(
-            "Python",
+            BuiltinBuild::Python.name(),
             if cfg!(windows) {
                 r#"python -u "$file""#
             } else {
@@ -79,7 +186,13 @@ pub fn defaults() -> Vec<BuildSystem> {
             r#"^\s*File "(.+)", line (\d+)"#,
             &["python"],
         ),
-        system("Make", "make", "$folder", GCC_ERRORS, &["makefile"]),
+        system(
+            BuiltinBuild::Make.name(),
+            "make",
+            "$folder",
+            GCC_ERRORS,
+            &["makefile"],
+        ),
     ]
 }
 
@@ -339,6 +452,40 @@ impl Running {
     ) -> Result<Self, String> {
         Self::launch(command, dir, Some(variables), wake)
     }
+
+    pub fn start_builtin(
+        build: BuiltinBuild,
+        dir: &Path,
+        variables: &Variables,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        if crate::backend::is_remote(dir) {
+            return Err("Direct build commands require a local directory.".into());
+        }
+        let fail = |error| format!("Could not start the build: {error}");
+        let (output, writer) = std::io::pipe().map_err(fail)?;
+        let mut command = build.native_command(variables);
+        command
+            .envs(variables.values())
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone().map_err(fail)?)
+            .stderr(writer);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        #[cfg(windows)]
+        let (child, job) = launch_direct_windows(&mut command).map_err(fail)?;
+        #[cfg(not(windows))]
+        let child = command.spawn().map_err(fail)?;
+        drop(command);
+        Ok(Self::monitor(
+            child,
+            output,
+            #[cfg(windows)]
+            job,
+            wake,
+        ))
+    }
     fn launch(
         command: &str,
         dir: &Path,
@@ -391,7 +538,22 @@ impl Running {
             .stdin(Stdio::null())
             .spawn()
             .map_err(|e| format!("Could not start the build: {e}"))?;
-        let mut stdout = child.stdout.take().expect("stdout is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        Ok(Self::monitor(
+            child,
+            stdout,
+            #[cfg(windows)]
+            job,
+            wake,
+        ))
+    }
+
+    fn monitor(
+        child: Child,
+        mut stdout: impl Read + Send + 'static,
+        #[cfg(windows)] job: crate::windows_process::Job,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         #[cfg(not(windows))]
         let group = child.id();
         #[cfg(not(windows))]
@@ -432,7 +594,7 @@ impl Running {
             ));
             wake();
         });
-        Ok(Self {
+        Self {
             #[cfg(not(windows))]
             child,
             #[cfg(not(windows))]
@@ -443,7 +605,7 @@ impl Running {
             job: Some(job),
             events: rx,
             remote_cancel: None,
-        })
+        }
     }
     /// Stop the build's shell. Its output thread then reports it finished.
     pub fn cancel(&self) {
@@ -525,6 +687,28 @@ fn spawn_in_build_job(mut shell: Command) -> std::io::Result<(Child, crate::wind
     Ok((child, job))
 }
 
+#[cfg(windows)]
+fn launch_direct_windows(
+    command: &mut Command,
+) -> std::io::Result<(Child, crate::windows_process::Job)> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+    let job = crate::windows_process::Job::new()?;
+    let mut child = command
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+        .spawn()?;
+    let assigned = job
+        .assign(&child)
+        .and_then(|()| crate::windows_process::InitialThread::open(&child)?.resume());
+    if let Err(error) = assigned {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok((child, job))
+}
+
 /// Stop the build and its child processes.
 #[cfg(not(windows))]
 fn kill_group(group: u32) {
@@ -534,4 +718,55 @@ fn kill_group(group: u32) {
     }
     #[cfg(not(unix))]
     let _ = group;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_review_uses_the_host_path_and_program() {
+        let file = br"/project/literal\name.c";
+
+        assert_eq!(
+            BuiltinBuild::C.display_unix_command(file),
+            r#""gcc" "-g" "-Wall" "/project/literal\\name.c" "-o" "literal\\name""#
+        );
+        assert_eq!(
+            BuiltinBuild::Python.display_unix_command(file),
+            r#""python3" "-u" "/project/literal\\name.c""#
+        );
+    }
+
+    #[test]
+    fn builtin_python_preserves_the_filename_and_merges_process_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("literal & %NAME% $folder.py");
+        std::fs::write(
+            &file,
+            "import sys\nprint(sys.argv[0])\nprint('stderr', file=sys.stderr)\n",
+        )
+        .unwrap();
+        let variables = Variables {
+            file: file.clone(),
+            folder: directory.path().to_owned(),
+        };
+        let running =
+            Running::start_builtin(BuiltinBuild::Python, directory.path(), &variables, || {})
+                .unwrap();
+        let mut output = String::new();
+        loop {
+            match running.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::Output(text) => output.push_str(&text),
+                Event::Finished(code, _) => {
+                    assert_eq!(code, Some(0), "{output}");
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            output.lines().collect::<Vec<_>>(),
+            [file.to_str().unwrap(), "stderr"]
+        );
+    }
 }

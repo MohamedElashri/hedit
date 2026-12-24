@@ -696,7 +696,7 @@ mod tests {
     /// Lay out `text` in the editor's monospace font with system fallbacks.
     fn laid_out(text: &str) -> (egui::Context, Arc<Galley>, BidiRows) {
         let ctx = egui::Context::default();
-        super::super::settings_store::fallback_fonts();
+        super::super::settings_store::initialize_fallback_fonts();
         super::super::settings_store::set_editor_font(&ctx, None);
         let mut out = None;
         // The first frame installs the fonts; the second lays out with them.

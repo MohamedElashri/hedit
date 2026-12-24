@@ -157,11 +157,22 @@ pub fn scoped_matches<'r, 'h>(
     text: &'h str,
     scope: Range<usize>,
 ) -> impl Iterator<Item = regex::Match<'h>> + use<'r, 'h> {
+    scoped_hits(text, scope, |at| {
+        regex.find_at(text, at).map(|hit| (hit, ()))
+    })
+    .map(|(hit, ())| hit)
+}
+
+fn scoped_hits<'h, T>(
+    text: &'h str,
+    scope: Range<usize>,
+    mut find: impl FnMut(usize) -> Option<(regex::Match<'h>, T)>,
+) -> impl Iterator<Item = (regex::Match<'h>, T)> {
     let mut at = scope.start;
     let mut previous_end = None;
     std::iter::from_fn(move || {
         while at <= scope.end.min(text.len()) {
-            let hit = regex.find_at(text, at)?;
+            let (hit, data) = find(at)?;
             if hit.end() > scope.end {
                 return None;
             }
@@ -173,7 +184,7 @@ pub fn scoped_matches<'r, 'h>(
                 }
             }
             previous_end = Some(hit.end());
-            return Some(hit);
+            return Some((hit, data));
         }
         None
     })
@@ -186,13 +197,54 @@ pub fn replace(
     options: &Options,
     scope: Range<usize>,
 ) -> Result<(String, usize), String> {
+    replace_in_scope(text, query, replacement, options, scope, false)
+}
+
+pub fn replace_selection(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    options: &Options,
+    selection: Range<usize>,
+) -> Result<(String, usize), String> {
+    replace_in_scope(text, query, replacement, options, selection, true)
+}
+
+fn replace_in_scope(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    options: &Options,
+    scope: Range<usize>,
+    exact: bool,
+) -> Result<(String, usize), String> {
     let re = options.compile(query)?;
-    let found = matching_ranges(&re, text, scope)?;
-    replace_matches(
+    if text.get(scope.clone()).is_none() {
+        return Err("Invalid search selection.".into());
+    }
+    let mut found = scoped_hits(text, scope.clone(), |at| {
+        if options.regex {
+            let captures = re.captures_at(text, at)?;
+            Some((captures.get_match(), Some(captures)))
+        } else {
+            Some((re.find_at(text, at)?, None))
+        }
+    })
+    .peekable();
+    if exact && found.peek().is_none_or(|(hit, _)| hit.range() != scope) {
+        return Err("Find a matching selection before replacing.".into());
+    }
+    let found = found.enumerate().map(|(index, (hit, captures))| {
+        if index == MATCH_LIMIT {
+            return Err("More than 20,000 matches; narrow the search.".into());
+        }
+        Ok((hit.range(), captures))
+    });
+    write_replacement(
         text,
         replacement,
         options.regex.then_some(&re),
-        &found,
+        found,
         REPLACEMENT_LIMIT,
     )
 }
@@ -204,6 +256,30 @@ pub fn replace_matches(
     found: &[Range<usize>],
     limit: usize,
 ) -> Result<(String, usize), String> {
+    let found = found.iter().map(|hit| {
+        if text.get(hit.clone()).is_none() {
+            return Err("Invalid search match.".into());
+        }
+        let values = captures
+            .map(|regex| {
+                regex
+                    .captures_at(text, hit.start)
+                    .filter(|values| values.get_match().range() == *hit)
+                    .ok_or("Search match changed.")
+            })
+            .transpose()?;
+        Ok((hit.clone(), values))
+    });
+    write_replacement(text, replacement, captures, found, limit)
+}
+
+fn write_replacement<'a>(
+    text: &'a str,
+    replacement: &str,
+    regex: Option<&Regex>,
+    found: impl Iterator<Item = Result<(Range<usize>, Option<regex::Captures<'a>>), String>>,
+    limit: usize,
+) -> Result<(String, usize), String> {
     fn exceeded() -> String {
         "Replacement exceeds the preview limit. Narrow the search or shorten the replacement."
             .into()
@@ -211,7 +287,7 @@ pub fn replace_matches(
     if replacement.len() > limit {
         return Err(exceeded());
     }
-    let indices: HashMap<_, _> = captures
+    let indices: HashMap<_, _> = regex
         .into_iter()
         .flat_map(Regex::capture_names)
         .enumerate()
@@ -219,7 +295,9 @@ pub fn replace_matches(
         .collect();
     let mut out = String::with_capacity(text.len().min(limit));
     let mut at = 0;
+    let mut count = 0;
     for hit in found {
+        let (hit, captures) = hit?;
         let preceding = text.get(at..hit.start).ok_or("Invalid search match.")?;
         if hit.end < hit.start
             || !text.is_char_boundary(hit.end)
@@ -228,11 +306,7 @@ pub fn replace_matches(
             return Err(exceeded());
         }
         out.push_str(preceding);
-        if let Some(regex) = captures {
-            let captures = regex
-                .captures_at(text, hit.start)
-                .filter(|values| values.get_match().range() == *hit)
-                .ok_or("Search match changed.")?;
+        if let Some(captures) = captures {
             let mut overflow = false;
             regex_automata::util::interpolate::string(
                 replacement,
@@ -258,12 +332,13 @@ pub fn replace_matches(
             out.push_str(replacement);
         }
         at = hit.end;
+        count += 1;
     }
     if out.len() + text.len() - at > limit {
         return Err(exceeded());
     }
     out.push_str(&text[at..]);
-    Ok((out, found.len()))
+    Ok((out, count))
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Hit {
@@ -949,6 +1024,38 @@ mod tests {
             "[abcabc]"
         );
         assert!(replace_matches("abc", "[$1$1]", Some(&regex), &hits, 7).is_err());
+    }
+
+    #[test]
+    fn a_scoped_regex_replacement_uses_captures_and_surrounding_boundaries() {
+        let word = "\u{00c5}bc";
+        let text = format!("before {word} then {word}");
+        let start = "before ".len();
+        let options = Options {
+            regex: true,
+            ..Default::default()
+        };
+        let query = r"\b(?P<head>\p{Lu})(?P<tail>bc)\b";
+        let replacement = "${tail}-${head}";
+        assert_eq!(
+            replace_selection(
+                &text,
+                query,
+                replacement,
+                &options,
+                start..start + word.len(),
+            )
+            .unwrap(),
+            (format!("before bc-\u{00c5} then {word}"), 1)
+        );
+        assert!(replace_selection(
+            &text,
+            query,
+            replacement,
+            &options,
+            start..start + word.len() - 1
+        )
+        .is_err());
     }
 
     #[test]

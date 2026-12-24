@@ -128,17 +128,29 @@ pub(super) struct Panes {
     views: Vec<Pane>,
     initialized: bool,
     next_group: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    column_split: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_split: Option<f32>,
     #[serde(skip)]
     known_ids: Vec<u64>,
 }
 impl Panes {
     /// How many editor groups a layout shows.
     pub(super) fn count(mode: u8) -> usize {
+        let (columns, rows) = Self::grid(mode);
+        columns * rows
+    }
+
+    fn grid(mode: u8) -> (usize, usize) {
         match mode {
-            1 | 2 => 2,
-            3 | 5 => 3,
-            4 | 6 => 4,
-            _ => 1,
+            1 => (2, 1),
+            2 => (1, 2),
+            3 => (3, 1),
+            4 => (4, 1),
+            5 => (1, 3),
+            6 => (2, 2),
+            _ => (1, 1),
         }
     }
     pub(super) fn groups(&self) -> usize {
@@ -229,53 +241,44 @@ impl Panes {
     }
 }
 
-/// Each group's area, separated by a small gap.
-fn group_rects(mode: u8, area: egui::Rect) -> Vec<egui::Rect> {
-    const GAP: f32 = 8.0;
-    let columns = |n: usize| -> Vec<egui::Rect> {
-        let width = (area.width() - GAP * (n - 1) as f32) / n as f32;
-        (0..n)
-            .map(|i| {
-                let x = area.left() + i as f32 * (width + GAP);
-                egui::Rect::from_min_max(
-                    egui::pos2(x, area.top()),
-                    egui::pos2(x + width, area.bottom()),
-                )
-            })
-            .collect()
-    };
-    let rows = |n: usize| -> Vec<egui::Rect> {
-        let height = (area.height() - GAP * (n - 1) as f32) / n as f32;
-        (0..n)
-            .map(|i| {
-                let y = area.top() + i as f32 * (height + GAP);
-                egui::Rect::from_min_max(
-                    egui::pos2(area.left(), y),
-                    egui::pos2(area.right(), y + height),
-                )
-            })
-            .collect()
-    };
-    match mode {
-        1 => columns(2),
-        2 => rows(2),
-        3 => columns(3),
-        4 => columns(4),
-        5 => rows(3),
-        6 => {
-            let (w, h) = ((area.width() - GAP) / 2.0, (area.height() - GAP) / 2.0);
-            (0..4)
-                .map(|i| {
-                    let min = egui::pos2(
-                        area.left() + (i % 2) as f32 * (w + GAP),
-                        area.top() + (i / 2) as f32 * (h + GAP),
-                    );
-                    egui::Rect::from_min_size(min, egui::vec2(w, h))
-                })
-                .collect()
-        }
-        _ => vec![area],
+const GROUP_GAP: f32 = 8.0;
+const MIN_PANE_SIZE: f32 = 120.0;
+
+fn split_offset(extent: f32, fraction: f32) -> f32 {
+    let usable = (extent - GROUP_GAP).max(0.0);
+    let limit = MIN_PANE_SIZE.min(usable / 2.0);
+    let fraction = if fraction.is_finite() { fraction } else { 0.5 };
+    (usable * fraction).clamp(limit, usable - limit)
+}
+
+fn two_pane_rects(area: egui::Rect, columns: bool, offset: f32) -> Vec<egui::Rect> {
+    let mut first = area;
+    let mut second = area;
+    if columns {
+        first.max.x = area.min.x + offset;
+        second.min.x = (first.max.x + GROUP_GAP).min(area.max.x);
+    } else {
+        first.max.y = area.min.y + offset;
+        second.min.y = (first.max.y + GROUP_GAP).min(area.max.y);
     }
+    vec![first, second]
+}
+
+/// Group rectangles in row-major order, with room for dividers between them.
+fn group_rects(area: egui::Rect, columns: usize, rows: usize) -> Vec<egui::Rect> {
+    let size = egui::vec2(
+        (area.width() - GROUP_GAP * (columns - 1) as f32) / columns as f32,
+        (area.height() - GROUP_GAP * (rows - 1) as f32) / rows as f32,
+    );
+    (0..columns * rows)
+        .map(|index| {
+            let offset = egui::vec2(
+                (index % columns) as f32 * (size.x + GROUP_GAP),
+                (index / columns) as f32 * (size.y + GROUP_GAP),
+            );
+            egui::Rect::from_min_size(area.min + offset, size)
+        })
+        .collect()
 }
 impl TabView {
     fn refresh(&mut self, b: &Buffer) {
@@ -763,7 +766,74 @@ impl HeditApp {
         let current = self.panes.focused;
         let request = self.focus_editor;
         let area = ui.available_rect_before_wrap();
-        let rects = group_rects(self.panes.mode, area);
+        let (columns, rows) = Panes::grid(self.panes.mode);
+        let rects = if matches!(self.panes.mode, 1 | 2) {
+            let vertical = columns == 2;
+            let (origin, extent, split, cursor) = if vertical {
+                (
+                    area.left(),
+                    area.width(),
+                    &mut self.panes.column_split,
+                    egui::CursorIcon::ResizeHorizontal,
+                )
+            } else {
+                (
+                    area.top(),
+                    area.height(),
+                    &mut self.panes.row_split,
+                    egui::CursorIcon::ResizeVertical,
+                )
+            };
+            let mut offset = split_offset(extent, split.unwrap_or(0.5));
+            let mut hit = area;
+            if vertical {
+                hit.min.x = origin + offset;
+                hit.max.x = (hit.min.x + GROUP_GAP).min(area.max.x);
+            } else {
+                hit.min.y = origin + offset;
+                hit.max.y = (hit.min.y + GROUP_GAP).min(area.max.y);
+            }
+            let response = ui
+                .interact(
+                    hit,
+                    ui.scope_id().with(("pane-divider", vertical)),
+                    egui::Sense::drag(),
+                )
+                .on_hover_and_drag_cursor(cursor);
+            let mut changed = false;
+            if let Some(position) = response
+                .interact_pointer_pos()
+                .filter(|_| response.dragged())
+            {
+                let position = if vertical { position.x } else { position.y };
+                let usable = (extent - GROUP_GAP).max(1.0);
+                offset = split_offset(extent, (position - origin - GROUP_GAP / 2.0) / usable);
+                let fraction = offset / usable;
+                changed = *split != Some(fraction);
+                *split = Some(fraction);
+            }
+            if changed {
+                self.changed();
+            }
+            two_pane_rects(area, vertical, offset)
+        } else {
+            group_rects(area, columns, rows)
+        };
+        let divider = egui::Stroke::new(
+            1.0,
+            self.theme
+                .border
+                .color()
+                .lerp_to_gamma(self.theme.muted.color(), 0.45),
+        );
+        for rect in rects.iter().take(columns).skip(1) {
+            ui.painter()
+                .vline(rect.left() - GROUP_GAP / 2.0, area.y_range(), divider);
+        }
+        for rect in rects.iter().step_by(columns).skip(1) {
+            ui.painter()
+                .hline(area.x_range(), rect.top() - GROUP_GAP / 2.0, divider);
+        }
         let mut focused = current;
         let mut structure = false;
         for (number, &rect) in rects.iter().enumerate() {
@@ -844,6 +914,19 @@ impl HeditApp {
 mod group_tests {
     use super::*;
     use crate::app::tests::{finish_app_job, frame};
+
+    #[test]
+    fn two_pane_resize_reserves_both_editors_at_narrow_widths() {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 340.0));
+        let columns = two_pane_rects(area, true, split_offset(area.width(), 1.0));
+        assert_eq!(columns[1].width(), MIN_PANE_SIZE);
+        assert_eq!(columns[1].left() - columns[0].right(), GROUP_GAP);
+        let rows = two_pane_rects(area, false, split_offset(area.height(), 0.0));
+        assert_eq!(rows[0].height(), MIN_PANE_SIZE);
+        assert_eq!(rows[1].top() - rows[0].bottom(), GROUP_GAP);
+        let narrow = 160.0;
+        assert_eq!(split_offset(narrow, 0.0), (narrow - GROUP_GAP) / 2.0);
+    }
     fn app() -> (tempfile::TempDir, egui::Context, HeditApp) {
         let dir = tempfile::tempdir().unwrap();
         let (mut workspace, _) = Workspace::restore(dir.path().join("session")).unwrap();

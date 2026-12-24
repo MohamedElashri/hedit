@@ -1,29 +1,8 @@
 use super::quality::{Config, FileOperation};
 use super::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const SYMBOLS_FIELD: &str = "symbols-query";
-// Option+arrows move by word on macOS, so navigate with Control+- there.
-#[cfg(target_os = "macos")]
-const NAV_BACK: (Modifiers, Key) = (Modifiers::CTRL, Key::Minus);
-#[cfg(target_os = "macos")]
-const NAV_FORWARD: (Modifiers, Key) = (
-    Modifiers {
-        ctrl: true,
-        shift: true,
-        ..Modifiers::NONE
-    },
-    Key::Minus,
-);
-// Cmd+Space is Spotlight on macOS.
-#[cfg(target_os = "macos")]
-const COMPLETE: (Modifiers, Key) = (Modifiers::CTRL, Key::Space);
-#[cfg(not(target_os = "macos"))]
-const COMPLETE: (Modifiers, Key) = (Modifiers::COMMAND, Key::Space);
-#[cfg(not(target_os = "macos"))]
-const NAV_BACK: (Modifiers, Key) = (Modifiers::ALT, Key::ArrowLeft);
-#[cfg(not(target_os = "macos"))]
-const NAV_FORWARD: (Modifiers, Key) = (Modifiers::ALT, Key::ArrowRight);
 const SNIPPETS_FIELD: &str = "snippets-query";
 
 pub(super) fn shortcut(value: &str) -> Result<Option<egui::KeyboardShortcut>, String> {
@@ -120,81 +99,44 @@ impl HeditApp {
             && field(SYMBOLS_FIELD)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
         {
-            let query = self.quality.symbol_query.to_lowercase();
-            if let Some(symbol) = self
-                .quality
-                .symbols
-                .iter()
-                .find(|s| s.name.to_lowercase().contains(&query))
-            {
-                let path = symbol.path.clone();
-                let line = symbol.line;
-                self.quality.symbols_open = false;
-                if path.as_os_str().is_empty() {
-                    self.goto = line.to_string();
-                    self.goto_line(ctx);
-                } else {
-                    self.open_existing_location(ctx, path, line as u64, 1);
+            if !self.jobs.is_running() && !self.closing && self.symbols_current() {
+                let query = self.quality.symbol_query.to_lowercase();
+                if let Some(symbol) = self
+                    .quality
+                    .symbols
+                    .as_ref()
+                    .and_then(|lookup| lookup.results.as_ref())
+                    .and_then(|symbols| {
+                        symbols
+                            .iter()
+                            .find(|s| s.name.to_lowercase().contains(&query))
+                    })
+                {
+                    self.open_symbol(ctx, symbol.path.clone(), symbol.line);
                 }
             }
         } else if (self.quality.folders_open
-            || (self.sidebar == workbench_navigation::Sidebar::Search
-                && self.settings.show_sidebar))
+            || self.sidebar_visible(workbench_navigation::Sidebar::Search))
             && folder_search::FIELDS.into_iter().any(field)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
         {
             self.folder_search(ctx, self.quality.folder_replace);
         }
 
-        if self.sidebar == workbench_navigation::Sidebar::Search
-            && self.settings.show_sidebar
-            && folder_search::FIELDS.into_iter().any(field)
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            if let Some(id) = focused {
-                ctx.memory_mut(|m| m.surrender_focus(id));
-            }
-            self.focus_editor = true;
-        }
-        if self.settings.show_outline
-            && field("outline-filter")
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("outline-filter")));
-            self.focus_editor = true;
-        }
         let id = self.editor_id();
         let focused = ctx.memory(|m| m.has_focus(id));
-        let bindings = self.configured_bindings().to_vec();
-        for binding in bindings {
-            if !self.configured_shortcut_enabled(&binding, focused) {
-                continue;
-            }
-            if let Ok(Some(shortcut)) = shortcut(&binding.shortcut) {
-                if tab_switch::take_configured(ctx, shortcut.modifiers, shortcut.logical_key) {
-                    self.execute_binding(ctx, binding.command);
-                }
-            }
-        }
-        for (modifiers, key, command) in [
-            (
-                Modifiers {
-                    shift: true,
-                    ..Modifiers::COMMAND
-                },
-                Key::F,
+        self.dispatch_configured_keys(ctx, focused, false);
+        self.dispatch_all_defaults(
+            ctx,
+            &[
                 Command::FindFiles,
-            ),
-            (Modifiers::SHIFT, Key::F3, Command::FindPrevious),
-            (Modifiers::COMMAND, Key::R, Command::Symbols),
-            (NAV_BACK.0, NAV_BACK.1, Command::NavBack),
-            (NAV_FORWARD.0, NAV_FORWARD.1, Command::NavForward),
-            (COMPLETE.0, COMPLETE.1, Command::Complete),
-        ] {
-            if !self.overridden(command) && tab_switch::take_exact(ctx, modifiers, key) {
-                self.execute(ctx, command);
-            }
-        }
+                Command::FindPrevious,
+                Command::Symbols,
+                Command::NavBack,
+                Command::NavForward,
+                Command::Complete,
+            ],
+        );
     }
     pub(super) fn close_tab_group(&mut self, right: bool) {
         self.sync_groups();
@@ -253,6 +195,8 @@ impl HeditApp {
         }
     }
     pub(super) fn quality_windows(&mut self, ctx: &egui::Context) {
+        self.review_local_run(ctx);
+        self.review_markdown_link(ctx);
         if self.quality.file_history.is_some() {
             self.file_history_window(ctx);
         }
@@ -307,31 +251,113 @@ impl HeditApp {
             }
         }
     }
+    fn open_symbol(&mut self, ctx: &egui::Context, path: PathBuf, line: usize) {
+        self.close_overlay(ctx, overlays::Overlay::Symbols);
+        if path == Path::new(self.active().page.info.path.as_deref().unwrap_or_default()) {
+            self.navigation_mark();
+            self.jump_to_picker_line(ctx, goto_anything::PickerLine::Page(line));
+            self.focus_editor = true;
+        } else {
+            self.open_existing_location(ctx, path, line as u64, 1);
+        }
+    }
+
     fn symbols_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut reload = false;
         let mut selected = None;
-        egui::Window::new("Go to symbol").open(&mut open).max_width((ctx.viewport_rect().width()-32.0).max(300.0)).max_height((ctx.viewport_rect().height()-32.0).max(220.0)).vscroll(true).collapsible(false).default_width(620.0).show(ctx,|ui|{
-            let response=ui.add(egui::TextEdit::singleline(&mut self.quality.symbol_query).id(egui::Id::unique(SYMBOLS_FIELD)));if self.quality.symbol_focus{response.request_focus();self.quality.symbol_focus=false;}
-            ui.horizontal(|ui|{reload=ui.checkbox(&mut self.quality.symbols_project,"All project folders").changed();reload|=ui.add_enabled(!self.jobs.is_running(),egui::Button::new("Refresh symbols")).clicked();});
-            ui.weak("Functions, classes and types detected from source lines; generated and ignored folders are skipped.");
-            let query=self.quality.symbol_query.to_lowercase();
-            egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui|{for symbol in self.quality.symbols.iter().filter(|s|s.name.to_lowercase().contains(&query)){
-                if ui.selectable_label(false,format!("{} — {}:{}",symbol.name,symbol.path.display(),symbol.line)).clicked(){selected=Some((symbol.path.clone(),symbol.line));}
-            }});
-        });
-        self.quality.symbols_open = open;
-        if reload && !self.jobs.is_running() {
+        let busy = self.jobs.is_running() || self.closing;
+        let project_available = self.project_symbols_available();
+        let current = self.symbols_current();
+        egui::Window::new("Go to symbol")
+            .open(&mut open)
+            .max_width((ctx.viewport_rect().width() - 32.0).max(300.0))
+            .max_height((ctx.viewport_rect().height() - 32.0).max(220.0))
+            .vscroll(true)
+            .collapsible(false)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.quality.symbol_query)
+                        .id(egui::Id::unique(SYMBOLS_FIELD))
+                        .return_key(None)
+                        .hint_text("Filter symbols"),
+                );
+                if self.quality.symbol_focus {
+                    response.request_focus();
+                    self.quality.symbol_focus = false;
+                }
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.horizontal(|ui| {
+                        let scope = ui.add_enabled(
+                            project_available,
+                            egui::Checkbox::new(
+                                &mut self.quality.symbols_project,
+                                "All project folders",
+                            ),
+                        );
+                        reload = scope.changed();
+                        if project_available {
+                            scope.on_hover_text("Generated and ignored folders are skipped.");
+                        } else {
+                            scope.on_disabled_hover_text(
+                                "Open a local folder to search its symbols.",
+                            );
+                        }
+                        reload |= ui.button("Refresh symbols").clicked();
+                    });
+                });
+                let lookup = self.quality.symbols.as_ref();
+                if reload || lookup.is_some_and(|lookup| self.jobs.owns(lookup.job)) {
+                    ui.weak("Loading symbols...");
+                    return;
+                }
+                if !current {
+                    ui.weak("The document or project changed. Refresh symbols.");
+                    return;
+                }
+                let Some(results) = lookup.and_then(|lookup| lookup.results.as_ref()) else {
+                    ui.weak("Couldn't load symbols. Refresh to try again.");
+                    return;
+                };
+                let query = self.quality.symbol_query.to_lowercase();
+                let mut symbols = results
+                    .iter()
+                    .filter(|symbol| symbol.name.to_lowercase().contains(&query))
+                    .peekable();
+                if symbols.peek().is_none() {
+                    ui.weak(if query.is_empty() {
+                        "No symbols found."
+                    } else {
+                        "No symbols match the filter."
+                    });
+                    return;
+                }
+                ui.add_enabled_ui(!busy, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            for symbol in symbols {
+                                let location = if symbol.path.as_os_str().is_empty() {
+                                    format!("line {}", symbol.line)
+                                } else {
+                                    format!("{}:{}", symbol.path.display(), symbol.line)
+                                };
+                                let label = format!("{} — {location}", symbol.name);
+                                if ui.selectable_label(false, label).clicked() {
+                                    selected = Some((symbol.path.clone(), symbol.line));
+                                }
+                            }
+                        });
+                });
+            });
+        if !open {
+            self.close_overlay(ctx, overlays::Overlay::Symbols);
+            self.focus_editor = true;
+        } else if reload {
             self.list_symbols(ctx);
-        }
-        if let Some((path, line)) = selected {
-            self.quality.symbols_open = false;
-            if path.as_os_str().is_empty() {
-                self.goto = line.to_string();
-                self.goto_line(ctx);
-            } else {
-                self.open_existing_location(ctx, path, line as u64, 1);
-            }
+        } else if let Some((path, line)) = selected {
+            self.open_symbol(ctx, path, line);
         }
     }
     fn diff_window(&mut self, ctx: &egui::Context) {
@@ -395,6 +421,10 @@ impl HeditApp {
                 match action.operation {
                     FileOperation::Rename | FileOperation::Duplicate => {
                         let response = ui.text_edit_singleline(&mut self.quality.file_name);
+                        if !ctx.memory(|m| m.areas().visible_last_frame(&ui.layer_id())) {
+                            response.request_focus();
+                            self.focus_editor = false;
+                        }
                         enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     }
                     FileOperation::Trash => {
@@ -425,6 +455,7 @@ impl HeditApp {
             });
         if !open || choice == controls::Choice::Cancel {
             self.quality.file_action = None;
+            self.focus_editor = true;
         } else if choice == controls::Choice::Confirm {
             self.perform_file_action(ctx);
         }

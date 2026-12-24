@@ -4,6 +4,7 @@ use hedit::settings::KeybindingPreset;
 use quality::{Binding, BindingCommand};
 use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 #[derive(Default)]
 pub(super) struct State(RefCell<Cache>);
@@ -13,8 +14,75 @@ struct Cache {
     preset: KeybindingPreset,
     personal: Vec<Binding>,
     extensions: HashMap<String, bool>,
-    configured: Vec<Binding>,
+    configured: Vec<ResolvedBinding>,
     commands: HashMap<Command, (String, bool)>,
+}
+pub(super) struct ResolvedBinding {
+    pub binding: Binding,
+    pub keys: Vec<egui::KeyboardShortcut>,
+}
+
+fn default_stroke(stroke: &str) -> Option<egui::KeyboardShortcut> {
+    let stroke = stroke
+        .replace("Ctrl", "Primary")
+        .replace("Page Down", "PageDown")
+        .replace("Page Up", "PageUp")
+        .replace("++", "+Plus");
+    quality_windows::shortcut(&stroke).expect("valid built-in shortcut")
+}
+
+impl Command {
+    pub(super) fn default_shortcuts(self) -> &'static [Vec<egui::KeyboardShortcut>] {
+        static DEFAULTS: LazyLock<HashMap<Command, Vec<Vec<egui::KeyboardShortcut>>>> =
+            LazyLock::new(|| {
+                Command::ALL
+                    .iter()
+                    .map(|&command| {
+                        let label = command.shortcut_label();
+                        let alias = match command {
+                            Command::ZoomIn => Some("Ctrl+Equals"),
+                            Command::Redo => Some("Ctrl+Y"),
+                            Command::ToggleBlockComment if !cfg!(target_os = "macos") => {
+                                Some("Ctrl+Shift+?")
+                            }
+                            Command::DeleteToLineStart => Some("Ctrl+K, Ctrl+Backspace"),
+                            Command::DeleteToLineEnd if !cfg!(target_os = "macos") => {
+                                Some("Ctrl+Shift+Delete")
+                            }
+                            Command::AllOccurrences if cfg!(target_os = "macos") => Some("Alt+F3"),
+                            _ => None,
+                        };
+                        let keys = [Some(label), alias]
+                            .into_iter()
+                            .flatten()
+                            .filter(|text| !text.is_empty())
+                            .map(|text| {
+                                let mut keys: Vec<_> =
+                                    text.split(", ").filter_map(default_stroke).collect();
+                                if matches!(
+                                    command,
+                                    Command::NextTerminal | Command::PreviousTerminal
+                                ) {
+                                    keys[0].modifiers = Modifiers::CTRL;
+                                }
+                                keys
+                            })
+                            .collect();
+                        (command, keys)
+                    })
+                    .collect()
+            });
+        DEFAULTS.get(&self).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn default_keys(self) -> impl Iterator<Item = egui::KeyboardShortcut> {
+        self.default_shortcuts()
+            .iter()
+            .filter_map(|keys| match keys.as_slice() {
+                [key] => Some(*key),
+                _ => None,
+            })
+    }
 }
 fn preset() -> &'static [Binding] {
     static BINDINGS: std::sync::LazyLock<Vec<Binding>> = std::sync::LazyLock::new(|| {
@@ -158,8 +226,11 @@ impl State {
                     }
                 }
                 if !blocked && !parsed.is_empty() {
-                    claimed.push(parsed);
-                    cache.configured.push(binding.clone());
+                    claimed.push(parsed.clone());
+                    cache.configured.push(ResolvedBinding {
+                        binding: binding.clone(),
+                        keys: parsed,
+                    });
                 }
             }
             for &command in Command::ALL {
@@ -167,8 +238,10 @@ impl State {
                     continue;
                 }
                 let label = command.shortcut();
-                let parsed = keys(&label);
-                let blocked = claimed.iter().any(|k| collides(k, &parsed));
+                let blocked = command
+                    .default_shortcuts()
+                    .first()
+                    .is_some_and(|parsed| claimed.iter().any(|k| collides(k, parsed)));
                 cache.commands.insert(
                     command,
                     (if blocked { String::new() } else { label }, blocked),
@@ -187,7 +260,7 @@ impl HeditApp {
         )
     }
 
-    pub(super) fn configured_bindings(&self) -> Ref<'_, [Binding]> {
+    pub(super) fn configured_bindings(&self) -> Ref<'_, [ResolvedBinding]> {
         Ref::map(self.binding_cache(), |c| c.configured.as_slice())
     }
     pub(super) fn shortcut_text(&self, command: Command) -> String {
@@ -214,6 +287,7 @@ impl HeditApp {
     pub(super) fn extension_shortcut_text(&self, id: &str) -> String {
         self.configured_bindings()
             .iter()
+            .map(|resolved| &resolved.binding)
             .find(|binding| matches!(&binding.command, BindingCommand::Extension(command) if command == id))
             .map_or_else(String::new, |binding| display(&binding.shortcut))
     }
@@ -227,15 +301,111 @@ impl HeditApp {
             return false;
         }
         match &binding.command {
-            BindingCommand::Builtin(command) => {
-                !self.preferences_open || Self::settings_key_command(*command)
-            }
+            BindingCommand::Builtin(command) => self.binding_context_allows(*command),
             BindingCommand::Extension(id) => {
                 editor_focused
+                    && !self.showing_pdf()
                     && !self.transient_overlay_open()
                     && self.extension_available_by_id(id)
             }
         }
+    }
+
+    pub(super) fn binding_context_allows(&self, command: Command) -> bool {
+        if self.preferences_open {
+            Self::settings_key_command(command)
+        } else {
+            !self.showing_pdf() || self.command_enabled(command)
+        }
+    }
+
+    pub(super) fn dispatch_configured_keys(
+        &mut self,
+        ctx: &egui::Context,
+        editor_focused: bool,
+        stop_after_first: bool,
+    ) -> bool {
+        let mut used = false;
+        let bindings: Vec<_> = self
+            .configured_bindings()
+            .iter()
+            .filter_map(|resolved| match resolved.keys.as_slice() {
+                [key] => Some((resolved.binding.clone(), *key)),
+                _ => None,
+            })
+            .collect();
+        for (binding, key) in bindings {
+            if self.configured_shortcut_enabled(&binding, editor_focused)
+                && tab_switch::take_configured(ctx, key.modifiers, key.logical_key)
+            {
+                self.execute_binding(ctx, binding.command);
+                used = true;
+                if stop_after_first {
+                    break;
+                }
+            }
+        }
+        used
+    }
+
+    pub(super) fn dispatch_default_keys(
+        &mut self,
+        ctx: &egui::Context,
+        commands: &[Command],
+    ) -> bool {
+        for &command in commands {
+            if self.dispatch_default_key(ctx, command) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn take_default_key(&self, ctx: &egui::Context, command: Command) -> bool {
+        !self.overridden(command)
+            && command
+                .default_keys()
+                .any(|key| tab_switch::take_exact(ctx, key.modifiers, key.logical_key))
+    }
+
+    pub(super) fn dispatch_default_key(&mut self, ctx: &egui::Context, command: Command) -> bool {
+        let used = self.take_default_key(ctx, command);
+        if used {
+            self.execute(ctx, command);
+        }
+        used
+    }
+
+    pub(super) fn dispatch_all_defaults(&mut self, ctx: &egui::Context, commands: &[Command]) {
+        for &command in commands {
+            self.dispatch_default_key(ctx, command);
+        }
+    }
+
+    pub(super) fn terminal_binding(command: Command) -> bool {
+        matches!(
+            command,
+            Command::FocusExplorer
+                | Command::FocusSidebar
+                | Command::FocusGroup1
+                | Command::FocusGroup2
+                | Command::FocusGroup3
+                | Command::FocusGroup4
+                | Command::FocusEditor
+                | Command::FocusSearch
+                | Command::FocusTerminal
+                | Command::TogglePanel
+                | Command::MaximizePanel
+                | Command::Terminal
+                | Command::NewTerminal
+                | Command::CloseTerminal
+                | Command::NextTerminal
+                | Command::PreviousTerminal
+                | Command::RestartTerminal
+                | Command::TerminalSettings
+                | Command::Settings
+                | Command::Palette
+        )
     }
 
     pub(super) fn execute_binding(&mut self, ctx: &egui::Context, binding: BindingCommand) {
@@ -441,13 +611,22 @@ mod tests {
         assert_eq!(
             app.configured_bindings()
                 .iter()
-                .filter(|b| b.command == Command::Build)
+                .filter(|b| b.binding.command == Command::Build)
                 .count(),
             1
         );
         app.quality.config.keybindings[0].shortcut = "F8".into();
         assert_eq!(app.shortcut_text(Command::Sidebar), display("Primary+B"));
         assert_eq!(app.shortcut_text(Command::Build), "F8");
+    }
+    #[test]
+    fn a_rebound_comma_uses_the_same_keys_for_dispatch_and_default_conflicts() {
+        let (_dir, ctx, mut app) = fixture();
+        app.set_binding(Command::Goto, Some("Primary+,".into()));
+        assert!(app.shortcut_text(Command::Settings).is_empty());
+        frame(&ctx, &mut app, vec![key(Key::Comma, Modifiers::COMMAND)]);
+        assert!(app.goto_open);
+        assert!(!app.preferences_open);
     }
     #[test]
     fn preset_dispatches_sidebar_groups_and_problems_without_editing_the_document() {
@@ -468,7 +647,7 @@ mod tests {
             &mut app,
             vec![key(Key::M, Modifiers::COMMAND | Modifiers::SHIFT)],
         );
-        assert!(app.languages.problems);
+        assert_eq!(app.active_panel(), Some(workbench_panel::Panel::Problems));
         assert!(app.active().page.text.is_empty());
         assert!(!app.build.running());
     }
@@ -547,7 +726,7 @@ mod tests {
         assert_eq!(
             app.configured_bindings()
                 .iter()
-                .filter(|b| b.command == Command::Build)
+                .filter(|b| b.binding.command == Command::Build)
                 .count(),
             2
         );
@@ -587,7 +766,7 @@ mod tests {
         assert_eq!(
             app.configured_bindings()
                 .iter()
-                .filter(|b| b.shortcut == "F9")
+                .filter(|b| b.binding.shortcut == "F9")
                 .count(),
             1
         );

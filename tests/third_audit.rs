@@ -240,9 +240,11 @@ fn editorconfig_treats_a_backslash_in_a_unix_filename_as_literal() {
 
 #[test]
 fn folder_replace_applies_to_utf16_files_that_decode_to_more_than_the_disk_limit() {
+    const REPEATS: usize = 6_000_000;
+    const FILL: char = '\u{5b57}';
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("notes.txt");
-    let text = "needle\n".to_owned() + &"字".repeat(6_000_000);
+    let text = "needle\n".to_owned() + &FILL.to_string().repeat(REPEATS);
     let mut bytes = vec![0xff, 0xfe];
     bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
     assert!(bytes.len() < hedit::search::FILE_LIMIT as usize);
@@ -260,9 +262,16 @@ fn folder_replace_applies_to_utf16_files_that_decode_to_more_than_the_disk_limit
     .unwrap();
     assert_eq!(result.plans.len(), 1);
     hedit::search::apply(&result.plans[0]).unwrap();
-    assert!(fs::read(path)
-        .unwrap()
-        .starts_with(&[0xff, 0xfe, b'u', 0, b'p', 0]));
+    let written = fs::read(path).unwrap();
+    let remaining = written
+        .strip_prefix(b"\xff\xfeu\0p\0d\0a\0t\0e\0d\0\n\0")
+        .expect("replacement must retain the UTF-16LE BOM and line ending");
+    let fill = FILL.encode_utf16(&mut [0; 2])[0].to_le_bytes();
+    assert_eq!(remaining.len(), REPEATS * fill.len());
+    assert!(
+        remaining.chunks_exact(fill.len()).all(|unit| unit == fill),
+        "bytes outside the replacement must remain unchanged"
+    );
 }
 
 #[test]

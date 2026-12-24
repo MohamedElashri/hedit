@@ -1,4 +1,4 @@
-//! Switching tabs from the keyboard.
+//! Switching and arranging tabs through the workbench.
 use super::tests::{frame, key};
 use super::*;
 
@@ -106,6 +106,81 @@ fn app_with_tabs(count: usize) -> (tempfile::TempDir, egui::Context, HeditApp) {
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
     frame(&ctx, &mut app, vec![]);
     (directory, ctx, app)
+}
+
+#[test]
+fn split_tab_drop_over_the_close_button_uses_the_target_tab_position() {
+    let (_directory, ctx, mut app) = app_with_tabs(2);
+    app.workspace.name_scratchpad(1, "Moving tab").unwrap();
+    let shared = app.active().view.id;
+    let moving = app.workspace.open[1].view.id;
+    app.split(1);
+    app.focus_group(1, false);
+    let mut add_tab = |name| {
+        app.execute(&ctx, Command::New);
+        let index = app.workspace.active;
+        app.workspace.name_scratchpad(index, name).unwrap();
+        app.active().view.id
+    };
+    let target = add_tab("Target tab");
+    let last = add_tab("Last tab");
+
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let output = frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.group_tab_ids(0), [shared, moving]);
+    assert_eq!(app.group_tab_ids(1), [shared, target, last]);
+    let position = |label| {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| {
+                let rect = super::tests::text_rect(&s.shape, label)?;
+                s.clip_rect.contains(rect.center()).then_some(rect.center())
+            })
+            .unwrap_or_else(|| panic!("missing visible tab {label:?}"))
+    };
+    let from = position("Moving tab");
+    let target_text = position("Target tab");
+    let next_text = position("Last tab");
+    let to = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Mesh(mesh)
+                if hedit::icons::Icon::Close.matches_texture(&ctx, mesh.texture_id) =>
+            {
+                let center = mesh.calc_bounds().center();
+                (s.clip_rect.contains(center)
+                    && center.x > target_text.x
+                    && center.x < next_text.x
+                    && (center.y - target_text.y).abs() < 5.0)
+                    .then_some(center)
+            }
+            _ => None,
+        })
+        .expect("visible target tab close control");
+    let pointer = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(from), pointer(from, true)],
+    );
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
+    frame(&ctx, &mut app, vec![pointer(to, false)]);
+
+    assert_eq!(app.group_tab_ids(0), [shared]);
+    assert_eq!(app.group_tab_ids(1), [shared, moving, target, last]);
+    assert_eq!(app.active().view.id, moving);
+    assert_eq!(app.workspace.open.len(), 4);
+    assert!(app.workspace.closed.is_empty());
+    assert!(app.quality.tab_drag.is_none() && app.quality.tab_drag_group.is_none());
 }
 
 /// One frame with `held` modifiers down, as when Ctrl stays pressed.

@@ -86,16 +86,34 @@ fn failed_save_encoding_validation_leaves_text_untouched() {
 }
 
 #[test]
-fn paged_save_does_not_silently_ignore_an_editorconfig_charset() {
+fn paged_save_refuses_a_charset_change_and_keeps_the_draft_for_retry() {
     let (d, ctx, mut app, path) = paged_app();
-    fs::write(
-        d.path().join(".editorconfig"),
-        "root=true\n[*]\ncharset=utf-16le\n",
-    )
-    .unwrap();
+    let original = fs::read(&path).unwrap();
+    let index = app.workspace.active;
+    let old_page = app.active().page.text.clone();
+    let draft = format!("Draft\n{old_page}");
+    app.workspace.open[index].page.text.clone_from(&draft);
+    app.workspace.edit(index, &old_page).unwrap();
+
+    let config = d.path().join(".editorconfig");
+    fs::write(&config, "root=true\n[*]\ncharset=utf-16le\n").unwrap();
     app.save_file(&ctx, false);
     drain(&mut app, &ctx);
-    if app.error.is_none() {
-        assert!(fs::read(path).unwrap().starts_with(&[0xff, 0xfe]));
-    }
+    assert!(app
+        .error
+        .take()
+        .unwrap()
+        .contains("encoding conversion requires a fully loaded file"));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(app.active().page.text, draft);
+    assert!(app.active().page.info.dirty);
+
+    fs::write(&config, "root=true\n[*]\ncharset=utf-8\n").unwrap();
+    app.save_file(&ctx, false);
+    finish_app_job(&mut app, &ctx);
+    assert!(!app.active().page.info.dirty);
+    assert_eq!(
+        fs::read(path).unwrap(),
+        [b"Draft\n".as_slice(), &original].concat()
+    );
 }

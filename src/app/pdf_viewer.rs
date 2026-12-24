@@ -926,20 +926,26 @@ impl HeditApp {
     }
 
     pub(super) fn pdf_shortcuts(&mut self, ctx: &egui::Context) {
-        self.handle_chords(ctx);
+        if self.handle_chords(ctx) {
+            return;
+        }
         self.escape(ctx);
-        let cmd = egui::Modifiers::COMMAND;
-        for (key, command) in [
-            (egui::Key::O, Command::Open),
-            (egui::Key::W, Command::Close),
-            (egui::Key::P, Command::Switcher),
-            (egui::Key::N, Command::New),
-            (egui::Key::Comma, Command::Settings),
-            (egui::Key::Q, Command::Quit),
-        ] {
-            if !self.overridden(command) && super::tab_switch::take_exact(ctx, cmd, key) {
-                self.execute(ctx, command);
-            }
+        if self.dispatch_configured_keys(ctx, false, true) {
+            return;
+        }
+        if self.dispatch_default_keys(
+            ctx,
+            &[
+                Command::Open,
+                Command::Close,
+                Command::Switcher,
+                Command::New,
+                Command::Settings,
+                Command::Quit,
+                Command::Palette,
+            ],
+        ) {
+            return;
         }
         self.tab_shortcuts(ctx);
         if self.palette || ctx.egui_wants_keyboard_input() {

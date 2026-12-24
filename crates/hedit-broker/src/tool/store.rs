@@ -147,7 +147,7 @@ pub struct Store {
     path: PathBuf,
     identity: Identity,
 }
-struct Lock(File);
+pub(super) struct Lock(File);
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -238,38 +238,67 @@ pub(super) fn prepare_index(directory: &Dir) -> io::Result<()> {
     hedit_core::private_io::verify(&file.into_std())?;
     native::sync_dir(directory)
 }
+pub(super) fn open_index(
+    directory: &Dir,
+    path: &Path,
+    protected: &Protected,
+    invalid: fn() -> io::Error,
+) -> io::Result<(PathBuf, Identity)> {
+    hedit_core::private_io::verify(&directory.try_clone()?.into_std_file())?;
+    let physical = identity::directory(directory)?;
+    let path = path.canonicalize()?;
+    check_index(&path, physical, invalid)?;
+    protected.insert(directory.try_clone()?)?;
+    prepare_index(directory)?;
+    Ok((path, physical))
+}
+
+pub(super) fn check_index(
+    path: &Path,
+    physical: Identity,
+    invalid: fn() -> io::Error,
+) -> io::Result<()> {
+    let named = Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
+    if identity::directory(&named)? != physical {
+        return Err(invalid());
+    }
+    hedit_core::private_io::verify(&named.into_std_file())
+}
+
+pub(super) fn lock_index(
+    directory: &Dir,
+    path: &Path,
+    physical: Identity,
+    invalid: fn() -> io::Error,
+) -> io::Result<Lock> {
+    check_index(path, physical, invalid)?;
+    let file = read(directory, LOCK)?;
+    hedit_core::file_io::lock_with_timeout(&file, Duration::from_millis(100))
+        .map_err(io::Error::other)?;
+    Ok(Lock(file))
+}
+
 impl Store {
     /// The host supplies a dedicated private directory and its canonical path.
     /// Exclude this stable root before writing images; per-import identity
     /// records must not consume the permanent workspace exclusion registry.
     pub fn open(directory: Dir, path: &Path, protected: &Protected) -> io::Result<Self> {
-        hedit_core::private_io::verify(&directory.try_clone()?.into_std_file())?;
-        let physical = identity::directory(&directory)?;
-        let store = Self {
-            directory,
-            path: path.canonicalize()?,
-            identity: physical,
-        };
-        store.current()?;
-        protected.insert(store.directory.try_clone()?)?;
-        prepare_index(&store.directory)?;
+        let (path, identity) = open_index(&directory, path, protected, invalid)?;
         // Import/list/removal validate global admission. Opening a store for
         // one bound execution must not walk every unrelated image.
-        Ok(store)
+        Ok(Self {
+            directory,
+            path,
+            identity,
+        })
     }
+
     fn current(&self) -> io::Result<()> {
-        let named = Dir::open_ambient_dir(&self.path, cap_std::ambient_authority())?;
-        if identity::directory(&named)? != self.identity {
-            return Err(invalid());
-        }
-        hedit_core::private_io::verify(&named.into_std_file())
+        check_index(&self.path, self.identity, invalid)
     }
+
     fn lock(&self) -> io::Result<Lock> {
-        self.current()?;
-        let file = read(&self.directory, LOCK)?;
-        hedit_core::file_io::lock_with_timeout(&file, Duration::from_millis(100))
-            .map_err(io::Error::other)?;
-        Ok(Lock(file))
+        lock_index(&self.directory, &self.path, self.identity, invalid)
     }
     fn child(&self, id: Handle) -> io::Result<Dir> {
         let child = self.directory.open_dir_nofollow(id.to_string())?;

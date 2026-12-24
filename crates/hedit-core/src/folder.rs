@@ -641,7 +641,9 @@ pub fn duplicate_path(from: &Path, target: &Path) -> Result<(), String> {
             directory_modes.push((to.to_owned(), meta.permissions()));
         } else if meta.is_file() {
             use std::io::Write;
-            let mut input = fs::File::open(from).map_err(|e| e.to_string())?;
+            let mut input =
+                crate::file_io::open_regular_nofollow(from).map_err(|e| e.to_string())?;
+            let permissions = input.metadata().map_err(|e| e.to_string())?.permissions();
             let mut output = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -650,7 +652,7 @@ pub fn duplicate_path(from: &Path, target: &Path) -> Result<(), String> {
             std::io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
             output.flush().map_err(|e| e.to_string())?;
             output
-                .set_permissions(meta.permissions())
+                .set_permissions(permissions)
                 .map_err(|e| e.to_string())?;
         } else {
             return Err("Only regular files and folders can be duplicated.".into());

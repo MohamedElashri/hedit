@@ -223,6 +223,8 @@ enum Action {
     Discarded(u64, Option<Page>),
     ThemeImported(Theme),
     DebugProgram(PathBuf),
+    DebugStarted(DebugSession),
+    MarkdownLinkResolved(markdown::LinkOrigin, Result<markdown::LinkReview, String>),
     OpenFailed(String),
     OpenProject(PathBuf),
     ProjectLoaded(Box<quality::LoadedProject>),
@@ -312,7 +314,7 @@ pub struct HeditApp {
     checkpoint_tx: Sender<Checkpoint>,
     checkpoint_rx: Receiver<Checkpoint>,
     checkpoint_pending: bool,
-    checkpoint_worker: Option<thread::JoinHandle<()>>,
+    checkpoint_worker: Option<jobs::CheckpointWorker>,
     checkpoint_at: Instant,
     checkpoint_error: Option<String>,
     generation: u64,
@@ -402,9 +404,9 @@ pub struct HeditApp {
     /// The `font_face` in use, or being loaded.
     font_applied: String,
     /// The `font_face` font file, kept to rebuild the fonts when fallbacks load.
-    editor_font: Option<(Vec<u8>, u32)>,
+    editor_font: Option<Arc<egui::FontData>>,
     editor_font_loading: Option<String>,
-    terminal_font: Option<(Vec<u8>, u32)>,
+    terminal_font: Option<Arc<egui::FontData>>,
     terminal_font_applied: Option<String>,
     terminal_font_generation: u64,
     terminal_font_loading: Option<u64>,
@@ -730,11 +732,9 @@ impl HeditApp {
     fn workspace_is_empty(&self) -> bool {
         self.workspace.folders.is_empty()
             && self.workspace.closed.is_empty()
-            && self
-                .workspace
-                .open
-                .iter()
-                .all(|b| b.page.text.is_empty() && b.page.info.path.is_none())
+            && self.workspace.open.iter().all(|b| {
+                b.page.info.size == 0 && b.page.info.path.is_none() && b.view.custom_name.is_none()
+            })
     }
     fn changed(&mut self) {
         self.workspace.refresh_untitled_names();
@@ -790,6 +790,10 @@ impl HeditApp {
         // metadata until the job finishes instead of waiting on the UI thread.
         !self.checkpoint_pending
             && !self.notebooks.has_draft()
+            && !self
+                .quality
+                .project_switch
+                .is_some_and(|id| self.jobs.owns(id))
             && (!self.jobs.is_running() || self.workspace.remote.is_none())
     }
     fn checkpoint_failed(&mut self, error: String) {
@@ -847,7 +851,7 @@ impl HeditApp {
         self.checkpoint_job(ctx, self.generation, move || {
             store.save_snapshot(snapshot).and_then(|()| {
                 if let Some((ref path, state)) = project_state {
-                    hedit::projects::save_workspace(path, &state?)
+                    hedit::projects::save_workspace_for_session(path, &state?.read()?, &store)
                 } else {
                     Ok(())
                 }
@@ -875,6 +879,21 @@ impl HeditApp {
         request: Option<opening::PathRequest>,
         allow_new: bool,
         location: Option<(u64, u64)>,
+    ) {
+        self.open_checked_path(ctx, request, allow_new, location, None);
+    }
+
+    fn open_markdown_file(&mut self, ctx: &egui::Context, link: markdown::FileLink) {
+        self.open_checked_path(ctx, Some(link.path.clone().into()), false, None, Some(link));
+    }
+
+    fn open_checked_path(
+        &mut self,
+        ctx: &egui::Context,
+        request: Option<opening::PathRequest>,
+        allow_new: bool,
+        location: Option<(u64, u64)>,
+        link: Option<markdown::FileLink>,
     ) {
         let forwarded = request.as_ref().is_some_and(|request| request.forwarded);
         let path = request.map(|request| request.path);
@@ -1019,7 +1038,11 @@ impl HeditApp {
                     None => return Ok(Action::Nothing),
                 },
             };
-            if path.is_dir() {
+            let linked_file = link
+                .as_ref()
+                .map(markdown::FileLink::verified_open)
+                .transpose()?;
+            if linked_file.is_none() && path.is_dir() {
                 if !allow_new {
                     return Err("The referenced file is now a directory.".into());
                 }
@@ -1030,6 +1053,7 @@ impl HeditApp {
             }
             let (path, line, col, plain_path) = match location {
                 Some((line, column)) => (path, line, column, false),
+                None if linked_file.is_some() => (path, 1, 1, true),
                 None => {
                     let (file, line, col) = hedit::cli::location(&path);
                     let plain_path = file == path;
@@ -1043,7 +1067,10 @@ impl HeditApp {
                     .map_err(|e| e.to_string())?
                     .join(path)
             };
-            let canonical_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let canonical_path = match &link {
+                Some(link) => link.path.clone(),
+                None => std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
+            };
             let canonical = canonical_path.to_string_lossy();
             if let Some((_, id)) = open_paths
                 .iter()
@@ -1085,7 +1112,9 @@ impl HeditApp {
                     }
                 }
             }
-            let mut doc = if allow_new {
+            let mut doc = if let Some(file) = linked_file {
+                Document::open_verified_file(editor.id(), canonical_path, file)?
+            } else if allow_new {
                 Document::open_or_new(editor.id(), &path)?
             } else {
                 Document::open(editor.id(), &path)?
@@ -1872,7 +1901,7 @@ impl HeditApp {
                         self.editor_font_loading = None;
                     }
                     if self.settings.font_face.trim() == name {
-                        self.editor_font = Some((bytes, index));
+                        self.editor_font = Some(settings_store::shared_font((bytes, index)));
                         self.rebuild_fonts(ctx);
                     }
                 }
@@ -1901,7 +1930,9 @@ impl HeditApp {
                             .is_some_and(|font| font.face.trim() == name)
                     {
                         match result {
-                            Ok(font) => self.terminal_font = Some(font),
+                            Ok(font) => {
+                                self.terminal_font = Some(settings_store::shared_font(font))
+                            }
                             Err(error) => {
                                 self.terminal_font = None;
                                 self.warn(
@@ -1937,6 +1968,10 @@ impl HeditApp {
                 Ok(Action::DebugProgram(path)) => {
                     self.debug_program = path.to_string_lossy().into_owned();
                 }
+                Ok(Action::DebugStarted(session)) => self.debug = Some(session),
+                Ok(Action::MarkdownLinkResolved(origin, result)) => {
+                    self.receive_markdown_link(ctx, origin, result);
+                }
                 Ok(Action::Notice(message)) => self.notice = message,
                 Ok(Action::Nothing) => (),
                 Err(error) if ROUTINE.contains(&error.as_str()) => {
@@ -1956,7 +1991,7 @@ impl HeditApp {
                 }
                 Err(error) => self.report_worker_error(error, foreground, request.is_some(), retry),
             }
-            if (foreground || request.is_some()) && !self.jobs.is_running() && !background {
+            if request.is_some() && !background {
                 self.finish_markdown_link(ctx, opened);
             }
             if let Some((view, focus)) = keep_view {
@@ -1980,9 +2015,9 @@ impl HeditApp {
             self.observe_notice();
         }
         while let Ok(checkpoint) = self.checkpoint_rx.try_recv() {
-            if let Some(worker) = self.checkpoint_worker.take() {
-                let _ = worker.join();
-            }
+            // The worker has published its result. Project jobs may also hold
+            // its handle to order their writes off the UI thread.
+            self.checkpoint_worker = None;
             self.checkpoint_pending = false;
             match checkpoint.result {
                 Ok(()) => {
@@ -2217,10 +2252,7 @@ impl HeditApp {
     /// caret where composition began, so after the first letter it dropped
     /// them all; type such commits as plain text instead.
     fn plain_ime_commits(&mut self, ctx: &egui::Context) {
-        if self.source_control.open
-            && !self.preferences_open
-            && !self.project.create.as_ref().is_some_and(|d| d.inline)
-        {
+        if self.source_control.open && !self.preferences_open && self.project.create.is_none() {
             return;
         }
         ctx.input_mut(|input| {
@@ -2242,7 +2274,7 @@ impl HeditApp {
         });
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.source_control.prompt.is_some() {
+        if self.source_control.prompt.is_some() || self.quality.local_run_review.is_some() {
             self.escape(ctx);
             return;
         }
@@ -2272,7 +2304,7 @@ impl HeditApp {
         if self.explorer_shortcuts(ctx) {
             return;
         }
-        self.play_step(ctx);
+        self.play_step(ctx, Instant::now());
         self.record_input(ctx);
         if self.capture_binding(ctx) {
             return;
@@ -2296,118 +2328,52 @@ impl HeditApp {
             return;
         }
         let cmd = Modifiers::COMMAND;
-        let shift = Modifiers { shift: true, ..cmd };
-        let take = |m, k| tab_switch::take_exact(ctx, m, k);
-        if !self.overridden(Command::SourceControl) && take(shift, Key::G) {
-            self.execute(ctx, Command::SourceControl);
-        }
-        // Layouts as in Sublime: Alt+Shift+N on Linux, Cmd+Option+N on macOS.
-        let layout = if cfg!(target_os = "macos") {
-            Modifiers { alt: true, ..cmd }
-        } else {
-            Modifiers {
-                alt: true,
-                shift: true,
-                ..Modifiers::NONE
-            }
-        };
-        let rows = Modifiers {
-            shift: true,
-            ..layout
-        };
-        for (modifiers, key, command) in [
-            (layout, Key::Num1, Command::SinglePane),
-            (layout, Key::Num2, Command::SplitColumns),
-            (layout, Key::Num3, Command::Columns3),
-            (layout, Key::Num4, Command::Columns4),
-            (layout, Key::Num5, Command::Grid),
-            (
-                if cfg!(target_os = "macos") {
-                    rows
-                } else {
-                    layout
-                },
-                if cfg!(target_os = "macos") {
-                    Key::Num2
-                } else {
-                    Key::Num8
-                },
-                Command::SplitRows,
-            ),
-            (
-                if cfg!(target_os = "macos") {
-                    rows
-                } else {
-                    layout
-                },
-                if cfg!(target_os = "macos") {
-                    Key::Num3
-                } else {
-                    Key::Num9
-                },
-                Command::Rows3,
-            ),
+        let take = |modifiers, key| tab_switch::take_exact(ctx, modifiers, key);
+        self.dispatch_default_key(ctx, Command::SourceControl);
+        for command in [
+            Command::SinglePane,
+            Command::SplitColumns,
+            Command::Columns3,
+            Command::Columns4,
+            Command::Grid,
+            Command::SplitRows,
+            Command::Rows3,
         ] {
-            // Consume native text paired with each accepted key too, including
-            // shifted symbols and repeated presses coalesced into one frame.
-            while !self.overridden(command) && take(modifiers, key) {
-                self.execute(ctx, command);
-            }
+            // Consume coalesced repeats and their paired text before drawing.
+            while self.dispatch_default_key(ctx, command) {}
         }
-        // Focus a group with Ctrl+N (Control+N on macOS, where Cmd+N is New).
-        let focus = if cfg!(target_os = "macos") {
-            Modifiers::CTRL
-        } else {
-            cmd
-        };
-        // macOS's Control+Cmd+F shortcuts first, since a Cmd+F or Cmd+Shift+F
-        // pattern also matches them.
         if cfg!(target_os = "macos") {
-            let control = Modifiers { ctrl: true, ..cmd };
-            for (modifiers, command) in [
-                (
-                    Modifiers {
-                        shift: true,
-                        ..control
-                    },
+            self.dispatch_all_defaults(
+                ctx,
+                &[
                     Command::DistractionFree,
-                ),
-                (control, Command::Fullscreen),
-                (Modifiers { alt: true, ..cmd }, Command::Replace),
-            ] {
-                if !self.overridden(command) && take(modifiers, Key::F) {
-                    self.execute(ctx, command);
-                }
-            }
-            if !self.overridden(Command::AllOccurrences) && take(control, Key::G) {
+                    Command::Fullscreen,
+                    Command::Replace,
+                ],
+            );
+            // On macOS Control+Cmd+G is global. Alt+F3 requires editor focus.
+            if !self.overridden(Command::AllOccurrences)
+                && Command::AllOccurrences
+                    .default_keys()
+                    .next()
+                    .is_some_and(|key| take(key.modifiers, key.logical_key))
+            {
                 self.execute(ctx, Command::AllOccurrences);
             }
         }
         self.tab_shortcuts(ctx);
-        // Before Ctrl+F2 and F2, which would also take these.
-        for (modifiers, command) in [
-            (
-                Modifiers::COMMAND | Modifiers::SHIFT,
+        self.dispatch_all_defaults(
+            ctx,
+            &[
                 Command::ClearBookmarks,
-            ),
-            (Modifiers::ALT, Command::SelectBookmarks),
-        ] {
-            if !self.overridden(command) && tab_switch::take_exact(ctx, modifiers, Key::F2) {
-                self.execute(ctx, command);
-            }
-        }
-        let (record, play) = macros::macro_keys();
-        for (modifiers, command) in [(play, Command::PlayMacro), (record, Command::RecordMacro)] {
-            if !self.overridden(command) && tab_switch::take_exact(ctx, modifiers, Key::Q) {
-                self.execute(ctx, command);
-            }
-        }
-        // Alt+Enter selects every match, from the Find field or the editor.
-        if !self.query.is_empty()
-            && !self.overridden(Command::SelectAllMatches)
-            && tab_switch::take_exact(ctx, Modifiers::ALT, Key::Enter)
-        {
-            self.execute(ctx, Command::SelectAllMatches);
+                Command::SelectBookmarks,
+                Command::PlayMacro,
+                Command::RecordMacro,
+            ],
+        );
+        // Alt+Enter selects every match from the Find field or the editor.
+        if !self.query.is_empty() {
+            self.dispatch_default_key(ctx, Command::SelectAllMatches);
         }
         self.quality_shortcuts(ctx);
         if self.git_review_shortcuts(ctx) {
@@ -2417,73 +2383,47 @@ impl HeditApp {
         if self.overridden(Command::SelectAll) {
             let _ = tab_switch::take_exact(ctx, cmd, Key::A);
         }
-        for (modifiers, key, command) in [
-            (shift, Key::P, Command::Palette),
-            (cmd, Key::P, Command::Switcher),
-            (
-                Modifiers { alt: true, ..shift },
-                Key::B,
+        self.dispatch_all_defaults(
+            ctx,
+            &[
+                Command::Palette,
+                Command::Switcher,
                 Command::RerunProjectTask,
-            ),
-            (
-                Modifiers { alt: true, ..cmd },
-                Key::B,
                 Command::FolderSidebar,
-            ),
-            (
-                Modifiers { alt: true, ..shift },
-                Key::ArrowRight,
                 Command::MovePane,
-            ),
-            (
-                Modifiers { alt: true, ..cmd },
-                Key::ArrowRight,
                 Command::FocusPane,
-            ),
-            (shift, Key::B, Command::BuildWith),
-            (cmd, Key::B, Command::Build),
-            (Modifiers::SHIFT, Key::F4, Command::PreviousResult),
-            (Modifiers::NONE, Key::F4, Command::NextResult),
-            (shift, Key::N, Command::NewWindow),
-            (cmd, Key::N, Command::New),
-            (shift, Key::O, Command::OpenFolder),
-            (cmd, Key::O, Command::Open),
-            (shift, Key::S, Command::SaveAs),
-            (Modifiers::NONE, Key::F1, Command::UserGuide),
-            (cmd, Key::S, Command::Save),
-            (shift, Key::T, Command::Reopen),
-            (cmd, Key::W, Command::Close),
-            (cmd, Key::F2, Command::Bookmark),
-            (Modifiers::SHIFT, Key::F2, Command::PreviousBookmark),
-            (Modifiers::NONE, Key::F2, Command::NextBookmark),
-            (shift, Key::R, Command::Rename),
-            (cmd, Key::Comma, Command::Settings),
-            (cmd, Key::F, Command::Find),
-            (focus, Key::Num1, Command::FocusGroup1),
-            (focus, Key::Num2, Command::FocusGroup2),
-            (focus, Key::Num3, Command::FocusGroup3),
-            (focus, Key::Num4, Command::FocusGroup4),
-            (cmd, Key::Num0, Command::ResetZoom),
-            (cmd, Key::G, Command::Goto),
-            (shift, Key::W, Command::Wrap),
-        ] {
-            if !self.overridden(command) && take(modifiers, key) {
-                self.execute(ctx, command);
-            }
-        }
-        // Exactly Ctrl+Q, so Cmd+Option+Q (Wrap paragraph on macOS) does not quit.
-        if !self.overridden(Command::Quit) && tab_switch::take_exact(ctx, cmd, Key::Q) {
-            self.execute(ctx, Command::Quit);
-        }
+                Command::BuildWith,
+                Command::Build,
+                Command::PreviousResult,
+                Command::NextResult,
+                Command::NewWindow,
+                Command::New,
+                Command::OpenFolder,
+                Command::Open,
+                Command::SaveAs,
+                Command::UserGuide,
+                Command::Save,
+                Command::Reopen,
+                Command::Close,
+                Command::Bookmark,
+                Command::PreviousBookmark,
+                Command::NextBookmark,
+                Command::Rename,
+                Command::Settings,
+                Command::Find,
+                Command::FocusGroup1,
+                Command::FocusGroup2,
+                Command::FocusGroup3,
+                Command::FocusGroup4,
+                Command::ResetZoom,
+                Command::Goto,
+                Command::Wrap,
+                Command::Quit,
+            ],
+        );
         if !cfg!(target_os = "macos") {
-            if !self.overridden(Command::Replace) && take(cmd, Key::H) {
-                self.execute(ctx, Command::Replace);
-            }
-            if !self.overridden(Command::DistractionFree) && take(Modifiers::SHIFT, Key::F11) {
-                self.execute(ctx, Command::DistractionFree);
-            } else if !self.overridden(Command::Fullscreen) && take(Modifiers::NONE, Key::F11) {
-                self.execute(ctx, Command::Fullscreen);
-            }
+            self.dispatch_default_key(ctx, Command::Replace);
+            self.dispatch_default_keys(ctx, &[Command::DistractionFree, Command::Fullscreen]);
         }
         // Let single-line search and debugger inputs keep their own undo history.
         let editor_id = self.editor_id();
@@ -2508,105 +2448,65 @@ impl HeditApp {
         {
             self.completion_keys(ctx);
             self.clipboard_events(ctx);
-            let line_cursor = if cfg!(target_os = "macos") {
-                Modifiers::CTRL | Modifiers::SHIFT
-            } else {
-                Modifiers::ALT | Modifiers::SHIFT
-            };
-            let mac = cfg!(target_os = "macos");
-            let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
-            // Cmd+Up goes to the top of the file on macOS.
-            let scroll = if mac {
-                Modifiers::CTRL | Modifiers::ALT
-            } else {
-                Modifiers::COMMAND
-            };
-            for (modifiers, command) in [
-                (shifted, Command::PreviousMisspelling),
-                (Modifiers::COMMAND, Command::NextMisspelling),
-                (Modifiers::NONE, Command::ToggleSpellCheck),
-            ] {
-                if !self.overridden(command) && tab_switch::take_exact(ctx, modifiers, Key::F6) {
-                    self.execute(ctx, command);
-                }
+            self.dispatch_all_defaults(
+                ctx,
+                &[
+                    Command::PreviousMisspelling,
+                    Command::NextMisspelling,
+                    Command::ToggleSpellCheck,
+                    Command::AddCursorAbove,
+                    Command::AddCursorBelow,
+                    Command::SortLines,
+                    Command::ScrollLineUp,
+                    Command::ScrollLineDown,
+                    Command::QuickFindPrevious,
+                    Command::QuickFindNext,
+                    Command::UseSelectionForReplace,
+                    Command::UseSelectionForFind,
+                    Command::GotoReferences,
+                    Command::GotoDefinition,
+                    Command::SwitchCounterpart,
+                    Command::OpenFileReference,
+                    Command::ExpandToTag,
+                    Command::SortLinesIgnoreCase,
+                    Command::ToggleBlockComment,
+                    Command::WrapLines,
+                    Command::Transpose,
+                ],
+            );
+            if !cfg!(target_os = "macos") {
+                self.dispatch_all_defaults(
+                    ctx,
+                    &[Command::DeleteToLineStart, Command::DeleteToLineEnd],
+                );
             }
-            let command_alt = Modifiers::COMMAND | Modifiers::ALT;
-            let mut exact = vec![
-                (line_cursor, Key::ArrowUp, Command::AddCursorAbove),
-                (line_cursor, Key::ArrowDown, Command::AddCursorBelow),
-                (Modifiers::COMMAND, Key::F9, Command::SortLines),
-                (scroll, Key::ArrowUp, Command::ScrollLineUp),
-                (scroll, Key::ArrowDown, Command::ScrollLineDown),
-                (shifted, Key::F3, Command::QuickFindPrevious),
-                (Modifiers::COMMAND, Key::F3, Command::QuickFindNext),
-                (shifted, Key::E, Command::UseSelectionForReplace),
-                (Modifiers::COMMAND, Key::E, Command::UseSelectionForFind),
-                (Modifiers::SHIFT, Key::F12, Command::GotoReferences),
-                (Modifiers::NONE, Key::F12, Command::GotoDefinition),
-                (Modifiers::ALT, Key::O, Command::SwitchCounterpart),
-                (Modifiers::ALT, Key::D, Command::OpenFileReference),
-                (shifted, Key::A, Command::ExpandToTag),
-                (Modifiers::NONE, Key::F9, Command::SortLinesIgnoreCase),
-            ];
-            if mac {
-                exact.extend([
-                    (command_alt, Key::Slash, Command::ToggleBlockComment),
-                    (command_alt, Key::Q, Command::WrapLines),
-                    (Modifiers::CTRL, Key::T, Command::Transpose),
-                ]);
-            } else {
-                exact.extend([
-                    // Shift+/ arrives as ? on many layouts.
-                    (shifted, Key::Slash, Command::ToggleBlockComment),
-                    (shifted, Key::Questionmark, Command::ToggleBlockComment),
-                    (Modifiers::ALT, Key::Q, Command::WrapLines),
-                    (Modifiers::COMMAND, Key::T, Command::Transpose),
-                    (shifted, Key::Backspace, Command::DeleteToLineStart),
-                    (shifted, Key::Delete, Command::DeleteToLineEnd),
-                ]);
-            }
-            for (modifiers, key, command) in exact {
-                if !self.overridden(command) && tab_switch::take_exact(ctx, modifiers, key) {
-                    self.execute(ctx, command);
-                }
-            }
-            for (modifiers, key, command) in [
-                (shift, Key::D, Command::Duplicate),
-                (cmd, Key::D, Command::NextOccurrence),
-                (shift, Key::L, Command::SplitLines),
-                (Modifiers::ALT, Key::F3, Command::AllOccurrences),
-                (shift, Key::Space, Command::ExpandSelection),
-                (shift, Key::M, Command::ExpandToBrackets),
-                (shift, Key::J, Command::ExpandToIndentation),
-                (shift, Key::U, Command::SoftRedo),
-                (cmd, Key::U, Command::SoftUndo),
-                (shift, Key::OpenBracket, Command::Fold),
-                (shift, Key::CloseBracket, Command::Unfold),
-                (shift, Key::K, Command::DeleteLine),
-                (shift, Key::Enter, Command::InsertBefore),
-                (cmd, Key::Enter, Command::InsertAfter),
-                (shift, Key::ArrowUp, Command::MoveUp),
-                (shift, Key::ArrowDown, Command::MoveDown),
-                (cmd, Key::L, Command::SelectLine),
-                (cmd, Key::J, Command::JoinLines),
-                (
-                    // Cmd+M minimizes on macOS; Sublime uses Control+M there.
-                    if cfg!(target_os = "macos") {
-                        Modifiers::CTRL
-                    } else {
-                        cmd
-                    },
-                    Key::M,
+            self.dispatch_all_defaults(
+                ctx,
+                &[
+                    Command::Duplicate,
+                    Command::NextOccurrence,
+                    Command::SplitLines,
+                    Command::AllOccurrences,
+                    Command::ExpandSelection,
+                    Command::ExpandToBrackets,
+                    Command::ExpandToIndentation,
+                    Command::SoftRedo,
+                    Command::SoftUndo,
+                    Command::Fold,
+                    Command::Unfold,
+                    Command::DeleteLine,
+                    Command::InsertBefore,
+                    Command::InsertAfter,
+                    Command::MoveUp,
+                    Command::MoveDown,
+                    Command::SelectLine,
+                    Command::JoinLines,
                     Command::JumpToBracket,
-                ),
-                (cmd, Key::Slash, Command::ToggleComment),
-                (cmd, Key::CloseBracket, Command::Indent),
-                (cmd, Key::OpenBracket, Command::Unindent),
-            ] {
-                if !self.overridden(command) && take(modifiers, key) {
-                    self.execute(ctx, command);
-                }
-            }
+                    Command::ToggleComment,
+                    Command::Indent,
+                    Command::Unindent,
+                ],
+            );
             if take(Modifiers::SHIFT, Key::Tab) {
                 if !self.next_field(true) {
                     self.execute(ctx, Command::Unindent);
@@ -2621,16 +2521,12 @@ impl HeditApp {
             {
                 self.insert_crlf();
             }
-            if !self.overridden(Command::Redo) && (take(shift, Key::Z) || take(cmd, Key::Y)) {
-                self.execute(ctx, Command::Redo);
-            } else if !self.overridden(Command::Undo) && take(cmd, Key::Z) {
-                self.execute(ctx, Command::Undo);
-            }
+            self.dispatch_default_keys(ctx, &[Command::Redo, Command::Undo]);
         }
-        if !self.overridden(Command::ZoomIn) && (take(cmd, Key::Equals) || take(cmd, Key::Plus)) {
+        if self.take_default_key(ctx, Command::ZoomIn) {
             self.settings.font_size = (self.settings.font_size + 1.0).min(28.0);
         }
-        if !self.overridden(Command::ZoomOut) && take(cmd, Key::Minus) {
+        if self.take_default_key(ctx, Command::ZoomOut) {
             self.settings.font_size = (self.settings.font_size - 1.0).max(10.0);
         }
     }
@@ -4156,25 +4052,38 @@ impl HeditApp {
                     if ui.button("Tool settings…").clicked() {
                         self.open_preferences(PreferencesPage::Tools);
                     }
-                    if ui.button("Start CUDA-GDB").clicked() {
-                        let result = serde_json::from_str::<Vec<String>>(&self.debug_args).map_err(|e| format!("Arguments must be a JSON array of strings: {e}"))
-                            .and_then(|args| DebugSession::launch(&self.settings.cuda_gdb_path, &PathBuf::from(&self.debug_program), &args, None));
-                        match result { Ok(session) => self.debug = Some(session), Err(e) => self.error = Some(e) }
+                    let can_start = !self.jobs.is_running() && !self.closing;
+                    if ui.add_enabled(can_start, egui::Button::new("Start CUDA-GDB")).clicked() {
+                        let debugger = self.settings.cuda_gdb_path.clone();
+                        let program = PathBuf::from(&self.debug_program);
+                        let args = self.debug_args.clone();
+                        self.job(ctx, move || {
+                            let args = serde_json::from_str::<Vec<String>>(&args)
+                                .map_err(|e| format!("Arguments must be a JSON array of strings: {e}"))?;
+                            DebugSession::launch(&debugger, &program, &args, None).map(Action::DebugStarted)
+                        });
                     }
                     egui::ComboBox::from_id_salt("sanitizer").selected_text(&self.sanitizer).show_ui(ui, |ui| {
                         for tool in ["memcheck", "racecheck", "initcheck", "synccheck"] { ui.selectable_value(&mut self.sanitizer, tool.into(), tool); }
                     });
-                    if ui.button("Run sanitizer").clicked() {
-                        let result = serde_json::from_str::<Vec<String>>(&self.debug_args).map_err(|e| e.to_string())
-                            .and_then(|args| DebugSession::sanitizer(&PathBuf::from(&self.debug_program), &args, &self.sanitizer));
-                        match result { Ok(session) => self.debug = Some(session), Err(e) => self.error = Some(e) }
+                    if ui.add_enabled(can_start, egui::Button::new("Run sanitizer")).clicked() {
+                        let program = PathBuf::from(&self.debug_program);
+                        let args = self.debug_args.clone();
+                        let tool = self.sanitizer.clone();
+                        self.job(ctx, move || {
+                            let args = serde_json::from_str::<Vec<String>>(&args)
+                                .map_err(|e| format!("Arguments must be a JSON array of strings: {e}"))?;
+                            DebugSession::sanitizer(&program, &args, &tool).map(Action::DebugStarted)
+                        });
                     }
-                    if ui.button("GPU info").clicked() { match DebugSession::gpu_info() { Ok(session) => self.debug = Some(session), Err(e) => self.error = Some(e) } }
+                    if ui.add_enabled(can_start, egui::Button::new("GPU info")).clicked() {
+                        self.job(ctx, || DebugSession::gpu_info().map(Action::DebugStarted));
+                    }
                 });
             });
             if let Some(debug) = &mut self.debug {
+                let mi = debug.accepts_commands();
                 ui.horizontal_wrapped(|ui| {
-                    let mi = debug.mi && debug.state != State::Exited;
                     for (label, command) in [("Run", "-exec-run"), ("Continue", "-exec-continue"), ("Pause", "-exec-interrupt --all"),
                         ("Step", "-exec-step"), ("Next", "-exec-next"), ("Finish", "-exec-finish"), ("Stack", "-stack-list-frames"), ("Locals", "-stack-list-variables --all-values")] {
                         if ui.add_enabled(mi, egui::Button::new(label)).clicked() { if let Err(e) = debug.send(command) { self.error = Some(e); } }
@@ -4184,17 +4093,20 @@ impl HeditApp {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.breakpoint).desired_width(180.0).hint_text("kernel_name or file.cu:42"));
-                    if ui.add_enabled(debug.mi, egui::Button::new("Add breakpoint")).clicked() { if let Err(e) = debug.breakpoint(&self.breakpoint) { self.error = Some(e); } }
+                    if ui.add_enabled(mi, egui::Button::new("Add breakpoint")).clicked() { if let Err(e) = debug.breakpoint(&self.breakpoint) { self.error = Some(e); } }
                     for (label, command) in [("Devices", "info cuda devices"), ("Kernels", "info cuda kernels"), ("Threads", "info cuda threads"), ("Warps", "info cuda warps")] {
-                        if ui.add_enabled(debug.mi, egui::Button::new(label)).clicked() { if let Err(e) = debug.console(command) { self.error = Some(e); } }
+                        if ui.add_enabled(mi, egui::Button::new(label)).clicked() { if let Err(e) = debug.console(command) { self.error = Some(e); } }
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    let response = ui.add(egui::TextEdit::singleline(&mut self.console).desired_width(420.0).hint_text("GDB command: cuda kernel 0, print value, break ..."));
+                    let response = ui.add_enabled(mi, egui::TextEdit::singleline(&mut self.console).desired_width(420.0).hint_text("GDB command: cuda kernel 0, print value, break ..."));
                     let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if ui.add_enabled(debug.mi, egui::Button::new("Send")).clicked() || enter {
-                        if let Err(e) = debug.console(&self.console) { self.error = Some(e); }
-                        self.console.clear(); response.request_focus();
+                    if ui.add_enabled(mi, egui::Button::new("Send")).clicked() || mi && enter {
+                        match debug.console(&self.console) {
+                            Ok(()) => self.console.clear(),
+                            Err(error) => self.error = Some(error),
+                        }
+                        response.request_focus();
                     }
                 });
                 egui::ScrollArea::vertical().id_salt("debug-output").stick_to_bottom(true).show(ui, |ui| {
@@ -4222,21 +4134,7 @@ impl HeditApp {
             else {
                 return Ok(Action::Nothing);
             };
-            let textmate = path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("tmtheme"));
-            let theme = if textmate {
-                let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-                if size > 1024 * 1024 {
-                    return Err("Color schemes must be at most 1 MiB.".into());
-                }
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                syntax::grammar::import_tm_theme(&bytes, &stem)?
-            } else {
-                Theme::load(&path)?
-            };
-            Ok(Action::ThemeImported(theme))
+            Theme::load_import(&path).map(Action::ThemeImported)
         });
     }
     fn export_theme(&mut self, ctx: &egui::Context) {
@@ -4558,6 +4456,9 @@ impl HeditApp {
         }
         if let Some(debug) = &mut self.debug {
             debug.poll();
+            if let Some(error) = debug.take_error() {
+                self.error = Some(error);
+            }
         }
         self.poll_external(ctx);
         self.poll_git(ctx);
@@ -4665,7 +4566,6 @@ impl eframe::App for HeditApp {
         }
         self.preferences(ctx);
         self.buffer_tools(ctx);
-        self.folder_dialog(ctx);
         self.updates_window(ctx);
         self.quality_windows(ctx);
         self.record_copies(ctx);
@@ -4675,6 +4575,7 @@ impl eframe::App for HeditApp {
         self.poll_plugin_services(ctx);
         self.terminal_onboarding(ctx);
         self.notification_center(ctx);
+        self.observe_transient_focus(ctx);
         let paths: Vec<_> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -4718,6 +4619,9 @@ impl eframe::App for HeditApp {
     }
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.pdf_tabs.stop();
+        if let Some(debug) = self.debug.take() {
+            debug.shutdown();
+        }
         if let Some(trace) = &mut self.native_perf {
             trace.close(gl);
         }
@@ -4733,22 +4637,31 @@ impl eframe::App for HeditApp {
         }
         self.activation = Default::default();
         self.release_waits();
-        if let Err(error) = self.workspace.checkpoint() {
+        if let Some(worker) = self.checkpoint_worker.take() {
+            worker.wait();
+        }
+        let checkpoint = self.workspace.checkpoint();
+        if let Err(error) = &checkpoint {
             self.restart_requested.store(false, Ordering::Relaxed);
             eprintln!("hedit: final recovery checkpoint failed: {error}");
         }
         if self.workspace.remote.is_some() {
             return;
         }
-        // An extra window closed with nothing in it is not reopened next time.
-        let session = self.workspace.store.directory().to_owned();
-        if hedit::windows::is_extra(&session) && self.workspace_is_empty() {
-            let _ = std::fs::remove_dir_all(&session);
+        if checkpoint.is_ok() && self.workspace_is_empty() {
+            if let Err(error) =
+                hedit::windows::remember_empty_close(self.workspace.store.directory())
+            {
+                eprintln!("hedit: could not update the window restore marker: {error}");
+            }
         }
         if let Some(path) = &self.quality.project_path {
             if let Err(error) = self
                 .project_snapshot()
-                .and_then(|state| hedit::projects::save_workspace(path, &state))
+                .and_then(quality::ProjectSnapshot::read)
+                .and_then(|state| {
+                    hedit::projects::save_workspace_for_session(path, &state, &self.workspace.store)
+                })
             {
                 eprintln!("hedit: final project workspace checkpoint failed: {error}");
             }
@@ -4762,7 +4675,7 @@ impl Drop for HeditApp {
         self.plugin_services.suspend();
         self.languages.service.take();
         if let Some(worker) = self.checkpoint_worker.take() {
-            let _ = worker.join();
+            worker.wait();
         }
     }
 }
@@ -4825,40 +4738,23 @@ mod tests {
             events,
             ..Default::default()
         };
-        let output = ctx.run_pass(input, |ctx| {
-            app.note_open_input(ctx);
-            app.pdf_tick(ctx);
-            if app.remote_ui.picker.is_some() {
-                app.remote_controls(ctx);
-            }
-            app.poll_source_control(ctx);
-            if app.languages.service.is_some()
-                || app.languages.info.is_some()
-                || app.languages.problems
-            {
-                app.poll_language_servers(ctx);
-                app.language_information(ctx);
-            }
-            app.shortcuts(ctx);
-            ctx.root_ui(|root| app.chrome(root));
-            ctx.root_ui(|root| app.gpu(root));
-            ctx.root_ui(|root| app.search_panel(root));
-            app.poll_build(ctx);
-            ctx.root_ui(|root| app.workbench_panel(root));
-            ctx.root_ui(|root| app.editor(root));
-            app.command_palette(ctx);
-            app.preferences(ctx);
-            app.buffer_tools(ctx);
-            app.folder_dialog(ctx);
-            app.quality_windows(ctx);
-            app.record_copies(ctx);
-            app.close_dialog(ctx);
-            app.poll_lua_transform(ctx);
-            app.poll_broker_command(ctx);
-            app.poll_plugin_services(ctx);
-            app.notification_center(ctx);
-        });
+        let output = run_app_frame(ctx, app, input);
         assert!(!output.shapes.is_empty());
+        output
+    }
+
+    pub(super) fn run_app_frame(
+        ctx: &egui::Context,
+        app: &mut HeditApp,
+        mut input: egui::RawInput,
+    ) -> egui::FullOutput {
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::raw_input_hook(app, ctx, &mut input);
+        let mut output = ctx.run_ui(input, |root| {
+            eframe::App::logic(app, root.ctx(), &mut frame);
+            eframe::App::ui(app, root, &mut frame);
+        });
+        eframe::App::output_hook(app, ctx, &mut output);
         output
     }
     pub(super) fn key(key: Key, modifiers: Modifiers) -> egui::Event {
@@ -6072,6 +5968,44 @@ mod tests {
     pub(super) fn click_label(ctx: &egui::Context, app: &mut HeditApp, label: &str) {
         click_label_sized(ctx, app, label, egui::vec2(1280.0, 820.0));
     }
+    pub(super) fn approve_local_run(ctx: &egui::Context, app: &mut HeditApp, label: &str) {
+        finish_app_job(app, ctx);
+        assert!(app.quality.local_run_review.is_some());
+        assert!(!app.build.running());
+        frame(ctx, app, vec![]);
+        click_label(ctx, app, label);
+        finish_app_job(app, ctx);
+        assert!(app.build.running());
+    }
+
+    pub(super) fn sidebar_options_rect(
+        ctx: &egui::Context,
+        output: &egui::FullOutput,
+        panel: &str,
+    ) -> egui::Rect {
+        let bounds = egui::containers::panel::PanelState::load(
+            ctx,
+            ctx.viewport_id().root_ui_id().with(panel),
+        )
+        .unwrap_or_else(|| panic!("missing sidebar {panel}"))
+        .outer_rect;
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let egui::Shape::Mesh(mesh) = &s.shape else {
+                    return None;
+                };
+                let rect = mesh.calc_bounds();
+                (hedit::icons::Icon::More.matches_texture(ctx, mesh.texture_id)
+                    && s.clip_rect.contains_rect(rect)
+                    && bounds.contains_rect(rect))
+                .then_some(rect)
+            })
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .unwrap_or_else(|| panic!("missing visible options button in {panel}"))
+    }
+
     fn click_label_sized(ctx: &egui::Context, app: &mut HeditApp, label: &str, size: egui::Vec2) {
         let output = frame_size(ctx, app, vec![], size);
         let rect = output
@@ -6912,7 +6846,11 @@ mod tests {
                 app.replace_open = name == "search";
                 app.gpu_open = name == "cuda";
                 app.appearance.customizing = name == "customize";
-                app.build.open = name == "build";
+                if name == "build" {
+                    app.show_build_output();
+                } else {
+                    app.hide_panel();
+                }
                 app.goto_open = name == "dialog";
                 app.goto = if name == "dialog" {
                     "42".into()

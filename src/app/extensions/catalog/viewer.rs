@@ -105,7 +105,6 @@ impl Descriptor {
         let target = Target::host().ok_or(NO_ARTIFACT)?;
         self.definition
             .artifact(target)
-            .map(|artifact| (target, artifact))
             .ok_or_else(|| NO_ARTIFACT.into())
     }
 

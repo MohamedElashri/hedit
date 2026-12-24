@@ -21,6 +21,8 @@ pub(in crate::app) fn location_severity(message: &str) -> u8 {
     }
 }
 use hedit::build::{self, Event, Location, Running};
+use hedit_broker::workspace::LocalDirectory;
+use hedit_core::project_tasks::{self, Catalog};
 use std::path::Path;
 
 #[cfg(all(test, unix))]
@@ -39,9 +41,214 @@ pub(super) struct RemoteTaskReview {
     pub digest: [u8; 32],
 }
 
+struct RunPlan {
+    name: String,
+    command: RunCommand,
+    regex: String,
+    status: String,
+    action: &'static str,
+    variables: build::Variables,
+}
+
+enum RunCommand {
+    Builtin(build::BuiltinBuild),
+    Shell(String),
+}
+
+enum LocalRunSource {
+    ProjectTask {
+        project: PathBuf,
+        digest: [u8; 32],
+        root: LocalDirectory,
+    },
+    Document {
+        document: u64,
+        revision: u64,
+        disk: Option<DiskChangeProbe>,
+    },
+}
+
+enum RunDirectory {
+    Local(LocalDirectory),
+    Remote {
+        connection: Arc<hedit::remote::Connection>,
+        authority: hedit::remote::ExecutionAuthority,
+        directory: PathBuf,
+        display: String,
+        host_file: Vec<u8>,
+    },
+}
+
+pub(super) struct LocalRunReview {
+    plan: RunPlan,
+    source: LocalRunSource,
+    directory: RunDirectory,
+}
+
+fn local_task_catalog(project: &Path) -> Result<Catalog, String> {
+    let definition = hedit::projects::read_text(project, project_tasks::DEFINITION_LIMIT)?;
+    project_tasks::parse_definition(definition.as_bytes())
+}
+
+impl LocalRunReview {
+    fn project_task(project: PathBuf, name: &str, file: PathBuf) -> Result<Self, String> {
+        let catalog = local_task_catalog(&project)?;
+        let task = catalog
+            .tasks
+            .into_iter()
+            .find(|task| task.name == name)
+            .ok_or_else(|| format!("The project no longer defines '{name}'."))?;
+        let parent = project
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let root = LocalDirectory::open(parent).map_err(|error| error.to_string())?;
+        let directory = LocalDirectory::open(&root.canonical().join(&task.working_dir))
+            .map_err(|error| error.to_string())?;
+        if !directory.canonical().starts_with(root.canonical()) {
+            return Err("Task working directory must be inside the project directory.".into());
+        }
+        let plan = RunPlan {
+            status: format!("Running {}...", task.name),
+            name: task.name,
+            command: RunCommand::Shell(task.shell_cmd),
+            regex: task.file_regex,
+            action: "Run task",
+            variables: build::Variables {
+                file,
+                folder: root.canonical().to_owned(),
+            },
+        };
+        Ok(Self {
+            plan,
+            source: LocalRunSource::ProjectTask {
+                project,
+                digest: catalog.digest,
+                root,
+            },
+            directory: RunDirectory::Local(directory),
+        })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match &self.directory {
+            RunDirectory::Local(directory) if !directory.is_current() => {
+                return Err(
+                    "The working directory changed. Run the command again to review it.".into(),
+                );
+            }
+            RunDirectory::Remote {
+                connection,
+                authority,
+                ..
+            } if connection.execution_authority().ok() != Some(*authority) => {
+                return Err("SSH execution trust changed. Start the build again.".into());
+            }
+            _ => {}
+        }
+        match &self.source {
+            LocalRunSource::ProjectTask {
+                project,
+                digest,
+                root,
+            } if !root.is_current()
+                || !local_task_catalog(project).is_ok_and(|catalog| catalog.digest == *digest) =>
+            {
+                Err("The project task changed. Run it again to review it.".into())
+            }
+            LocalRunSource::Document {
+                disk: Some(disk), ..
+            } if disk.changed() => {
+                Err("The file changed on disk. Reload it before running this command.".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn location(&self) -> String {
+        match &self.directory {
+            RunDirectory::Local(directory) => directory.canonical().display().to_string(),
+            RunDirectory::Remote { display, .. } => display.clone(),
+        }
+    }
+
+    fn working_directory(&self) -> &Path {
+        match &self.directory {
+            RunDirectory::Local(directory) => directory.canonical(),
+            RunDirectory::Remote { directory, .. } => directory,
+        }
+    }
+
+    fn command_text(&self) -> std::borrow::Cow<'_, str> {
+        match (&self.plan.command, &self.directory) {
+            (RunCommand::Shell(command), _) => command.as_str().into(),
+            (RunCommand::Builtin(build), RunDirectory::Local(_)) => {
+                build.display_command(&self.plan.variables).into()
+            }
+            (RunCommand::Builtin(build), RunDirectory::Remote { host_file, .. }) => {
+                build.display_unix_command(host_file).into()
+            }
+        }
+    }
+
+    fn start(&self, wake: egui::Context) -> Result<Running, String> {
+        match &self.directory {
+            RunDirectory::Local(directory) => match &self.plan.command {
+                RunCommand::Builtin(build) => Running::start_builtin(
+                    *build,
+                    directory.canonical(),
+                    &self.plan.variables,
+                    move || wake.request_repaint(),
+                ),
+                RunCommand::Shell(command) => Running::start_with_variables(
+                    command,
+                    directory.canonical(),
+                    &self.plan.variables,
+                    move || wake.request_repaint(),
+                ),
+            },
+            RunDirectory::Remote {
+                connection,
+                authority,
+                directory,
+                ..
+            } => {
+                let wake = Box::new(move || wake.request_repaint());
+                match &self.plan.command {
+                    RunCommand::Builtin(build) => connection.run_builtin_build(
+                        *authority,
+                        directory,
+                        *build,
+                        &self.plan.variables.file,
+                        wake,
+                    ),
+                    RunCommand::Shell(command) => connection.run_build(
+                        *authority,
+                        directory,
+                        command,
+                        Some(&self.plan.variables),
+                        wake,
+                    ),
+                }
+                .map(Running::from_remote)
+            }
+        }
+    }
+}
+
+// Keep cancellation ownership until the UI accepts the worker result.
+pub(super) struct StartedLocalRun(Option<(Running, LocalRunReview)>);
+
+impl Drop for StartedLocalRun {
+    fn drop(&mut self) {
+        if let Some((running, _)) = &self.0 {
+            running.cancel();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BuildState {
-    pub open: bool,
     running: Option<Running>,
     cancelling: bool,
     pending: Option<PendingBuild>,
@@ -272,12 +479,9 @@ impl HeditApp {
         let file = PathBuf::from(&path);
         let folder = self
             .workspace
-            .folders
-            .iter()
-            .map(|f| PathBuf::from(&f.path))
-            .filter(|f| file.starts_with(f))
-            .max_by_key(|f| f.components().count())
-            .or_else(|| file.parent().map(Path::to_path_buf))
+            .containing_root(&file)
+            .or_else(|| file.parent())
+            .map(Path::to_path_buf)
             .unwrap_or_default();
         let variables = build::Variables { file, folder };
         let dir = if system.working_dir.is_empty() {
@@ -289,24 +493,61 @@ impl HeditApp {
         } else {
             PathBuf::from(variables.expand(&system.working_dir))
         };
-        let dir = if let Some(remote) = &self.workspace.remote {
-            match remote.path(&dir.to_string_lossy()) {
-                Ok(path) => path,
-                Err(error) => {
-                    self.error = Some(error);
-                    return;
+        let builtin = build::BuiltinBuild::named(&system.name).filter(|_| {
+            !self
+                .settings
+                .build_systems
+                .iter()
+                .any(|configured| configured.name == system.name)
+        });
+        let command =
+            builtin.map_or_else(|| RunCommand::Shell(system.shell_cmd), RunCommand::Builtin);
+        let plan = RunPlan {
+            status: format!("Building with {}…", system.name),
+            name: system.name,
+            command,
+            regex: system.file_regex,
+            action: "Run build",
+            variables,
+        };
+        let (document, revision) = (b.page.info.id, b.page.info.revision);
+        if let Some(remote) = &self.workspace.remote {
+            let prepare = || {
+                let authority = remote.execution_authority()?;
+                let directory = remote.path(&dir.to_string_lossy())?;
+                let host_directory = remote.host_path_bytes(&directory)?;
+                let host_file = remote.host_path_bytes(&plan.variables.file)?;
+                let display = format!(
+                    "{}:{}",
+                    remote.config.target.host,
+                    String::from_utf8_lossy(&host_directory)
+                );
+                Ok::<_, String>(LocalRunReview {
+                    plan,
+                    source: LocalRunSource::Document {
+                        document,
+                        revision,
+                        disk: None,
+                    },
+                    directory: RunDirectory::Remote {
+                        connection: Arc::clone(remote),
+                        authority,
+                        directory,
+                        display,
+                        host_file,
+                    },
+                })
+            };
+            match prepare() {
+                Ok(review) => {
+                    self.close_transient(ctx);
+                    self.receive_local_run_review(ctx, review);
                 }
+                Err(error) => self.error = Some(error),
             }
         } else {
-            dir
-        };
-        self.launch_build(
-            ctx,
-            format!("Building with {}…", system.name),
-            (&system.name, &system.shell_cmd, &system.file_regex),
-            dir,
-            &variables,
-        );
+            self.request_document_run(ctx, document, revision, dir, plan);
+        }
     }
 
     pub(super) fn pick_project_task(&mut self, ctx: &egui::Context) {
@@ -429,99 +670,211 @@ impl HeditApp {
         }
     }
 
-    pub(super) fn run_project_task(&mut self, ctx: &egui::Context, name: &str) {
-        if self.workspace.remote.is_some() || self.jobs.is_running() || self.closing {
+    pub(super) fn request_local_project_task(&mut self, ctx: &egui::Context, name: String) {
+        if !self.local_run_available(ctx) || self.jobs.is_running() {
             return;
         }
-        let Some(project) = self.quality.project_path.as_ref() else {
+        let Some(project) = self.quality.project_path.clone() else {
             return;
         };
-        let Some(task) = self
-            .quality
-            .project_tasks
-            .iter()
-            .find(|task| task.name == name)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(root) = project.parent() else { return };
-        let resolved = (|| {
-            let root = root.canonicalize()?;
-            let directory = root.join(&task.working_dir).canonicalize()?;
-            if !directory.starts_with(&root) || !directory.is_dir() {
-                return Err(std::io::Error::other(
-                    "Task working directory must be inside the project directory.",
-                ));
-            }
-            Ok::<_, std::io::Error>((root, directory))
-        })();
-        let (folder, dir) = match resolved {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                self.error = Some(format!("{}: {error}", task.name));
-                return;
-            }
-        };
-        let variables = build::Variables {
-            file: self
-                .active()
-                .page
-                .info
-                .path
-                .as_ref()
-                .map(PathBuf::from)
-                .unwrap_or_default(),
-            folder,
-        };
-        if self.launch_build(
-            ctx,
-            format!("Running {}…", task.name),
-            (&task.name, &task.shell_cmd, &task.file_regex),
-            dir,
-            &variables,
-        ) {
-            self.quality.last_project_task = Some(task.name);
-        }
+        let file = self
+            .active()
+            .page
+            .info
+            .path
+            .as_deref()
+            .map_or_else(PathBuf::new, PathBuf::from);
+        self.close_transient(ctx);
+        self.job(ctx, move || {
+            let review = LocalRunReview::project_task(project, &name, file)?;
+            Ok(Action::Quality(Box::new(quality::Event::LocalRunReview(
+                review,
+            ))))
+        });
     }
 
-    pub(super) fn start_rust_tests(&mut self, ctx: &egui::Context, run: super::rust_tests::Run) {
-        let variables = build::Variables {
-            file: run.file,
-            folder: run.directory.clone(),
-        };
-        self.launch_build(
-            ctx,
-            format!("Running {}…", run.name),
-            (&run.name, &run.command, r"^\s*--> (.+?):(\d+):(\d+)$"),
-            run.directory,
-            &variables,
-        );
-    }
-
-    fn launch_build(
+    fn request_document_run(
         &mut self,
         ctx: &egui::Context,
-        status: String,
-        (name, command, regex): (&str, &str, &str),
-        dir: PathBuf,
-        variables: &build::Variables,
-    ) -> bool {
-        self.cancel_build();
-        let wake = {
-            let ctx = ctx.clone();
-            move || ctx.request_repaint()
-        };
-        match Running::start_with_variables(command, &dir, variables, wake) {
-            Ok(running) => {
-                self.present_build(running, name, regex, dir, status);
-                true
-            }
-            Err(error) => {
-                self.error = Some(error);
-                false
-            }
+        document: u64,
+        revision: u64,
+        directory: PathBuf,
+        plan: RunPlan,
+    ) {
+        if !self.local_run_available(ctx) || self.jobs.is_running() {
+            return;
         }
+        if !self.current_run_document(document, revision, &plan.variables.file) {
+            self.notice = "The file changed before its command could start.".into();
+            return;
+        }
+        let disk = self.workspace.editor.get(document).ok().and_then(|source| {
+            let source = source.try_lock().ok()?;
+            source.disk_change_probe()
+        });
+        let Some(disk) = disk else {
+            self.error = Some(
+                "The saved file is unavailable. Reopen it before running this command.".into(),
+            );
+            return;
+        };
+        self.close_transient(ctx);
+        self.job(ctx, move || {
+            let directory = LocalDirectory::open(&directory).map_err(|error| error.to_string())?;
+            let review = LocalRunReview {
+                plan,
+                source: LocalRunSource::Document {
+                    document,
+                    revision,
+                    disk: Some(disk),
+                },
+                directory: RunDirectory::Local(directory),
+            };
+            review.check()?;
+            Ok(Action::Quality(Box::new(quality::Event::LocalRunReview(
+                review,
+            ))))
+        });
+    }
+
+    pub(super) fn receive_local_run_review(&mut self, ctx: &egui::Context, review: LocalRunReview) {
+        if self.can_review_local_run(ctx, &review) {
+            self.quality.local_run_review = Some(review);
+        }
+    }
+
+    fn local_run_available(&self, ctx: &egui::Context) -> bool {
+        self.workspace.remote.is_none() && self.command_review_available(ctx)
+    }
+
+    fn command_review_available(&self, ctx: &egui::Context) -> bool {
+        !self.closing
+            && self.close_flow.is_none()
+            && !ctx.input(|input| input.viewport().close_requested())
+    }
+
+    fn current_run_document(&self, document: u64, revision: u64, file: &Path) -> bool {
+        self.workspace.open.iter().any(|buffer| {
+            let info = &buffer.page.info;
+            info.id == document
+                && info.revision == revision
+                && info.path.as_deref().map(Path::new) == Some(file)
+                && !info.dirty
+                && !buffer.follow
+        })
+    }
+
+    fn can_review_local_run(&self, ctx: &egui::Context, review: &LocalRunReview) -> bool {
+        let current_workspace = match (&review.directory, self.workspace.remote.as_ref()) {
+            (RunDirectory::Local(_), None) => true,
+            (
+                RunDirectory::Remote {
+                    connection,
+                    authority,
+                    ..
+                },
+                Some(current),
+            ) => {
+                Arc::ptr_eq(connection, current)
+                    && current.execution_authority().ok() == Some(*authority)
+            }
+            _ => false,
+        };
+        self.command_review_available(ctx)
+            && current_workspace
+            && match &review.source {
+                LocalRunSource::ProjectTask { project, .. } => {
+                    self.quality.project_path.as_ref() == Some(project)
+                }
+                LocalRunSource::Document {
+                    document, revision, ..
+                } => self.current_run_document(*document, *revision, &review.plan.variables.file),
+            }
+    }
+
+    pub(super) fn review_local_run(&mut self, ctx: &egui::Context) {
+        let Some(review) = self.quality.local_run_review.take() else {
+            return;
+        };
+        if !self.can_review_local_run(ctx, &review) {
+            return;
+        }
+        let location = review.location();
+        let command = review.command_text();
+        let modal =
+            controls::command_review(ctx, &review.plan.name, Some(&location), &command, |ui| {
+                let run = ui.add_enabled(
+                    !self.jobs.is_running(),
+                    egui::Button::new(review.plan.action),
+                );
+                (run.clicked(), ui.button("Cancel").clicked())
+            });
+        let (run, cancel) = modal.inner;
+        if run {
+            let wake = ctx.clone();
+            self.job_with_cancel(ctx, move |cancel| {
+                review.check()?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(Action::Nothing);
+                }
+                let running = review.start(wake)?;
+                let started = StartedLocalRun(Some((running, review)));
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(Action::Nothing);
+                }
+                Ok(Action::Quality(Box::new(quality::Event::LocalRunStarted(
+                    started,
+                ))))
+            });
+        } else if cancel || modal.should_close() {
+            self.focus_editor = true;
+        } else {
+            self.quality.local_run_review = Some(review);
+        }
+    }
+
+    pub(super) fn finish_local_run(&mut self, ctx: &egui::Context, mut started: StartedLocalRun) {
+        let (_, review) = started.0.as_ref().unwrap();
+        if !self.can_review_local_run(ctx, review) {
+            return;
+        }
+        let (running, review) = started.0.take().unwrap();
+        self.present_build(
+            running,
+            &review.plan.name,
+            &review.plan.regex,
+            review.working_directory().to_owned(),
+            review.plan.status,
+        );
+        if matches!(review.source, LocalRunSource::ProjectTask { .. }) {
+            self.quality.last_project_task = Some(review.plan.name);
+        }
+    }
+
+    pub(super) fn start_rust_tests(
+        &mut self,
+        ctx: &egui::Context,
+        run: super::rust_tests::Run,
+        document: u64,
+        revision: u64,
+    ) {
+        self.request_document_run(
+            ctx,
+            document,
+            revision,
+            run.directory.clone(),
+            RunPlan {
+                status: format!("Running {}…", run.name),
+                name: run.name,
+                command: RunCommand::Shell(run.command),
+                regex: r"^\s*--> (.+?):(\d+):(\d+)$".into(),
+                action: "Run tests",
+                variables: build::Variables {
+                    file: run.file,
+                    folder: run.directory,
+                },
+            },
+        );
     }
 
     fn present_build(
@@ -541,7 +894,6 @@ impl HeditApp {
         self.build = BuildState {
             run_id: self.build.run_id.wrapping_add(1),
             problems_revision: self.build.problems_revision.wrapping_add(1),
-            open: true,
             running: Some(running),
             name: name.to_owned(),
             regex: regex::Regex::new(regex)
@@ -598,7 +950,7 @@ impl HeditApp {
         self.build.current = None;
         self.build.locations.clear();
         self.build.problems_revision = self.build.problems_revision.wrapping_add(1);
-        if self.build.open {
+        if self.active_panel() == Some(super::workbench_panel::Panel::Output) {
             self.hide_panel();
         }
     }
@@ -819,6 +1171,48 @@ mod nested_root_tests {
     use super::*;
 
     #[test]
+    fn local_build_confirmation_rejects_a_file_changed_on_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file.py");
+        std::fs::write(&path, "pass\n").unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.settings.build_systems.push(build::BuildSystem {
+            name: "Check".into(),
+            shell_cmd: "echo unexpected run".into(),
+            selector: vec!["python".into()],
+            ..Default::default()
+        });
+        app.open(&ctx, Some(path.clone()));
+        tests::finish_app_job(&mut app, &ctx);
+        app.build(&ctx);
+        tests::finish_app_job(&mut app, &ctx);
+        let review = app.quality.local_run_review.as_ref().unwrap();
+        assert!(
+            matches!(&review.plan.command, RunCommand::Shell(command) if command == "echo unexpected run")
+        );
+        assert_eq!(
+            review.working_directory(),
+            directory.path().canonicalize().unwrap()
+        );
+        assert!(!app.build.running());
+
+        std::fs::write(&path, "# externally changed\n").unwrap();
+        tests::frame(&ctx, &mut app, vec![]);
+        tests::click_label(&ctx, &mut app, "Run build");
+        let started = Instant::now();
+        while app.jobs.is_running() {
+            app.receive(&ctx);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.error.take().unwrap().contains("changed on disk"));
+        assert!(!app.build.running());
+        assert_eq!(app.active().page.text, "pass\n");
+    }
+
+    #[test]
     fn repeating_cancel_does_not_send_another_build_cancel() {
         let directory = tempfile::tempdir().unwrap();
         let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
@@ -923,7 +1317,10 @@ mod nested_root_tests {
         app.poll_build(&ctx);
         assert!(app.build.locations.is_empty());
         assert!(app.build.output.contains("old workspace"));
-        assert!(!app.build.open);
+        assert_ne!(
+            app.active_panel(),
+            Some(super::workbench_panel::Panel::Output)
+        );
         assert_eq!(app.notifications.unread(), unread);
     }
 
@@ -1103,6 +1500,72 @@ mod nested_root_tests {
 
     #[test]
     #[ignore = "requires the disposable SSH fixture from make test-remote-live"]
+    fn ssh_builtin_build_starts_from_the_host_command_review() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = super::super::remote::live_test_workspace(directory.path());
+        let remote = workspace.remote.clone().unwrap();
+        remote.trust(true).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        if app.terminal_onboarding_due() {
+            app.choose_terminal(false);
+        }
+        app.settings.build_system = "Python".into();
+        app.settings.build_systems.clear();
+
+        app.open(&ctx, Some(remote.path("build report.py").unwrap()));
+        tests::finish_app_job(&mut app, &ctx);
+        app.execute(&ctx, Command::Build);
+        let review = app.quality.local_run_review.as_ref().unwrap();
+        assert!(matches!(
+            review.plan.command,
+            RunCommand::Builtin(build::BuiltinBuild::Python)
+        ));
+        let host_path = format!(
+            "{}/build report.py",
+            remote.config.root.trim_end_matches('/')
+        );
+        assert_eq!(
+            review.command_text(),
+            format!("\"python3\" \"-u\" {host_path:?}")
+        );
+        assert_eq!(review.location(), format!("lab:{}", remote.config.root));
+        assert!(!app.build.running());
+        tests::frame(&ctx, &mut app, vec![]);
+        tests::click_label(&ctx, &mut app, "Run build");
+        tests::finish_app_job(&mut app, &ctx);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.build.running() {
+            app.poll_build(&ctx);
+            assert!(Instant::now() < deadline, "{}", app.build.output);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.build.output.contains("build report.py\n"),
+            "{}",
+            app.build.output
+        );
+        assert!(
+            app.build.status.contains("exit code 7"),
+            "{}",
+            app.build.status
+        );
+
+        app.settings.build_systems.push(build::BuildSystem {
+            name: "Python".into(),
+            shell_cmd: "printf 'custom\\n'".into(),
+            selector: vec!["python".into()],
+            ..Default::default()
+        });
+        app.execute(&ctx, Command::Build);
+        let review = app.quality.local_run_review.as_ref().unwrap();
+        assert!(matches!(review.plan.command, RunCommand::Shell(_)));
+        assert_eq!(review.command_text(), "printf 'custom\\n'");
+        remote.disconnect().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the disposable SSH fixture from make test-remote-live"]
     fn remote_project_tasks_review_rerun_cancel_and_publish_problems() {
         use crate::app::tests::finish_app_job;
 
@@ -1204,6 +1667,7 @@ mod nested_root_tests {
         });
         for _ in 0..2 {
             app.build(&ctx);
+            tests::approve_local_run(&ctx, &mut app, "Run build");
             let started = Instant::now();
             while app.build.running() {
                 assert!(started.elapsed() < Duration::from_secs(5));
@@ -1223,48 +1687,148 @@ mod nested_root_tests {
 #[cfg(all(test, unix))]
 mod project_task_tests {
     use super::*;
+    use crate::app::tests::{click_label, finish_app_job, frame, key, text_rect};
 
     #[test]
-    fn project_task_runs_and_repeats_from_its_working_directory() {
+    fn task_review_rejects_a_replacement_working_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("sample.hedit-project");
+        let working = directory.path().join("working");
+        std::fs::create_dir(&working).unwrap();
+        std::fs::write(
+            &project,
+            r#"{"tasks":[{"name":"Check","shell_cmd":"echo checked","working_dir":"working"}]}"#,
+        )
+        .unwrap();
+        let review = LocalRunReview::project_task(project, "Check", PathBuf::new()).unwrap();
+        assert!(review.check().is_ok());
+
+        std::fs::rename(&working, directory.path().join("original")).unwrap();
+        std::fs::create_dir(&working).unwrap();
+        assert!(review.check().is_err());
+    }
+
+    #[test]
+    fn local_task_review_gates_the_picker_and_the_rerun_shortcut() {
         let directory = tempfile::tempdir().unwrap();
         let working = directory.path().join("scripts");
+        let next = directory.path().join("next");
         std::fs::create_dir(&working).unwrap();
+        std::fs::create_dir(&next).unwrap();
         let path = directory.path().join("sample.hedit-project");
         let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
         let ctx = egui::Context::default();
         let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
-        app.quality.project_path = Some(path);
-        app.quality.project_tasks.push(hedit::projects::Task {
+        app.quality.project_path = Some(path.clone());
+        let mut project = hedit::projects::Project::default();
+        project.tasks.push(hedit::projects::Task {
             name: "Record run".into(),
             shell_cmd: "printf 'task\\n' >> runs.txt".into(),
             working_dir: "scripts".into(),
             file_regex: String::new(),
         });
+        let save = |project: &hedit::projects::Project| {
+            std::fs::write(&path, serde_json::to_vec(project).unwrap()).unwrap();
+        };
+        save(&project);
+        app.quality.project_tasks = project.tasks.clone();
 
-        app.run_project_task(&ctx, "Record run");
-        for invocation in 1..=2 {
+        let choose_task = |app: &mut HeditApp| {
+            app.execute(&ctx, Command::RunProjectTask);
+            frame(&ctx, app, vec![]);
+            frame(&ctx, app, vec![key(Key::Enter, Modifiers::NONE)]);
+            finish_app_job(app, &ctx);
+        };
+        let wait_for_build = |app: &mut HeditApp| {
             let started = Instant::now();
-            while app.build.running.is_some() {
+            while app.build.running() {
                 app.poll_build(&ctx);
                 assert!(started.elapsed() < Duration::from_secs(5));
-                std::thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(5));
             }
-            assert!(app.error.is_none(), "{:?}", app.error);
-            assert_eq!(
-                std::fs::read_to_string(working.join("runs.txt")).unwrap(),
-                "task\n".repeat(invocation)
+        };
+        let rerun = |app: &mut HeditApp| {
+            frame(
+                &ctx,
+                app,
+                vec![key(
+                    Key::B,
+                    Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT,
+                )],
             );
-            if invocation == 1 {
-                use crate::app::tests::{frame, key};
-                frame(
-                    &ctx,
-                    &mut app,
-                    vec![key(
-                        Key::B,
-                        Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT,
-                    )],
-                );
-            }
+            finish_app_job(app, &ctx);
+        };
+        let click_run = |app: &mut HeditApp| {
+            frame(&ctx, app, vec![]);
+            click_label(&ctx, app, "Run task");
+        };
+
+        choose_task(&mut app);
+        assert!(app.quality.local_run_review.is_some());
+        assert!(!app.build.running());
+        frame(&ctx, &mut app, vec![]);
+        let output = frame(&ctx, &mut app, vec![]);
+        for label in [
+            working.canonicalize().unwrap().to_string_lossy().as_ref(),
+            &project.tasks[0].shell_cmd,
+            "Run task",
+        ] {
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    text_rect(&shape.shape, label)
+                        .is_some_and(|rect| shape.clip_rect.contains_rect(rect))
+                }),
+                "missing visible task review field {label:?}"
+            );
         }
+        frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(app.quality.local_run_review.is_none());
+        assert!(!working.join("runs.txt").exists());
+        assert!(app.quality.last_project_task.is_none());
+
+        choose_task(&mut app);
+        click_run(&mut app);
+        finish_app_job(&mut app, &ctx);
+        wait_for_build(&mut app);
+        assert_eq!(
+            std::fs::read_to_string(working.join("runs.txt")).unwrap(),
+            "task\n"
+        );
+
+        rerun(&mut app);
+        assert!(app.quality.local_run_review.is_some());
+        let run_id = app.build.run_id;
+        project.tasks[0].shell_cmd = "printf 'updated\n' >> runs.txt".into();
+        project.tasks[0].working_dir = "next".into();
+        save(&project);
+        click_run(&mut app);
+        let started = Instant::now();
+        while app.jobs.is_running() {
+            app.receive(&ctx);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.error.take().unwrap().contains("changed"));
+        assert_eq!(app.build.run_id, run_id);
+        assert!(!next.join("runs.txt").exists());
+
+        rerun(&mut app);
+        let review = app.quality.local_run_review.as_ref().unwrap();
+        assert_eq!(review.working_directory(), next.canonicalize().unwrap());
+        assert!(
+            matches!(&review.plan.command, RunCommand::Shell(command) if *command == project.tasks[0].shell_cmd)
+        );
+        assert_eq!(app.build.run_id, run_id);
+        click_run(&mut app);
+        finish_app_job(&mut app, &ctx);
+        wait_for_build(&mut app);
+        assert_eq!(
+            std::fs::read_to_string(working.join("runs.txt")).unwrap(),
+            "task\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(next.join("runs.txt")).unwrap(),
+            "updated\n"
+        );
     }
 }

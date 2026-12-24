@@ -467,6 +467,11 @@ impl Session {
     /// Terminate this shell while retaining its screen and scrollback.
     pub fn stop(&mut self) {
         self.hang_up();
+        // A stopped local PTY keeps its visible screen. Its reader can still
+        // deliver queued shell output after hang_up returns.
+        if self.master.is_some() {
+            self.output = mpsc::sync_channel(0).1;
+        }
         self.running = false;
         self.status = "Stopped".into();
     }

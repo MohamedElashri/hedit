@@ -11,7 +11,10 @@ on:
       - 'crates/hedit-protocol/**'
       - 'crates/hedit-broker/**'
       - 'crates/hedit-plugin/**'
+      - 'crates/hedit-core/src/file_io.rs'
       - 'crates/hedit-core/src/file_io/**'
+      - 'crates/hedit-core/src/private_io.rs'
+      - 'crates/hedit-core/src/private_io/**'
       - 'schemas/plugin-manifest.schema.json'
       - 'src/app.rs'
       - 'src/app/pdf_viewer.rs'
@@ -21,6 +24,7 @@ on:
       - 'src/app/extensions.rs'
       - 'src/app/extensions/distribution.rs'
       - 'src/app/extensions/manager.rs'
+      - 'src/app/extensions/manager/tests.rs'
       - 'src/app/extensions/manifest.rs'
       - 'src/app/extensions/viewer.rs'
       - 'src/app/extensions/catalog.rs'
@@ -39,6 +43,11 @@ on:
       - 'tests/fixtures/viewer/**'
       - '.github/workflows/pdf-viewer.yml'
   workflow_dispatch:
+    inputs:
+      validation_only:
+        description: Run native PDF tests without uploading development packages
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -54,11 +63,13 @@ jobs:
         include:
           - {runner: ubuntu-24.04, target: linux-x86_64, binary: hedit-pdf-worker}
           - {runner: ubuntu-24.04-arm, target: linux-aarch64, binary: hedit-pdf-worker}
-          - {runner: macos-15, target: macos-universal, binary: hedit-pdf-worker}
-          - {runner: macos-15-intel, target: macos-universal, binary: hedit-pdf-worker}
+          - {runner: macos-15, target: macos-aarch64, binary: hedit-pdf-worker}
           - {runner: windows-2025, target: windows-x86_64, binary: hedit-pdf-worker.exe}
     env:
       CARGO_BUILD_JOBS: 4
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_TARGET_DIR: target/pdf-worker-ci
       RUSTFLAGS: ${{ matrix.target == 'windows-x86_64' && '-C target-feature=+crt-static' || '' }}
       MACOSX_DEPLOYMENT_TARGET: '11.0'
@@ -82,19 +93,16 @@ jobs:
           BINARY: ${{ matrix.binary }}
         run: |
           mkdir -p dist/pdf-worker
+          cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml
+          cp "target/pdf-worker-ci/release/$BINARY" "dist/pdf-worker/$BINARY"
           if [[ "$RUNNER_OS" == macOS ]]; then
-            rustup target add aarch64-apple-darwin x86_64-apple-darwin
-            cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml --target aarch64-apple-darwin
-            cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml --target x86_64-apple-darwin
-            lipo -create "target/pdf-worker-ci/aarch64-apple-darwin/release/$BINARY" "target/pdf-worker-ci/x86_64-apple-darwin/release/$BINARY" -output "dist/pdf-worker/$BINARY"
-            lipo "dist/pdf-worker/$BINARY" -verify_arch arm64 x86_64
+            test "$(lipo -archs "dist/pdf-worker/$BINARY")" = arm64
             codesign --force --sign - "dist/pdf-worker/$BINARY"
             codesign --verify --strict "dist/pdf-worker/$BINARY"
-          else
-            cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml
-            cp "target/pdf-worker-ci/release/$BINARY" "dist/pdf-worker/$BINARY"
           fi
       - name: Verify native viewer limits and cancellation
+        # PR CI covers the shared runners. A manual run can run on its own.
+        if: github.event_name == 'workflow_dispatch'
         run: cargo test --locked -p hedit-broker --test native_viewer
       - name: Run actual PDF fixtures through the production broker
         env:
@@ -111,17 +119,24 @@ jobs:
           BINARY: ${{ matrix.binary }}
         run: python scripts/package-pdf-viewer.py --artifact "$TARGET=dist/pdf-worker/$BINARY" --license-target "$TARGET" --output dist/pdf-worker
       - name: Check signed and bundled imports, native tabs, reload and revocation
-        if: runner.os == 'Linux'
+        if: runner.os != 'Windows'
         env:
           BINARY: ${{ matrix.binary }}
           HEDIT_BUNDLED_PDF: dist/pdf-worker
         run: |
+          umask 077
           cargo build --locked --no-default-features --bin hedit
           export HEDIT_PDF_TEST_WORKER="$PWD/dist/pdf-worker/$BINARY"
           export HEDIT_PDF_TEST_EDITOR="$PWD/target/pdf-worker-ci/debug/hedit"
-          export TMPDIR="$(mktemp -d "$PWD/target/pdf-test.XXXXXX")"
-          cargo test --locked --no-default-features --bin hedit bundled_
-          cargo test --locked --no-default-features --bin hedit worker_renders_and_reloads_read_only_tab -- --ignored --test-threads=1
+          TMPDIR="$(mktemp -d "$PWD/target/pdf-test.XXXXXX")"
+          export TMPDIR
+          cargo test --locked --no-default-features --bin hedit -- \
+            --include-ignored --exact --test-threads=1 \
+            app::extensions::catalog::viewer::tests::bundled_worker_requires_review_and_a_current_descriptor \
+            app::extensions::manager::tests::settings_installs_and_uninstalls_the_bundled_viewer \
+            app::extensions::manager::tests::failed_bundled_viewer_change_preserves_the_active_approval \
+            app::pdf_viewer::tests::signed_worker_renders_and_reloads_read_only_tab \
+            app::pdf_viewer::tests::bundled_worker_renders_and_reloads_read_only_tab
       - name: Verify the development archive after extraction
         env:
           BINARY: ${{ matrix.binary }}
@@ -135,6 +150,7 @@ jobs:
             test -x "target/pdf-worker-extracted/$BINARY"
           fi
       - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !inputs.validation_only }}
         with:
           path: dist/unsigned-pdf-viewer-${{ matrix.target }}-${{ matrix.runner }}.tar.gz
           archive: false

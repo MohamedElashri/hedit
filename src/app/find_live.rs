@@ -488,7 +488,10 @@ impl HeditApp {
                         && !modifiers.ctrl
                         && !modifiers.alt
                         && !modifiers.command
-                        || find_focus && *key == egui::Key::Enter)
+                        || find_focus
+                            && *key == egui::Key::Enter
+                            && (modifiers.matches_exact(Modifiers::NONE)
+                                || modifiers.matches_exact(Modifiers::SHIFT)))
                 }
                 egui::Event::Text(_)
                 | egui::Event::Paste(_)

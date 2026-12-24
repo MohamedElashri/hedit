@@ -6,17 +6,17 @@ mod provenance;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
+use crate::process_output::{self, WaitError};
 pub use install::Installation;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub const REPOSITORY: &str = "MohamedElashri/hedit";
@@ -81,7 +81,10 @@ impl Release {
             return Err("In-app updates support x86-64 and ARM64.".into());
         }
         let (package, extension) = if cfg!(target_os = "macos") {
-            (format!("hedit-{version}-macos-universal"), "zip")
+            if arch != "aarch64" {
+                return Err("macOS updates require Apple Silicon.".into());
+            }
+            (format!("hedit-{version}-macos-aarch64"), "zip")
         } else {
             (format!("hedit-{version}-linux-{arch}"), "tar.gz")
         };
@@ -142,7 +145,7 @@ impl Client {
         let allowed = [
             format!("hedit-remote-{version}-linux-x86_64"),
             format!("hedit-remote-{version}-linux-aarch64"),
-            format!("hedit-remote-{version}-macos-universal"),
+            format!("hedit-remote-{version}-macos-aarch64"),
         ];
         if !allowed.iter().any(|n| n == name) {
             return Err("Invalid SSH helper asset name.".into());
@@ -317,16 +320,7 @@ assert args[9:] == ['--cert-identity', 'https://github.com/{REPOSITORY}/.github/
 }
 
 fn read_text(file: &File, limit: u64) -> Result<String, String> {
-    let mut file = file.try_clone().map_err(error)?;
-    file.seek(SeekFrom::Start(0)).map_err(error)?;
-    let mut text = String::new();
-    file.take(limit + 1)
-        .read_to_string(&mut text)
-        .map_err(error)?;
-    if text.len() as u64 > limit {
-        return Err("Tool output exceeded its size limit.".into());
-    }
-    Ok(text)
+    process_output::read_text(file, limit).map_err(error)
 }
 fn run_tool(
     command: &mut Command,
@@ -354,7 +348,7 @@ fn run_tool_cancellable(
     // A just-written executable can briefly be "text file busy" while another
     // thread's fork still holds it open; retry as Cargo does.
     let mut attempts = 0;
-    let mut child = loop {
+    let child = loop {
         match command.spawn() {
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 => {
                 attempts += 1;
@@ -366,39 +360,27 @@ fn run_tool_cancellable(
             }
         }
     };
-    let started = Instant::now();
-    loop {
-        let cancelled = cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
-        let oversized = output.metadata().map_err(error)?.len() > limit
-            || stderr.metadata().map_err(error)?.len() > 64 * 1024;
-        if cancelled || oversized || started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(if cancelled {
-                "SSH connection cancelled."
-            } else if oversized {
-                "Tool output exceeded its size limit."
-            } else {
-                "Update tool timed out."
-            }
-            .into());
-        }
-        if let Some(status) = child.try_wait().map_err(error)? {
-            if status.success() {
-                if output.metadata().map_err(error)?.len() > limit
-                    || stderr.metadata().map_err(error)?.len() > 64 * 1024
-                {
-                    return Err("Tool output exceeded its size limit.".into());
-                }
-                return Ok(());
-            }
-            return Err(format!(
-                "Tool failed ({status}): {}",
-                read_text(&stderr, 64 * 1024)?.trim()
-            ));
-        }
-        thread::sleep(Duration::from_millis(20));
+    const STDERR_LIMIT: u64 = 64 * 1024;
+    let status = process_output::wait(
+        child,
+        (output, limit),
+        (&stderr, STDERR_LIMIT),
+        timeout,
+        cancel,
+    )
+    .map_err(|error| match error {
+        WaitError::Cancelled => "SSH connection cancelled.".into(),
+        WaitError::TooLarge => "Tool output exceeded its size limit.".into(),
+        WaitError::TimedOut => "Update tool timed out.".into(),
+        WaitError::Io(error) => error.to_string(),
+    })?;
+    if status.success() {
+        return Ok(());
     }
+    Err(format!(
+        "Tool failed ({status}): {}",
+        read_text(&stderr, STDERR_LIMIT)?.trim()
+    ))
 }
 pub fn verify_checksum(archive: &Path, checksum: &str, name: &str) -> Result<(), String> {
     let line = checksum.trim_end_matches('\n');

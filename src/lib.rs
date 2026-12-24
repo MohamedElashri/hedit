@@ -13,6 +13,7 @@ pub mod intelligence;
 pub mod ipc;
 pub mod markup;
 pub mod plugin_options;
+mod process_output;
 pub mod projects;
 pub mod session;
 pub mod settings;
@@ -45,11 +46,15 @@ pub type SharedDocument = Arc<Mutex<Document>>;
 
 #[derive(Default)]
 pub struct Editor {
-    documents: Mutex<HashMap<u64, SharedDocument>>,
+    documents: Mutex<HashMap<u64, DocumentEntry>>,
     next_id: AtomicU64,
-    ephemeral: Mutex<std::collections::HashSet<u64>>,
     membership: Mutex<Membership>,
     document_lifetimes: Mutex<HashMap<u64, hedit_core::lifetime::Lifetime>>,
+}
+
+struct DocumentEntry {
+    shared: SharedDocument,
+    ephemeral: bool,
 }
 
 #[derive(Default)]
@@ -67,14 +72,25 @@ impl Editor {
             .lock()
             .map_err(|e| e.to_string())?
             .get(&id)
-            .cloned()
+            .map(|entry| entry.shared.clone())
             .ok_or_else(|| "The document is no longer open.".into())
     }
     pub fn is_ephemeral(&self, id: u64) -> bool {
-        self.ephemeral
+        self.documents
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&id)
+            .get(&id)
+            .is_some_and(|entry| entry.ephemeral)
+    }
+    pub(crate) fn get_local_checkpoint_document(&self, id: u64) -> Result<SharedDocument, String> {
+        let documents = self.documents.lock().map_err(|e| e.to_string())?;
+        let entry = documents
+            .get(&id)
+            .ok_or("The document is no longer open.")?;
+        if entry.ephemeral {
+            return Err("Remote workspace content cannot be saved to local recovery.".into());
+        }
+        Ok(entry.shared.clone())
     }
     pub fn insert(&self, doc: Document) -> Result<(), String> {
         let mut membership = self.membership.lock().map_err(|e| e.to_string())?;
@@ -83,16 +99,16 @@ impl Editor {
             .lock()
             .map_err(|e| e.to_string())?
             .insert(doc.id, Default::default());
-        if doc.is_ephemeral() {
-            self.ephemeral
-                .lock()
-                .map_err(|e| e.to_string())?
-                .insert(doc.id);
-        }
+        let id = doc.id;
+        let entry = DocumentEntry {
+            ephemeral: doc.is_ephemeral(),
+            shared: Arc::new(Mutex::new(doc)),
+        };
         self.documents
             .lock()
             .map_err(|e| e.to_string())?
-            .insert(doc.id, Arc::new(Mutex::new(doc)));
+            .insert(id, entry);
+        membership.followed.remove(&id);
         membership.generation = membership.generation.wrapping_add(1);
         Ok(())
     }
@@ -107,6 +123,7 @@ impl Editor {
             .lock()
             .map_err(|e| e.to_string())?
             .remove(&id);
+        membership.followed.remove(&id);
         membership.generation = membership.generation.wrapping_add(1);
         Ok(())
     }
@@ -197,7 +214,7 @@ impl Editor {
             .lock()
             .map_err(|e| e.to_string())?
             .values()
-            .cloned()
+            .map(|entry| entry.shared.clone())
             .collect();
         Ok((membership.generation, documents))
     }
@@ -280,3 +297,38 @@ impl Drop for WorkspaceFreeze {
 pub mod advanced;
 
 pub mod remote;
+
+#[cfg(test)]
+mod document_membership_tests {
+    use super::*;
+
+    #[test]
+    fn replacing_a_closed_document_drops_its_remote_and_follow_state() {
+        let editor = Arc::new(Editor::default());
+        let id = editor.id();
+        let remote = Document::remote_memory(
+            id,
+            "hedit-ssh:project/file.txt".into(),
+            String::new(),
+            0,
+            false,
+            "utf-8".into(),
+            false,
+        )
+        .unwrap();
+        editor.insert(remote).unwrap();
+        editor.set_followed(id, true).unwrap();
+        assert!(editor.is_ephemeral(id));
+        assert!(editor.get_local_checkpoint_document(id).is_err());
+        editor.remove(id).unwrap();
+        assert!(!editor.is_ephemeral(id));
+
+        editor.insert(Document::empty(id)).unwrap();
+        let document = editor.get_local_checkpoint_document(id).unwrap();
+        let revision = document.lock().unwrap().info().revision;
+        let (generation, _) = editor.document_set().unwrap();
+        let _freeze = editor
+            .freeze_workspace(generation, 1, &[(id, revision)])
+            .unwrap();
+    }
+}

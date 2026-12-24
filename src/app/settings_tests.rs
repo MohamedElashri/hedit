@@ -21,13 +21,8 @@ fn refocus(ctx: &egui::Context, app: &mut HeditApp) {
         events: vec![egui::Event::WindowFocused(true)],
         ..Default::default()
     };
-    let _ = crate::app::tests::run_pass(ctx, input, |ctx| {
-        ctx.root_ui(|root| eframe::App::ui(app, root, &mut fake_frame()))
-    });
-}
-
-fn fake_frame() -> eframe::Frame {
-    eframe::Frame::_new_kittest()
+    let mut output = super::tests::run_app_frame(ctx, app, input);
+    output.textures_delta.clear();
 }
 
 #[test]
@@ -457,11 +452,13 @@ fn key_bindings_are_recorded_by_pressing_keys_and_saved() {
     assert_eq!(app.shortcut_text(Command::Find), "");
     assert!(app.notice.contains("Find"));
     app.flush_settings();
-    let saved = std::fs::read_to_string(directory.path().join("config/keybindings.json")).unwrap();
-    assert!(
-        saved.contains("\"goto\"") && saved.contains("Primary+F"),
-        "{saved}"
-    );
+    drop(app);
+    let (ctx, mut app) = app_in(directory.path(), None);
+    assert_eq!(app.shortcut_text(Command::Goto), Command::Find.shortcut());
+    assert_eq!(app.shortcut_text(Command::Find), "");
+    frame(&ctx, &mut app, vec![key(Key::F, Modifiers::COMMAND)]);
+    assert!(app.goto_open);
+    assert!(!app.find_open);
     // Reset restores the default.
     app.set_binding(Command::Find, None);
     assert_eq!(

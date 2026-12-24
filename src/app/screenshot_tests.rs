@@ -94,6 +94,7 @@ struct Scene {
     ctx: egui::Context,
     app: HeditApp,
     textures: HashMap<egui::TextureId, egui::ColorImage>,
+    size: egui::Vec2,
 }
 impl Scene {
     fn new(light: bool) -> Self {
@@ -143,7 +144,7 @@ impl Scene {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(SCALE);
         ctx.global_style_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
-        settings_store::fallback_fonts();
+        settings_store::initialize_fallback_fonts();
         settings_store::set_editor_font(&ctx, None);
         let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
         app.set_theme(
@@ -155,6 +156,7 @@ impl Scene {
             })
             .unwrap(),
         );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
         app.settings.font_size = 16.0;
         app.settings.caret_blink = false;
         app.settings.terminal_onboarding_complete = true;
@@ -164,34 +166,12 @@ impl Scene {
             ctx,
             app,
             textures: HashMap::new(),
+            size: SIZE,
         }
     }
     fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
-        self.app.project.poll();
-        self.app.receive(&self.ctx);
-        self.app.poll_terminal(&self.ctx);
-        let mut output = self.ctx.run_pass(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
-                focused: true,
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                self.app.poll_source_control(ctx);
-                self.app.shortcuts(ctx);
-                ctx.root_ui(|root| self.app.chrome(root));
-                ctx.root_ui(|root| self.app.search_panel(root));
-                ctx.root_ui(|root| self.app.workbench_panel(root));
-                ctx.root_ui(|root| self.app.editor(root));
-                self.app.quality_windows(ctx);
-                self.app.preferences(ctx);
-                self.app.buffer_tools(ctx);
-                self.app.close_dialog(ctx);
-                self.app.language_information(ctx);
-                self.app.notification_center(ctx);
-            },
-        );
+        let mut output =
+            super::tests::frame_with_textures(&self.ctx, &mut self.app, events, self.size);
         for (id, delta) in output
             .textures_delta
             .set
@@ -286,7 +266,7 @@ impl Scene {
             super::rtl_tests::rasterize_with_textures(
                 &self.ctx,
                 frame,
-                SIZE,
+                self.size,
                 SCALE,
                 &self.textures,
             ),
@@ -297,6 +277,35 @@ impl Scene {
 impl Drop for Scene {
     fn drop(&mut self) {
         settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+    }
+}
+
+#[test]
+#[ignore = "writes the workbench visual review matrix to HEDIT_PREVIEW_DIR"]
+fn export_workbench_visual_matrix() {
+    let output =
+        PathBuf::from(std::env::var_os("HEDIT_PREVIEW_DIR").expect("set HEDIT_PREVIEW_DIR"));
+    std::fs::create_dir_all(&output).unwrap();
+    for (light, theme) in [(false, "ink"), (true, "paper")] {
+        for (size, width) in [(SIZE, "normal"), (egui::vec2(720.0, 480.0), "minimum")] {
+            let mut scene = Scene::new(light);
+            scene.size = size;
+            if width == "minimum" {
+                scene.app.settings.ui_font_size = 20.0;
+            }
+            scene.save(&output, &format!("{theme}-{width}-editor"));
+            scene.app.show_search_sidebar();
+            scene.app.quality.folder_query = "readings".into();
+            scene.app.folder_search(&scene.ctx, false);
+            scene.wait(|app| app.quality.folder_task.is_none());
+            scene.save(&output, &format!("{theme}-{width}-search"));
+            scene.app.open_preferences(PreferencesPage::Appearance);
+            scene.save(&output, &format!("{theme}-{width}-settings"));
+            scene.app.preferences_open = false;
+            scene.app.sidebar = workbench_navigation::Sidebar::Files;
+            scene.app.split(1);
+            scene.save(&output, &format!("{theme}-{width}-split"));
+        }
     }
 }
 
@@ -329,8 +338,8 @@ fn export_readme_screenshots() {
     drop(scene);
 
     let mut scene = Scene::new(false);
+    scene.app.execute(&scene.ctx, Command::FindFiles);
     scene.app.quality.folder_query = "readings".into();
-    scene.app.quality.folders_open = true;
     scene.app.folder_search(&scene.ctx, false);
     scene.wait(|app| app.quality.folder_task.is_none());
     assert!(scene.app.quality.results.hits.len() >= 5);

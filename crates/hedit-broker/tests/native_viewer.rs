@@ -311,6 +311,7 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(10)
 }
 
+#[track_caller]
 fn wait<T>(mut poll: impl FnMut() -> Option<T>) -> T {
     let deadline = deadline();
     loop {
@@ -326,23 +327,26 @@ fn finished(viewer: &Viewer) -> Result<(), Error> {
     wait(|| viewer.finished())
 }
 
+#[track_caller]
 fn event(viewer: &Viewer) -> Event {
+    let caller = std::panic::Location::caller();
     wait(|| {
         if let Some(event) = viewer.take() {
             return Some(event);
         }
-        assert!(
-            viewer.finished().is_none(),
-            "viewer stopped waiting for event"
-        );
+        if let Some(result) = viewer.finished() {
+            panic!("{caller}: viewer stopped while awaiting event: {result:?}");
+        }
         None
     })
 }
 
+#[track_caller]
 fn opened(viewer: &Viewer) {
     assert!(matches!(event(viewer), Event::Opened { pages: 2 }));
 }
 
+#[track_caller]
 fn page_info(viewer: &Viewer) {
     viewer
         .request(Demand::PageInfo(wire::PageRange { first: 0, count: 1 }))

@@ -1,4 +1,5 @@
 //! Opt-in setup and the integrated terminal surface.
+use super::workbench_panel::Panel;
 use super::*;
 
 #[cfg(feature = "terminal")]
@@ -10,7 +11,6 @@ mod tabs;
 
 #[derive(Default)]
 pub(super) struct TerminalState {
-    pub open: bool,
     binding_prefix: Option<egui::KeyboardShortcut>,
     #[cfg(feature = "terminal")]
     pub focus: bool,
@@ -349,8 +349,7 @@ impl HeditApp {
             .clicked()
         {
             self.preferences_open = false;
-            self.terminal.open = false;
-            self.toggle_terminal(ui.ctx());
+            self.focus_terminal_command(ui.ctx());
         }
     }
 
@@ -397,7 +396,7 @@ impl HeditApp {
 
     pub(super) fn sync_terminal(&mut self) {
         if !self.settings.terminal_enabled {
-            self.focus_editor |= self.terminal.open;
+            self.close_terminal_panel();
             self.terminal = TerminalState::default();
         }
     }
@@ -408,7 +407,7 @@ impl HeditApp {
         }
         #[cfg(feature = "terminal")]
         {
-            if self.terminal.open {
+            if self.visible_panel() == Some(Panel::Terminal) {
                 self.hide_panel();
                 ctx.memory_mut(|m| m.surrender_focus(input_id()));
                 return;
@@ -417,10 +416,11 @@ impl HeditApp {
                 self.new_terminal(ctx);
             }
             if !self.terminal.tabs.is_empty() {
-                self.set_panel(super::workbench_panel::Panel::Terminal);
+                self.distraction_free = false;
+                self.set_panel(Panel::Terminal);
             }
-            self.terminal.focus = self.terminal.open;
-            self.focus_editor = !self.terminal.open;
+            self.terminal.focus = self.visible_panel() == Some(Panel::Terminal);
+            self.focus_editor = !self.terminal.focus;
         }
         #[cfg(not(feature = "terminal"))]
         let _ = ctx;
@@ -444,23 +444,17 @@ impl HeditApp {
                 })
                 .unwrap_or_else(|| remote.root());
         }
-        self.workspace
-            .folders
-            .iter()
-            .filter(|f| file.as_ref().is_some_and(|p| p.starts_with(&f.path)))
-            .max_by_key(|f| PathBuf::from(&f.path).components().count())
-            .or_else(|| self.workspace.folders.first())
-            .map(|f| PathBuf::from(&f.path))
-            .or_else(|| file.and_then(|p| p.parent().map(std::path::Path::to_path_buf)))
-            .unwrap_or_else(|| {
+        file.as_deref()
+            .and_then(|path| self.workspace.containing_root(path))
+            .or_else(|| {
                 self.workspace
-                    .remote
-                    .as_ref()
-                    .map(|r| r.root())
-                    .unwrap_or_else(|| {
-                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                    })
+                    .folders
+                    .first()
+                    .map(|folder| std::path::Path::new(&folder.path))
             })
+            .or_else(|| file.as_deref().and_then(std::path::Path::parent))
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
     }
 
     pub(super) fn new_terminal(&mut self, ctx: &egui::Context) {
@@ -500,7 +494,8 @@ impl HeditApp {
                         layout: None,
                     });
                     self.terminal.active = self.terminal.tabs.len() - 1;
-                    self.set_panel(super::workbench_panel::Panel::Terminal);
+                    self.distraction_free = false;
+                    self.set_panel(Panel::Terminal);
                     self.terminal.focus = true;
                     self.terminal.binding_prefix = None;
                     self.focus_editor = false;
@@ -529,8 +524,8 @@ impl HeditApp {
                 .active
                 .min(self.terminal.tabs.len().saturating_sub(1));
             self.terminal.binding_prefix = None;
-            if self.terminal.open && self.terminal.tabs.is_empty() {
-                self.hide_panel();
+            if self.terminal.tabs.is_empty() {
+                self.close_terminal_panel();
                 ctx.memory_mut(|m| m.surrender_focus(input_id()));
             }
         }
@@ -616,24 +611,14 @@ impl HeditApp {
             && !self.palette
             && !self.jobs.is_running()
             && !self.closing
-            && !self.overridden(Command::Terminal)
-            && ctx.input_mut(|i| {
-                i.consume_key(
-                    if cfg!(target_os = "macos") {
-                        Modifiers::CTRL
-                    } else {
-                        Modifiers::COMMAND
-                    },
-                    Key::Backtick,
-                )
-            })
+            && self.dispatch_default_key(ctx, Command::Terminal)
         {
-            self.execute(ctx, Command::Terminal);
             return true;
         }
         // egui only installs a focus lock after one full focused frame. Keep
         // Escape/Tab/arrows in the terminal on the first frame after opening it.
-        if self.terminal.open
+        let visible = self.visible_panel() == Some(Panel::Terminal);
+        if visible
             && ctx.memory(|m| m.had_focus_last_frame(input_id()) && m.focused().is_none())
             && ctx.input(|i| {
                 i.key_pressed(Key::Escape)
@@ -646,7 +631,7 @@ impl HeditApp {
         {
             ctx.memory_mut(|m| m.request_focus(input_id()));
         }
-        if !self.terminal.open
+        if !visible
             || self.preferences_open
             || self.palette
             || self.open_menu.is_some()
@@ -655,25 +640,21 @@ impl HeditApp {
         {
             return false;
         }
-        let shift = Modifiers {
-            shift: true,
-            ..Modifiers::COMMAND
-        };
         if self.terminal_bindings(ctx) {
             return true;
         }
-        for (modifiers, key, command) in [
-            (Modifiers::COMMAND, Key::Comma, Command::Settings),
-            (shift, Key::P, Command::Palette),
-            (shift, Key::T, Command::NewTerminal),
-            (shift, Key::W, Command::CloseTerminal),
-            (Modifiers::CTRL, Key::PageUp, Command::PreviousTerminal),
-            (Modifiers::CTRL, Key::PageDown, Command::NextTerminal),
-        ] {
-            if !self.overridden(command) && ctx.input_mut(|i| i.consume_key(modifiers, key)) {
-                self.execute(ctx, command);
-                return true;
-            }
+        if self.dispatch_default_keys(
+            ctx,
+            &[
+                Command::Settings,
+                Command::Palette,
+                Command::NewTerminal,
+                Command::CloseTerminal,
+                Command::PreviousTerminal,
+                Command::NextTerminal,
+            ],
+        ) {
+            return true;
         }
         #[cfg(feature = "terminal")]
         self.terminal_input(ctx);
@@ -691,33 +672,11 @@ impl HeditApp {
         let bindings: Vec<_> = self
             .configured_bindings()
             .iter()
-            .filter_map(|binding| Some((binding.command.builtin()?, binding)))
-            .filter(|(command, b)| {
-                !b.editor_only
-                    && matches!(
-                        command,
-                        Command::FocusExplorer
-                            | Command::FocusGroup1
-                            | Command::FocusGroup2
-                            | Command::FocusGroup3
-                            | Command::FocusGroup4
-                            | Command::FocusEditor
-                            | Command::FocusSearch
-                            | Command::FocusTerminal
-                            | Command::TogglePanel
-                            | Command::MaximizePanel
-                            | Command::Terminal
-                            | Command::NewTerminal
-                            | Command::CloseTerminal
-                            | Command::NextTerminal
-                            | Command::PreviousTerminal
-                            | Command::RestartTerminal
-                            | Command::TerminalSettings
-                            | Command::Settings
-                            | Command::Palette
-                    )
+            .filter_map(|resolved| {
+                let command = resolved.binding.command.builtin()?;
+                (Self::terminal_binding(command) && !resolved.binding.editor_only)
+                    .then(|| (command, resolved.keys.clone()))
             })
-            .filter_map(|(command, b)| chords::parse(&b.shortcut).ok().map(|keys| (command, keys)))
             .collect();
         let Some((key, modifiers)) = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
@@ -1020,9 +979,9 @@ mod surface {
                 }
             }
             let font_data = if self.settings.terminal_font.is_some() {
-                self.terminal_font.as_ref()
+                self.terminal_font.as_deref()
             } else {
-                self.editor_font.as_ref()
+                self.editor_font.as_deref()
             };
             let TerminalState {
                 tabs,
@@ -1085,7 +1044,7 @@ mod surface {
         theme: &'a Theme,
         font: FontId,
         bidi: bool,
-        editor: Option<&'a (Vec<u8>, u32)>,
+        editor: Option<&'a egui::FontData>,
         palette: Option<&'a [hedit::theme::Rgb; 16]>,
     }
 
@@ -1416,7 +1375,8 @@ mod directory_tests {
         app.settings.terminal_enabled = true;
         app.new_terminal_in(&ctx, Some(work.clone()));
         assert_eq!(app.terminal.active_session().unwrap().directory, work);
-        assert!(app.terminal.open && app.terminal.focus);
+        assert_eq!(app.visible_panel(), Some(Panel::Terminal));
+        assert!(app.terminal.focus);
     }
 
     #[test]

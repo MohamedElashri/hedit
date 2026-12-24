@@ -32,7 +32,7 @@ from remote_test_network import LoopbackShaper
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FRAME = 65536
-PROTOCOL_VERSION = 15
+PROTOCOL_VERSION = 16
 ARGS = None
 LAB = None
 
@@ -92,6 +92,7 @@ class Lab:
         # Short names leave room for the worker's Unix socket path.
         self.temp = tempfile.TemporaryDirectory(prefix="ssh-", dir=work_dir)
         self.base = Path(self.temp.name).resolve()
+        self.remote_home = self.base / "remote-home"
         self.host_key = self.base / "host-key"
         self.client_key = self.base / "client-key"
         self.wrong_key = self.base / "wrong-host-key"
@@ -136,8 +137,7 @@ class Lab:
     LocalForward 127.0.0.1:{self.forward_port} 127.0.0.1:1
 """)
         config = self.base / "sshd.conf"
-        remote_home = self.base / "remote-home"
-        remote_home.mkdir(mode=0o700)
+        self.remote_home.mkdir(mode=0o700)
         config.write_text(f"""Port {self.server_port}
 ListenAddress 127.0.0.1
 HostKey {config_value(self.host_key)}
@@ -149,7 +149,7 @@ PubkeyAuthentication yes
 UsePAM no
 PermitUserRC no
 PermitUserEnvironment no
-SetEnv {config_value('HOME=' + str(remote_home))} {config_value('ZDOTDIR=' + str(remote_home))} ENV=/dev/null BASH_ENV=/dev/null
+SetEnv {config_value('HOME=' + str(self.remote_home))} {config_value('ZDOTDIR=' + str(self.remote_home))} ENV=/dev/null BASH_ENV=/dev/null
 # Test-only: authorized_keys lives in this fixture, outside a login home.
 # Its containing directory is private and all keys are generated for this run.
 StrictModes no
@@ -688,8 +688,14 @@ class LiveTests(unittest.TestCase):
         self.root.joinpath("file").write_text("changed")
         self.primary_session_probe("session_git", "SESSION_GIT_OK")
 
+    def builtin_build_fixture(self):
+        self.root.joinpath("build report.py").write_text(
+            "import os, sys\nprint(os.path.basename(sys.argv[0]))\nraise SystemExit(7)\n"
+        )
+
     def test_build_cancel_and_rerun_use_primary_session_at_peer_limit(self):
         self.root.joinpath("file").write_text("base")
+        self.builtin_build_fixture()
         self.primary_session_probe("session_build", "SESSION_BUILD_OK")
 
     def test_terminal_uses_primary_session_at_peer_limit(self):
@@ -1006,6 +1012,10 @@ class LiveTests(unittest.TestCase):
         self.root.joinpath("nested/src/main.rs").write_text("fn main() {}\n")
         self.run_editor_test("app::build_panel::nested_root_tests::remote_project_tasks_review_rerun_cancel_and_publish_problems")
 
+    def test_remote_builtin_build_starts_from_the_host_command_review(self):
+        self.builtin_build_fixture()
+        self.run_editor_test("app::build_panel::nested_root_tests::ssh_builtin_build_starts_from_the_host_command_review")
+
     def test_remote_project_task_cannot_start_without_execution_trust(self):
         wire = self.wire()
         epoch, _ = self.document(wire)
@@ -1091,16 +1101,45 @@ class LiveTests(unittest.TestCase):
         if os.geteuid() == 0:
             self.skipTest("managed SSH setup requires a non-root account")
         self.root.joinpath("file").write_text("base")
-        probe = ARGS.probe_binary
         for condition in ("cold", "warm"):
-            result = subprocess.run(
-                [str(probe), str(LAB.client_config), "", str(self.state),
-                 str(self.root), str(LAB.port), "managed_timings"],
-                capture_output=True, text=True, timeout=60,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("Managed SSH ms:", result.stdout)
-            print(f"\n{condition.capitalize()} {result.stdout.strip()}", flush=True)
+            print(f"\n{condition.capitalize()} {self.managed_ssh_probe()}", flush=True)
+        self.verify_managed_ssh_upgrade()
+
+    def managed_ssh_probe(self):
+        result = subprocess.run(
+            [str(ARGS.probe_binary), str(LAB.client_config), "", str(self.state),
+             str(self.root), str(LAB.port), "managed_timings"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Managed SSH ms:", result.stdout)
+        return result.stdout.strip()
+
+    def verify_managed_ssh_upgrade(self):
+        version_line = run(str(ARGS.binary), "--version").stdout.decode().strip()
+        setup_version = int(run(str(ARGS.binary), "--setup-version").stdout)
+        version = version_line.split()[1]
+        uname = os.uname()
+        system = {"Linux": "linux", "Darwin": "macos"}[uname.sysname]
+        arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(uname.machine, uname.machine)
+        helper = LAB.remote_home / f".local/share/hedit/remote/{version}/{system}-{arch}/hedit-remote"
+        self.assertEqual(int(run(str(helper), "--setup-version").stdout), setup_version)
+        # A warm worker can still be running the installed image. Replace its
+        # directory entry just as SSH setup does, without writing to that inode.
+        with tempfile.TemporaryDirectory(dir=helper.parent) as stage:
+            replacement = Path(stage) / helper.name
+            replacement.write_text(f"""#!/bin/sh
+case "$1" in
+    --version) printf '%s\\n' {shlex.quote(version_line)} ;;
+    --setup-version) printf '%s\\n' {setup_version - 1} ;;
+    *) exit 1 ;;
+esac
+""")
+            replacement.chmod(0o700)
+            replacement.replace(helper)
+        self.assertEqual(int(run(str(helper), "--setup-version").stdout), setup_version - 1)
+        self.managed_ssh_probe()
+        self.assertEqual(int(run(str(helper), "--setup-version").stdout), setup_version)
 
     def test_warm_workspace_restore_and_durability_timings(self):
         self.root.joinpath("file").write_text("active document\n")

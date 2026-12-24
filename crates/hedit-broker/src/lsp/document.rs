@@ -6,6 +6,7 @@ use hedit_plugin::{
     sdk,
     service::{self, ResultSet},
 };
+use hedit_protocol::text::PositionIndex;
 use serde_json::Value;
 use std::io;
 
@@ -13,7 +14,7 @@ pub struct Document {
     snapshot: sdk::Snapshot,
     uri: String,
     version: i32,
-    points: Vec<(usize, u32, u32)>,
+    positions: PositionIndex,
 }
 fn invalid() -> io::Error {
     io::Error::new(
@@ -54,29 +55,12 @@ impl Document {
         if uri.len() > 8192 || version <= 0 {
             return Err(invalid());
         }
-        let mut points = Vec::with_capacity(snapshot.text.chars().count() + 1);
-        let (mut line, mut column) = (0, 0);
-        for (byte, ch) in snapshot.text.char_indices() {
-            if sdk::boundary(&snapshot.text, byte) {
-                points.push((byte, line, column));
-            }
-            if ch == '\n' {
-                line += 1;
-                column = 0;
-            } else {
-                column += match encoding {
-                    Encoding::Utf8 => ch.len_utf8(),
-                    Encoding::Utf16 => ch.len_utf16(),
-                    Encoding::Utf32 => 1,
-                } as u32;
-            }
-        }
-        points.push((snapshot.text.len(), line, column));
+        let positions = PositionIndex::new(encoding, &snapshot.text);
         Ok(Self {
             snapshot,
             uri,
             version,
-            points,
+            positions,
         })
     }
     pub fn uri(&self) -> &str {
@@ -89,23 +73,10 @@ impl Document {
         &self.snapshot
     }
     pub fn position(&self, byte: usize) -> io::Result<text::Position> {
-        let at = self
-            .points
-            .binary_search_by_key(&byte, |point| point.0)
-            .map_err(|_| invalid())?;
-        Ok(text::Position {
-            line: self.points[at].1,
-            character: self.points[at].2,
-        })
+        self.positions.position(byte).ok_or_else(invalid)
     }
     fn byte(&self, position: text::Position) -> io::Result<usize> {
-        let at = self
-            .points
-            .binary_search_by_key(&(position.line, position.character), |point| {
-                (point.1, point.2)
-            })
-            .map_err(|_| invalid())?;
-        Ok(self.points[at].0)
+        self.positions.byte(position).ok_or_else(invalid)
     }
     fn range(&self, value: &Value) -> io::Result<service::Range> {
         let range: text::Range = serde_json::from_value(value.clone()).map_err(|_| invalid())?;

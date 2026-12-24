@@ -22,9 +22,8 @@ fn regression_closing_a_hidden_terminal_keeps_output_visible() {
     app.show_build_output();
     app.execute(&ctx, Command::CloseTerminal);
     assert_eq!(app.terminal.tabs.len(), 1);
-    assert!(!app.terminal.open);
     assert!(!app.terminal.focus);
-    assert!(app.build.open);
+    assert_eq!(app.active_panel(), Some(workbench_panel::Panel::Output));
 }
 
 #[test]
@@ -32,11 +31,11 @@ fn terminal_setup_is_opt_in_persisted_and_does_not_start_a_shell() {
     let directory = tempfile::tempdir().unwrap();
     let (ctx, mut app) = app_in(directory.path());
     assert!(!app.settings.terminal_enabled);
-    assert!(!app.terminal.open);
+    assert_eq!(app.active_panel(), None);
     assert_eq!(app.terminal_onboarding_due(), cfg!(feature = "terminal"));
     app.execute(&ctx, Command::Terminal);
     assert!(
-        !app.terminal.open,
+        app.active_panel().is_none(),
         "opening is disabled until enabled in settings"
     );
     app.choose_terminal(false);
@@ -48,7 +47,7 @@ fn terminal_setup_is_opt_in_persisted_and_does_not_start_a_shell() {
     drop(app);
     let (_, app) = app_in(directory.path());
     assert!(app.settings.terminal_enabled);
-    assert!(!app.terminal.open);
+    assert_eq!(app.active_panel(), None);
     #[cfg(feature = "terminal")]
     assert!(app.terminal.tabs.is_empty());
     settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
@@ -152,7 +151,12 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
     let (ctx, mut app) = app_in(directory.path());
     app.choose_terminal(true);
     app.execute(&ctx, Command::Terminal);
-    assert!(app.terminal.open, "{:?}", app.error);
+    assert_eq!(
+        app.active_panel(),
+        Some(workbench_panel::Panel::Terminal),
+        "{:?}",
+        app.error
+    );
     assert!(!app.terminal.tabs.is_empty());
     let before = app.active().page.text.clone();
     let input = egui::RawInput {
@@ -208,7 +212,11 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
         |ctx| app.shortcuts(ctx),
     );
     assert_eq!(app.active().page.text, before);
-    assert!(app.terminal.open, "Escape belongs to the terminal");
+    assert_eq!(
+        app.active_panel(),
+        Some(workbench_panel::Panel::Terminal),
+        "Escape belongs to the terminal"
+    );
     assert!(!app.focus_editor);
     // winit turns Ctrl+C into Copy on Linux/Windows. That event must still
     // interrupt the shell; ordinary Text and Enter must reach the PTY.
@@ -264,7 +272,7 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
     assert_eq!(app.active().page.text, before);
     let session_id = app.terminal.tabs[0].id;
     app.execute(&ctx, Command::LanguageProblems);
-    assert!(app.languages.problems && !app.terminal.open);
+    assert_eq!(app.active_panel(), Some(workbench_panel::Panel::Problems));
     app.terminal
         .active_session_mut()
         .unwrap()
@@ -289,7 +297,7 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
         thread::sleep(Duration::from_millis(10));
     }
     app.execute(&ctx, Command::Terminal);
-    assert!(app.terminal.open && !app.languages.problems);
+    assert_eq!(app.active_panel(), Some(workbench_panel::Panel::Terminal));
     assert_eq!(app.terminal.tabs[0].id, session_id);
     app.terminal
         .active_session_mut()
@@ -297,7 +305,7 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
         .vt
         .vt_write(b"PRESERVED_SESSION");
     app.toggle_terminal(&ctx);
-    assert!(!app.terminal.open);
+    assert_eq!(app.active_panel(), None);
     assert!(!app.terminal.tabs.is_empty());
     app.toggle_terminal(&ctx);
     let grid = app.terminal.active_session_mut().unwrap().grid().unwrap();
@@ -323,7 +331,7 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
         },
     );
     assert_eq!(app.settings.show_sidebar, sidebar);
-    assert!(app.terminal.open);
+    assert_eq!(app.active_panel(), Some(workbench_panel::Panel::Terminal));
     // Explorer focus is a workbench action and preserves the live shell.
     let _ = crate::app::tests::run_pass(
         &ctx,
@@ -341,7 +349,7 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
         ctx.memory(|m| m.focused()),
         Some(egui::Id::unique("explorer-tree"))
     );
-    assert!(app.terminal.open);
+    assert_eq!(app.active_panel(), Some(workbench_panel::Panel::Terminal));
     assert_eq!(app.terminal.tabs[0].id, session_id);
     let _ = crate::app::tests::run_pass(
         &ctx,
@@ -359,7 +367,7 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
         app.focus_editor,
         "Primary+1 focuses the already selected editor group from the terminal"
     );
-    assert!(app.terminal.open);
+    assert_eq!(app.active_panel(), Some(workbench_panel::Panel::Terminal));
     app.execute(&ctx, Command::FocusTerminal);
     assert!(!app.focus_editor);
     // A rebound toggle works while the shell has focus, including a chord.
@@ -382,12 +390,12 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
             },
         );
     }
-    assert!(!app.terminal.open);
+    assert_eq!(app.active_panel(), None);
     assert!(!app.terminal.tabs.is_empty());
     app.settings.terminal_enabled = false;
     app.poll_terminal(&ctx);
     assert!(app.terminal.tabs.is_empty());
-    assert!(!app.terminal.open);
+    assert_eq!(app.active_panel(), None);
     settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
 }
 
@@ -512,23 +520,10 @@ fn terminal_frame_size(
     modifiers: Modifiers,
     size: egui::Vec2,
 ) -> egui::FullOutput {
-    crate::app::tests::run_pass(
-        ctx,
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-            focused: true,
-            events: std::iter::once(egui::Event::ModifiersChanged(modifiers))
-                .chain(events)
-                .collect(),
-            ..Default::default()
-        },
-        |ctx| {
-            app.shortcuts(ctx);
-            ctx.root_ui(|root| app.chrome(root));
-            ctx.root_ui(|root| app.workbench_panel(root));
-            ctx.root_ui(|root| app.editor(root));
-        },
-    )
+    let events = std::iter::once(egui::Event::ModifiersChanged(modifiers))
+        .chain(events)
+        .collect();
+    super::tests::frame_size(ctx, app, events, size)
 }
 
 #[cfg(feature = "terminal")]
@@ -601,7 +596,8 @@ fn terminal_header_scales_without_changing_shell_or_terminal_typography() {
         "hide={hide:?}, clip={clip:?}"
     );
     super::tests::click_at(&ctx, &mut app, hide.center(), size);
-    assert!(!app.terminal.open && !app.terminal.focus);
+    assert_eq!(app.active_panel(), None);
+    assert!(!app.terminal.focus);
     assert_eq!(app.panel_state.last, workbench_panel::Panel::Terminal);
     assert_eq!(app.terminal.tabs[0].id, id);
     assert!(app.terminal.tabs[0].session.running);
@@ -654,7 +650,7 @@ fn terminal_tabs_switch_close_restart_and_route_their_own_input() {
         thread::sleep(Duration::from_millis(10));
     }
     app.toggle_terminal(&ctx);
-    assert!(!app.terminal.open);
+    assert_eq!(app.active_panel(), None);
     assert_eq!(app.terminal.tabs.len(), 2);
     app.toggle_terminal(&ctx);
     app.execute(&ctx, Command::PreviousTerminal);
@@ -700,7 +696,7 @@ fn terminal_tabs_switch_close_restart_and_route_their_own_input() {
     assert_eq!(app.terminal.tabs[0].name, "العربية");
     app.execute(&ctx, Command::CloseTerminal);
     assert!(app.terminal.tabs.is_empty());
-    assert!(!app.terminal.open);
+    assert_eq!(app.active_panel(), None);
     assert_eq!(
         app.workspace.open.len(),
         1,
@@ -717,6 +713,7 @@ fn arabic_terminal_selection_copies_logical_unicode_after_visual_drag() {
     app.choose_terminal(true);
     app.new_terminal(&ctx);
     let session = app.terminal.active_session_mut().unwrap();
+    session.stop();
     session.vt.reset();
     session.vt.vt_write("سَلَام".as_bytes());
     for _ in 0..2 {
@@ -1033,7 +1030,7 @@ fn terminal_appearance_is_independent_and_inheritance_can_be_restored() {
     let new_theme = hedit::theme::builtin(hedit::theme::PAPER).unwrap();
     app.set_theme(&ctx, new_theme);
     assert_eq!(app.terminal_surface_theme().surface, override_background);
-    assert!(!app.terminal.open);
+    assert_eq!(app.active_panel(), None);
     #[cfg(feature = "terminal")]
     assert!(app.terminal.tabs.is_empty());
     app.settings.terminal_font = None;
@@ -1254,7 +1251,7 @@ fn terminal_font_loads_without_changing_the_editor_and_survives_editor_font_chan
     let after = measure(&app);
     assert_eq!((before.0, before.1), (after.0, after.1));
     assert!(after.2 < after.3, "the editor font changed independently");
-    assert!(!app.terminal.open);
+    assert_eq!(app.active_panel(), None);
     settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
 }
 

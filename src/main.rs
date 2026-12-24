@@ -37,7 +37,7 @@ fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let options = hedit::cli::Options::parse(args.clone())?;
     if options.help {
-        println!("hedit — keep your train of thought\n\nUsage: hedit [--session-dir DIR] [--new] [FILE[:LINE[:COLUMN]] | FOLDER ...] [-]\n\n  -                 Read UTF-8 stdin into an unsaved file\n  --new             Add a new file\n  -w, --wait        Wait until the files are closed (for git and other tools)\n  --session-dir DIR Use an isolated session (one process per session)\n  plugin --help     Check, test, and package extensions\n  --lsp list        List registered language servers (JSON)\n  --lsp install ID  Install or update a managed language server\n  --lsp remove ID   Remove a managed server or external registration\n  --lsp-dir DIR     Override the local server store for --lsp\n  --ssh HOST        Connect; install the helper for the remote user\n  --ssh-root DIR    Remote workspace (default: remote home)\n  --ssh-helper FILE Advanced: manually installed remote helper\n  --ssh-state DIR   Advanced: private host recovery directory\n  --ssh-user USER   SSH user (optional)\n  --ssh-port PORT   SSH port (default from SSH config)\n  --ssh-config FILE Trusted absolute local SSH config\n  --ssh-use-config-jump    Use ProxyJump from local SSH config\n  --ssh-forward-config-ports  Enable loopback LocalForward rules\n  --ssh-interactive Prompt locally for SSH credentials (Linux/macOS)\n  --ssh-takeover    Explicitly fence another workspace writer\n  --                Treat remaining arguments as paths\n  -h, --help        Show help\n  -V, --version     Show version\n\nhedit opens in the running session and releases the terminal after startup.\nBuild and run with Cargo. CUDA tools are optional.");
+        println!("hedit — keep your train of thought\n\nUsage: hedit [--session-dir DIR] [--new] [FILE[:LINE[:COLUMN]] | FOLDER ...] [-]\n\n  -                 Read up to 64 MiB from UTF-8 stdin into an unsaved file\n  --new             Add a new file\n  -w, --wait        Wait until the files are closed (for git and other tools)\n  --session-dir DIR Use an isolated session (one process per session)\n  plugin --help     Check, test, and package extensions\n  --lsp list        List registered language servers (JSON)\n  --lsp install ID  Install or update a managed language server\n  --lsp verify ID   Verify the installed version of a managed server\n  --lsp remove ID   Remove a managed server or external registration\n  --lsp-dir DIR     Override the local server store for --lsp\n  --ssh HOST        Connect; install the helper for the remote user\n  --ssh-root DIR    Remote workspace (default: remote home)\n  --ssh-helper FILE Advanced: manually installed remote helper\n  --ssh-state DIR   Advanced: private host recovery directory\n  --ssh-user USER   SSH user (optional)\n  --ssh-port PORT   SSH port (default from SSH config)\n  --ssh-config FILE Trusted absolute local SSH config\n  --ssh-use-config-jump    Use ProxyJump from local SSH config\n  --ssh-forward-config-ports  Enable loopback LocalForward rules\n  --ssh-interactive Prompt locally for SSH credentials (Linux/macOS)\n  --ssh-takeover    Explicitly fence another workspace writer\n  --                Treat remaining arguments as paths\n  -h, --help        Show help\n  -V, --version     Show version\n\nhedit opens in the running session and releases the terminal after startup.\nBuild and run with Cargo. CUDA tools are optional.");
         return Ok(());
     }
     if options.version {
@@ -67,6 +67,12 @@ fn run(
                     eprintln!("{message}")
                 })?;
                 println!("Installed {id}.");
+            }
+            hedit::cli::LanguageServerCommand::Verify(id) => {
+                manager.verify(id, &std::sync::atomic::AtomicBool::new(false), |message| {
+                    eprintln!("{message}")
+                })?;
+                println!("Verified {id}.");
             }
             hedit::cli::LanguageServerCommand::Remove(id) => {
                 manager.remove(id)?;
@@ -109,6 +115,7 @@ fn run(
         macos_privacy::disable_cocoa_restoration();
     }
     let wait = std::env::var_os(launcher::WAIT_VARIABLE).map(std::path::PathBuf::from);
+    let wait_marker = startup.validate(&directory, wait.as_deref())?;
     let activation = hedit::activation::Launch::take_from_env();
     if !remote_window
         && hedit::ipc::forward(
@@ -170,13 +177,18 @@ fn run(
     }
     if options.stdin {
         let spool = startup.stdin_path().ok_or("Missing stdin handoff file.")?;
-        let mut doc = hedit::document::Document::from_stdin(workspace.editor.id(), spool)?;
+        let mut doc = hedit::ipc::consume_stdin(&directory, spool, workspace.editor.id())?;
         let page = doc.page(0)?;
         workspace.add(doc, page)?;
     }
     // Stdin has already been consumed and its spool removed. Preserve it even
     // if creating the native window fails (for example, no graphical display).
     workspace.checkpoint()?;
+    if !remote_window {
+        if let Err(error) = hedit::windows::forget_empty_close(&directory) {
+            eprintln!("hedit: could not update the window restore marker: {error}");
+        }
+    }
     let paths = if let Some(remote) = &workspace.remote {
         options
             .files
@@ -208,8 +220,8 @@ fn run(
         Box::new(move |cc| {
             let mut app = app::HeditApp::new(cc, workspace, errors, paths, restart_requested);
             app.request_activation(&cc.egui_ctx, activation);
-            if let Some(file) = wait {
-                app.wait_for(&options.files, file);
+            if let Some(marker) = wait_marker {
+                app.wait_for_handoff(&options.files, marker);
             }
             startup.ready()?;
             Ok(Box::new(app))

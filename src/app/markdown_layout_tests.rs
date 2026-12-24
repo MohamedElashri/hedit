@@ -1,17 +1,7 @@
 //! Geometry regressions and visual fixtures for the shared Markdown renderer.
-use super::markdown_tests::fixture;
+use super::markdown_tests::{exact_text_shape as text, fixture, render_preview as render};
 use super::tests::frame_size;
 use super::*;
-
-fn render(source: &str, font_size: f32, size: egui::Vec2) -> egui::FullOutput {
-    let (_directory, ctx, mut app) = fixture(source);
-    app.settings.font_size = font_size;
-    app.execute(&ctx, Command::MarkdownPreview);
-    for _ in 0..4 {
-        frame_size(&ctx, &mut app, vec![], size);
-    }
-    frame_size(&ctx, &mut app, vec![], size)
-}
 
 #[test]
 fn markdown_inline_code_uses_the_surrounding_type_size() {
@@ -278,19 +268,18 @@ fn markdown_table_headers_keep_their_weight_after_inline_styles() {
     }
 }
 
-fn text<'a>(output: &'a egui::FullOutput, label: &str) -> &'a egui::epaint::TextShape {
-    output
-        .shapes
-        .iter()
-        .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == label => Some(t),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("missing text {label:?}"))
-}
-
 #[test]
-fn markdown_table_cells_reserve_their_full_wrapped_height() {
+fn markdown_tables_size_short_columns_and_reserve_wrapped_row_height() {
+    let short = render(
+        "| Key | Value |\n| --- | --- |\n| a | b |\n",
+        14.0,
+        egui::vec2(1280.0, 2000.0),
+    );
+    let value = text(&short, "Value");
+    assert!(
+        value.pos.x + value.galley.size().x < 500.0,
+        "a two-word table must not stretch to page width"
+    );
     let long = "Words that wrap within one cell and must never overlap the next row. ".repeat(3);
     let source = format!("| First | Second | Third |\n| --- | --- | --- |\n| Top | {long} | Side |\n| Next | Below | End |\n\nAfter table.\n");
     for (font, size) in [
@@ -299,6 +288,11 @@ fn markdown_table_cells_reserve_their_full_wrapped_height() {
     ] {
         let output = render(&source, font, size);
         let cell = text(&output, long.trim_end());
+        let short_cell = text(&output, "Top");
+        assert!(
+            cell.pos.x - short_cell.pos.x < 140.0 * font / 14.0,
+            "short keys do not consume half of the table"
+        );
         assert!(cell.galley.rows.len() > 1);
         let bottom = cell.pos.y + cell.galley.rect.bottom();
         for label in ["Next", "Below", "End", "After table."] {
@@ -308,7 +302,7 @@ fn markdown_table_cells_reserve_their_full_wrapped_height() {
             );
         }
         assert!(
-            (text(&output, "Top").pos.y - cell.pos.y).abs() <= 1.0,
+            (short_cell.pos.y - cell.pos.y).abs() <= 1.0,
             "cells must align to the top of a row"
         );
     }

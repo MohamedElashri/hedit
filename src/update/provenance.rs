@@ -238,11 +238,6 @@ fn pinned_package() -> Option<(&'static str, &'static str, &'static str)> {
             "tar.gz",
             "b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024",
         ),
-        ("macos", "x86_64") => (
-            "macOS_amd64",
-            "zip",
-            "58e9120d5a62718d5e9f467478e58177fe27a5764c421181742bcd10d961a5ba",
-        ),
         ("macos", "aarch64") => (
             "macOS_arm64",
             "zip",

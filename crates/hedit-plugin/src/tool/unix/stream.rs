@@ -129,8 +129,21 @@ impl Stream {
                 Ok(cpu) => self.cpu = cpu,
                 Err(error) => {
                     // The worker can exit between the status and accounting samples.
-                    if self.role == Role::Viewer {
-                        if let Some(status) = self.child.status()? {
+                    if self.role == Role::Viewer
+                        && (!cfg!(target_os = "macos") || error.raw_os_error() == Some(libc::ESRCH))
+                    {
+                        let mut status = self.child.status()?;
+                        if cfg!(target_os = "macos") {
+                            // Darwin can stop exposing a dying task's accounting
+                            // before waitid reports its exit. Wait briefly for a
+                            // status before deciding whether to drain the pipe.
+                            let until = Instant::now() + Duration::from_millis(25);
+                            while status.is_none() && Instant::now() < until {
+                                std::thread::sleep(Duration::from_millis(1));
+                                status = self.child.status()?;
+                            }
+                        }
+                        if let Some(status) = status {
                             return Ok(Some(status.success()));
                         }
                     }

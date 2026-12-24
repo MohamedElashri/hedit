@@ -81,6 +81,9 @@ pub enum Operation {
     Install {
         id: String,
     },
+    Verify {
+        id: String,
+    },
     Detect {
         id: String,
     },
@@ -119,6 +122,7 @@ impl Operation {
     pub fn configuration_target(&self) -> Option<&str> {
         match self {
             Self::Install { id }
+            | Self::Verify { id }
             | Self::Remove { id }
             | Self::Configure { id, .. }
             | Self::Restart { id }
@@ -183,6 +187,7 @@ impl Operation {
             }
             Self::Detect { id }
             | Self::Install { id }
+            | Self::Verify { id }
             | Self::Remove { id }
             | Self::Stop { id }
             | Self::Restart { id } => Manager::validate_id(id)?,
@@ -683,6 +688,17 @@ impl Worker {
                 self.sync(self.documents.clone(), cancel, emit)?;
                 Ok(json!(true))
             }
+            Operation::Verify { id } => {
+                self.manager.verify(&id, cancel, |message| {
+                    emit(Event::Progress {
+                        id: id.clone(),
+                        message: message.into(),
+                    });
+                })?;
+                self.failed.retain(|(server, _)| server != &id);
+                self.sync(self.documents.clone(), cancel, emit)?;
+                Ok(json!(true))
+            }
             Operation::Remove { id } => {
                 self.stop(&id, emit);
                 self.stopped.insert(id.clone());
@@ -868,16 +884,20 @@ impl Worker {
                     section: key.0.clone(),
                     workspace: workspace.clone(),
                 };
-                let started = self.manager.launch(&key.0).and_then(|(launch, lease)| {
-                    Client::start_owned(
-                        launch,
-                        lease,
-                        &key.1,
-                        settings,
-                        cancel,
-                        self.processes.clone(),
-                    )
-                });
+                let started =
+                    self.manager
+                        .launch_checked(&key.0)
+                        .and_then(|(launch, lease, image)| {
+                            Client::start_owned(
+                                launch,
+                                lease,
+                                image,
+                                &key.1,
+                                settings,
+                                cancel,
+                                self.processes.clone(),
+                            )
+                        });
                 match started {
                     Ok(client) => {
                         self.sessions.insert(
@@ -984,12 +1004,7 @@ impl Worker {
                 if !session.features.diagnostics && !session.features.quick_fixes {
                     continue;
                 }
-                let params = &notification["params"];
-                let Ok(path) = params["uri"]
-                    .as_str()
-                    .ok_or(())
-                    .and_then(|uri| text::path(uri).map_err(|_| ()))
-                else {
+                let Ok(path) = text::path(&notification.uri) else {
                     continue;
                 };
                 let Some(document) = session.documents.get(&path).or_else(|| {
@@ -1000,35 +1015,25 @@ impl Worker {
                 }) else {
                     continue;
                 };
-                if params
-                    .get("version")
-                    .is_some_and(|v| !v.is_null() && v.as_u64() != Some(document.revision))
+                if notification
+                    .version
+                    .is_some_and(|version| version != document.revision)
                 {
                     continue;
                 }
-                let items: Vec<Value> = params["diagnostics"]
-                    .as_array()
-                    .map(|v| {
-                        v.iter()
-                            .take(1000)
-                            .filter(|d| serde_json::to_vec(d).is_ok_and(|s| s.len() <= 8192))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let mut budget = 128 * 1024usize;
-                let context = items
+                let context = notification
+                    .items
                     .iter()
                     .take(100)
-                    .take_while(|item| {
-                        let size = serde_json::to_vec(item).map_or(usize::MAX, |s| s.len());
-                        if size > budget {
+                    .take_while(|(_, size)| {
+                        if *size > budget {
                             return false;
                         }
-                        budget -= size;
+                        budget -= *size;
                         true
                     })
-                    .cloned()
+                    .map(|(item, _)| item.clone())
                     .collect();
                 session
                     .diagnostics
@@ -1040,7 +1045,11 @@ impl Worker {
                         path: document.path.clone(),
                         revision: document.revision,
                         encoding: session.client.encoding,
-                        items,
+                        items: notification
+                            .items
+                            .into_iter()
+                            .map(|(item, _)| item)
+                            .collect(),
                     });
                 }
             }

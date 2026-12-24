@@ -42,6 +42,7 @@ fn show_picked_manifest(app: &mut HeditApp, source: &Path, config: &Path) {
 }
 
 #[test]
+#[ignore = "requires building hedit with HEDIT_BUNDLED_PDF"]
 fn settings_installs_and_uninstalls_the_bundled_viewer() {
     let config = tempfile::tempdir().unwrap();
     let (_session, ctx, mut app) = app_with("", Some(config.path()));
@@ -57,9 +58,10 @@ fn settings_installs_and_uninstalls_the_bundled_viewer() {
         .as_ref()
         .unwrap();
     assert!(listing.installed.as_ref().unwrap().is_none());
-    if listing.available.is_err() {
-        return;
-    }
+    assert!(
+        listing.available.is_ok(),
+        "a bundled viewer must be available"
+    );
 
     click_label(&ctx, &mut app, "Install…");
     finish(&mut app, &ctx);
@@ -145,11 +147,9 @@ fn settings_recovers_a_damaged_viewer_record() {
 }
 
 #[test]
+#[ignore = "requires building hedit with HEDIT_BUNDLED_PDF"]
 fn failed_bundled_viewer_change_preserves_the_active_approval() {
     let config = tempfile::tempdir().unwrap();
-    if viewer::Listing::read(config.path()).available.is_err() {
-        return;
-    }
     viewer::Review::bundled(config.path())
         .unwrap()
         .approve_bundled(config.path(), &std::sync::atomic::AtomicBool::new(false))

@@ -1069,9 +1069,9 @@ dependencies = [
 
 [[package]]
 name = "eframe"
-version = "0.38.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b97e2e4b2c3b6322927d71869d13046eccaf0e7c8dd6f41da503a4d5aca5278"
+checksum = "a824764eaf4d7d9752c4642a54c105f0cbe35068823520b0120604b1b15f03fe"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1107,8 +1107,6 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.38.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45edb9465240e7d8b3837bacfeb690bce8bf9d8a63a02de7e6c1f8ae7285db26"
 dependencies = [
  "accesskit",
  "ahash",
@@ -1128,9 +1126,9 @@ dependencies = [
 
 [[package]]
 name = "egui-wgpu"
-version = "0.38.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa5855839e41b3c9728fe509daa35e0c4f765216d60f93eef9c5b48290eaf63e"
+checksum = "e82e660b4546ed85f3130a3aed566861d59fa3b01ed2dc61c42b63224c64088e"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1148,9 +1146,9 @@ dependencies = [
 
 [[package]]
 name = "egui-winit"
-version = "0.38.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "716ad746afba4b2d6ce5983692f33289f0b2d262fcf9a6ba08f10a420c0aa8bf"
+checksum = "a9521a24eb1fa605e4243e1275f9eaeb82759bef4b6ce9da0eecd371e5bd9390"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -1209,9 +1207,9 @@ dependencies = [
 
 [[package]]
 name = "egui_glow"
-version = "0.38.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9a5431dcfd4e6df7a1fe48c2f00ecb7b82c330eb13ce38f0acc1f00bf53b696"
+checksum = "2a0b25f3049f3c6a8dd5b5ed60276e3e8d2f0b36835bdecd5d68c1ed0fa245e7"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1312,8 +1310,6 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.38.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e3c896059bf64a121101c8f6c2f45d067f95a8856e197f31a1b362c3e7380ba"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1957,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "hedit"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "ab_glyph",
  "accesskit_consumer",
@@ -2019,7 +2015,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-broker"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -2045,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-core"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -2072,7 +2068,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-json-tools"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "hedit-broker",
  "hedit-plugin",
@@ -2083,9 +2079,10 @@ dependencies = [
 
 [[package]]
 name = "hedit-plugin"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "getrandom 0.4.4",
+ "hedit-protocol",
  "hex",
  "libc",
  "mlua",
@@ -2097,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-protocol"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -2105,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "hedit-remote"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "base64",
  "cap-std",
@@ -6711,11 +6708,3 @@ dependencies = [
  "syn 3.0.10",
  "winnow",
 ]
-
-[[patch.unused]]
-name = "egui"
-version = "0.38.0"
-
-[[patch.unused]]
-name = "epaint"
-version = "0.38.0"

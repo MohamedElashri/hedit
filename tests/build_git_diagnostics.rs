@@ -119,13 +119,24 @@ fn gcc_diagnostics_without_a_column_keep_the_location_and_message() {
 
 #[test]
 fn colored_diagnostics_do_not_include_display_codes_in_paths_or_messages() {
+    let system = build::defaults()
+        .into_iter()
+        .find(|system| system.name == "C (gcc)")
+        .unwrap();
     let rows = hedit::build::locations(
         "\x1b[01msrc/main.c:2:3:\x1b[m \x1b[31merror:\x1b[m bad",
-        r"^(.+?):(\d+):(\d+): (.*)$",
+        &system.file_regex,
         std::path::Path::new("."),
         0,
     );
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].file, std::path::Path::new("./src/main.c"));
-    assert_eq!(rows[0].message, "error: bad");
+    assert_eq!(
+        rows,
+        [build::Location {
+            output_line: 0,
+            file: PathBuf::from("./src/main.c"),
+            line: 2,
+            column: Some(3),
+            message: "error: bad".into(),
+        }]
+    );
 }

@@ -2,6 +2,10 @@
 //! name for the `font_face` setting.
 use std::path::{Path, PathBuf};
 
+const FONT_FILE_LIMIT: u64 = 64 * 1024 * 1024;
+const FONT_SCAN_LIMIT: usize = 50_000;
+const FONT_SCAN_DEPTH: usize = 5;
+
 /// Folders searched for installed fonts on this platform.
 pub fn font_dirs() -> Vec<PathBuf> {
     if cfg!(windows) {
@@ -38,6 +42,36 @@ fn normalize(name: &str) -> String {
         .collect()
 }
 
+fn visit_font_files(dirs: &[PathBuf], mut visit: impl FnMut(PathBuf)) {
+    let mut pending: Vec<_> = dirs.iter().map(|dir| (dir.clone(), 0)).collect();
+    let mut remaining = FONT_SCAN_LIMIT;
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries {
+            if remaining == 0 {
+                return;
+            }
+            remaining -= 1;
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < FONT_SCAN_DEPTH {
+                    pending.push((path, depth + 1));
+                }
+            } else if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(font_extension)
+                && path.is_file()
+            {
+                visit(path);
+            }
+        }
+    }
+}
+
 /// The regular style of `family` in `dirs`, or `family` itself when it is a
 /// font file path. Prefers a file named after the family alone or its Regular
 /// style, and skips bold and italic styles.
@@ -54,68 +88,47 @@ pub fn find(family: &str, dirs: &[PathBuf]) -> Result<PathBuf, String> {
         return Err("Font name is empty.".into());
     }
     let mut best: Option<(u8, PathBuf)> = None;
-    let mut pending: Vec<(PathBuf, usize)> = dirs.iter().map(|d| (d.clone(), 0)).collect();
-    let mut visited = 0;
-    while let Some((dir, depth)) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+    visit_font_files(dirs, |path| {
+        let filename = path.file_stem().unwrap_or_default().to_string_lossy();
+        let stem = normalize(&filename);
+        let Some(style) = stem.strip_prefix(&wanted) else {
+            return;
         };
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited > 50_000 {
-                break;
+        let rank = match style {
+            "" | "regular" | "book" | "normal" | "roman" | "mt" | "psmt" => 0,
+            "vf" | "variable" | "wght" => 1,
+            style if style.starts_with("variablefont") => 1,
+            "thin" | "extralight" | "light" | "medium" => 2,
+            style
+                if !["bold", "italic", "oblique"]
+                    .iter()
+                    .any(|part| style.contains(part))
+                    && filename
+                        .match_indices(['-', '_', ' '])
+                        .any(|(at, _)| normalize(&filename[..at]) == wanted) =>
+            {
+                2
             }
-            let path = entry.path();
-            if path.is_dir() {
-                if depth < 5 {
-                    pending.push((path, depth + 1));
-                }
-                continue;
-            }
-            let extension = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase);
-            if !matches!(extension.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
-                continue;
-            }
-            let filename = path.file_stem().unwrap_or_default().to_string_lossy();
-            let stem = normalize(&filename);
-            let Some(style) = stem.strip_prefix(&wanted) else {
-                continue;
-            };
-            let rank = match style {
-                "" | "regular" | "book" | "normal" | "roman" | "mt" | "psmt" => 0,
-                "vf" | "variable" | "wght" => 1,
-                style if style.starts_with("variablefont") => 1,
-                "thin" | "extralight" | "light" | "medium" => 2,
-                style
-                    if !["bold", "italic", "oblique"]
-                        .iter()
-                        .any(|part| style.contains(part))
-                        && filename
-                            .match_indices(['-', '_', ' '])
-                            .any(|(at, _)| normalize(&filename[..at]) == wanted) =>
-                {
-                    2
-                }
-                _ => continue,
-            };
-            if best.as_ref().is_none_or(|(r, p)| (rank, &path) < (*r, p)) {
-                best = Some((rank, path));
-            }
+            _ => return,
+        };
+        if best.as_ref().is_none_or(|(r, p)| (rank, &path) < (*r, p)) {
+            best = Some((rank, path));
         }
-    }
+    });
     best.map(|(_, path)| path)
         .ok_or_else(|| format!("No installed font named “{family}” was found."))
 }
 
 /// Font files hedit can read: TrueType and OpenType, alone or in collections.
 fn readable(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    [".ttf", ".otf", ".ttc", ".otc"]
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| font_extension(extension))
+}
+
+fn font_extension(extension: &str) -> bool {
+    ["ttf", "otf", "ttc", "otc"]
         .iter()
-        .any(|e| lower.ends_with(e))
+        .any(|format| extension.eq_ignore_ascii_case(format))
 }
 
 fn explicit_path(value: &str) -> bool {
@@ -187,14 +200,17 @@ pub fn load(family: &str) -> Result<(Vec<u8>, u32), String> {
             None => (find(family, &font_dirs())?, 0),
         }
     };
-    if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 64 * 1024 * 1024 {
-        return Err(format!("{} is too large.", path.display()));
-    }
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = read_font(&path)?;
     if !covers(&bytes, index, "") {
         return Err(format!("{} is not a font hedit can read.", path.display()));
     }
     Ok((bytes, index))
+}
+
+fn read_font(path: &Path) -> Result<Vec<u8>, String> {
+    hedit_core::file_io::open_regular(path)
+        .and_then(|file| hedit_core::file_io::read_bounded(file, FONT_FILE_LIMIT))
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// An installed font family, for the font picker.
@@ -284,33 +300,10 @@ pub fn families() -> Vec<Family> {
     }
     // Without fontconfig, name families after their files.
     let mut names = std::collections::BTreeSet::new();
-    let mut pending: Vec<(PathBuf, usize)> = font_dirs().into_iter().map(|d| (d, 0)).collect();
-    while let Some((dir, depth)) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten().take(20_000) {
-            let path = entry.path();
-            if path.is_dir() {
-                if depth < 5 {
-                    pending.push((path, depth + 1));
-                }
-                continue;
-            }
-            let extension = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase);
-            if matches!(extension.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
-                let stem = path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                names.insert(stem.split('-').next().unwrap_or(&stem).to_owned());
-            }
-        }
-    }
+    visit_font_files(&font_dirs(), |path| {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        names.insert(stem.split('-').next().unwrap_or(&stem).to_owned());
+    });
     names
         .into_iter()
         .map(|name| Family {
@@ -408,8 +401,8 @@ fn candidates(sample: &str) -> Vec<(PathBuf, u32)> {
     found
 }
 
-/// System fonts covering the scripts in [`SCRIPTS`], one per script and each
-/// file at most once. Reads font files, so call it off the UI thread.
+/// System fonts covering the scripts in [`SCRIPTS`]. Reuses faces that cover
+/// more than one script. Reads font files, so call it off the UI thread.
 pub fn fallbacks() -> Vec<Fallback> {
     let mut loaded: Vec<Fallback> = Vec::new();
     for (script, sample) in SCRIPTS {
@@ -417,10 +410,10 @@ pub fn fallbacks() -> Vec<Fallback> {
             continue;
         }
         for (path, index) in candidates(sample) {
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Ok(bytes) = read_font(&path) else {
                 continue;
             };
-            if bytes.len() > 64 * 1024 * 1024 || !covers(&bytes, index, sample) {
+            if !covers(&bytes, index, sample) {
                 continue;
             }
             loaded.push(Fallback {

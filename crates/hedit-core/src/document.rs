@@ -18,6 +18,7 @@ pub fn copy_permissions(source: &File, destination: &File) -> io::Result<()> {
 }
 
 pub const SMALL_LIMIT: u64 = 2 * 1024 * 1024;
+pub const STDIN_LIMIT: u64 = 64 * 1024 * 1024;
 pub const PAGE_SIZE: u64 = 256 * 1024;
 const IO_SIZE: u64 = 1024 * 1024;
 
@@ -38,6 +39,12 @@ struct Stamp {
     modified: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<(u64, u64)>,
+}
+
+/// The disk version a full draft was originally based on.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DraftBaseline {
+    stamp: Option<Stamp>,
 }
 
 /// A local file change check that can run without locking its document.
@@ -920,6 +927,52 @@ impl Document {
             saved_version: Some(0),
         }
     }
+
+    pub fn draft_baseline(&self) -> Option<DraftBaseline> {
+        self.local_path().map(|_| DraftBaseline {
+            stamp: self.stamp.clone(),
+        })
+    }
+
+    /// Restore saved text independently of the current file at its path.
+    pub fn restore_draft(
+        id: u64,
+        path: Option<PathBuf>,
+        text: String,
+        encoding: &str,
+        bom: Option<bool>,
+        baseline: Option<DraftBaseline>,
+    ) -> Result<Self, String> {
+        let encoding = crate::text_encoding::canonical(encoding)?;
+        if text.contains('\0') {
+            return Err("Text files cannot contain NUL characters.".into());
+        }
+        if path.as_deref().is_some_and(crate::backend::is_remote) {
+            return Err("Remote drafts must be restored by their workspace.".into());
+        }
+        let path = path.map(std::path::absolute).transpose().map_err(err)?;
+        let mut doc = Self::empty(id);
+        doc.path = path;
+        doc.stamp = baseline.and_then(|baseline| baseline.stamp);
+        doc.encoding = encoding.into();
+        doc.bom = bom.unwrap_or_else(|| encoding.starts_with("UTF-16"));
+        doc.dirty = true;
+        doc.saved_version = None;
+        doc.recovered = true;
+        doc.size = text.len() as u64;
+        doc.paged =
+            doc.size > SMALL_LIMIT || text.lines().any(|line| line.len() > IO_SIZE as usize);
+        doc.eol = detected_eol(text.as_bytes());
+        if !text.is_empty() {
+            doc.pieces.push(Piece {
+                source: Source::Edit(Arc::new(text.into_bytes())),
+                start: 0,
+                len: doc.size,
+            });
+        }
+        Ok(doc)
+    }
+
     pub fn open(id: u64, path: &Path) -> Result<Self, String> {
         Self::recover_reviewed_save(path)?;
         Self::open_local(id, path, None)
@@ -936,6 +989,11 @@ impl Document {
         if let Some(label) = label {
             return Self::from_encoded_file(id, path, file, label);
         }
+        Self::open_verified_file(id, path, file)
+    }
+
+    /// Open using a regular descriptor supplied by a caller that verified the path.
+    pub fn open_verified_file(id: u64, path: PathBuf, file: File) -> Result<Self, String> {
         let mut prefix = [0; 3];
         let count = file.metadata().map_err(err)?.len().min(3) as usize;
         read_exact_at(&file, &mut prefix[..count], 0)?;
@@ -1402,7 +1460,7 @@ impl Document {
         }
     }
     pub fn from_stdin(id: u64, path: &Path) -> Result<Self, String> {
-        // Only consume our private spool files, never an arbitrary user file.
+        // Legacy callers may supply a private spool in the system temp directory.
         if !path
             .file_name()
             .is_some_and(|n| n.to_string_lossy().starts_with("hedit-stdin-"))
@@ -1415,13 +1473,22 @@ impl Document {
         {
             return Err("Invalid stdin handoff file.".into());
         }
+        let input = crate::file_io::open_regular_nofollow(path).map_err(err)?;
+        #[cfg(not(windows))]
+        crate::private_io::verify(&input).map_err(err)?;
+        #[cfg(windows)]
+        crate::private_io::verify_state_file(&input).map_err(err)?;
         let cleanup = tempfile::TempPath::try_from_path(path).map_err(err)?;
-        let mut input = crate::file_io::open_regular(&cleanup).map_err(err)?;
-        let mut buffer = tempfile::tempfile().map_err(err)?;
-        io::copy(&mut input, &mut buffer).map_err(err)?;
-        drop(input);
         drop(cleanup);
-        Self::from_file(id, buffer, None)
+        Self::from_stdin_file(id, input)
+    }
+
+    /// Adopt an already opened, private stdin spool after its handoff is taken.
+    pub fn from_stdin_file(id: u64, file: File) -> Result<Self, String> {
+        if file.metadata().map_err(err)?.len() > STDIN_LIMIT {
+            return Err("Stdin exceeds the 64 MiB handoff limit.".into());
+        }
+        Self::from_file(id, file, None)
     }
     fn from_file(id: u64, file: File, path: Option<PathBuf>) -> Result<Self, String> {
         let metadata = file.metadata().map_err(err)?;
@@ -1567,7 +1634,7 @@ impl Document {
                 match fs::symlink_metadata(path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(err(error)),
-                    Ok(_) => return Err("A file now exists at this new buffer's path. Use Save As to keep your changes without overwriting it.".into()),
+                    Ok(_) => return Err("A file exists at this buffer's path and there is no saved disk version to compare. Use Compare with disk or Save As.".into()),
                 }
             }
         }

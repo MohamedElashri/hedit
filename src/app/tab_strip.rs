@@ -3,6 +3,148 @@ use super::*;
 use egui::Color32;
 use hedit::icons::{FileIcon, FILE_ICON_SIZE};
 use std::path::Path;
+
+pub(super) struct TabInteraction {
+    pub rect: egui::Rect,
+    pub selected: bool,
+    pub promoted: bool,
+    pub dragged: bool,
+    pub closed: bool,
+    pub command: Option<Command>,
+}
+
+impl HeditApp {
+    pub(super) fn document_tab(
+        &self,
+        ui: &mut egui::Ui,
+        index: usize,
+        selected: bool,
+        can_close: bool,
+        split: bool,
+    ) -> TabInteraction {
+        let buffer = &self.workspace.open[index];
+        let dirty = buffer.page.info.dirty || self.notebooks.dirty(buffer.view.id);
+        let label = self.tab_strip.label(index);
+        let background = if selected {
+            self.theme.background
+        } else {
+            self.theme.panel
+        };
+        let muted = controls::readable_text(&self.theme, self.theme.muted, background);
+        let button = self.tab_strip.button(
+            ui,
+            index,
+            if selected {
+                controls::readable_text(&self.theme, self.theme.text, background)
+            } else {
+                muted
+            },
+            muted,
+            self.quality.preview == Some(buffer.view.id),
+        );
+        let mut command = None;
+        let mut closed = false;
+        let frame = egui::Frame::new()
+            .fill(background.color())
+            .inner_margin(egui::Margin::symmetric(10, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let tab = ui
+                        .add(button)
+                        .on_hover_text(self.document_tab_tooltip(buffer));
+                    controls::focus_outline(ui, &tab);
+                    tab.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            ui.is_enabled(),
+                            selected,
+                            label,
+                        )
+                    });
+                    #[cfg(target_os = "macos")]
+                    ui.ctx().accesskit_node_builder(tab.id, |node| {
+                        node.set_role(egui::accesskit::Role::Tab);
+                        node.set_selected(selected);
+                        let description = match (buffer.view.pinned, dirty) {
+                            (true, true) => "Pinned, unsaved changes",
+                            (true, false) => "Pinned",
+                            (false, true) => "Unsaved changes",
+                            (false, false) => return,
+                        };
+                        node.set_description(description);
+                    });
+                    tab.context_menu(|ui| {
+                        let path = buffer.page.info.path.as_deref().map(Path::new);
+                        let local = self.workspace.remote.is_none();
+                        for (action, available) in [
+                            (Command::PinTab, true),
+                            (Command::CloseOthers, true),
+                            (Command::CloseRight, true),
+                            (Command::CopyPath, path.is_some()),
+                            (
+                                Command::CopyFileLocation,
+                                path.is_some() && buffer.page.start == 0,
+                            ),
+                            (Command::RevealInSidebar, path.is_some()),
+                            (
+                                Command::FileHistory,
+                                local
+                                    && path.is_some()
+                                    && !buffer.follow
+                                    && !buffer.page.info.paged,
+                            ),
+                            (Command::SelectForCompare, local && path.is_some()),
+                            (
+                                Command::CompareWithSelected,
+                                local
+                                    && path
+                                        .zip(self.quality.compare_source.as_deref())
+                                        .is_some_and(|(path, other)| path != other),
+                            ),
+                            (Command::Rename, path.is_none()),
+                            (Command::Shelf, true),
+                            (Command::MovePane, split),
+                        ] {
+                            if available && ui.button(action.label()).clicked() {
+                                command = Some(action);
+                                ui.close();
+                            }
+                        }
+                        if ui
+                            .add_enabled(can_close, egui::Button::new("Close tab"))
+                            .clicked()
+                        {
+                            closed = true;
+                            ui.close();
+                        }
+                    });
+                    if can_close {
+                        let name = format!("Close {label}");
+                        closed |= controls::tab_close_button(ui, dirty, &name).clicked()
+                            || tab.clicked_by(egui::PointerButton::Middle);
+                    }
+                    tab
+                })
+                .inner
+            });
+        if selected {
+            ui.painter().hline(
+                frame.response.rect.x_range(),
+                frame.response.rect.top() + 0.5,
+                egui::Stroke::new(1.0, self.theme.accent.color()),
+            );
+        }
+        TabInteraction {
+            rect: frame.response.rect,
+            selected: frame.inner.clicked(),
+            promoted: frame.inner.double_clicked(),
+            dragged: frame.inner.drag_started(),
+            closed,
+            command,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     entries: Vec<Entry>,

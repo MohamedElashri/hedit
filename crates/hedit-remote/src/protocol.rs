@@ -2,7 +2,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
@@ -169,6 +169,13 @@ pub enum Request {
         file: Option<Vec<u8>>,
         cols: u16,
         rows: u16,
+    },
+    BuiltinBuildStart {
+        session: String,
+        epoch: u64,
+        directory: Vec<u8>,
+        build: hedit_core::build::BuiltinBuild,
+        file: Vec<u8>,
     },
     ProjectTaskStart {
         session: String,
@@ -355,7 +362,9 @@ impl Request {
     pub fn starts_process(&self) -> bool {
         matches!(
             self,
-            Self::ProcessStart { .. } | Self::ProjectTaskStart { .. }
+            Self::ProcessStart { .. }
+                | Self::BuiltinBuildStart { .. }
+                | Self::ProjectTaskStart { .. }
         )
     }
 }

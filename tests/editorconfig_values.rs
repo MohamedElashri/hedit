@@ -90,9 +90,11 @@ fn tab_indentation_uses_the_cascaded_tab_width() {
 fn unsupported_editorconfig_values_do_not_block_saving_or_override_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let mut defaults = Defaults::default();
+    defaults.formatting.indent_style = Some("spaces".into());
     defaults.formatting.indent_size = Some(4);
     defaults.formatting.end_of_line = Some("lf".into());
     defaults.formatting.trim_trailing_whitespace = Some(true);
+    defaults.formatting.charset = Some("utf-16le".into());
     for invalid in [
         "indent_size = 99",
         "indent_style = sideways",
@@ -107,8 +109,6 @@ fn unsupported_editorconfig_values_do_not_block_saving_or_override_defaults() {
         .unwrap();
         let format = projects::formatting(&dir.path().join("a.rs"), "rust", &defaults, None)
             .expect("unsupported EditorConfig values must be ignored");
-        assert_eq!(format.indent_size, Some(4), "{invalid}");
-        assert_eq!(format.end_of_line.as_deref(), Some("lf"), "{invalid}");
-        assert_eq!(format.trim_trailing_whitespace, Some(true), "{invalid}");
+        assert_eq!(format, defaults.formatting, "{invalid}");
     }
 }

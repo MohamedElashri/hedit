@@ -804,6 +804,19 @@ mod tests {
         )
         .unwrap();
         assert!(read_state(config.path(), &first).is_err());
+        #[cfg(windows)]
+        {
+            let directory = config.path().join("extensions-state");
+            let status = std::process::Command::new("icacls.exe")
+                .arg(&directory)
+                .args(["/grant", "*S-1-1-0:RX"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(read_state(config.path(), second).is_err());
+            assert!(write_state(config.path(), &first, &values).is_err());
+            assert!(read_state(config.path(), second).is_err());
+        }
         #[cfg(target_os = "macos")]
         {
             write_state(config.path(), &first, &values).unwrap();

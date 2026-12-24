@@ -335,7 +335,7 @@ impl HeditApp {
         if ui
             .add(
                 egui::Button::selectable(
-                    self.languages.problems,
+                    self.active_panel() == Some(workbench_panel::Panel::Problems),
                     RichText::new(label).color(kind.color(&self.theme)),
                 )
                 .small(),

@@ -1,8 +1,14 @@
 //! Extra windows, each a separate hedit process with its own recovery session
 //! under `<data>/windows/`. The main window's session is `<data>/session`.
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 const WINDOWS: &str = "windows";
+const CLOSED_EMPTY: &str = ".hedit-closed-empty";
+const CLOSED_EMPTY_CONTENT: &[u8] = b"closed\n";
 
 /// The package launcher gives each detached AppImage window its own runtime.
 pub fn executable() -> std::io::Result<PathBuf> {
@@ -52,6 +58,45 @@ pub fn is_extra(session: &Path) -> bool {
         .is_some_and(|n| n == WINDOWS)
 }
 
+fn is_window_session(session: &Path) -> bool {
+    is_extra(session)
+        && session
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("window-"))
+            .and_then(|name| name.split_once('-'))
+            .is_some_and(|(stamp, ordinal)| {
+                stamp.parse::<u128>().is_ok() && ordinal.parse::<u64>().is_ok()
+            })
+}
+
+fn closed_empty(session: &Path) -> bool {
+    use hedit_core::file_io::{open_regular_nofollow, read_bounded};
+    open_regular_nofollow(&session.join(CLOSED_EMPTY))
+        .and_then(|file| read_bounded(file, CLOSED_EMPTY_CONTENT.len() as u64))
+        .is_ok_and(|bytes| bytes == CLOSED_EMPTY_CONTENT)
+}
+
+/// Keep an empty window's directory while excluding it from automatic restore.
+pub fn remember_empty_close(session: &Path) -> io::Result<()> {
+    if !is_window_session(session) || closed_empty(session) {
+        return Ok(());
+    }
+    let mut marker = tempfile::NamedTempFile::new_in(session)?;
+    marker.write_all(CLOSED_EMPTY_CONTENT)?;
+    marker.as_file().sync_all()?;
+    marker.persist_noclobber(session.join(CLOSED_EMPTY))?;
+    Ok(())
+}
+
+/// An explicitly reopened window can participate in automatic restore again.
+pub fn forget_empty_close(session: &Path) -> io::Result<()> {
+    if is_window_session(session) && closed_empty(session) {
+        fs::remove_file(session.join(CLOSED_EMPTY))?;
+    }
+    Ok(())
+}
+
 /// A new, unused session folder for another window.
 pub fn new_session(session: &Path) -> PathBuf {
     let dir = windows_dir(session);
@@ -70,13 +115,14 @@ pub fn to_restore(session: &Path) -> Vec<PathBuf> {
     if is_extra(session) {
         return vec![];
     }
-    let Ok(entries) = std::fs::read_dir(windows_dir(session)) else {
+    let Ok(entries) = fs::read_dir(windows_dir(session)) else {
         return vec![];
     };
     let mut sessions: Vec<PathBuf> = entries
         .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && !crate::ipc::is_running(p))
+        .filter(|p| is_window_session(p) && !closed_empty(p) && !crate::ipc::is_running(p))
         .collect();
     sessions.sort();
     sessions.truncate(16);
