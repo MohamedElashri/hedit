@@ -12,6 +12,7 @@
 - Keep or pin diff tabs across restarts. Add diff layout controls, hunk navigation, an accessible diff viewer, and backup-backed range discard.
 - Add commit message history, a full commit message editor, initial commit undo, and a local Complete Merge action that saves and stages the reviewed resolution.
 - Add multi-file commit review, an Explorer Timeline, clickable editor change markers, and inline Git blame.
+- Keep Explorer keyboard navigation working during folder refreshes.
 - Add remote-specific fetch and pull, branch creation from a reference, guarded remote branch deletion, worktree management, and more stash options.
 
 ## [0.8.5] - 2026-12-24

@@ -2965,13 +2965,13 @@ fn commit_readiness_shortcut_feedback_and_amend_confirmation_are_consistent() {
     ctx.enable_accesskit();
     let root = app.source_control.root.clone().unwrap();
     let output = frame(&ctx, &mut app, vec![]);
-    assert!(accessible_node(&output, "Commit").is_disabled());
+    assert!(!accessible_node(&output, "Commit").is_disabled());
     let editor_text = app.active().page.text.clone();
     app.git_action(&ctx, Operation::Stage(vec!["main.rs".into()]));
     finish_git(&ctx, &mut app);
     let output = frame(&ctx, &mut app, vec![]);
     assert!(visible(&output, "Files staged"));
-    assert!(accessible_node(&output, "Commit").is_disabled());
+    assert!(!accessible_node(&output, "Commit").is_disabled());
     app.source_control.draft = "Commit with a shortcut".into();
     frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::COMMAND)]);
     finish_git(&ctx, &mut app);
@@ -3208,16 +3208,20 @@ fn comparison_starts_with_a_useful_base_and_swap_applies_immediately() {
 #[test]
 fn git_commands_are_available_in_the_catalog_and_respect_custom_bindings() {
     let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let before = git.resolve_commit(&root, "HEAD").unwrap();
     assert!(Command::ALL.contains(&Command::GitCommit));
     assert!(Command::ALL.contains(&Command::GitNextFile));
     assert!(app.command_enabled(Command::GitCommit));
     app.execute(&ctx, Command::GitCommit);
     assert!(app.git_commit_editor_visible());
+    frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::COMMAND)]);
+    assert!(app.git_commit_editor_visible());
     assert!(!app.source_control.pending);
+    assert_eq!(git.resolve_commit(&root, "HEAD").unwrap(), before);
     app.close_git_commit_editor();
     assert!(app.command_enabled(Command::GitNextFile));
     assert!(!app.command_enabled(Command::GitPreviousFile));
-    let root = app.source_control.root.clone().unwrap();
     app.git_action(&ctx, Operation::Stage(vec!["main.rs".into()]));
     finish_git(&ctx, &mut app);
     app.source_control.draft = "Use a custom Git binding".into();
@@ -3226,7 +3230,6 @@ fn git_commands_are_available_in_the_catalog_and_respect_custom_bindings() {
         shortcut: "F9".into(),
         editor_only: false,
     });
-    let before = git.resolve_commit(&root, "HEAD").unwrap();
     frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::COMMAND)]);
     assert!(!app.source_control.pending);
     assert!(app.source_control.open);
