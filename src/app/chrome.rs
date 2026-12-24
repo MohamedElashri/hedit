@@ -373,10 +373,13 @@ impl HeditApp {
                     .id_salt("tab-strip")
                     .show_viewport(ui, |ui, viewport| {
                         self.tab_strip.sync(ui, &self.workspace);
-                        let visible = self.tab_strip.visible(viewport);
+                        let prefix = self.git_pinned_tabs_width();
+                        let visible = self
+                            .tab_strip
+                            .visible(viewport.translate(egui::vec2(-prefix, 0.0)));
                         let total = self.tab_strip.width();
                         let active = self.workspace.active;
-                        let origin = ui.cursor().min;
+                        let origin = ui.cursor().min + egui::vec2(prefix, 0.0);
                         let pdf_selected = self.showing_pdf();
                         if !pdf_selected
                             && self.tab_strip.reveal(
@@ -398,17 +401,14 @@ impl HeditApp {
                             );
                         }
                         ui.set_min_size(egui::vec2(
-                            total
-                                + 28.0
-                                + if self.source_control.review_tab {
-                                    160.0
-                                } else {
-                                    0.0
-                                },
+                            total + 28.0 + self.git_review_tabs_width(),
                             self.tab_strip.height(),
                         ));
                         ui.spacing_mut().item_spacing.x = 2.0;
                         ui.horizontal(|ui| {
+                            if prefix > 0.0 {
+                                self.git_review_tabs(ui, self.panes.focused, true);
+                            }
                             ui.add_space(self.tab_strip.offset(visible.start));
                             for index in visible.clone() {
                                 let buffer = &self.workspace.open[index];
@@ -457,22 +457,7 @@ impl HeditApp {
                             self.pdf_tabs(ui, self.panes.focused);
                             self.pinned_search_tab_strip(ui);
                             if self.source_control.review_tab {
-                                ui.horizontal(|ui| {
-                                    let review =
-                                        ui.selectable_label(self.source_control.open, "Git review");
-                                    if std::mem::take(&mut self.source_control.reveal_review) {
-                                        review.scroll_to_me(Some(egui::Align::Max));
-                                    }
-                                    if review.clicked() {
-                                        self.activate_review();
-                                        self.focus_editor = false;
-                                    }
-                                    if controls::close_button(ui, "Close Git review").clicked() {
-                                        self.leave_review();
-                                        self.source_control.review_tab = false;
-                                        self.focus_editor = true;
-                                    }
-                                });
+                                self.git_review_tabs(ui, self.panes.focused, false);
                             }
 
                             if ui

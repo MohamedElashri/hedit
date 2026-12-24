@@ -140,6 +140,9 @@ impl HeditApp {
     }
     pub(super) fn close_tab_group(&mut self, right: bool) {
         self.sync_groups();
+        if !right || !self.source_control.review_selected {
+            self.close_unpinned_git_diffs(true);
+        }
         let current = self.active().view.id;
         let ids = self.group_tab_ids(self.panes.focused);
         let active = ids.iter().position(|id| *id == current).unwrap_or(0);

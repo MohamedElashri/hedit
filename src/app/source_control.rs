@@ -6,13 +6,20 @@ use std::{
     path::Path,
     sync::Weak,
 };
+mod commit_input;
+mod commit_patches;
 mod diff_view;
+mod editor_annotations;
 mod file_tree;
 mod inspect;
 mod notebooks;
+mod repositories;
+mod repository_commands;
+mod review_tabs;
 #[cfg(test)]
 #[path = "source_control_tests.rs"]
 mod tests;
+pub(super) mod timeline;
 mod trust;
 mod ux;
 pub(super) use trust::GitTrust;
@@ -33,6 +40,7 @@ pub(super) enum View {
     Blame,
 }
 pub(super) enum Prompt {
+    Repository(repository_commands::RepositoryPrompt),
     Confirm {
         title: String,
         detail: String,
@@ -60,6 +68,101 @@ struct StageRequest {
     message: String,
     after: Option<Operation>,
 }
+struct ChangeDrag {
+    root: PathBuf,
+    selections: Vec<Selection>,
+}
+
+impl ChangeDrag {
+    fn paths_for(&self, target: &DiffKind, snapshot: &Snapshot) -> Option<Vec<PathBuf>> {
+        if self.root != snapshot.root || self.selections.is_empty() {
+            return None;
+        }
+        let paths = self
+            .selections
+            .iter()
+            .try_fold(BTreeSet::new(), |mut paths, selection| {
+                let source = &selection.kind;
+                if !matches!(
+                    (source, target),
+                    (DiffKind::Staged, DiffKind::Working)
+                        | (DiffKind::Working | DiffKind::Untracked, DiffKind::Staged)
+                ) {
+                    return None;
+                }
+                let file = selected_change(snapshot, selection)?;
+                paths.extend(staging_paths(file, source));
+                Some(paths)
+            })?;
+        Some(paths.into_iter().collect())
+    }
+}
+
+fn selected_change<'a>(snapshot: &'a Snapshot, selection: &Selection) -> Option<&'a FileStatus> {
+    snapshot.files.iter().find(|file| {
+        let present = match selection.kind {
+            DiffKind::Staged => file.staged(),
+            DiffKind::Untracked => file.untracked(),
+            DiffKind::Working => file.working() && !file.untracked(),
+            _ => false,
+        };
+        present && !file.conflict && file.selection(selection.kind.clone()) == *selection
+    })
+}
+
+#[derive(Default)]
+struct ChangeSelection {
+    rows: Vec<Selection>,
+    anchor: Option<Selection>,
+}
+
+impl ChangeSelection {
+    fn click(&mut self, row: &Selection, modifiers: egui::Modifiers, order: &[Selection]) {
+        if let Some((start, end)) = modifiers
+            .shift
+            .then(|| {
+                let anchor = self.anchor.as_ref()?;
+                Some((
+                    order.iter().position(|item| item == anchor)?,
+                    order.iter().position(|item| item == row)?,
+                ))
+            })
+            .flatten()
+        {
+            self.rows = order[start.min(end)..=start.max(end)].to_vec();
+            return;
+        }
+        self.anchor = Some(row.clone());
+        if modifiers.command {
+            if let Some(index) = self.rows.iter().position(|item| item == row) {
+                self.rows.remove(index);
+                return;
+            }
+        } else {
+            self.rows.clear();
+        }
+        self.rows.push(row.clone());
+    }
+
+    fn for_row(&self, row: &Selection) -> Vec<Selection> {
+        if self.rows.contains(row) {
+            self.rows
+                .iter()
+                .filter(|item| {
+                    item.kind == row.kind
+                        || matches!(
+                            (&item.kind, &row.kind),
+                            (DiffKind::Working, DiffKind::Untracked)
+                                | (DiffKind::Untracked, DiffKind::Working)
+                        )
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![row.clone()]
+        }
+    }
+}
 struct Reply {
     repositories: Vec<(PathBuf, PathBuf)>,
     explicit_repository: bool,
@@ -77,6 +180,15 @@ struct Reply {
     outcome: Option<Result<String, String>>,
     committed: Option<String>,
     inspection: Option<(inspect::Query, Result<inspect::Data, String>)>,
+    commit_patches: Option<commit_patches::Page>,
+    graph: Option<GraphDetails>,
+    recent_messages: Option<commit_input::RecentMessages>,
+}
+
+struct GraphDetails {
+    reference: Option<String>,
+    commits: Option<Snapshot>,
+    upstream: Option<git::Reconciliation>,
 }
 
 #[derive(Default)]
@@ -114,6 +226,7 @@ pub(super) struct SourceControl {
     pub review_selected: bool,
     pub review_group: Option<u64>,
     pub reveal_review: bool,
+    diff_tabs: review_tabs::ReviewTabs,
     sidebar_visible: bool,
     status_visible: bool,
     sidebar_initialized: bool,
@@ -133,17 +246,25 @@ pub(super) struct SourceControl {
     ux: ux::State,
     root: Option<PathBuf>,
     repos: Vec<PathBuf>,
+    repository_overview: repositories::State,
+    editor_annotations: editor_annotations::State,
+    graph_reference: Option<String>,
+    graph_details: Option<Arc<GraphDetails>>,
     snapshot: Option<Arc<Snapshot>>,
     change_groups: ChangeGroups,
+    change_selection: ChangeSelection,
+    discard_review: Option<Selection>,
     selection: Option<Selection>,
     diff: Option<Arc<Diff>>,
     notebook_review: notebooks::Review,
     raw_notebook: Option<Selection>,
     commit: Option<String>,
+    commit_patches: commit_patches::State,
     files: Vec<FileStatus>,
     body: String,
     drafts: BTreeMap<PathBuf, String>,
     draft: String,
+    commit_input: commit_input::CommitInput,
     stage_request: Option<StageRequest>,
     amend: bool,
     filter: String,
@@ -153,7 +274,7 @@ pub(super) struct SourceControl {
     output_scope: u64,
     output: VecDeque<String>,
     output_open: bool,
-    split_diff: bool,
+    diff_view: diff_view::State,
     tree_view: bool,
     commit_file_filter: String,
     trees: BTreeMap<String, file_tree::FileTree>,
@@ -264,6 +385,7 @@ impl Default for SourceControl {
             review_selected: false,
             review_group: None,
             reveal_review: false,
+            diff_tabs: review_tabs::ReviewTabs::default(),
             sidebar_visible: false,
             status_visible: false,
             sidebar_initialized: false,
@@ -283,16 +405,24 @@ impl Default for SourceControl {
             ux: ux::State::default(),
             root: None,
             repos: vec![],
+            repository_overview: repositories::State::default(),
+            editor_annotations: editor_annotations::State::default(),
+            graph_reference: None,
+            graph_details: None,
             snapshot: None,
             change_groups: ChangeGroups::default(),
+            change_selection: ChangeSelection::default(),
+            discard_review: None,
             selection: None,
             diff: None,
             notebook_review: Default::default(),
             raw_notebook: None,
             commit: None,
+            commit_patches: commit_patches::State::default(),
             files: vec![],
             body: String::new(),
             drafts: BTreeMap::new(),
+            commit_input: commit_input::CommitInput::default(),
             draft: String::new(),
             stage_request: None,
             amend: false,
@@ -303,7 +433,7 @@ impl Default for SourceControl {
             output: VecDeque::new(),
             output_open: false,
             output_scope: 0,
-            split_diff: true,
+            diff_view: diff_view::State::default(),
             tree_view: false,
             commit_file_filter: String::new(),
             trees: BTreeMap::new(),
@@ -324,6 +454,7 @@ impl Drop for SourceControl {
 }
 impl SourceControl {
     pub(super) fn show_review(&mut self) {
+        self.diff_tabs.clear_active();
         self.open = true;
         self.review_selected = true;
         self.review_group = None;
@@ -342,6 +473,8 @@ impl SourceControl {
         state.removed_folders = storage
             .and_then(|s| eframe::get_value(s, "git-removed-folders"))
             .unwrap_or_default();
+        state.diff_tabs = review_tabs::ReviewTabs::load(storage);
+        state.review_tab = !state.diff_tabs.is_empty();
         state.drafts.extend(
             drafts
                 .into_iter()
@@ -352,7 +485,12 @@ impl SourceControl {
     pub(super) fn save(&self, storage: &mut dyn eframe::Storage) {
         let mut drafts = self.drafts.clone();
         if let Some(root) = &self.root {
-            drafts.insert(root.clone(), self.draft.clone());
+            drafts.insert(
+                root.clone(),
+                self.commit_input
+                    .draft_for_storage(root, &self.draft)
+                    .to_owned(),
+            );
         }
         let drafts: BTreeMap<_, _> = drafts
             .into_iter()
@@ -362,6 +500,7 @@ impl SourceControl {
         eframe::set_value(storage, "git-commit-drafts", &drafts);
         eframe::set_value(storage, "git-tree-view", &self.tree_view);
         eframe::set_value(storage, "git-removed-folders", &self.removed_folders);
+        self.diff_tabs.save(storage);
     }
     pub(super) fn change_count(&self) -> usize {
         self.snapshot
@@ -424,11 +563,20 @@ impl SourceControl {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let selection = self.selection.clone();
+        let keep_comparison = selection
+            .as_ref()
+            .is_some_and(|selection| self.diff_tabs.keeps_comparison(&directory, selection));
         let raw_notebook = self.raw_notebook.clone();
         let commit = self.commit.clone();
+        let patches = self.commit_patches.request(commit.as_deref());
         let limit = self.limit;
         let query = self.inspection_query();
         let reconciling = self.view == View::Reconcile;
+        let show_graph =
+            self.sidebar_visible && self.view == View::Changes && !self.ux.graph_collapsed;
+        let graph_reference = self.graph_reference.clone();
+        let history_head = self.commit_input.history_head(&directory);
+        let load_commit_history = self.sidebar_visible || self.open;
         let stage_request = self.stage_request.take();
         if stage_request.is_some() {
             self.ux.activity = Some("Preparing files for commit…");
@@ -477,6 +625,40 @@ impl SourceControl {
                 .map_err(Clone::clone)
                 .and_then(|root| snapshot(&git, &trust, root, limit));
             let ready = snapshot.as_ref().ok().and_then(Option::as_ref);
+            let recent_messages = ready
+                .filter(|state| {
+                    load_commit_history
+                        && !state.unborn
+                        && history_head.as_ref() != Some(&state.oid)
+                })
+                .map(|state| commit_input::RecentMessages::read(&git, state));
+            let graph = ready.filter(|_| show_graph).map(|state| {
+                let commits = graph_reference.as_ref().and_then(|reference| {
+                    let scope = git::HistoryScope {
+                        reference: Some(reference.clone()),
+                        path: None,
+                    };
+                    git.scoped_history(&directory, limit, &scope)
+                        .ok()
+                        .map(|commits| Snapshot {
+                            graph: git::history_graph(&commits),
+                            commits,
+                            unborn: state.unborn,
+                            ..Snapshot::default()
+                        })
+                });
+                let upstream = ((state.ahead > 0 || state.behind > 0) && !state.upstream_missing)
+                    .then(|| {
+                        git.reconcile(&directory, state.upstream_reference(), 16)
+                            .ok()
+                    })
+                    .flatten();
+                GraphDetails {
+                    reference: graph_reference,
+                    commits,
+                    upstream,
+                }
+            });
             let root = match &snapshot {
                 Ok(Some(state)) => Some(state.root.clone()),
                 Ok(None) => discovered.ok(),
@@ -497,9 +679,10 @@ impl SourceControl {
             });
             let requested_selection = selection;
             let mut selection = ready.and_then(|s| {
-                requested_selection
-                    .as_ref()
-                    .and_then(|selected| current_selection(s, selected))
+                requested_selection.as_ref().and_then(|selected| {
+                    current_selection(s, selected)
+                        .filter(|actual| !keep_comparison || actual.kind == selected.kind)
+                })
             });
             if let Some(Selection {
                 kind: DiffKind::Compare { base, head },
@@ -536,6 +719,12 @@ impl SourceControl {
                 .as_ref()
                 .filter(|s| !notebooks::is_candidate(s) || raw_notebook.as_ref() == Some(*s))
                 .map(|s| git.diff(&directory, s));
+            let commit_patches = patches.and_then(|index| {
+                let oid = commit.as_deref().filter(|_| detail_error.is_none())?;
+                Some(commit_patches::Page::read(
+                    &git, &directory, oid, &files, index,
+                ))
+            });
             let (repositories, _) = discover_git_roots(&git, &directories);
             let _ = tx.send(Some(Reply {
                 repositories,
@@ -556,6 +745,9 @@ impl SourceControl {
                 outcome,
                 committed,
                 inspection,
+                commit_patches,
+                graph,
+                recent_messages,
             }));
             ctx.request_repaint();
         });
@@ -569,11 +761,13 @@ impl SourceControl {
     }
     fn set_root(&mut self, root: Option<PathBuf>) {
         if self.root != root {
+            self.diff_tabs.clear_active();
             self.trust_reviewed = None;
             self.output.clear();
             self.output_open = false;
         }
         if let Some(old) = &self.root {
+            self.commit_input.cancel_recall(old, &mut self.draft);
             self.drafts
                 .insert(old.clone(), std::mem::take(&mut self.draft));
         }
@@ -583,18 +777,24 @@ impl SourceControl {
             .cloned()
             .unwrap_or_default();
         self.root = root;
+        self.commit_input.close_editor();
         self.error_operation = None;
         self.output_scope = self.output_scope.wrapping_add(1);
         self.prompt = None;
         self.inspection = inspect::State::default();
         self.ux = ux::State::default();
         self.snapshot = None;
+        self.graph_reference = None;
+        self.graph_details = None;
         self.change_groups = ChangeGroups::default();
+        self.change_selection = ChangeSelection::default();
+        self.discard_review = None;
         self.selection = None;
         self.diff = None;
         self.notebook_review.invalidate();
         self.raw_notebook = None;
         self.commit = None;
+        self.commit_patches = commit_patches::State::default();
         self.files.clear();
         self.body.clear();
         self.error = None;
@@ -603,7 +803,13 @@ impl SourceControl {
         self.clear_line_selection();
     }
     fn select(&mut self, ctx: &egui::Context, selection: Selection) {
+        self.commit_input.close_editor();
         self.show_review();
+        if self.view == View::Changes {
+            if let Some(root) = &self.root {
+                self.diff_tabs.open(root.clone(), selection.clone());
+            }
+        }
         if self.selection.as_ref() != Some(&selection) {
             let structured = notebooks::is_candidate(&selection);
             self.selection = Some(selection);
@@ -898,6 +1104,9 @@ impl HeditApp {
                 outcome: None,
                 committed: None,
                 inspection: None,
+                commit_patches: None,
+                graph: None,
+                recent_messages: None,
             }));
             ctx.request_repaint();
         });
@@ -954,6 +1163,9 @@ impl HeditApp {
                 outcome: None,
                 committed: None,
                 inspection: None,
+                commit_patches: None,
+                graph: None,
+                recent_messages: None,
             }));
             ctx.request_repaint();
         });
@@ -978,6 +1190,7 @@ impl HeditApp {
             };
             state.explicit_roots.retain(|root| !affected(root));
             state.trust.retain(|root| !affected(root));
+            state.diff_tabs.retain(|root| !affected(root));
             if state
                 .trust_pending
                 .as_ref()
@@ -1013,7 +1226,7 @@ impl HeditApp {
             state.view = View::Changes;
             state.sidebar_initialized = false;
             state.open = false;
-            state.review_tab = false;
+            state.review_tab = !state.diff_tabs.is_empty();
             state.review_selected = false;
             state.review_group = None;
             state.reveal_review = false;
@@ -1127,6 +1340,9 @@ impl HeditApp {
                 }
             }
             if let Some(message) = reply.committed {
+                if let Some(root) = &state.root {
+                    state.commit_input.remember(root, &message);
+                }
                 if state.draft == message {
                     state.draft.clear();
                 }
@@ -1144,7 +1360,20 @@ impl HeditApp {
                         &mut self.notifications,
                         Some("Refresh repository"),
                     );
+                    state
+                        .change_selection
+                        .rows
+                        .retain(|row| selected_change(&snapshot, row).is_some());
                     state.snapshot = Some(Arc::new(snapshot));
+                    if let Some(messages) = reply.recent_messages {
+                        state.commit_input.load_messages(messages);
+                    }
+                    if let Some(graph) = reply
+                        .graph
+                        .filter(|graph| graph.reference == state.graph_reference)
+                    {
+                        state.graph_details = Some(Arc::new(graph));
+                    }
                     if state.selection == reply.requested_selection {
                         let same_diff = state.selection == reply.selection
                             && state.diff.as_ref().map(|d| &d.patch)
@@ -1155,6 +1384,9 @@ impl HeditApp {
                                     .map(|d| &d.patch);
                         if !same_diff {
                             state.clear_line_selection();
+                        }
+                        if let Some(selection) = &reply.selection {
+                            state.diff_tabs.follow_preview(selection);
                         }
                         state.selection = reply.selection;
                         state.diff = None;
@@ -1169,6 +1401,9 @@ impl HeditApp {
                         }
                     }
                     if state.commit == reply.commit && reply.commit.is_some() {
+                        if let Some(page) = reply.commit_patches {
+                            state.commit_patches.receive(page);
+                        }
                         state.files = reply.files;
                         state.body = reply.body;
                         if let Some(error) = reply.detail_error {
@@ -1265,7 +1500,13 @@ impl HeditApp {
         {
             self.prepare_git_repositories(ctx, !self.source_control.sidebar_visible);
         }
+        if !self.source_control.pending {
+            if let Some(selection) = self.source_control.discard_review.take() {
+                self.git_confirm_discard(&selection);
+            }
+        }
         self.restore_git_trust(ctx);
+        self.poll_git_repository_overview(ctx);
         if self.source_control.due() == Some(Duration::ZERO) {
             self.source_control.request(ctx, None);
         }
@@ -1289,8 +1530,60 @@ impl HeditApp {
             })
             .collect()
     }
-    fn git_action(&mut self, ctx: &egui::Context, operation: Operation) {
+    pub(super) fn git_merge_root_matches(&self, root: &Path) -> bool {
+        self.workspace.remote.is_none()
+            && self.source_control.root.as_deref() == Some(root)
+            && self.source_control.trust.permits(root)
+            && self.source_control.snapshot.is_some()
+            && !self.source_control.pending
+            && self.source_control.prompt.is_none()
+    }
+
+    pub(super) fn git_action(&mut self, ctx: &egui::Context, operation: Operation) {
         self.git_action_then(ctx, operation, None);
+    }
+
+    pub(super) fn git_selection_paths(&self, stage: bool) -> Option<Vec<PathBuf>> {
+        let state = &self.source_control;
+        let snapshot = state.snapshot.as_ref()?;
+        if state.pending || state.prompt.is_some() || self.jobs.is_running() || self.closing {
+            return None;
+        }
+        let mut selections = state.change_selection.rows.clone();
+        if selections.is_empty() {
+            selections.extend(state.selection.iter().cloned());
+        }
+        selections.retain(|row| {
+            matches!(
+                (&row.kind, stage),
+                (DiffKind::Working | DiffKind::Untracked, true) | (DiffKind::Staged, false)
+            )
+        });
+        ChangeDrag {
+            root: snapshot.root.clone(),
+            selections,
+        }
+        .paths_for(
+            &if stage {
+                DiffKind::Staged
+            } else {
+                DiffKind::Working
+            },
+            snapshot,
+        )
+    }
+
+    pub(super) fn git_stage_selection(&mut self, ctx: &egui::Context, stage: bool) {
+        if let Some(paths) = self.git_selection_paths(stage) {
+            self.git_action(
+                ctx,
+                if stage {
+                    Operation::Stage(paths)
+                } else {
+                    Operation::Unstage(paths)
+                },
+            );
+        }
     }
     fn git_action_then(
         &mut self,
@@ -1298,6 +1591,9 @@ impl HeditApp {
         operation: Operation,
         after: Option<Operation>,
     ) {
+        if self.git_worktree_action_blocked(&operation) {
+            return;
+        }
         if self.source_control.pending || self.jobs.is_running() || self.closing {
             return;
         }
@@ -1307,6 +1603,8 @@ impl HeditApp {
             self.git_unsaved(None)
         } else if let Operation::Stage(paths) | Operation::StageCommit { paths, .. } = &operation {
             self.git_unsaved(Some(paths))
+        } else if let Operation::StageResolved { selection, .. } = &operation {
+            self.git_unsaved(Some(std::slice::from_ref(&selection.path)))
         } else if let Operation::Hunk {
             selection:
                 selection @ Selection {
@@ -1372,6 +1670,7 @@ impl HeditApp {
                     });
                 }
                 self.git_repository_header(ui, ctx);
+                self.git_repository_overview(ui, ctx);
                 if !self.source_control.open {
                     self.git_activity(ui);
                 }
@@ -1410,6 +1709,11 @@ impl HeditApp {
                 };
                 if self.source_control.view == View::Changes {
                     self.git_graph_pane(ui, ctx, &snapshot);
+                    self.git_changes_header(ui, ctx, &snapshot, pending);
+                    if self.source_control.ux.changes_collapsed {
+                        self.git_sidebar_feedback(ui, ctx);
+                        return;
+                    }
                 } else {
                     ui.horizontal(|ui| {
                         if ui.small_button("‹ Changes").clicked() {
@@ -1421,8 +1725,8 @@ impl HeditApp {
                             inspect::view_name(self.source_control.view)
                         });
                     });
+                    ui.separator();
                 }
-                ui.separator();
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt((
                         "git-sidebar-scroll",
@@ -1452,7 +1756,12 @@ impl HeditApp {
                     ui.add_enabled_ui(
                         (!pending || reading) && self.source_control.prompt.is_none(),
                         |ui| match self.source_control.view {
-                            View::Changes => self.git_changes(ui, ctx, &snapshot),
+                            View::Changes => {
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    self.git_changes(ui, ctx, &snapshot);
+                                });
+                            }
                             View::History => {
                                 let mut history = (*snapshot).clone();
                                 if let Some(data) = self.source_control.inspection_data() {
@@ -1475,18 +1784,19 @@ impl HeditApp {
             });
     }
     fn git_graph_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Snapshot) {
-        let expanded = self.source_control.ux.graph_open;
+        let expanded = !self.source_control.ux.graph_collapsed;
+        let graph = self.source_control.graph_details.clone();
         let panel = egui::Panel::bottom("source-control-graph").resizable(expanded);
         let panel = if expanded {
             panel
-                .default_size(174.0)
+                .default_size(126.0)
                 .min_size(100.0)
                 .max_size((ui.available_height() * 0.40).max(100.0))
         } else {
-            panel.exact_size(hedit::ui_style::Metrics::for_ui(ui).toolbar)
+            panel.exact_size(ux::scm_row_height(ui))
         };
         panel.show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ux::scm_row(ui, |ui| {
                 let icon = if expanded {
                     hedit::icons::Icon::ChevronDown
                 } else {
@@ -1500,18 +1810,108 @@ impl HeditApp {
                             egui::Image::new((texture.id(), size)).tint(self.theme.muted.color()),
                             RichText::new("Source Control Graph").small().strong(),
                         )
-                        .frame(false),
+                        .small()
+                        .frame(false)
+                        .min_size(egui::vec2(0.0, ux::scm_row_height(ui))),
                     )
                     .clicked()
                 {
-                    self.source_control.ux.graph_open = !expanded;
+                    self.source_control.ux.graph_collapsed = expanded;
+                    if !expanded && !self.source_control.pending {
+                        self.source_control.request(ctx, None);
+                    }
+                }
+                if expanded {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let pending =
+                            self.source_control.pending || self.jobs.is_running() || self.closing;
+                        let refresh = ux::scm_icon_action(
+                            ui,
+                            ux::SCM_INLINE_ACTION_SIZE,
+                            hedit::icons::Icon::Refresh,
+                            "Refresh Graph",
+                            !pending,
+                        );
+                        if refresh.clicked() {
+                            self.prepare_source_control(ctx);
+                        }
+                        let label = if snapshot.ahead > 0 || snapshot.behind > 0 {
+                            format!("{} in / {} out", snapshot.behind, snapshot.ahead)
+                        } else {
+                            "Refs".into()
+                        };
+                        ui.menu_button(label, |ui| {
+                            ui.add_enabled_ui(!pending, |ui| {
+                                let state = &mut self.source_control;
+                                let mut reference = state.graph_reference.clone();
+                                ui.selectable_value(&mut reference, None, "All branches and tags");
+                                egui::ScrollArea::vertical()
+                                    .max_height(160.0)
+                                    .show(ui, |ui| {
+                                        for branch in &snapshot.branches {
+                                            ui.selectable_value(
+                                                &mut reference,
+                                                Some(branch.reference.clone()),
+                                                &branch.name,
+                                            );
+                                        }
+                                    });
+                                if reference != state.graph_reference {
+                                    state.graph_reference = reference;
+                                    state.graph_details = None;
+                                    state.request(ctx, None);
+                                    ui.close();
+                                }
+                                if let Some(upstream) =
+                                    graph.as_ref().and_then(|graph| graph.upstream.as_ref())
+                                {
+                                    for (title, commits) in [
+                                        ("Incoming", &upstream.incoming),
+                                        ("Outgoing", &upstream.outgoing),
+                                    ] {
+                                        if commits.is_empty() {
+                                            continue;
+                                        }
+                                        ui.separator();
+                                        ui.strong(title);
+                                        for commit in commits.iter().take(6) {
+                                            if ui
+                                                .add(egui::Button::new(&commit.subject).truncate())
+                                                .clicked()
+                                            {
+                                                self.git_inspect_commit(ctx, commit.oid.clone());
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                }
+                                if !snapshot.upstream.is_empty()
+                                    && ui.button("Reconcile with upstream").clicked()
+                                {
+                                    self.git_open_reconciliation(ctx);
+                                    ui.close();
+                                }
+                            });
+                        });
+                    });
                 }
             });
             if expanded {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.git_history(ui, ctx, snapshot);
+                        let scoped = graph.as_ref().and_then(|graph| graph.commits.as_ref());
+                        if self.source_control.graph_reference.is_none() {
+                            self.git_history(ui, ctx, snapshot);
+                        } else if let Some(scoped) = scoped {
+                            self.git_history(ui, ctx, scoped);
+                        } else {
+                            ui.label(if self.source_control.pending {
+                                "Loading branch history..."
+                            } else {
+                                "Branch history unavailable."
+                            });
+                        }
                     });
             }
         });
@@ -1525,6 +1925,9 @@ impl HeditApp {
         }
         let filtered = !self.source_control.filter.is_empty();
         let groups = self.source_control.change_groups.for_snapshot(snapshot);
+        let drag = egui::DragAndDrop::payload::<ChangeDrag>(ctx);
+        let can_change_index =
+            !self.source_control.pending && !self.jobs.is_running() && !self.closing;
         for (kind, files) in [DiffKind::Conflict, DiffKind::Staged, DiffKind::Working]
             .into_iter()
             .zip(groups)
@@ -1548,9 +1951,13 @@ impl HeditApp {
                     }),
                 ),
             };
-            if files.is_empty() {
+            let drop_paths = drag
+                .as_deref()
+                .and_then(|drag| drag.paths_for(&kind, snapshot));
+            if files.is_empty() && drop_paths.is_none() {
                 continue;
             }
+            let group_top = ui.next_widget_position();
             let matches = |file: &FileStatus| {
                 matches_filter(&file.path.to_string_lossy(), &self.source_control.filter)
             };
@@ -1562,14 +1969,9 @@ impl HeditApp {
             let mut bulk_action = false;
             let collapsed = &mut self.source_control.ux.collapsed_changes;
             let mut expanded = filtered || !collapsed.contains(title);
-            let metrics = hedit::ui_style::Metrics::for_ui(ui);
-            let lane = egui::Rect::from_min_size(
-                ui.next_widget_position(),
-                egui::vec2(ui.available_width(), metrics.row),
-            );
-            let hovered = ui.rect_contains_pointer(lane);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            ux::scm_row(ui, |ui| {
+                let row_height = ux::scm_row_height(ui);
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let icon = if expanded {
                     Icon::ChevronDown
                 } else {
@@ -1582,7 +1984,9 @@ impl HeditApp {
                         ux::scm_icon(ui, icon, self.theme.muted.color()),
                         label,
                     )
-                    .frame(false),
+                    .small()
+                    .frame(false)
+                    .min_size(egui::vec2(0.0, row_height)),
                 );
                 if header.clicked() {
                     expanded = !expanded;
@@ -1593,32 +1997,29 @@ impl HeditApp {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::Frame::new()
-                        .fill(self.theme.selection.color())
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(5, 0))
-                        .show(ui, |ui| ui.small(count.to_string()));
+                    ui.spacing_mut().item_spacing.x = ux::SCM_ACTION_GAP;
+                    ui.add_space(ux::SCM_TRAILING_INSET);
+                    ui.add_sized(
+                        [ux::scm_status_width(ui), row_height],
+                        egui::Label::new(
+                            RichText::new(count.to_string())
+                                .small()
+                                .color(self.theme.muted.color()),
+                        )
+                        .halign(egui::Align::Center)
+                        .truncate(),
+                    )
+                    .on_hover_text(format!("{count} files"));
                     if let Some(label) = action {
-                        let enabled = count > 0
-                            && !self.source_control.pending
-                            && !self.jobs.is_running()
-                            && !self.closing;
+                        let enabled = count > 0 && can_change_index;
                         let glyph = if kind == DiffKind::Staged { "−" } else { "+" };
-                        if hovered || header.has_focus() {
-                            bulk_action = ux::git_icon_button(ui, glyph, label, enabled).clicked();
-                        }
+                        bulk_action = ux::git_icon_button(ui, glyph, label, enabled).clicked();
                     }
                 });
                 if let Some(label) = action {
                     header.context_menu(|ui| {
                         if ui
-                            .add_enabled(
-                                count > 0
-                                    && !self.source_control.pending
-                                    && !self.jobs.is_running()
-                                    && !self.closing,
-                                egui::Button::new(label),
-                            )
+                            .add_enabled(count > 0 && can_change_index, egui::Button::new(label))
                             .clicked()
                         {
                             bulk_action = true;
@@ -1641,7 +2042,37 @@ impl HeditApp {
                 self.git_action(ctx, operation);
             }
             if expanded {
-                self.git_file_tree(ui, ctx, title, &files, kind);
+                self.git_file_tree(ui, ctx, title, &files, kind.clone());
+            }
+            if let Some(paths) = drop_paths {
+                let area = egui::Rect::from_min_max(
+                    group_top,
+                    egui::pos2(ui.max_rect().right(), ui.next_widget_position().y),
+                );
+                if ui.is_enabled()
+                    && can_change_index
+                    && !self.source_control.pending
+                    && ui.rect_contains_pointer(area)
+                {
+                    ui.painter().rect_stroke(
+                        area.shrink(0.5),
+                        3.0,
+                        egui::Stroke::new(1.0, self.theme.accent.color()),
+                        egui::StrokeKind::Inside,
+                    );
+                    if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
+                        && egui::DragAndDrop::take_payload::<ChangeDrag>(ctx).is_some()
+                    {
+                        self.git_action(
+                            ctx,
+                            if kind == DiffKind::Staged {
+                                Operation::Stage(paths)
+                            } else {
+                                Operation::Unstage(paths)
+                            },
+                        );
+                    }
+                }
             }
         }
     }
@@ -1652,12 +2083,20 @@ impl HeditApp {
         file: &FileStatus,
         kind: DiffKind,
         depth: usize,
-        list: bool,
+        row_layout: (bool, &[Selection]),
     ) {
         use hedit::icons::{FileIcon, FILE_ICON_SIZE};
 
         let selection = file.selection(kind.clone());
-        let selected = self.source_control.selection.as_ref() == Some(&selection);
+        let (list, order) = row_layout;
+        let selected = if self.source_control.change_selection.rows.is_empty() || kind.read_only() {
+            self.source_control.selection.as_ref() == Some(&selection)
+        } else {
+            self.source_control
+                .change_selection
+                .rows
+                .contains(&selection)
+        };
         let conflict = kind == DiffKind::Conflict;
         let code = if conflict {
             '!'
@@ -1666,37 +2105,38 @@ impl HeditApp {
         } else {
             file.worktree
         };
-        let status = match code {
-            '!' | 'U' => "Conflict",
-            'A' => "Added",
-            'D' => "Deleted",
-            'R' => "Renamed",
-            'C' => "Copied",
-            '?' => "Untracked",
-            'T' => "Type changed",
-            _ => "Modified",
+        let (mark, status) = match code {
+            '!' | 'U' => ("!", "Conflict"),
+            'A' => ("A", "Added"),
+            'D' => ("D", "Deleted"),
+            'R' => ("R", "Renamed"),
+            'C' => ("C", "Copied"),
+            '?' => ("U", "Untracked"),
+            'T' => ("T", "Type changed"),
+            _ => ("M", "Modified"),
         };
         let color = status_color(code, &self.theme);
         ui.push_id((&file.path, format!("{kind:?}")), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
+            ux::scm_row(ui, |ui| {
+                let spacing = ux::SCM_ACTION_GAP;
+                ui.spacing_mut().item_spacing.x = spacing;
                 let metrics = hedit::ui_style::Metrics::for_ui(ui);
+                let row_height = ux::scm_row_height(ui);
+                let show_open = ui.available_width() >= metrics.font * 21.0;
                 let action_width = if kind.read_only() {
                     0.0
+                } else if show_open {
+                    (ux::SCM_INLINE_ACTION_SIZE + spacing) * 2.0
                 } else {
-                    metrics.control + metrics.font + ui.spacing().item_spacing.x * 2.0
+                    ux::SCM_INLINE_ACTION_SIZE + spacing
                 };
-                let status_text = ui.painter().layout_no_wrap(
-                    status.to_owned(),
-                    FontId::proportional(metrics.small),
-                    self.theme.text.color(),
-                );
-                let badge_width = status_text.size().x + 20.0;
-                let min_row_width = badge_width + 78.0;
-                let indent = (depth as f32 * 12.0)
-                    .min((ui.available_width() - action_width - min_row_width).max(0.0));
+                let status_width = ux::scm_status_width(ui);
+                let reserved = action_width + status_width + spacing + ux::SCM_TRAILING_INSET;
+                let left = ui.next_widget_position().x;
+                let indent =
+                    (depth as f32 * 12.0).min((ui.available_width() - reserved - 78.0).max(0.0));
                 ui.add_space(indent);
-                let width = (ui.available_width() - action_width).max(0.0);
+                let width = (ui.available_width() - reserved).max(0.0);
                 let name = file.path.file_name().unwrap_or(file.path.as_os_str());
                 let label = name.to_string_lossy();
                 let accessible_name = if list {
@@ -1704,18 +2144,50 @@ impl HeditApp {
                 } else {
                     label.clone()
                 };
-                let (rect, row) =
-                    ui.allocate_exact_size(egui::vec2(width, metrics.row), egui::Sense::click());
-                if selected || row.hovered() {
-                    ui.painter().rect_filled(
-                        rect,
-                        3.0,
-                        if selected {
-                            self.theme.selection.color()
-                        } else {
-                            self.theme.hover().color()
-                        },
-                    );
+                let draggable = matches!(
+                    kind,
+                    DiffKind::Working | DiffKind::Staged | DiffKind::Untracked
+                );
+                let (rect, row) = ui.allocate_exact_size(
+                    egui::vec2(width, row_height),
+                    if draggable {
+                        egui::Sense::click_and_drag()
+                    } else {
+                        egui::Sense::click()
+                    },
+                );
+                if draggable && row.drag_started() {
+                    if let Some(root) = &self.source_control.root {
+                        row.dnd_set_drag_payload(ChangeDrag {
+                            root: root.clone(),
+                            selections: self.source_control.change_selection.for_row(&selection),
+                        });
+                    }
+                }
+                let status_cell = egui::Rect::from_min_size(
+                    egui::pos2(rect.right() + action_width + spacing, rect.top()),
+                    egui::vec2(status_width, row_height),
+                );
+                let status_response = ui.interact(
+                    status_cell,
+                    row.id.with("status"),
+                    egui::Sense::click().difference(egui::Sense::focusable_noninteractive()),
+                );
+                let row = row.union(status_response);
+                let row_bounds =
+                    egui::Rect::from_min_max(egui::pos2(left, row.rect.top()), row.rect.max);
+                let highlighted =
+                    selected || ui.rect_contains_pointer(row_bounds) || row.has_focus();
+                let background = if selected {
+                    self.theme.selection
+                } else if highlighted {
+                    self.theme.hover()
+                } else {
+                    self.theme.panel
+                };
+                if highlighted {
+                    ui.painter()
+                        .rect_filled(row_bounds, 3.0, background.color());
                 }
                 let icon_rect = egui::Rect::from_min_size(
                     egui::pos2(rect.left() + 5.0, rect.center().y - FILE_ICON_SIZE / 2.0),
@@ -1726,52 +2198,66 @@ impl HeditApp {
                     icon_rect,
                     self.theme.muted.color(),
                 );
-                let badge_right = rect.right() - 4.0;
-                let badge = egui::Rect::from_center_size(
-                    egui::pos2(badge_right - badge_width / 2.0, rect.center().y),
-                    egui::vec2(badge_width, status_text.size().y + 3.0),
-                );
-                let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                painter.rect_filled(badge, 4.0, color.gamma_multiply(0.16));
-                painter.circle_filled(egui::pos2(badge.left() + 7.0, badge.center().y), 2.5, color);
-                painter.galley(
-                    egui::pos2(
-                        badge.left() + 14.0,
-                        badge.center().y - status_text.size().y / 2.0,
-                    ),
-                    status_text,
-                    self.theme.text.color(),
+                let painter = ui
+                    .painter()
+                    .with_clip_rect(row_bounds.intersect(ui.clip_rect()));
+                let [r, g, b, _] = color.to_array();
+                let mark_color = if selected {
+                    self.theme.selection_text.color()
+                } else if Theme::contrast(hedit::theme::Rgb([r, g, b]), background) >= 4.5 {
+                    color
+                } else {
+                    self.theme.text.color()
+                };
+                painter.text(
+                    status_cell.center(),
+                    egui::Align2::CENTER_CENTER,
+                    mark,
+                    FontId::monospace(metrics.small),
+                    mark_color,
                 );
                 let name_x = icon_rect.right() + 5.0;
-                let name_right = (badge.left() - 6.0).max(name_x);
+                let name_right = (rect.right() - spacing).max(name_x);
                 let name_area = egui::Rect::from_min_max(
                     egui::pos2(name_x, rect.top()),
                     egui::pos2(name_right, rect.bottom()),
                 );
                 let painter = painter.with_clip_rect(name_area.intersect(painter.clip_rect()));
-                let galley = egui::WidgetText::from(RichText::new(label.as_ref()).size(13.0))
-                    .into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Truncate),
-                        name_area.width(),
-                        egui::TextStyle::Body,
-                    );
+                let galley =
+                    egui::WidgetText::from(RichText::new(label.as_ref()).size(metrics.font))
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Truncate),
+                            name_area.width(),
+                            egui::TextStyle::Body,
+                        );
                 let directory_x = name_x + galley.size().x + 7.0;
                 painter.galley(
                     egui::pos2(name_x, rect.center().y - galley.size().y / 2.0),
                     galley,
-                    ui.visuals().text_color(),
+                    if selected {
+                        self.theme.selection_text.color()
+                    } else {
+                        ui.visuals().text_color()
+                    },
                 );
                 if let Some(dir) = file
                     .path
                     .parent()
                     .filter(|dir| list && !dir.as_os_str().is_empty() && directory_x < name_right)
                 {
-                    painter.text(
-                        egui::pos2(directory_x, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        dir.to_string_lossy(),
-                        FontId::proportional(12.0),
+                    let directory = egui::WidgetText::from(
+                        RichText::new(dir.to_string_lossy()).size(metrics.small),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        name_right - directory_x,
+                        egui::TextStyle::Body,
+                    );
+                    painter.galley(
+                        egui::pos2(directory_x, rect.center().y - directory.size().y / 2.0),
+                        directory,
                         self.theme.muted.color(),
                     );
                 }
@@ -1783,15 +2269,23 @@ impl HeditApp {
                         format!("{accessible_name} · {status}"),
                     )
                 });
+                controls::focus_outline(ui, &row);
                 let row = row.on_hover_text(file.original.as_ref().map_or_else(
                     || format!("{}\n{status}", file.path.display()),
                     |old| format!("{} → {}\n{status}", old.display(), file.path.display()),
                 ));
-                if row.clicked() {
+                if row.clicked() || row.double_clicked() {
+                    if draggable {
+                        self.source_control.change_selection.click(
+                            &selection,
+                            ctx.input(|input| input.modifiers),
+                            order,
+                        );
+                    }
                     self.source_control.select(ctx, selection);
                 }
                 if row.double_clicked() {
-                    self.git_open_file(ctx, &file.path);
+                    self.source_control.diff_tabs.keep_active();
                 }
                 let staged = kind == DiffKind::Staged;
                 let action = if conflict {
@@ -1805,6 +2299,7 @@ impl HeditApp {
                     !self.source_control.pending && !self.jobs.is_running() && !self.closing;
                 let can_stage = enabled && !kind.read_only();
                 let mut stage = false;
+                let mut discard = false;
                 row.context_menu(|ui| {
                     if !kind.read_only()
                         && ui
@@ -1826,24 +2321,51 @@ impl HeditApp {
                         self.git_line_history(ctx, file.path.clone());
                         ui.close();
                     }
-                });
-                let lane = rect.expand2(egui::vec2(action_width, 0.0));
-                if !kind.read_only() {
-                    let mut builder = egui::UiBuilder::new();
-                    if !ui.rect_contains_pointer(lane) && !row.has_focus() {
-                        builder = builder.invisible();
+                    if kind == DiffKind::Working
+                        && ui
+                            .add_enabled(enabled, egui::Button::new("Discard Changes..."))
+                            .on_disabled_hover_text("Wait for the current Git action")
+                            .clicked()
+                    {
+                        discard = true;
+                        ui.close();
                     }
-                    ui.scope_builder(builder, |ui| {
-                        if hedit::icons::button(ui, hedit::icons::Icon::File, "Open File").clicked()
-                        {
-                            self.git_open_file(ctx, &file.path);
-                        }
-                        let glyph = if staged { "−" } else { "+" };
-                        stage |= ux::git_icon_button(ui, glyph, action, can_stage).clicked();
-                    });
+                });
+                if discard {
+                    self.git_request_discard(ctx, file.selection(kind.clone()));
                 }
+                if !kind.read_only() {
+                    if show_open && ux::git_open_file_button(ui).clicked() {
+                        self.git_open_file(ctx, &file.path);
+                    }
+                    let glyph = if staged { "−" } else { "+" };
+                    stage |= ux::git_icon_button(ui, glyph, action, can_stage).clicked();
+                }
+                ui.allocate_space(egui::vec2(status_width, row_height));
                 if stage {
-                    let paths = staging_paths(file, &kind);
+                    let paths = if draggable {
+                        let selection = file.selection(kind.clone());
+                        self.source_control.snapshot.as_ref().and_then(|snapshot| {
+                            ChangeDrag {
+                                root: snapshot.root.clone(),
+                                selections: self
+                                    .source_control
+                                    .change_selection
+                                    .for_row(&selection),
+                            }
+                            .paths_for(
+                                &if staged {
+                                    DiffKind::Working
+                                } else {
+                                    DiffKind::Staged
+                                },
+                                snapshot,
+                            )
+                        })
+                    } else {
+                        Some(staging_paths(file, &kind))
+                    };
+                    let Some(paths) = paths else { return };
                     self.git_action(
                         ctx,
                         if staged {
@@ -1861,6 +2383,51 @@ impl HeditApp {
             let path = hedit::remote::join(root, path);
             self.open_existing(ctx, path);
         }
+    }
+
+    fn git_edit_beside_diff(&mut self, ctx: &egui::Context, path: &Path) {
+        if self.panes.groups() == 1 {
+            self.split(1);
+        }
+        let current = self.panes.focused;
+        let next = if current + 1 < self.panes.groups() {
+            current + 1
+        } else {
+            current - 1
+        };
+        self.focus_group(next, false);
+        self.git_open_file(ctx, path);
+    }
+
+    fn git_request_discard(&mut self, ctx: &egui::Context, selection: Selection) {
+        self.source_control.select(ctx, selection.clone());
+        if self.source_control.pending {
+            self.source_control.discard_review = Some(selection);
+        } else {
+            self.git_confirm_discard(&selection);
+        }
+    }
+
+    fn git_confirm_discard(&mut self, selection: &Selection) {
+        let state = &self.source_control;
+        if state.selection.as_ref() != Some(selection) || state.prompt.is_some() {
+            return;
+        }
+        let Some(diff) = state.diff.as_ref().filter(|diff| !diff.patch.is_empty()) else {
+            return;
+        };
+        self.git_confirm(
+            "Discard working changes",
+            format!(
+                "Restore {} from the index? The current file is backed up before it is replaced.",
+                selection.path.display()
+            ),
+            Operation::Discard {
+                selection: selection.clone(),
+                expected: diff.patch.clone(),
+                backup: self.workspace.store.directory().join("git-backups"),
+            },
+        );
     }
     fn git_history(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Snapshot) {
         let filter = if self.source_control.view == View::History {
@@ -1982,6 +2549,8 @@ impl HeditApp {
         if ui.button("New branch…").clicked() {
             self.source_control.prompt = Some(Prompt::Branch(String::new()));
         }
+        self.git_branch_from_menu(ui, snapshot);
+        self.git_worktree_commands(ui, ctx, snapshot);
         ui.add_space(8.0);
         let filter = self.source_control.filter.clone();
         for remote in [false, true] {
@@ -2000,6 +2569,7 @@ impl HeditApp {
                         ui.label(RichText::new(if branch.current { "●" } else { "○" }).color(self.theme.accent.color()));
                         ui.label(RichText::new(&branch.name).strong()).on_hover_text(format!("{}\n{}", branch.oid, branch.upstream));
                         ui.menu_button("…", |ui| {
+                            self.git_branch_extra_actions(ui, ctx, snapshot, branch);
                             if !branch.current && ui.button(if remote { if snapshot.branches.iter().any(|local| !local.remote && local.upstream == branch.reference) { "Switch tracking branch" } else { "Create tracking branch…" } } else { "Switch branch" }).clicked() {
                                 if remote { self.git_track_remote(ctx, snapshot, branch); } else { self.git_action(ctx, Operation::Switch(branch.name.clone())); } ui.close();
                             }
@@ -2061,6 +2631,7 @@ impl HeditApp {
         {
             self.source_control.prompt = Some(Prompt::Stash(String::new()));
         }
+        self.git_stash_modes(ui, snapshot);
         ui.add_space(8.0);
         let filter = self.source_control.filter.clone();
         let mut stashes = snapshot
@@ -2085,6 +2656,7 @@ impl HeditApp {
                     if ui.button("Preview").clicked() {
                         self.git_preview_stash(ctx, stash.clone());
                     }
+                    self.git_pop_stash(ui, ctx, stash);
                     if ui
                         .button("Apply")
                         .on_hover_text(
@@ -2124,6 +2696,10 @@ impl HeditApp {
     }
     pub(super) fn source_control_contents(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
+        if self.git_commit_editor_visible() {
+            self.git_commit_editor(ui, ctx);
+            return;
+        }
         let theme = self.theme.clone();
         ui.horizontal(|ui| {
             ui.heading(inspect::view_name(self.source_control.view));
@@ -2196,6 +2772,9 @@ impl HeditApp {
                         );
                     });
                 ui.separator();
+                if self.git_commit_patches(ui, ctx, &oid) {
+                    return;
+                }
                 if ui.available_width() >= 640.0 {
                     egui::Panel::left("git-commit-files")
                         .default_size(210.0)
@@ -2373,6 +2952,13 @@ impl HeditApp {
             if ui.small_button("Open file").clicked() {
                 self.git_open_file(ctx, &selection.path);
             }
+            if matches!(selection.kind, DiffKind::Working | DiffKind::Untracked)
+                && ui
+                    .add_enabled(!pending, egui::Button::new("Edit beside diff").small())
+                    .clicked()
+            {
+                self.git_edit_beside_diff(ctx, &selection.path);
+            }
             if notebooks::is_candidate(&selection) {
                 let raw = self.source_control.raw_notebook.as_ref() == Some(&selection);
                 if ui.selectable_label(!raw, "Notebook diff").clicked() && raw {
@@ -2418,24 +3004,59 @@ impl HeditApp {
             self.git_conflict_canvas(ui, ctx, &selection, conflict);
             return;
         }
-        let can_split = ui.available_width() >= 660.0;
+        self.source_control.diff_view.prepare(
+            self.source_control.root.as_deref(),
+            &selection,
+            &diff,
+        );
+        if !self.transient_overlay_open() && !egui::Popup::is_any_open(ctx) {
+            self.source_control.diff_view.handle_keys(ctx, &diff);
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("+{}", diff.additions)).color(status_color('A', &theme)));
-            ui.label(RichText::new(format!("−{}", diff.deletions)).color(status_color('D', &theme)));
-            diff_view::layout_controls(ui, &mut self.source_control.split_diff, can_split);
+            ui.label(
+                RichText::new(format!("+{}", diff.additions)).color(status_color('A', &theme)),
+            );
+            ui.label(
+                RichText::new(format!("−{}", diff.deletions)).color(status_color('D', &theme)),
+            );
+            self.source_control.diff_view.layout_controls(ui);
+            self.source_control.diff_view.navigation_controls(ui, &diff);
             ui.add_enabled_ui(!pending, |ui| {
                 if !selection.kind.read_only() {
                     let staged = selection.kind == DiffKind::Staged;
-                    if ui.small_button(if staged { "Unstage file" } else { "Stage file" }).clicked() {
-                        let paths = self.source_control.snapshot.as_ref().and_then(|s| s.files.iter().find(|f| f.path == selection.path)).map_or_else(|| vec![selection.path.clone()], |file| staging_paths(file, &selection.kind));
-                        self.git_action(ctx, if staged { Operation::Unstage(paths) } else { Operation::Stage(paths) });
+                    if ui
+                        .small_button(if staged { "Unstage file" } else { "Stage file" })
+                        .clicked()
+                    {
+                        let paths = self
+                            .source_control
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.files.iter().find(|f| f.path == selection.path))
+                            .map_or_else(
+                                || vec![selection.path.clone()],
+                                |file| staging_paths(file, &selection.kind),
+                            );
+                        self.git_action(
+                            ctx,
+                            if staged {
+                                Operation::Unstage(paths)
+                            } else {
+                                Operation::Stage(paths)
+                            },
+                        );
                     }
-                    if selection.kind == DiffKind::Working && !diff.patch.is_empty() && ui.small_button("Discard working changes…").clicked() {
-                        self.git_confirm("Discard working changes", format!("Restore {} from the index? The current file is backed up in the session's git-backups folder before it is replaced.", selection.path.display()), Operation::Discard { selection: selection.clone(), expected: diff.patch.clone(), backup: self.workspace.store.directory().join("git-backups") });
+                    if selection.kind == DiffKind::Working
+                        && !diff.patch.is_empty()
+                        && ui.small_button("Discard working changes…").clicked()
+                    {
+                        self.git_confirm_discard(&selection);
                     }
                 }
             });
-            if ui.small_button("Copy diff").clicked() { ui.ctx().copy_text(diff.patch.clone()); }
+            if ui.small_button("Copy diff").clicked() {
+                ui.ctx().copy_text(diff.patch.clone());
+            }
         });
         self.git_line_actions(ui, ctx, &selection, &diff, pending);
         ui.separator();
@@ -2443,7 +3064,10 @@ impl HeditApp {
             ui.label("No changes in this comparison. Refresh or choose another file.");
             return;
         }
-        if self.source_control.split_diff && can_split {
+        if self.source_control.diff_view.accessible_canvas(ui, &diff) {
+            return;
+        }
+        if self.source_control.diff_view.split(ui.available_width()) {
             self.git_split_diff(ui, ctx, &selection, &diff, pending);
             return;
         }
@@ -2455,18 +3079,24 @@ impl HeditApp {
             .gutter_width(diff_view::last_line(&diff), self.settings.line_numbers);
         let text_left = gutter * 2.0 + 28.0;
         let wide = diff.max_line_chars as f32 * font.size * 0.65 + text_left;
+        let visible = self.source_control.diff_view.visible_rows(false);
+        let count = visible.as_ref().map_or(diff.lines.len(), |rows| rows.len());
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::both()
+            let scroll = egui::ScrollArea::both()
                 .id_salt((
                     "git-diff-canvas",
                     &selection.path,
                     format!("{:?}", selection.kind),
                 ))
-                .auto_shrink([false, false])
-                .show_rows(ui, height, diff.lines.len(), |ui, rows| {
+                .auto_shrink([false, false]);
+            self.source_control
+                .diff_view
+                .scroll_area(scroll, &diff, false, height)
+                .show_rows(ui, height, count, |ui, rows| {
                     ui.set_min_width(ui.available_width().max(wide));
                     for row in rows {
+                        let row = visible.as_ref().map_or(row, |indices| indices[row]);
                         let line = &diff.lines[row];
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), height),
@@ -2497,6 +3127,16 @@ impl HeditApp {
                             pending,
                             ui.clip_rect().left() + gutter * 2.0,
                         );
+                        self.source_control
+                            .diff_view
+                            .focus_visual_line(&response, row);
+                        if self.source_control.diff_view.is_current_hunk(line) {
+                            ui.painter().rect_filled(
+                                rect,
+                                0.0,
+                                theme.accent.color().gamma_multiply(0.13),
+                            );
+                        }
                         let left = ui.clip_rect().left();
                         let code_left = rect.left() + text_left;
                         let center = rect.center().y;
@@ -2561,7 +3201,7 @@ impl HeditApp {
                                 pending,
                             );
                         }
-                        diff_view::context_menu(&response, line, &diff);
+                        self.git_diff_line_menu(&response, row, &selection, &diff, pending);
                     }
                 });
         });
@@ -2574,6 +3214,7 @@ impl HeditApp {
         let first = !self.source_control.ux.prompt_visible;
         self.source_control.ux.prompt_visible = true;
         let title = match &prompt {
+            Prompt::Repository(prompt) => prompt.title(),
             Prompt::Confirm { title, .. } => title.as_str(),
             Prompt::Branch(_) => "Create branch",
             Prompt::Named { action, .. } => action.title(),
@@ -2612,6 +3253,9 @@ impl HeditApp {
                 submit
             });
             match &mut prompt {
+                Prompt::Repository(prompt) => {
+                    create = prompt.show(ui, ctx, first, submit, &mut keep);
+                }
                 Prompt::Confirm {
                     detail,
                     operation: op,
@@ -2756,6 +3400,9 @@ impl HeditApp {
         } else {
             self.source_control.ux.prompt_visible = false;
             match &prompt {
+                Prompt::Repository(prompt) if create => {
+                    operation = Some((prompt.operation(), None));
+                }
                 Prompt::Named {
                     action,
                     name,
@@ -2810,18 +3457,26 @@ impl HeditApp {
         let half = (ui.available_width() / 2.0).max(260.0);
         let text_left = gutter + 12.0;
         let wide = diff.max_line_chars as f32 * font.size * 0.65 + text_left;
+        let visible = self.source_control.diff_view.visible_rows(true);
+        let count = visible
+            .as_ref()
+            .map_or(diff.split_rows.len(), |rows| rows.len());
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::both()
+            let scroll = egui::ScrollArea::both()
                 .id_salt((
                     "git-split-diff",
                     &selection.path,
                     format!("{:?}", selection.kind),
                 ))
-                .auto_shrink([false, false])
-                .show_rows(ui, height, diff.split_rows.len(), |ui, rows| {
+                .auto_shrink([false, false]);
+            self.source_control
+                .diff_view
+                .scroll_area(scroll, diff, true, height)
+                .show_rows(ui, height, count, |ui, rows| {
                     ui.set_min_width((wide + half).max(half * 2.0));
                     for row in rows {
+                        let row = visible.as_ref().map_or(row, |indices| indices[row]);
                         let (old, new) = diff.split_rows[row];
                         let (rect, _) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), height),
@@ -2863,6 +3518,18 @@ impl HeditApp {
                                 pending,
                                 cell.left() + gutter,
                             );
+                            if column == 1 || new.is_none() {
+                                self.source_control
+                                    .diff_view
+                                    .focus_visual_line(&response, index);
+                            }
+                            if self.source_control.diff_view.is_current_hunk(line) {
+                                ui.painter().rect_filled(
+                                    cell,
+                                    0.0,
+                                    theme.accent.color().gamma_multiply(0.13),
+                                );
+                            }
                             let number = if column == 0 { line.old } else { line.new };
                             if let Some(number) = number.filter(|_| gutter > 0.0) {
                                 ui.painter().text(
@@ -2887,7 +3554,7 @@ impl HeditApp {
                                 ),
                                 cell.left() + text_left + scroll,
                             );
-                            diff_view::context_menu(&response, line, diff);
+                            self.git_diff_line_menu(&response, index, selection, diff, pending);
                             if let Some(hunk) =
                                 line.hunk.filter(|_| column == 1 && line.kind == '@')
                             {
@@ -2938,7 +3605,7 @@ impl HeditApp {
             if ui.button("Open to resolve").clicked() { self.git_open_file(ctx, &selection.path); }
             if let Some(root) = self.source_control.root.as_ref().filter(|_| self.workspace.remote.is_none()) {
                 if ui.button("Resolve conflict blocks…").clicked() {
-                    self.resolve_conflict_blocks(ctx, root.join(&selection.path), conflict.marker_width);
+                    self.resolve_conflict_blocks(ctx, root.clone(), selection.clone(), conflict);
                 }
             }
             for (ours, label, content) in [(true,"Use Current…",&conflict.ours),(false,"Use Incoming…",&conflict.theirs)] {
@@ -3046,6 +3713,9 @@ impl HeditApp {
                 outcome,
                 committed: None,
                 inspection: None,
+                commit_patches: None,
+                graph: None,
+                recent_messages: None,
             }));
             ctx.request_repaint();
         });

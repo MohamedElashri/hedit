@@ -144,6 +144,21 @@ impl FileTree {
     }
 }
 
+fn folder_staging_paths(
+    files: &[FileStatus],
+    folder: &Path,
+    filter: &str,
+    kind: &DiffKind,
+) -> Vec<PathBuf> {
+    files
+        .iter()
+        .filter(|file| {
+            file.path.starts_with(folder) && matches_filter(&file.path.to_string_lossy(), filter)
+        })
+        .flat_map(|file| staging_paths(file, kind))
+        .collect()
+}
+
 impl HeditApp {
     pub(super) fn expand_git_trees(&mut self) {
         self.source_control.ux.collapsed_changes.clear();
@@ -199,7 +214,23 @@ impl HeditApp {
             );
             return;
         }
-        let row_height = hedit::ui_style::Metrics::for_ui(ui).row;
+        let row_height = ux::scm_row_height(ui);
+        let order: Vec<_> = if ctx.input(|input| input.modifiers.shift) {
+            rows.iter()
+                .filter_map(|row| row.file)
+                .map(|index| {
+                    let file = &files[index];
+                    let kind = if kind == DiffKind::Working && file.untracked() {
+                        DiffKind::Untracked
+                    } else {
+                        kind.clone()
+                    };
+                    file.selection(kind)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut draw_rows = |ui: &mut egui::Ui, range: std::ops::Range<usize>| {
             for row in &rows[range] {
                 if let Some(index) = row.file {
@@ -215,36 +246,92 @@ impl HeditApp {
                         file,
                         kind.clone(),
                         if tree_view { row.depth } else { 0 },
-                        !tree_view,
+                        (!tree_view, &order),
                     );
                 } else {
                     let expanded =
                         !self.source_control.trees[id].collapsed.contains(&row.path) || filtered;
                     let response = ui
                         .push_id(&row.path, |ui| {
-                            tree_row::show(
-                                ui,
-                                &self.theme,
-                                tree_row::Row {
-                                    name: &format!("{}  ({})", row.name, row.count),
-                                    path: &row.path.to_string_lossy(),
-                                    icon_name: row
-                                        .name
-                                        .split_once('/')
-                                        .map_or(&row.name, |(first, _)| first),
-                                    directory: true,
-                                    expanded,
-                                    selected: false,
-                                    depth: row
-                                        .depth
-                                        .min(((ui.available_width() - 92.0) / 12.0).max(0.0)
-                                            as usize),
-                                    symlink: false,
-                                    badge: None,
-                                    badge_hint: None,
-                                    roving: false,
-                                },
-                            )
+                            let folder_row = |ui: &mut egui::Ui| {
+                                tree_row::show_with_height(
+                                    ui,
+                                    &self.theme,
+                                    tree_row::Row {
+                                        name: &format!("{}  ({})", row.name, row.count),
+                                        path: &row.path.to_string_lossy(),
+                                        icon_name: row
+                                            .name
+                                            .split_once('/')
+                                            .map_or(&row.name, |(first, _)| first),
+                                        directory: true,
+                                        expanded,
+                                        selected: false,
+                                        depth: row
+                                            .depth
+                                            .min(((ui.available_width() - 92.0) / 12.0).max(0.0)
+                                                as usize),
+                                        symlink: false,
+                                        badge: None,
+                                        badge_hint: None,
+                                        roving: false,
+                                    },
+                                    row_height,
+                                )
+                            };
+                            let action = match kind {
+                                DiffKind::Working => Some(("+", "Stage")),
+                                DiffKind::Staged => Some(("\u{2212}", "Unstage")),
+                                _ => None,
+                            };
+                            let (response, clicked) = ux::scm_row(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = ux::SCM_ACTION_GAP;
+                                let action_width = action.map_or(0.0, |_| {
+                                    ux::SCM_INLINE_ACTION_SIZE
+                                        + 2.0 * ux::SCM_ACTION_GAP
+                                        + ux::scm_status_width(ui)
+                                });
+                                let width =
+                                    (ui.available_width() - action_width - ux::SCM_TRAILING_INSET)
+                                        .max(0.0);
+                                let response = ui
+                                    .allocate_ui_with_layout(
+                                        egui::vec2(width, row_height),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        folder_row,
+                                    )
+                                    .inner;
+                                let clicked = action.is_some_and(|(glyph, action)| {
+                                    let label = if filtered {
+                                        format!("{action} Matching Changes in {}", row.name)
+                                    } else {
+                                        format!("{action} Folder {}", row.name)
+                                    };
+                                    let enabled = !self.source_control.pending
+                                        && !self.jobs.is_running()
+                                        && !self.closing;
+                                    ux::git_icon_button(ui, glyph, &label, enabled).clicked()
+                                });
+                                (response, clicked)
+                            })
+                            .inner;
+                            if clicked {
+                                let paths = folder_staging_paths(
+                                    files,
+                                    &row.path,
+                                    &self.source_control.filter,
+                                    &kind,
+                                );
+                                if !paths.is_empty() {
+                                    let operation = if kind == DiffKind::Staged {
+                                        Operation::Unstage(paths)
+                                    } else {
+                                        Operation::Stage(paths)
+                                    };
+                                    self.git_action(ctx, operation);
+                                }
+                            }
+                            response
                         })
                         .inner;
                     if response.clicked() {
@@ -346,5 +433,44 @@ mod tests {
         assert_eq!(tree.visible("src/app/ui/two", true).len(), 2);
         assert_eq!(tree.visible("", false).len(), 4);
         assert!(tree.visible("missing", true).is_empty());
+    }
+
+    #[test]
+    fn folder_staging_keeps_filtered_descendants_and_both_sides_of_renames() {
+        let files = [
+            FileStatus {
+                path: "src/ui/new.rs".into(),
+                original: Some("old.rs".into()),
+                index: 'R',
+                worktree: 'M',
+                conflict: false,
+            },
+            FileStatus {
+                path: "src/ui/nested/sibling.rs".into(),
+                original: None,
+                index: '.',
+                worktree: 'M',
+                conflict: false,
+            },
+            FileStatus {
+                path: "src/ui-other/new.rs".into(),
+                original: None,
+                index: '.',
+                worktree: 'M',
+                conflict: false,
+            },
+        ];
+        let folder = Path::new("src/ui");
+        assert_eq!(
+            folder_staging_paths(&files, folder, "", &DiffKind::Working),
+            [
+                PathBuf::from("src/ui/new.rs"),
+                PathBuf::from("src/ui/nested/sibling.rs")
+            ]
+        );
+        assert_eq!(
+            folder_staging_paths(&files, folder, "new.rs", &DiffKind::Staged),
+            [PathBuf::from("src/ui/new.rs"), PathBuf::from("old.rs")]
+        );
     }
 }

@@ -89,6 +89,7 @@ impl HeditApp {
     /// stay; unsaved files and non-empty untitled tabs prompt before closing.
     pub(super) fn close_tabs(&mut self, unmodified: bool) {
         self.sync_groups();
+        self.close_unpinned_git_diffs(false);
         let tabs = self
             .group_tab_ids(self.panes.focused)
             .into_iter()

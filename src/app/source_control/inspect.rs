@@ -335,7 +335,7 @@ impl HeditApp {
         });
         state.request(ctx, None);
     }
-    fn git_inspect_commit(&mut self, ctx: &egui::Context, oid: String) {
+    pub(super) fn git_inspect_commit(&mut self, ctx: &egui::Context, oid: String) {
         if self.source_control.pending && self.source_control.ux.activity.is_some() {
             return;
         }

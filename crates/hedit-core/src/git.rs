@@ -20,12 +20,15 @@ const PREVIEW_LIMIT: u64 = 2 * 1024 * 1024;
 pub type Result<T> = std::result::Result<T, String>;
 mod inspect;
 mod notebooks;
+mod repository;
+mod resolve;
 pub use inspect::{
     BlameLine, Comparison, HistoryScope, Reconciliation, ReflogEntry, StashPreview, Tag,
 };
 pub use notebooks::{
     read_worktree_notebook, NotebookInputs, NotebookReview, NotebookSelection, WorktreeNotebook,
 };
+pub use repository::{RemoteBranch, RepositoryOperation, StashMode, Worktree};
 
 type Authority = dyn Fn(&Path) -> Result<()> + Send + Sync;
 
@@ -416,17 +419,20 @@ impl Git {
             .lines()
             .map(str::to_owned)
             .collect();
+        snapshot.remote_branches = self.remote_branches(root, &snapshot)?;
         snapshot.stashes = self.stashes(root)?;
+        snapshot.worktrees = self.worktrees(root)?;
         if !snapshot.unborn {
             snapshot.commits = self.history(root, limit)?;
-            snapshot.can_undo = match snapshot
-                .commits
-                .iter()
-                .find(|commit| commit.oid == snapshot.oid)
-            {
-                Some(commit) => !commit.parents.is_empty(),
-                None => self.first_parent(root, &snapshot.oid)?.is_some(),
-            };
+            snapshot.can_undo = snapshot.branch != "(detached)"
+                || match snapshot
+                    .commits
+                    .iter()
+                    .find(|commit| commit.oid == snapshot.oid)
+                {
+                    Some(commit) => !commit.parents.is_empty(),
+                    None => self.first_parent(root, &snapshot.oid)?.is_some(),
+                };
             snapshot.graph = history_graph(&snapshot.commits);
         }
         snapshot.operation = self.operation_in_progress(root)?.map(str::to_owned);
@@ -843,6 +849,11 @@ impl Git {
         let mut remote = false;
         let arguments = match operation {
             Operation::Stage(paths) => return self.path_operation(root, &["add", "--all"], paths),
+            Operation::StageResolved {
+                selection,
+                expected_index,
+                bytes,
+            } => return self.stage_resolved(root, selection, expected_index, bytes),
             Operation::Unstage(paths) => {
                 let has_head = self
                     .run(root, &args(&["rev-parse", "--verify", "HEAD"]), None, false)?
@@ -1071,15 +1082,21 @@ impl Git {
                 if snapshot.operation.is_some() || snapshot.files.iter().any(|f| f.conflict) {
                     return Err("Finish the current Git operation before undoing a commit.".into());
                 }
-                let parent = self
-                    .first_parent(root, expected)?
-                    .ok_or("The initial commit cannot be undone here. Use Revert instead.")?;
+                let parent = self.first_parent(root, expected)?;
                 // Soft-reset semantics, but check HEAD's old value atomically.
                 // Updating ORIG_HEAD in the same transaction preserves Git's
                 // conventional recovery point without touching index/worktree.
-                let transaction = match reference.as_deref() {
-                    Some(reference) => format!("update {reference} {parent} {expected}\n"),
-                    None => format!("option no-deref\nupdate HEAD {parent} {expected}\n"),
+                let transaction = match (reference.as_deref(), parent.as_deref()) {
+                    (Some(reference), Some(parent)) => {
+                        format!("update {reference} {parent} {expected}\n")
+                    }
+                    (None, Some(parent)) => {
+                        format!("option no-deref\nupdate HEAD {parent} {expected}\n")
+                    }
+                    (Some(reference), None) => format!("delete {reference} {expected}\n"),
+                    (None, None) => {
+                        return Err("Switch to a branch before undoing an initial commit.".into())
+                    }
                 } + &format!("update ORIG_HEAD {expected}\n");
                 self.operation_output(
                     root,
@@ -1130,11 +1147,7 @@ impl Git {
                 args(&["stash", "apply", "--index", oid])
             }
             Operation::DropStash { name, oid, subject } => {
-                if !self.stashes(root)?.iter().any(|entry| {
-                    &entry.name == name && &entry.oid == oid && &entry.subject == subject
-                }) {
-                    return Err("The stash list changed. Refresh and try again.".into());
-                }
+                self.require_stash(root, name, oid, subject)?;
                 args(&["stash", "drop", name])
             }
             Operation::Fetch => {
@@ -1208,6 +1221,43 @@ impl Git {
                     |path| format!("Working file restored. Backup: {}", path.display()),
                 ));
             }
+            Operation::DiscardLines {
+                selection,
+                expected,
+                lines,
+                backup,
+            } => {
+                if selection.kind != DiffKind::Working {
+                    return Err("Select lines in a working text diff.".into());
+                }
+                let current = self.diff(root, selection)?;
+                if current.patch != *expected {
+                    return Err("The file changed. Refresh and review it before discarding.".into());
+                }
+                let patch = current
+                    .lines_patch(lines, true)
+                    .ok_or("These lines cannot be discarded separately.")?;
+                let path = safe_path(root, &selection.path)?;
+                let saved = backup_file(&path, backup)?;
+                if self.diff(root, selection)?.patch != *expected {
+                    return Err("The file changed while it was being backed up.".into());
+                }
+                self.checked(
+                    root,
+                    &args(&["apply", "--whitespace=nowarn"]),
+                    Some(patch.as_bytes()),
+                    false,
+                )?;
+                return Ok(saved.map_or_else(
+                    || "Selected working changes discarded.".into(),
+                    |path| {
+                        format!(
+                            "Selected working changes discarded. Backup: {}",
+                            path.display()
+                        )
+                    },
+                ));
+            }
             Operation::Resolve {
                 selection,
                 ours,
@@ -1242,6 +1292,7 @@ impl Git {
                 return Ok(format!("Conflict side restored. Review, save and stage the file to mark it resolved.{}", saved.map_or(String::new(), |p| format!(" Backup: {}",p.display()))));
             }
             Operation::Init => args(&["init"]),
+            Operation::Repository(operation) => return self.execute_repository(root, operation),
         };
         self.operation_output(root, &arguments, input.as_deref(), remote)
     }
@@ -1493,6 +1544,10 @@ pub struct Snapshot {
     pub stashes: Vec<Stash>,
     pub remotes: Vec<String>,
     pub operation: Option<String>,
+    #[serde(default)]
+    pub worktrees: Vec<Worktree>,
+    #[serde(default)]
+    pub remote_branches: Vec<RemoteBranch>,
 }
 impl Snapshot {
     pub fn can_push(&self) -> bool {
@@ -1679,6 +1734,11 @@ pub struct StageReview {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Operation {
     Stage(#[serde(with = "crate::wire_path::vec")] Vec<PathBuf>),
+    StageResolved {
+        selection: Selection,
+        expected_index: Vec<u8>,
+        bytes: Vec<u8>,
+    },
     Unstage(#[serde(with = "crate::wire_path::vec")] Vec<PathBuf>),
     Hunk {
         selection: Selection,
@@ -1776,6 +1836,13 @@ pub enum Operation {
         #[serde(with = "crate::wire_path")]
         backup: PathBuf,
     },
+    DiscardLines {
+        selection: Selection,
+        expected: String,
+        lines: Vec<usize>,
+        #[serde(with = "crate::wire_path")]
+        backup: PathBuf,
+    },
     Resolve {
         selection: Selection,
         ours: bool,
@@ -1784,9 +1851,13 @@ pub enum Operation {
         backup: PathBuf,
     },
     Init,
+    Repository(RepositoryOperation),
 }
 impl Operation {
     pub fn changes_worktree(&self) -> bool {
+        if let Self::Repository(operation) = self {
+            return operation.changes_worktree();
+        }
         matches!(
             self,
             Self::Switch(_)
@@ -1804,6 +1875,7 @@ impl Operation {
                 | Self::Pull
                 | Self::Sync
                 | Self::Discard { .. }
+                | Self::DiscardLines { .. }
                 | Self::Resolve { .. }
         )
     }
@@ -2127,8 +2199,9 @@ impl Diff {
             })
     }
 
-    /// Build an index-only patch for selected changes. Reverse operates against
-    /// the new side (the index for a staged diff), without touching working text.
+    /// Build a partial patch for selected changes. A reversed patch applies
+    /// to the new side, which is the index for a staged diff and the worktree
+    /// for a working diff.
     pub fn lines_patch(&self, selected: &[usize], reverse: bool) -> Option<String> {
         use std::collections::BTreeSet;
         // Reuse the restrictions for modes, renames, binary and new/deleted files.
@@ -2253,6 +2326,99 @@ impl Diff {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarding_selected_lines_backs_up_worktree_and_leaves_index_intact() {
+        let directory = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = Git::default();
+        git.command(root, &["init"]).unwrap();
+        let file = root.join("notes.txt");
+        let original = "header\nold first\ncontext\nold second\nfooter\n";
+        let working = "header\nnew first\ncontext\nnew second\nfooter\n";
+        std::fs::write(&file, original).unwrap();
+        git.command(root, &["add", "notes.txt"]).unwrap();
+        std::fs::write(&file, working).unwrap();
+        let selection = Selection {
+            path: "notes.txt".into(),
+            original: None,
+            kind: DiffKind::Working,
+        };
+        let diff = git.diff(root, &selection).unwrap();
+        let lines = diff
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                (matches!(line.kind, '+' | '-') && line.text.ends_with("first")).then_some(index)
+            })
+            .collect();
+        let operation = Operation::DiscardLines {
+            selection,
+            expected: diff.patch,
+            lines,
+            backup: backup.path().to_owned(),
+        };
+        git.execute(root, &operation).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            working.replace("new first", "old first")
+        );
+        assert_eq!(
+            git.command(root, &["show", ":notes.txt"]).unwrap(),
+            original
+        );
+        let saved = std::fs::read_dir(backup.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), working);
+        assert!(git
+            .execute(root, &operation)
+            .unwrap_err()
+            .contains("file changed"));
+    }
+
+    #[test]
+    fn undo_initial_commit_restores_an_unborn_branch_and_preserves_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = Git::default();
+        git.command(root, &["init", "-b", "first"]).unwrap();
+        git.command(root, &["config", "user.name", "Test"]).unwrap();
+        git.command(root, &["config", "user.email", "test@example.invalid"])
+            .unwrap();
+        git.command(root, &["config", "commit.gpgsign", "false"])
+            .unwrap();
+        std::fs::write(root.join("tracked"), "first\n").unwrap();
+        git.command(root, &["add", "tracked"]).unwrap();
+        git.command(root, &["commit", "-m", "Initial"]).unwrap();
+        let snapshot = git.snapshot(root, 1).unwrap();
+        assert!(snapshot.can_undo);
+        git.execute(
+            root,
+            &Operation::UndoCommit {
+                expected: snapshot.oid.clone(),
+                branch: snapshot.branch,
+            },
+        )
+        .unwrap();
+        let after = git.snapshot(root, 1).unwrap();
+        assert!(after.unborn);
+        assert_eq!(after.branch, "first");
+        assert!(after
+            .files
+            .iter()
+            .any(|file| file.path == Path::new("tracked") && file.staged()));
+        assert_eq!(git.resolve_commit(root, "ORIG_HEAD").unwrap(), snapshot.oid);
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked")).unwrap(),
+            "first\n"
+        );
+    }
     #[test]
     fn status_parser_preserves_raw_non_utf8_paths_without_filesystem_io() {
         use std::os::unix::ffi::OsStrExt;
