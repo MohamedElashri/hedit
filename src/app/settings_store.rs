@@ -454,25 +454,33 @@ impl HeditApp {
 }
 
 /// System fonts for scripts egui's own fonts lack, found once per process.
-static FALLBACKS: std::sync::OnceLock<Vec<(String, &'static [u8], u32)>> =
+static FALLBACKS: std::sync::OnceLock<Vec<(String, Arc<egui::FontData>)>> =
     std::sync::OnceLock::new();
 
-/// Find the fallback fonts, once; this reads font files.
-pub(super) fn fallback_fonts() -> &'static [(String, &'static [u8], u32)] {
+pub(super) fn shared_font((bytes, index): (Vec<u8>, u32)) -> Arc<egui::FontData> {
+    Arc::new(egui::FontData::from_blob(Arc::new(bytes), index))
+}
+
+/// Find the fallback fonts once. Call this from the worker or test setup.
+pub(super) fn initialize_fallback_fonts() {
     FALLBACKS.get_or_init(|| {
         hedit::fonts::fallbacks()
             .into_iter()
-            // Kept for the whole run, so egui can share them without copies.
-            .map(|f| (f.name, &*Vec::leak(f.bytes), f.index))
+            .map(|f| (f.name, shared_font((f.bytes, f.index))))
             .collect()
-    })
+    });
+}
+
+/// Available system fallbacks. Rendering can use bundled fonts while these load.
+pub(super) fn fallback_fonts() -> &'static [(String, Arc<egui::FontData>)] {
+    FALLBACKS.get().map_or(&[], Vec::as_slice)
 }
 
 /// Find fallback fonts off the UI thread, then apply them with the editor font.
 pub(super) fn load_fallback_fonts(tx: mpsc::Sender<Result<Action, String>>, ctx: &egui::Context) {
     let ctx = ctx.clone();
     thread::spawn(move || {
-        fallback_fonts();
+        initialize_fallback_fonts();
         let _ = tx.send(Ok(Action::FallbackFonts));
         ctx.request_repaint();
     });
@@ -480,15 +488,15 @@ pub(super) fn load_fallback_fonts(tx: mpsc::Sender<Result<Action, String>>, ctx:
 
 /// Put the editor font first in the monospace family, or restore egui's own,
 /// and let both families fall back to system fonts for other scripts.
-pub(super) fn set_editor_font(ctx: &egui::Context, font: Option<(Vec<u8>, u32)>) {
+pub(super) fn set_editor_font(ctx: &egui::Context, font: Option<Arc<egui::FontData>>) {
     set_fonts(ctx, font, None, None);
 }
 
 fn set_fonts(
     ctx: &egui::Context,
-    font: Option<(Vec<u8>, u32)>,
-    terminal: Option<(Vec<u8>, u32)>,
-    ui_font: Option<(Vec<u8>, u32)>,
+    font: Option<Arc<egui::FontData>>,
+    terminal: Option<Arc<egui::FontData>>,
+    ui_font: Option<Arc<egui::FontData>>,
 ) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
@@ -506,40 +514,22 @@ fn set_fonts(
     }
     // Keep a terminal family independent of editor font changes.
     let mut terminal_family = fonts.families[&egui::FontFamily::Monospace].clone();
-    if let Some((bytes, index)) = terminal {
-        fonts.font_data.insert(
-            "terminal-custom".into(),
-            std::sync::Arc::new(egui::FontData {
-                index,
-                ..egui::FontData::from_owned(bytes)
-            }),
-        );
+    if let Some(font) = terminal {
+        fonts.font_data.insert("terminal-custom".into(), font);
         terminal_family.insert(0, "terminal-custom".into());
     }
     // Characters the chosen font lacks, such as Latin letters in an Arabic-only
     // font, fall through to the built-in font and then the system fallbacks.
-    if let Some((bytes, index)) = font {
-        fonts.font_data.insert(
-            "editor".into(),
-            std::sync::Arc::new(egui::FontData {
-                index,
-                ..egui::FontData::from_owned(bytes)
-            }),
-        );
+    if let Some(font) = font {
+        fonts.font_data.insert("editor".into(), font);
         fonts
             .families
             .entry(egui::FontFamily::Monospace)
             .or_default()
             .insert(0, "editor".into());
     }
-    for (name, bytes, index) in FALLBACKS.get().into_iter().flatten() {
-        fonts.font_data.insert(
-            name.clone(),
-            std::sync::Arc::new(egui::FontData {
-                index: *index,
-                ..egui::FontData::from_static(bytes)
-            }),
-        );
+    for (name, font) in fallback_fonts() {
+        fonts.font_data.insert(name.clone(), Arc::clone(font));
         for family in [egui::FontFamily::Monospace, egui::FontFamily::Proportional] {
             fonts.families.entry(family).or_default().push(name.clone());
         }
@@ -592,17 +582,11 @@ fn set_fonts(
     // Custom UI fonts never replace the editor, terminal or reader families.
     fonts.font_data.insert(
         "workbench".into(),
-        std::sync::Arc::new(ui_font.map_or_else(
-            || {
-                egui::FontData::from_static(include_bytes!(
-                    "../../assets/fonts/NotoSans-Regular.ttf"
-                ))
-            },
-            |(bytes, index)| egui::FontData {
-                index,
-                ..egui::FontData::from_owned(bytes)
-            },
-        )),
+        ui_font.unwrap_or_else(|| {
+            Arc::new(egui::FontData::from_static(include_bytes!(
+                "../../assets/fonts/NotoSans-Regular.ttf"
+            )))
+        }),
     );
     fonts
         .families

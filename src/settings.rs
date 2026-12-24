@@ -5,7 +5,6 @@ use crate::projects::{Defaults, Formatting};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -366,6 +365,9 @@ const HEADER: &str = "// hedit settings. Edit them here or in Settings (Ctrl+, /
 impl Settings {
     /// Parse settings text, returning warnings for keys hedit does not know.
     pub fn parse(text: &str) -> Result<(Self, Vec<String>), String> {
+        if text.len() as u64 > FILE_LIMIT {
+            return Err("Settings exceed the 1 MiB file limit.".into());
+        }
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let value: serde_json::Value = serde_json::from_str(&strip_comments(text))
             .map_err(|e| format!("Invalid settings: {e}"))?;
@@ -404,6 +406,9 @@ impl Settings {
         }
     }
     pub fn validate(&self) -> Result<(), String> {
+        self.checked_json().map(|_| ())
+    }
+    fn checked_json(&self) -> Result<String, String> {
         self.extensions.validate()?;
         if !(10.0..=20.0).contains(&self.ui_font_size) {
             return Err("ui_font_size must be between 10 and 20.".into());
@@ -457,10 +462,11 @@ impl Settings {
                 .validate()
                 .map_err(|e| format!("syntax_specific.{syntax}: {e}"))?;
         }
-        if self.to_json().len() as u64 > FILE_LIMIT {
+        let json = self.to_json();
+        if json.len() as u64 > FILE_LIMIT {
             return Err("Settings exceed the 1 MiB file limit when saved.".into());
         }
-        Ok(())
+        Ok(json)
     }
     pub fn to_json(&self) -> String {
         format!(
@@ -474,18 +480,13 @@ impl Settings {
     }
     /// Write atomically so a crash never leaves a half-written file.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        self.validate()?;
+        let json = self.checked_json()?;
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-        file.write_all(self.to_json().as_bytes())
-            .map_err(|e| e.to_string())?;
-        file.as_file().sync_all().map_err(|e| e.to_string())?;
-        file.persist(path).map_err(|e| e.to_string())?;
-        crate::session::sync_directory(parent)
+        crate::projects::write_durable(path, json.as_bytes())
     }
     /// The formatting rules these settings define, in project form.
     pub fn defaults(&self) -> Defaults {
@@ -579,24 +580,25 @@ pub fn strip_comments(text: &str) -> String {
     let mut result = String::with_capacity(out.len());
     let mut string = false;
     let mut escaped = false;
-    let bytes: Vec<char> = out.chars().collect();
-    for (i, &c) in bytes.iter().enumerate() {
+    let mut previous = None;
+    let mut chars = out.chars();
+    while let Some(c) = chars.next() {
         if string {
             string = c != '"' || escaped;
             escaped = c == '\\' && !escaped;
         } else if c == '"' {
             string = true;
         } else if c == ','
-            && bytes[i + 1..]
-                .iter()
+            && chars
+                .clone()
                 .find(|c| !c.is_whitespace())
                 .is_some_and(|c| matches!(c, '}' | ']'))
-            && bytes[..i]
-                .iter()
-                .rfind(|c| !c.is_whitespace())
-                .is_some_and(|c| !matches!(c, '{' | '[' | ','))
+            && previous.is_some_and(|c| !matches!(c, '{' | '[' | ','))
         {
             continue;
+        }
+        if !c.is_whitespace() {
+            previous = Some(c);
         }
         result.push(c);
     }

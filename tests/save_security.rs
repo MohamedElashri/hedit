@@ -17,9 +17,13 @@ fn replacing_a_file_with_the_same_length_and_time_is_detected() {
         .set_times(fs::FileTimes::new().set_modified(modified))
         .unwrap();
     fs::rename(&other, &path).unwrap();
+    let replaced = fs::metadata(&path).unwrap();
+    assert_eq!(replaced.len(), 8);
+    assert_eq!(replaced.modified().unwrap(), modified);
     assert!(document.external_change().0);
     assert!(document.save(None).is_err());
     assert!(document.info().dirty);
+    assert_eq!(document.text(1024).unwrap(), "my edits");
     assert_eq!(fs::read_to_string(path).unwrap(), "external");
 }
 
@@ -35,6 +39,7 @@ fn save_as_does_not_replace_an_occupied_new_destination() {
 
     assert!(document.save(Some(path.clone())).is_err());
     assert_eq!(fs::read_link(&path).unwrap(), missing);
+    assert!(document.info().path.is_none());
     assert!(document.info().dirty);
     assert_eq!(document.text(1024).unwrap(), "unsaved text");
     assert!(!missing.exists());
@@ -45,25 +50,34 @@ fn save_as_does_not_replace_an_occupied_new_destination() {
 
 #[cfg(unix)]
 #[test]
-fn new_save_preserves_the_draft_when_the_parent_cannot_be_synced() {
+fn new_save_preserves_the_draft_when_the_parent_cannot_be_opened_for_sync() {
     use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
     let parent = directory.path().join("write-only");
     fs::create_dir(&parent).unwrap();
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
-    if fs::File::open(&parent).is_ok() {
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-        return;
-    }
+    let open_error = match fs::File::open(&parent) {
+        Ok(_) => {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("Directory permission check requires an unprivileged user.");
+            return;
+        }
+        Err(error) => error,
+    };
 
     let path = parent.join("note.txt");
     let mut document = Document::empty(1);
     document.replace(0, 0, "my draft".into(), 0).unwrap();
     let result = document.save(Some(path.clone()));
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(result.is_err());
+    assert_eq!(open_error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        result.err().expect("save must fail"),
+        open_error.to_string()
+    );
     assert!(document.info().dirty);
+    assert!(document.info().path.is_none());
     assert!(!path.exists());
     assert_eq!(document.text(1024).unwrap(), "my draft");
     document.save(Some(path.clone())).unwrap();
@@ -201,7 +215,8 @@ fn saving_preserves_the_files_group() {
         .filter_map(|g| g.parse::<u32>().ok())
         .find(|g| *g != original)
     else {
-        return; // A single-group account cannot create this fixture unprivileged.
+        eprintln!("The group preservation check requires a supplementary group.");
+        return;
     };
     let file = fs::File::open(&path).unwrap();
     rustix::fs::fchown(&file, None, Some(rustix::process::Gid::from_raw(group))).unwrap();

@@ -257,9 +257,17 @@ fn invalid_themes_report_errors_and_partial_themes_use_defaults() {
     assert_eq!(theme.accent, Rgb::new(170, 187, 204));
     assert_eq!(theme.background, Theme::default().background);
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("huge.json");
-    std::fs::write(&path, vec![b' '; 65537]).unwrap();
-    assert!(Theme::load(&path).unwrap_err().contains("64 KiB"));
+    for (name, max, size) in [
+        ("huge.json", 64 * 1024, "64 KiB"),
+        ("huge.tmTheme", 1024 * 1024, "1 MiB"),
+    ] {
+        let path = directory.path().join(name);
+        std::fs::write(&path, vec![b' '; max + 1]).unwrap();
+        assert!(Theme::load_import(&path).unwrap_err().contains(size));
+        let nonfile = directory.path().join(format!("directory-{name}"));
+        std::fs::create_dir(&nonfile).unwrap();
+        assert!(Theme::load_import(&nonfile).is_err());
+    }
 }
 
 #[test]
@@ -275,21 +283,27 @@ fn theme_colors_reach_plain_text_and_cuda_tokens() {
     };
     let plain = syntax::highlight_with_theme("plain log text", 14.0, 800.0, false, &theme);
     assert_eq!(plain.sections[0].format.color, Color32::from_rgb(1, 2, 3));
-    let source = "__global__ void f() { int n = 42; const char* s = \"hello\"; // comment\n}";
+    let source = "__global__ void f() { int counter = 42; const char* s = \"hello\"; // comment\n}";
     let highlighted = syntax::highlight_with_theme(source, 14.0, 800.0, true, &theme);
     assert_eq!(highlighted.text, source);
-    for color in [
-        theme.text,
-        theme.comment,
-        theme.keyword,
-        theme.string,
-        theme.number,
-        theme.cuda,
+    for (token, color) in [
+        ("counter", theme.text),
+        ("// comment", theme.comment),
+        ("int", theme.keyword),
+        ("\"hello\"", theme.string),
+        ("42", theme.number),
+        ("__global__", theme.cuda),
     ] {
-        assert!(highlighted
-            .sections
-            .iter()
-            .any(|s| s.format.color == color.color()));
+        let start = source.find(token).unwrap();
+        assert!(
+            highlighted
+                .sections
+                .iter()
+                .any(|section| section.byte_range.start.0 <= start
+                    && section.byte_range.end.0 >= start + token.len()
+                    && section.format.color == color.color()),
+            "{token}"
+        );
     }
 }
 

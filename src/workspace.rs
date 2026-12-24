@@ -241,6 +241,15 @@ pub struct Workspace {
     pub folders: Vec<FolderView>,
 }
 impl Workspace {
+    /// Find the most specific attached folder that contains a path.
+    pub fn containing_root(&self, path: &Path) -> Option<&Path> {
+        self.folders
+            .iter()
+            .map(|folder| Path::new(&folder.path))
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+    }
+
     pub fn connect_remote(
         directory: PathBuf,
         config: crate::remote::Config,
@@ -523,25 +532,28 @@ impl Workspace {
     pub fn can_close(&self, index: usize) -> bool {
         self.open.get(index).is_some_and(|buffer| {
             self.open.len() > 1
-                || buffer.page.info.path.is_some()
-                || buffer.view.custom_name.is_some()
-                || buffer.page.info.paged
-                || !buffer.page.text.is_empty()
+                || (self.remote.is_none()
+                    && (buffer.page.info.path.is_some()
+                        || buffer.view.custom_name.is_some()
+                        || buffer.page.info.paged
+                        || !buffer.page.text.is_empty()))
         })
     }
     /// Close keeps the document, including untitled text, on a recoverable shelf.
     pub fn close(&mut self, index: usize) -> Result<(), String> {
         self.editor.check_membership_writable()?;
-        if !self.can_close(index) {
+        let Some(buffer) = self.open.get(index) else {
             return Ok(());
-        }
+        };
         if self.remote.is_some() && self.open.len() == 1 {
             return Err(
                 "Keep one remote tab open. Create another remote file before closing this tab."
                     .into(),
             );
         }
-        let buffer = &self.open[index];
+        if !self.can_close(index) {
+            return Ok(());
+        }
         if buffer.page.info.path.is_none()
             && !buffer.page.info.paged
             && buffer.page.info.size == 0
@@ -741,11 +753,15 @@ impl Workspace {
         crlf: Option<bool>,
         changed: Option<(usize, usize, usize)>,
     ) -> Result<(), String> {
-        let buffer = &mut self.open[index];
+        let buffer = self
+            .open
+            .get_mut(index)
+            .ok_or("That file is no longer open.")?;
         let changed = changed.filter(|&(start, old_end, new_end)| {
             old.get(start..old_end).is_some()
                 && buffer.page.text.get(start..new_end).is_some()
-                && old.len() - old_end == buffer.page.text.len() - new_end
+                && old[..start] == buffer.page.text[..start]
+                && old[old_end..] == buffer.page.text[new_end..]
         });
         let (start, end, replacement) = match changed {
             Some((start, old_end, new_end)) => {
@@ -755,6 +771,10 @@ impl Workspace {
             }
             None => splice(old, &buffer.page.text),
         };
+        if start == end && replacement.is_empty() && crlf.is_none() {
+            buffer.pending_selection = None;
+            return Ok(());
+        }
         let editor = self.editor.get(buffer.page.info.id)?;
         let mut document = editor.lock().map_err(|e| e.to_string())?;
         if document.workspace_frozen() {

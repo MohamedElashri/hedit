@@ -1,4 +1,28 @@
-use hedit::workspace::splice;
+use hedit::workspace::{splice, Workspace};
+
+#[test]
+fn a_stale_widget_hint_preserves_edits_outside_the_hinted_range() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut workspace, _) = Workspace::restore(directory.path().into()).unwrap();
+    workspace.open[0].page.text = "abcde".into();
+    workspace.edit(0, "").unwrap();
+    workspace.open[0].page.text = "XbYdZ".into();
+    workspace
+        .edit_with_splice(0, "abcde", None, Some((2, 3, 3)))
+        .unwrap();
+    let document = workspace.editor.get(workspace.open[0].view.id).unwrap();
+    assert_eq!(document.lock().unwrap().page(0).unwrap().text, "XbYdZ");
+}
+
+#[test]
+fn editing_identical_text_does_not_dirty_a_buffer_or_create_a_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut workspace, _) = Workspace::restore(directory.path().into()).unwrap();
+    let revision = workspace.open[0].page.info.revision;
+    workspace.edit(0, "").unwrap();
+    assert_eq!(workspace.open[0].page.info.revision, revision);
+    assert!(!workspace.open[0].page.info.dirty);
+}
 
 #[test]
 fn block_comparison_preserves_exact_utf8_splices_across_alignment_boundaries() {

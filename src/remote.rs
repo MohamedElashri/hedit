@@ -65,6 +65,7 @@ enum Work {
     Call {
         request: Request,
         epoch: u64,
+        execution: Option<ExecutionAuthority>,
         deadline: Instant,
         reply: Reply,
     },
@@ -145,7 +146,13 @@ struct State {
     watch_enabled: bool,
     watch: Option<WatchStatus>,
     trusted: bool,
+    trust_generation: u64,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionAuthority {
+    epoch: u64,
+    generation: u64,
 }
 #[derive(Clone)]
 struct PendingEdit {
@@ -209,6 +216,20 @@ pub struct RecoveredSave {
     pub target: PathBuf,
 }
 impl State {
+    fn execution_authority(&self) -> Option<ExecutionAuthority> {
+        (self.connected && self.trusted).then_some(ExecutionAuthority {
+            epoch: self.epoch,
+            generation: self.trust_generation,
+        })
+    }
+
+    fn set_execution_trust(&mut self, trusted: bool) {
+        if self.trusted != trusted {
+            self.trust_generation = self.trust_generation.wrapping_add(1);
+            self.trusted = trusted;
+        }
+    }
+
     fn record_connection_loss(&mut self, error: Option<String>) {
         if self.connected {
             self.diagnostics.record(Diagnostic::TransportLost(
@@ -219,7 +240,7 @@ impl State {
             ));
         }
         self.connected = false;
-        self.trusted = false;
+        self.set_execution_trust(false);
         self.watch = None;
         self.error = error;
     }
@@ -474,7 +495,7 @@ fn reconnect(
         let mut state = shared.lock().unwrap();
         state.connected = false;
         state.reconnecting = true;
-        state.trusted = false;
+        state.set_execution_trust(false);
         let attempt = automatic.then_some(state.retry.attempts);
         state.diagnostics.record(Diagnostic::Reconnecting(attempt));
         state.session.clone()
@@ -623,6 +644,7 @@ impl Connection {
             watch_enabled: false,
             watch: None,
             trusted: false,
+            trust_generation: 0,
             wake: None,
         }));
         let (tx, rx) = mpsc::sync_channel(128);
@@ -656,6 +678,18 @@ impl Connection {
     pub fn relative(&self, path: &Path) -> Result<Vec<u8>, String> {
         backend::remote_relative_bytes(&self.prefix, path)
     }
+    pub fn host_path_bytes(&self, path: &Path) -> Result<Vec<u8>, String> {
+        let relative = self.relative(path)?;
+        if relative.contains(&0) {
+            return Err("Save the SSH buffer before using its host path.".into());
+        }
+        let root = self.config.root.trim_end_matches('/').as_bytes();
+        if relative.is_empty() && !root.is_empty() {
+            return Ok(root.to_vec());
+        }
+        Ok([root, b"/", relative.as_slice()].concat())
+    }
+
     pub fn path(&self, text: &str) -> Result<PathBuf, String> {
         if text.starts_with("hedit-ssh:") {
             let path = PathBuf::from(text);
@@ -696,6 +730,15 @@ impl Connection {
     }
 
     fn call_in_epoch(&self, epoch: u64, request: Request) -> Result<Response, String> {
+        self.call_with_authority(epoch, request, None)
+    }
+
+    fn call_with_authority(
+        &self,
+        epoch: u64,
+        request: Request,
+        execution: Option<ExecutionAuthority>,
+    ) -> Result<Response, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         let deadline = Instant::now() + Duration::from_secs(30);
         let starts_process = request.starts_process();
@@ -703,6 +746,7 @@ impl Connection {
             .try_send(Work::Call {
                 request,
                 epoch,
+                execution,
                 deadline,
                 reply: tx,
             })
@@ -1256,44 +1300,62 @@ impl Connection {
     fn map_host_path(&self, path: &Path) -> Result<PathBuf, String> {
         self.file_uri(&self.host_relative(&wire_path::bytes(path))?)
     }
+    pub fn execution_authority(&self) -> Result<ExecutionAuthority, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .execution_authority()
+            .ok_or_else(|| {
+                "Trust the connected SSH workspace before running Git, builds, or a shell.".into()
+            })
+    }
+
     fn process_request(
         &self,
+        authority: ExecutionAuthority,
+        dir: &Path,
+        start: impl FnOnce(String, u64, Vec<u8>) -> Request,
+    ) -> Result<Request, String> {
+        let directory = self.relative(dir)?;
+        let state = self.state.lock().unwrap();
+        if state.execution_authority() != Some(authority) {
+            return Err("SSH execution trust changed. Start the command again.".into());
+        }
+        Ok(start(state.session.clone(), state.epoch, directory))
+    }
+
+    fn shell_process_request(
+        &self,
+        authority: ExecutionAuthority,
         dir: &Path,
         command: Option<String>,
         file: Option<Vec<u8>>,
-    ) -> Result<(u64, Request), String> {
-        let directory = self.relative(dir)?;
-        let state = self.state.lock().unwrap();
-        if !state.trusted {
-            return Err("Trust this SSH workspace before running Git, builds, or a shell.".into());
-        }
-        Ok((
-            state.epoch,
+    ) -> Result<Request, String> {
+        self.process_request(authority, dir, |session, epoch, directory| {
             Request::ProcessStart {
-                session: state.session.clone(),
-                epoch: state.epoch,
+                session,
+                epoch,
                 directory,
                 command,
                 file,
                 cols: 80,
                 rows: 24,
-            },
-        ))
+            }
+        })
     }
 
-    fn start_session_process(
+    fn open_session_process(
         &self,
-        dir: &Path,
-        command: Option<String>,
-        file: Option<Vec<u8>>,
+        authority: ExecutionAuthority,
+        request: Request,
     ) -> Result<SessionProcess, String> {
         self.flush()?;
-        let (epoch, request) = self.process_request(dir, command, file)?;
-        self.open_session_process(epoch, request)
-    }
-
-    fn open_session_process(&self, epoch: u64, request: Request) -> Result<SessionProcess, String> {
-        let Response::Started { id } = self.call_in_epoch(epoch, request)? else {
+        if self.execution_authority().ok() != Some(authority) {
+            return Err("SSH execution trust changed. Start the command again.".into());
+        }
+        let epoch = authority.epoch;
+        let Response::Started { id } = self.call_with_authority(epoch, request, Some(authority))?
+        else {
             return Err("Cannot start remote process.".into());
         };
         Ok(SessionProcess {
@@ -1318,27 +1380,69 @@ impl Connection {
             .transpose()?
             .filter(|file| file.first() != Some(&0));
         let state = self.state.lock().unwrap();
-        if !state.connected || !state.trusted {
-            return Err("Trust the connected SSH workspace before running a project task.".into());
-        }
-        let epoch = state.epoch;
+        let authority = state
+            .execution_authority()
+            .ok_or("Trust the connected SSH workspace before running a project task.")?;
         let request = Request::ProjectTaskStart {
             session: state.session.clone(),
-            epoch,
+            epoch: authority.epoch,
             project,
             name,
             digest,
             file,
         };
         drop(state);
+        Ok(self.start_build_stream(authority, request, wake))
+    }
+
+    pub fn run_build(
+        &self,
+        authority: ExecutionAuthority,
+        dir: &Path,
+        command: &str,
+        variables: Option<&hedit_core::build::Variables>,
+        wake: Box<dyn Fn() + Send>,
+    ) -> Result<RemoteBuild, String> {
+        let file = variables.map(|v| self.relative(&v.file)).transpose()?;
+        let request = self.shell_process_request(authority, dir, Some(command.to_owned()), file)?;
+        Ok(self.start_build_stream(authority, request, wake))
+    }
+
+    pub fn run_builtin_build(
+        &self,
+        authority: ExecutionAuthority,
+        dir: &Path,
+        build: hedit_core::build::BuiltinBuild,
+        file: &Path,
+        wake: Box<dyn Fn() + Send>,
+    ) -> Result<RemoteBuild, String> {
+        let file = self.relative(file)?;
+        if file.is_empty() || file.contains(&0) {
+            return Err("Save the SSH file before building it.".into());
+        }
+        let request = self.process_request(authority, dir, |session, epoch, directory| {
+            Request::BuiltinBuildStart {
+                session,
+                epoch,
+                directory,
+                build,
+                file,
+            }
+        })?;
+        Ok(self.start_build_stream(authority, request, wake))
+    }
+
+    fn start_build_stream(
+        &self,
+        authority: ExecutionAuthority,
+        request: Request,
+        wake: Box<dyn Fn() + Send>,
+    ) -> RemoteBuild {
         let connection = self.clone();
-        Ok(stream_build(
-            move || {
-                connection.flush()?;
-                connection.open_session_process(epoch, request)
-            },
+        stream_build(
+            move || connection.open_session_process(authority, request),
             wake,
-        ))
+        )
     }
 }
 fn edit_cost(request: &Request) -> usize {
@@ -1562,18 +1666,12 @@ impl Backend for Connection {
         variables: Option<&hedit_core::build::Variables>,
         wake: Box<dyn Fn() + Send>,
     ) -> Result<RemoteBuild, String> {
-        let file = variables.map(|v| self.relative(&v.file)).transpose()?;
-        let connection = self.clone();
-        let dir = dir.to_owned();
-        let command = command.to_owned();
-        Ok(stream_build(
-            move || connection.start_session_process(&dir, Some(command), file),
-            wake,
-        ))
+        self.run_build(self.execution_authority()?, dir, command, variables, wake)
     }
     fn terminal(&self, dir: &Path) -> Result<RemotePty, String> {
+        let authority = self.execution_authority()?;
+        let request = self.shell_process_request(authority, dir, None, None)?;
         let connection = self.clone();
-        let dir = dir.to_owned();
         let (input, rx) = mpsc::sync_channel::<Vec<u8>>(32);
         let (tx, output) = mpsc::sync_channel(32);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1581,7 +1679,7 @@ impl Backend for Connection {
         let dimensions = Arc::new(Mutex::new(None));
         let sizes = dimensions.clone();
         std::thread::spawn(move || {
-            let mut process = match connection.start_session_process(&dir, None, None) {
+            let mut process = match connection.open_session_process(authority, request) {
                 Ok(value) => value,
                 Err(e) => {
                     let _ = tx.send(PtyEvent::Error(e));
@@ -2031,6 +2129,7 @@ pub(crate) mod tests {
                 watch_enabled: false,
                 watch: None,
                 trusted: false,
+                trust_generation: 0,
                 wake: None,
             })),
         }
@@ -2135,6 +2234,119 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(text, "problem é");
+    }
+
+    #[test]
+    fn ssh_builtin_build_sends_the_selected_tool_and_keeps_raw_path_bytes() {
+        use hedit_core::build::{BuiltinBuild, Event};
+
+        let mut connection = disconnected();
+        {
+            let mut state = connection.state.lock().unwrap();
+            state.connected = true;
+            state.session = "workspace".into();
+            state.epoch = 7;
+            state.set_execution_trust(true);
+        }
+        let (tx, rx) = mpsc::sync_channel(4);
+        connection.tx = tx;
+        let receive = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let authority = connection.execution_authority().unwrap();
+        let directory = connection.uri(b"src");
+        let file = connection.uri(b"src/quarter \\report\xff.py");
+        assert_eq!(
+            connection.host_path_bytes(&file).unwrap(),
+            b"/srv/work/src/quarter \\report\xff.py"
+        );
+        let build = connection
+            .run_builtin_build(
+                authority,
+                &directory,
+                BuiltinBuild::Python,
+                &file,
+                Box::new(|| {}),
+            )
+            .unwrap();
+        let Work::Barrier(_, flushed) = receive() else {
+            panic!("expected build start barrier")
+        };
+        flushed.send(Ok(())).unwrap();
+        let Work::Call {
+            request:
+                Request::BuiltinBuildStart {
+                    session,
+                    epoch,
+                    directory,
+                    build: BuiltinBuild::Python,
+                    file,
+                },
+            execution,
+            reply,
+            ..
+        } = receive()
+        else {
+            panic!("expected a typed Python process start")
+        };
+        assert!(execution == Some(authority));
+        assert_eq!(session, "workspace");
+        assert_eq!(epoch, 7);
+        assert_eq!(directory, b"src");
+        assert_eq!(file, b"src/quarter \\report\xff.py");
+        reply.send(Ok(Response::Started { id: 1 })).unwrap();
+        let Work::Call {
+            request: Request::ProcessPoll { id: 1 },
+            reply,
+            ..
+        } = receive()
+        else {
+            panic!("expected the typed build's output poll")
+        };
+        reply
+            .send(Ok(Response::Process {
+                bytes: b"completed\n".to_vec(),
+                done: true,
+                exit: Some(0),
+            }))
+            .unwrap();
+        assert!(matches!(
+            build.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Output(output) if output == "completed\n"
+        ));
+        assert!(matches!(
+            build.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Finished(Some(0), _)
+        ));
+    }
+
+    #[test]
+    fn a_terminal_waiting_for_flush_cannot_inherit_a_new_trust_grant() {
+        let mut connection = disconnected();
+        {
+            let mut state = connection.state.lock().unwrap();
+            state.connected = true;
+            state.set_execution_trust(true);
+        }
+        let (tx, rx) = mpsc::sync_channel(4);
+        connection.tx = tx;
+        let terminal = connection.terminal(&connection.root()).unwrap();
+        let Work::Barrier(_, flushed) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected terminal start barrier");
+        };
+        {
+            let mut state = connection.state.lock().unwrap();
+            state.set_execution_trust(false);
+            state.set_execution_trust(true);
+        }
+        flushed.send(Ok(())).unwrap();
+        let PtyEvent::Error(error) = terminal
+            .output
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("a stale terminal start should be rejected");
+        };
+        assert!(error.contains("trust changed"));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
     #[test]

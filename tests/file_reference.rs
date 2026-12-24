@@ -71,6 +71,23 @@ fn file_reference_extracts_quoted_include_bare_and_unicode_paths() {
 
 #[test]
 fn file_reference_selections_take_priority_and_invalid_references_are_rejected() {
+    let reference = "open src/config.toml";
+    let basename_start = "open src/".len();
+    assert_eq!(
+        at(reference, Selection::caret(basename_start)).as_deref(),
+        Some("src/config.toml")
+    );
+    assert_eq!(
+        at(
+            reference,
+            Selection {
+                anchor: reference.len(),
+                head: basename_start,
+            }
+        )
+        .as_deref(),
+        Some("config.toml")
+    );
     let text = "'a file.md'\nignored";
     assert_eq!(
         at(

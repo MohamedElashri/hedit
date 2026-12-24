@@ -435,12 +435,15 @@ impl HeditApp {
 
         let pending = self.source_control.pending || self.jobs.is_running() || self.closing;
         let snapshot = self.source_control.snapshot.clone();
-        ui.horizontal(|ui| {
-            if self.settings.show_activity_bar {
-                ui.small(RichText::new("Source Control").strong());
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        controls::sidebar_header(
+            ui,
+            self.settings.show_activity_bar.then_some("Source Control"),
+            |ui| {
                 let menu = icons::button(ui, Icon::More, "More Actions");
+                workbench_navigation::focus_sidebar_control(
+                    workbench_navigation::Sidebar::SourceControl,
+                    &menu,
+                );
                 egui::Popup::menu(&menu)
                     .show(|ui| self.git_repository_actions(ui, ctx, snapshot.as_deref(), pending));
                 if ui
@@ -451,8 +454,8 @@ impl HeditApp {
                     self.source_control.error = None;
                     self.prepare_source_control(ctx);
                 }
-            });
-        });
+            },
+        );
         if self.source_control.repos.len() > 1
             || (snapshot.is_none() && !self.source_control.repos.is_empty())
         {

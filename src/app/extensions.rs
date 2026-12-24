@@ -325,6 +325,9 @@ mod tests {
             dir.replace(previous);
             app
         });
+        if app.terminal_onboarding_due() {
+            app.choose_terminal(false);
+        }
         app.focus_editor = true;
         frame(&ctx, &mut app, Vec::new());
         (session, ctx, app)

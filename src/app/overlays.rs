@@ -7,6 +7,8 @@ use super::*;
 pub(super) enum Overlay {
     PluginResults,
     Remote,
+    LocalRunReview,
+    MarkdownLink,
     GitPrompt,
     UserGuide,
     Palette,
@@ -36,9 +38,11 @@ pub(super) enum Overlay {
     Build,
 }
 impl Overlay {
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 31] = [
         Self::PluginResults,
         Self::Remote,
+        Self::LocalRunReview,
+        Self::MarkdownLink,
         Self::GitPrompt,
         Self::UserGuide,
         Self::Palette,
@@ -69,6 +73,28 @@ impl Overlay {
     ];
 }
 
+#[derive(Clone, Default)]
+struct TransientFocus {
+    stack: Vec<(Overlay, Option<egui::Id>)>,
+    previous_focus: Option<egui::Id>,
+    requested: Option<(Overlay, egui::Id)>,
+}
+
+fn transient_focus_id() -> egui::Id {
+    egui::Id::unique("transient-focus")
+}
+
+pub(super) fn record_opener(response: &egui::Response, overlay: Overlay) {
+    remember_opener(&response.ctx, response.id, overlay);
+}
+
+fn remember_opener(ctx: &egui::Context, opener: egui::Id, overlay: Overlay) {
+    ctx.data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<TransientFocus>(transient_focus_id());
+        state.requested = Some((overlay, opener));
+    });
+}
+
 /// True when a click landed outside an overlay window that was already on
 /// screen last frame, so the click that opened it does not close it again.
 pub(super) fn clicked_away<R>(ctx: &egui::Context, shown: &Option<egui::InnerResponse<R>>) -> bool {
@@ -79,13 +105,90 @@ pub(super) fn clicked_away<R>(ctx: &egui::Context, shown: &Option<egui::InnerRes
 }
 
 impl HeditApp {
+    fn open_transients(&self) -> impl Iterator<Item = Overlay> + '_ {
+        Overlay::ALL
+            .into_iter()
+            .filter(|overlay| !matches!(overlay, Overlay::Find | Overlay::Build))
+            .filter(|&overlay| self.overlay_open(overlay))
+    }
+
+    pub(super) fn execute_from_menu(
+        &mut self,
+        ctx: &egui::Context,
+        command: Command,
+        opener: egui::Id,
+    ) {
+        let open: Vec<_> = self.open_transients().collect();
+        self.execute(ctx, command);
+        if let Some(overlay) = self
+            .open_transients()
+            .find(|overlay| !open.contains(overlay))
+        {
+            remember_opener(ctx, opener, overlay);
+        }
+    }
+
+    pub(super) fn observe_transient_focus(&self, ctx: &egui::Context) {
+        let open: Vec<_> = self.open_transients().collect();
+        let focused = ctx.memory(|memory| memory.focused());
+        ctx.data_mut(|data| {
+            let state = data.get_temp_mut_or_default::<TransientFocus>(transient_focus_id());
+            state.stack.retain(|(overlay, _)| open.contains(overlay));
+            let explicit = state.requested.take();
+            if open.is_empty() {
+                state.previous_focus = focused;
+            }
+            for overlay in open.into_iter().rev() {
+                let opener = explicit
+                    .filter(|(target, _)| *target == overlay)
+                    .map(|(_, id)| id);
+                if let Some(position) = state.stack.iter().position(|(open, _)| *open == overlay) {
+                    if let Some(opener) = opener {
+                        state.stack.remove(position);
+                        state.stack.push((overlay, Some(opener)));
+                    }
+                } else {
+                    state.stack.push((overlay, opener.or(state.previous_focus)));
+                }
+            }
+        });
+    }
+
+    pub(super) fn restore_transient_focus(&mut self, ctx: &egui::Context, overlay: Overlay) {
+        let opener = ctx
+            .data(|data| {
+                data.get_temp::<TransientFocus>(transient_focus_id())
+                    .and_then(|state| {
+                        state
+                            .stack
+                            .iter()
+                            .find(|(open, _)| *open == overlay)
+                            .and_then(|(_, opener)| *opener)
+                    })
+            })
+            .filter(|&id| {
+                ctx.read_response(id)
+                    .is_some_and(|response| response.enabled())
+            });
+        self.focus_editor = opener.is_none();
+        if let Some(opener) = opener {
+            ctx.memory_mut(|memory| memory.request_focus(opener));
+        }
+    }
+
     pub(super) fn find_input_focused(&self, ctx: &egui::Context) -> bool {
-        self.find_open && ctx.memory(|m| m.has_focus(egui::Id::unique(chrome::FIND_INPUT)))
+        self.find_open
+            && ctx.memory(|m| {
+                m.has_focus(egui::Id::unique(chrome::FIND_INPUT))
+                    || self.replace_open && m.has_focus(egui::Id::unique(chrome::REPLACE_INPUT))
+            })
     }
     pub(super) fn overlay_open(&self, overlay: Overlay) -> bool {
         match overlay {
             Overlay::PluginResults => self.plugin_services.open,
             Overlay::Remote => self.remote_ui.overlay_open(),
+            Overlay::LocalRunReview => self.quality.local_run_review.is_some(),
+            Overlay::MarkdownLink => self.markdown.link_review.is_some(),
             Overlay::GitPrompt => self.source_control.prompt.is_some(),
             Overlay::UserGuide => self.guide.open,
             Overlay::Palette => self.palette,
@@ -114,13 +217,17 @@ impl HeditApp {
                 self.languages.info.is_some() || self.languages.refactor.visible()
             }
             Overlay::Find => self.find_open,
-            Overlay::Build => self.build.open || self.languages.problems,
+            Overlay::Build => self
+                .visible_panel()
+                .is_some_and(|panel| panel != workbench_panel::Panel::Terminal),
         }
     }
     pub(super) fn close_overlay(&mut self, ctx: &egui::Context, overlay: Overlay) {
         match overlay {
             Overlay::PluginResults => self.plugin_services.open = false,
             Overlay::Remote => self.remote_ui.close_overlay(),
+            Overlay::LocalRunReview => self.quality.local_run_review = None,
+            Overlay::MarkdownLink => self.markdown.link_review = None,
             Overlay::GitPrompt => self.source_control.prompt = None,
             Overlay::UserGuide => self.guide.open = false,
             Overlay::Palette => {
@@ -135,7 +242,10 @@ impl HeditApp {
             Overlay::Completion => self.auto.dismiss(),
             Overlay::MacroName => self.macros.naming = None,
             Overlay::Snippets => self.quality.snippets_open = false,
-            Overlay::Symbols => self.quality.symbols_open = false,
+            Overlay::Symbols => {
+                self.quality.symbols_open = false;
+                self.quality.symbols = None;
+            }
             Overlay::Encoding => self.quality.encoding_open = false,
             Overlay::Recent => self.quality.recent_open = false,
             Overlay::Shelf => self.shelf_open = false,
@@ -159,14 +269,14 @@ impl HeditApp {
             Overlay::Find => {
                 self.find_open = false;
                 self.replace_open = false;
+                self.find_focus = false;
+                self.focus_editor = true;
             }
             Overlay::Build => self.hide_panel(),
         }
     }
     pub(super) fn transient_overlay_open(&self) -> bool {
-        Overlay::ALL.into_iter().any(|overlay| {
-            !matches!(overlay, Overlay::Find | Overlay::Build) && self.overlay_open(overlay)
-        })
+        self.open_transients().next().is_some()
     }
     /// Close every transient window before opening another. The Find bar is a
     /// panel, not a window, so it stays.
@@ -177,6 +287,31 @@ impl HeditApp {
             }
         }
     }
+    fn sidebar_control_focused(&self, ctx: &egui::Context) -> bool {
+        use workbench_navigation::Sidebar;
+
+        let primary = workbench_navigation::sidebar_control(ctx, self.sidebar);
+        ctx.memory(|memory| {
+            let focused = |id| {
+                memory
+                    .focused()
+                    .map_or_else(|| memory.had_focus_last_frame(id), |current| current == id)
+            };
+            let sidebar = self.sidebar_visible(self.sidebar)
+                && match self.sidebar {
+                    Sidebar::Files => focused(egui::Id::unique("explorer-tree")),
+                    Sidebar::Search => folder_search::FIELDS
+                        .into_iter()
+                        .map(egui::Id::unique)
+                        .any(focused),
+                    Sidebar::SourceControl | Sidebar::Remote => primary.is_some_and(focused),
+                };
+            sidebar
+                || (self.command_selected(Command::Outline)
+                    && focused(egui::Id::unique("outline-filter")))
+        })
+    }
+
     /// Escape closes egui's own popups first, then the topmost overlay, then
     /// the error banner, and finally collapses extra cursors in the editor.
     pub(super) fn escape(&mut self, ctx: &egui::Context) {
@@ -188,10 +323,29 @@ impl HeditApp {
         if self.open_menu.is_some() || egui::Popup::is_any_open(ctx) {
             return;
         }
-        if let Some(overlay) = Overlay::ALL.into_iter().find(|&o| self.overlay_open(o)) {
-            self.close_overlay(ctx, overlay);
+        let previous_top = ctx
+            .data(|data| data.get_temp::<TransientFocus>(transient_focus_id()))
+            .and_then(|state| {
+                state
+                    .stack
+                    .iter()
+                    .rev()
+                    .map(|(overlay, _)| *overlay)
+                    .find(|&overlay| self.overlay_open(overlay))
+            });
+        let overlay =
+            previous_top.or_else(|| Overlay::ALL.into_iter().find(|&o| self.overlay_open(o)));
+        if matches!(overlay, None | Some(Overlay::Find | Overlay::Build))
+            && self.sidebar_control_focused(ctx)
+        {
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
             self.focus_editor = true;
+            return;
+        }
+        if let Some(overlay) = overlay {
+            self.close_overlay(ctx, overlay);
+            ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            self.restore_transient_focus(ctx, overlay);
             return;
         }
         if self.dismiss_error() {

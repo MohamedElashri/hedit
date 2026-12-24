@@ -204,20 +204,26 @@ impl HeditApp {
                     } else {
                         [0; PreferencesPage::ALL.len()]
                     };
+                    let compact = ui.available_width() < 44.0 * m.font;
+                    if compact {
+                        self.settings_category_selector(ui, searching, &counts);
+                    }
                     let footer_height = 2.0 * m.control + 3.0 * m.gap + 4.0;
                     let body_height = (ui.available_height() - footer_height).max(64.0);
                     ui.horizontal_top(|ui| {
                         ui.set_height(body_height);
-                        ui.vertical(|ui| {
-                            self.settings_navigation(
-                                ui,
-                                searching,
-                                &counts,
-                                body_height,
-                                category_width,
-                            )
-                        });
-                        ui.separator();
+                        if !compact {
+                            ui.vertical(|ui| {
+                                self.settings_navigation(
+                                    ui,
+                                    searching,
+                                    &counts,
+                                    body_height,
+                                    category_width,
+                                )
+                            });
+                            ui.separator();
+                        }
                         ui.vertical(|ui| {
                             ui.set_width(ui.available_width().max(0.0));
                             let heading = ui
@@ -323,6 +329,8 @@ impl HeditApp {
                                         "Server edits use Save configuration."
                                     } else if self.settings_files.broken {
                                         "Fix settings.json to resume saving."
+                                    } else if self.settings_due().is_some() {
+                                        "Changes pending."
                                     } else {
                                         "Valid changes save automatically."
                                     },
@@ -335,7 +343,7 @@ impl HeditApp {
                 });
             self.preferences_open &= open;
             if !open {
-                self.focus_editor = true;
+                self.restore_transient_focus(ctx, overlays::Overlay::Preferences);
             }
             if self.theme != before {
                 self.theme_edited(ctx, &before);

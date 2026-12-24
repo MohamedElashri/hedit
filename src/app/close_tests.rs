@@ -16,7 +16,7 @@ fn disk_app() -> (tempfile::TempDir, egui::Context, HeditApp, PathBuf, u64) {
     while app.checkpoint_pending || app.generation != app.persisted {
         app.checkpoint(&ctx);
         assert!(app.error.is_none(), "{:?}", app.error);
-        app.checkpoint_worker.take().unwrap().join().unwrap();
+        app.checkpoint_worker.take().unwrap().wait();
         app.receive(&ctx);
         assert!(app.error.is_none(), "{:?}", app.error);
     }
@@ -522,7 +522,7 @@ fn failed_quit_checkpoint_keeps_the_window_and_unsaved_edits_then_retries() {
     // Finish any earlier checkpoint before blocking replacement of the manifest.
     app.checkpoint_at = Instant::now() + Duration::from_secs(60);
     if let Some(worker) = app.checkpoint_worker.take() {
-        worker.join().unwrap();
+        worker.wait();
         app.receive(&ctx);
     }
     let manifest = directory.path().join("session/session.json");
@@ -534,7 +534,7 @@ fn failed_quit_checkpoint_keeps_the_window_and_unsaved_edits_then_retries() {
     app.request_quit();
     app.receive(&ctx);
     assert!(app.checkpoint_pending);
-    app.checkpoint_worker.take().unwrap().join().unwrap();
+    app.checkpoint_worker.take().unwrap().wait();
     app.receive(&ctx);
     assert!(!app.exit_ready);
     assert!(!app.closing);

@@ -1,11 +1,19 @@
 use hedit::{document::Document, workspace::Workspace};
-use std::fs;
+use std::{fs, path::Path};
 
 fn edit(ws: &mut Workspace, text: &str) {
     let index = ws.active;
     let old = ws.open[index].page.text.clone();
     ws.open[index].page.text = text.into();
     ws.edit(index, &old).unwrap();
+}
+
+fn open_file(ws: &mut Workspace, path: &Path) -> u64 {
+    let mut document = Document::open(ws.editor.id(), path).unwrap();
+    let id = document.id;
+    let page = document.page(0).unwrap();
+    ws.add(document, page).unwrap();
+    id
 }
 
 #[test]
@@ -92,10 +100,7 @@ fn other_empty_tabs_disk_files_and_named_scratchpads_can_close() {
     assert!(ws.editor.get(first).is_err());
     let path = directory.path().join("empty.txt");
     fs::write(&path, "").unwrap();
-    let mut doc = Document::open(ws.editor.id(), &path).unwrap();
-    let id = doc.id;
-    let page = doc.page(0).unwrap();
-    ws.add(doc, page).unwrap();
+    let id = open_file(&mut ws, &path);
     ws.close(0).unwrap();
     assert_eq!(ws.open[0].view.id, id);
     assert!(ws.can_close(0));
@@ -161,10 +166,7 @@ fn closing_a_clean_disk_file_keeps_a_full_shelf_of_unsaved_notes() {
         ws.close(ws.active).unwrap();
     }
     let notes: Vec<_> = ws.closed.iter().map(|view| view.id).collect();
-    let mut doc = Document::open(ws.editor.id(), &path).unwrap();
-    let id = doc.id;
-    let page = doc.page(0).unwrap();
-    ws.add(doc, page).unwrap();
+    let id = open_file(&mut ws, &path);
     ws.close(ws.active).unwrap();
     assert_eq!(
         ws.closed.iter().map(|view| view.id).collect::<Vec<_>>(),
@@ -183,14 +185,24 @@ fn failed_shelf_read_does_not_remove_the_entry() {
     let path = directory.path().join("file.txt");
     fs::write(&path, "source").unwrap();
     let (mut ws, _) = Workspace::restore(directory.path().join("session")).unwrap();
-    let mut doc = Document::open(ws.editor.id(), &path).unwrap();
-    let page = doc.page(0).unwrap();
-    ws.add(doc, page).unwrap();
+    let file_id = open_file(&mut ws, &path);
     ws.close(ws.active).unwrap();
-    // An invalid ID simulates an unavailable document; no entry is popped early.
+    edit(&mut ws, "active draft");
+    let active_id = ws.open[ws.active].view.id;
+    // An invalid ID simulates an unavailable document.
     ws.closed[0].id = u64::MAX;
     assert!(ws.reopen_at(0).is_err());
     assert_eq!(ws.closed.len(), 1);
+    assert_eq!(ws.closed[0].id, u64::MAX);
+    assert_eq!(ws.closed[0].name, "file.txt");
+    assert_eq!(ws.open.len(), 1);
+    assert_eq!(ws.open[ws.active].view.id, active_id);
+    assert_eq!(ws.open[ws.active].page.text, "active draft");
+
+    ws.closed[0].id = file_id;
+    ws.reopen_at(0).unwrap();
+    assert!(ws.closed.is_empty());
+    assert_eq!(ws.open[ws.active].page.text, "source");
 }
 
 #[test]
@@ -199,13 +211,23 @@ fn scratchpad_names_are_validated_and_do_not_rename_files() {
     let (mut ws, _) = Workspace::restore(directory.path().join("session")).unwrap();
     assert!(ws.name_scratchpad(0, &"x".repeat(81)).is_err());
     assert!(ws.name_scratchpad(0, "line\nbreak").is_err());
+    assert!(ws.open[0].view.custom_name.is_none());
+    assert_eq!(ws.open[0].view.name, "Untitled");
     let path = directory.path().join("file.txt");
     fs::write(&path, "text").unwrap();
-    let mut doc = Document::open(ws.editor.id(), &path).unwrap();
-    let page = doc.page(0).unwrap();
-    ws.add(doc, page).unwrap();
+    let id = open_file(&mut ws, &path);
     assert!(ws.name_scratchpad(ws.active, "something else").is_err());
-    assert!(path.exists());
+    let buffer = &ws.open[ws.active];
+    assert_eq!(buffer.view.id, id);
+    assert_eq!(buffer.view.name, "file.txt");
+    assert!(buffer.view.custom_name.is_none());
+    assert_eq!(
+        buffer.page.info.path.as_deref(),
+        path.canonicalize().unwrap().to_str()
+    );
+    assert_eq!(buffer.page.text, "text");
+    assert!(!buffer.page.info.dirty);
+    assert_eq!(fs::read_to_string(path).unwrap(), "text");
     assert!(!directory.path().join("something else").exists());
 }
 
@@ -270,20 +292,35 @@ fn old_session_without_new_metadata_still_restores() {
 
 #[test]
 fn cpp_and_cuda_extensions_share_the_native_lexer() {
-    for name in [
-        "main.c",
-        "types.h",
-        "code.CPP",
-        "detail.hxx",
-        "kernel.CU",
-        "device.cuh",
+    use hedit::{
+        syntax::{highlight_language, Language},
+        theme::{Role, Theme},
+    };
+
+    let theme = Theme::default();
+    let source = "#include <stdio.h>\n";
+    for (name, expected) in [
+        ("main.c", Language::C),
+        ("types.h", Language::C),
+        ("code.CPP", Language::Cpp),
+        ("detail.hxx", Language::Cpp),
+        ("kernel.CU", Language::Cuda),
+        ("device.cuh", Language::Cuda),
+        ("legacy.mm", Language::ObjectiveC),
     ] {
-        use hedit::syntax::Language::*;
-        assert!(
-            matches!(
-                hedit::syntax::Language::detect(name),
-                C | Cpp | Cuda | ObjectiveC
-            ),
+        let language = Language::detect(name);
+        assert_eq!(language, expected, "{name}");
+        let layout = highlight_language(source, 12.0, f32::INFINITY, language, &theme);
+        assert_eq!(layout.text, source, "{name}");
+        let directive = &layout.sections[0];
+        assert_eq!(
+            &source[directive.byte_range.start.0..directive.byte_range.end.0],
+            "#include",
+            "{name}"
+        );
+        assert_eq!(
+            directive.format.color,
+            theme.color(Role::Preprocessor).color(),
             "{name}"
         );
     }
@@ -298,15 +335,13 @@ fn cpp_and_cuda_extensions_share_the_native_lexer() {
 #[test]
 fn saved_file_history_still_keeps_only_the_50_most_recent_files() {
     let directory = tempfile::tempdir().unwrap();
-    let (mut ws, _) = Workspace::restore(directory.path().join("session")).unwrap();
+    let session = directory.path().join("session");
+    let (mut ws, _) = Workspace::restore(session.clone()).unwrap();
     let mut ids = Vec::new();
     for n in 0..55 {
         let path = directory.path().join(format!("saved-{n:02}.txt"));
         fs::write(&path, "saved text").unwrap();
-        let mut doc = Document::open(ws.editor.id(), &path).unwrap();
-        ids.push(doc.id);
-        let page = doc.page(0).unwrap();
-        ws.add(doc, page).unwrap();
+        ids.push(open_file(&mut ws, &path));
         ws.close(ws.active).unwrap();
     }
     assert_eq!(ws.closed.len(), 50);
@@ -321,4 +356,10 @@ fn saved_file_history_still_keeps_only_the_50_most_recent_files() {
         );
     }
     ws.checkpoint().unwrap();
+    drop(ws);
+    let (ws, errors) = Workspace::restore(session).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let retained: Vec<_> = ws.closed.iter().map(|view| view.name.as_str()).collect();
+    let expected: Vec<_> = (5..55).map(|n| format!("saved-{n:02}.txt")).collect();
+    assert_eq!(retained, expected);
 }

@@ -174,13 +174,13 @@ impl Runtime {
         }
     }
 
-    fn allow_process(
+    fn process_workspace(
         &self,
         journal: &Journal,
         connection: u64,
         epoch: u64,
         session: &str,
-    ) -> Result<()> {
+    ) -> Result<Files> {
         self.authorized(connection, epoch)?;
         self.check_session(journal, session)?;
         if !self.trusted {
@@ -189,7 +189,11 @@ impl Runtime {
         if self.processes.len() >= 8 {
             return Err(Error::Limit);
         }
-        Ok(())
+        Ok(Files {
+            root: journal.root_file()?,
+            path: journal.root_path()?,
+            state: journal.state_path().to_owned(),
+        })
     }
 
     fn register_process(&mut self, connection: u64, epoch: u64, kind: Kind) -> Response {
@@ -711,12 +715,7 @@ impl Runtime {
                 cols,
                 rows,
             } => Some((|| {
-                self.allow_process(journal, connection, *epoch, session)?;
-                let files = Files {
-                    root: journal.root_file()?,
-                    path: journal.root_path()?,
-                    state: journal.state_path().to_owned(),
-                };
+                let files = self.process_workspace(journal, connection, *epoch, session)?;
                 let relative = host::path_or_empty(directory);
                 let _ = files.directory(&relative)?;
                 let actual = files.actual(&relative)?;
@@ -794,6 +793,27 @@ impl Runtime {
                 };
                 Ok(self.register_process(connection, *epoch, kind))
             })()),
+            Request::BuiltinBuildStart {
+                session,
+                epoch,
+                directory,
+                build,
+                file,
+            } => Some((|| {
+                let files = self.process_workspace(journal, connection, *epoch, session)?;
+                let relative = host::path_or_empty(directory);
+                let _working_directory = files.directory(&relative)?;
+                let actual = files.actual(&relative)?;
+                let _source = host::open_source(&files.root, file)?;
+                let variables = hedit_core::build::Variables {
+                    file: files.actual(&host::path(file)?)?,
+                    folder: files.path,
+                };
+                let running =
+                    hedit_core::build::Running::start_builtin(*build, &actual, &variables, || {})
+                        .map_err(|_| Error::Unavailable)?;
+                Ok(self.register_process(connection, *epoch, Kind::Build(running)))
+            })()),
             Request::ProjectTaskStart {
                 session,
                 epoch,
@@ -802,12 +822,7 @@ impl Runtime {
                 digest,
                 file,
             } => Some((|| {
-                self.allow_process(journal, connection, *epoch, session)?;
-                let files = Files {
-                    root: journal.root_file()?,
-                    path: journal.root_path()?,
-                    state: journal.state_path().to_owned(),
-                };
+                let files = self.process_workspace(journal, connection, *epoch, session)?;
                 let project = host::path(project)?;
                 let catalog = files.task_catalog(&project)?;
                 if &catalog.digest != digest {

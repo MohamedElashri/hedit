@@ -3,7 +3,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct FontState {
-    pub data: Option<(Vec<u8>, u32)>,
+    pub data: Option<Arc<egui::FontData>>,
     requested: Option<String>,
     loading: Option<u64>,
     generation: u64,
@@ -59,7 +59,7 @@ impl HeditApp {
             return;
         }
         match result {
-            Ok(font) => self.ui_font.data = Some(font),
+            Ok(font) => self.ui_font.data = Some(settings_store::shared_font(font)),
             Err(error) => {
                 self.ui_font.data = None;
                 self.warn(
@@ -75,7 +75,7 @@ impl HeditApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::frame;
+    use crate::app::tests::{frame, run_pass};
     fn app() -> (tempfile::TempDir, egui::Context, HeditApp) {
         let dir = tempfile::tempdir().unwrap();
         let (workspace, _) = Workspace::restore(dir.path().join("session")).unwrap();
@@ -113,7 +113,16 @@ mod tests {
             )))
             .unwrap();
         app.receive(&ctx);
-        assert!(app.ui_font.data.is_some());
+        let installed = app.ui_font.data.clone().expect("accepted workbench font");
+        app.rebuild_fonts(&ctx);
+        run_pass(&ctx, egui::RawInput::default(), |ctx| {
+            ctx.fonts(|fonts| {
+                assert!(Arc::ptr_eq(
+                    &installed,
+                    &fonts.definitions().font_data["workbench"]
+                ));
+            });
+        });
         assert_eq!(app.ui_font.loading, None);
         assert!(app.jobs.is_running());
         assert_eq!(app.test_job_focus(), Some(focus));

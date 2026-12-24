@@ -1,8 +1,5 @@
 //! Private command storage is bound to a persistent approval token, never a path from Lua.
-use super::{
-    manifest::LuaPlugin,
-    permissions::{open_leaf, verify_grant_owner},
-};
+use super::{manifest::LuaPlugin, permissions::open_leaf};
 use crate::plugin_runtime::sdk::Storage;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -35,47 +32,54 @@ fn regular_directory(metadata: &fs::Metadata) -> bool {
     }
     metadata.is_dir() && !metadata.file_type().is_symlink()
 }
-fn directory(config: &Path, create: bool) -> Result<PathBuf, String> {
-    let path = config.join(DIRECTORY);
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if regular_directory(&metadata) => {}
-        Ok(_) => return Err("Private storage requires a regular directory.".into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if create {
-                let builder = fs::DirBuilder::new();
-                #[cfg(unix)]
-                let builder = {
-                    use std::os::unix::fs::DirBuilderExt;
-                    let mut owner_only = builder;
-                    owner_only.mode(0o700);
-                    owner_only
-                };
-                builder.create(&path).map_err(|e| e.to_string())?;
-            }
-        }
-        Err(error) => return Err(error.to_string()),
+fn open_directory(path: &Path, created: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(
+            (rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32,
+        );
     }
-    if path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-            let directory = OpenOptions::new()
-                .read(true)
-                .custom_flags(
-                    (rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32,
-                )
-                .open(&path)
-                .map_err(|e| e.to_string())?;
-            let metadata = directory.metadata().map_err(|e| e.to_string())?;
-            if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0
-            {
-                return Err("Private storage requires an owner-only directory.".into());
-            }
-            hedit_core::file_io::reject_extended_acl_grants(&directory)
-                .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    windows::directory_access(&mut options, created);
+    let directory = options.open(path)?;
+    if !regular_directory(&directory.metadata()?) {
+        return Err(io::Error::other(
+            "Private storage requires a regular directory.",
+        ));
+    }
+    if created {
+        hedit_core::private_io::protect_directory(&directory)?;
+    } else {
+        hedit_core::private_io::verify(&directory)?;
+    }
+    Ok(directory)
+}
+
+fn directory(config: &Path, create: bool) -> io::Result<PathBuf> {
+    let path = config.join(DIRECTORY);
+    match open_directory(&path, false) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = builder;
+                builder.mode(0o700);
+                builder
+            };
+            match builder.create(&path) {
+                Ok(()) => open_directory(&path, true)?,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    open_directory(&path, false)?
+                }
+                Err(error) => return Err(error),
+            };
         }
-        #[cfg(windows)]
-        windows::protect_directory(&path).map_err(|e| e.to_string())?;
+        Err(error) => return Err(error),
     }
     Ok(path)
 }
@@ -87,31 +91,22 @@ fn owner(plugin: &LuaPlugin) -> Result<String, String> {
         .approval_id()
         .ok_or_else(|| "Private storage requires persistent command approval.".into())
 }
-fn private(file: &File) -> Result<(), String> {
-    verify_grant_owner(file)?;
-    hedit_core::file_io::reject_extended_acl_grants(file).map_err(|e| e.to_string())?;
-    #[cfg(windows)]
-    windows::verify_file(file).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if file.metadata().map_err(|e| e.to_string())?.mode() & 0o077 != 0 {
-            return Err("Private command storage must be readable only by its owner.".into());
-        }
-    }
-    Ok(())
-}
 pub(in crate::app::extensions) fn read_state(
     config: &Path,
     plugin: &LuaPlugin,
 ) -> Result<Storage, String> {
-    let path = directory(config, false)?.join(format!("{}.json", owner(plugin)?));
+    let owner = owner(plugin)?;
+    let path = match directory(config, false) {
+        Ok(path) => path.join(format!("{owner}.json")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Storage::default()),
+        Err(error) => return Err(error.to_string()),
+    };
     let file = match open_leaf(&path, OpenOptions::new().read(true)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Storage::default()),
         Err(error) => return Err(error.to_string()),
     };
-    private(&file)?;
+    hedit_core::private_io::verify(&file).map_err(|e| e.to_string())?;
     let bytes = hedit_core::file_io::read_bounded(file, MAX_BYTES).map_err(|e| e.to_string())?;
     let stored: Stored =
         serde_json::from_slice(&bytes).map_err(|_| "Invalid private command storage.")?;
@@ -128,8 +123,9 @@ pub(in crate::app::extensions) fn write_state(
     values: &Storage,
 ) -> Result<(), String> {
     values.validate().map_err(|e| e.to_string())?;
-    let root = directory(config, true)?;
-    let path = root.join(format!("{}.json", owner(plugin)?));
+    let owner = owner(plugin)?;
+    let root = directory(config, true).map_err(|e| e.to_string())?;
+    let path = root.join(format!("{owner}.json"));
     if !path.exists()
         && fs::read_dir(&root)
             .map_err(|e| e.to_string())?
@@ -140,7 +136,7 @@ pub(in crate::app::extensions) fn write_state(
         return Err("Too many private storage buckets.".into());
     }
     match open_leaf(&path, OpenOptions::new().read(true)) {
-        Ok(file) => private(&file)?,
+        Ok(file) => hedit_core::private_io::verify(&file).map_err(|e| e.to_string())?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
@@ -154,7 +150,11 @@ pub(in crate::app::extensions) fn write_state(
 }
 /// Run after replacing grant storage, while the extension policy lock is held.
 pub(super) fn prune(config: &Path, active: &BTreeSet<String>) -> Result<(), String> {
-    let path = directory(config, false)?;
+    let path = match directory(config, false) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
     let entries = match fs::read_dir(&path) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),

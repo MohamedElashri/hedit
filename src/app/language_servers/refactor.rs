@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(app.active().page.text, before);
         assert_eq!(app.workspace.open[index].page.text, "😀 target\n");
         if let Some(worker) = app.checkpoint_worker.take() {
-            worker.join().unwrap();
+            worker.wait();
         }
         app.workspace.checkpoint().unwrap();
         drop(app);

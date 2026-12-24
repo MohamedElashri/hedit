@@ -5,6 +5,12 @@ use hedit::search;
 pub(super) const FIELDS: [&str; 3] = ["folders-find", "folders-replace", "folders-filter"];
 const ROW_HEIGHT: f32 = 26.0;
 
+fn match_options(ui: &mut egui::Ui, options: &mut search::Options) {
+    ui.checkbox(&mut options.regex, "Regex");
+    ui.checkbox(&mut options.case_sensitive, "Match case");
+    ui.checkbox(&mut options.whole_word, "Whole words");
+}
+
 #[derive(Default)]
 pub(super) enum State {
     #[default]
@@ -26,13 +32,14 @@ fn field(
     text: &mut String,
     hint: &str,
 ) -> egui::Response {
+    let m = hedit::ui_style::Metrics::for_ui(ui);
     ui.horizontal(|ui| {
         ui.add_sized(
-            [48.0, 24.0],
+            [4.5 * m.font, m.control],
             egui::Label::new(label).halign(egui::Align::LEFT),
         );
         ui.add_sized(
-            [ui.available_width(), 24.0],
+            [ui.available_width(), m.control],
             egui::TextEdit::singleline(text)
                 .id(egui::Id::unique(id))
                 .hint_text(hint),
@@ -45,6 +52,7 @@ fn file_row(
     ui: &mut egui::Ui,
     theme: &Theme,
     label: &str,
+    matches: Option<usize>,
     selected: bool,
     icon: Option<hedit::icons::Icon>,
 ) -> egui::Response {
@@ -53,15 +61,26 @@ fn file_row(
         egui::vec2(ui.available_width(), ROW_HEIGHT.max(metrics.row)),
         egui::Sense::click(),
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response.widget_info(|| {
+        let name = matches.map_or_else(
+            || label.to_owned(),
+            |count| {
+                format!(
+                    "{label}, {count} {}",
+                    if count == 1 { "match" } else { "matches" }
+                )
+            },
+        );
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, name)
+    });
     let fill = if selected {
-        theme.selection.color()
+        theme.selection
     } else if response.hovered() {
-        theme.elevated.color()
+        theme.hover()
     } else {
-        theme.panel.color()
+        theme.panel
     };
-    ui.painter().rect_filled(rect, 2.0, fill);
+    ui.painter().rect_filled(rect, 2.0, fill.color());
     if let Some(icon) = icon {
         icon.paint(
             ui,
@@ -72,22 +91,65 @@ fn file_row(
             theme.muted.color(),
         );
     }
+    let left = rect.left() + if icon.is_some() { 26.0 } else { 8.0 };
+    let foreground = if selected {
+        theme.selection_text
+    } else {
+        theme.text
+    };
+    let mut right = rect.right() - 6.0;
+    if let Some(count) = matches {
+        let count = ui.painter().layout_no_wrap(
+            count.to_string(),
+            FontId::monospace(metrics.small),
+            controls::readable_text(theme, theme.muted, fill),
+        );
+        right -= count.size().x;
+        ui.painter().galley(
+            egui::pos2(right, rect.center().y - count.size().y / 2.0),
+            count,
+            controls::readable_text(theme, theme.muted, fill),
+        );
+        right -= metrics.gap;
+    }
+    let width = (right - left).max(0.0);
+    let mut galley = egui::WidgetText::from(RichText::new(label).size(metrics.small)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        width,
+        egui::TextStyle::Body,
+    );
+    if galley.elided {
+        if let Some((_, name)) = label.rsplit_once(['/', '\\']) {
+            galley = egui::WidgetText::from(RichText::new(format!("…/{name}")).size(metrics.small))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    width,
+                    egui::TextStyle::Body,
+                );
+        }
+    }
+    let position = egui::pos2(left, rect.center().y - galley.size().y / 2.0);
     ui.painter()
         .with_clip_rect(rect.intersect(ui.clip_rect()))
-        .text(
-            rect.left_center() + egui::vec2(if icon.is_some() { 26.0 } else { 8.0 }, 0.0),
-            egui::Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(metrics.small),
-            if selected {
-                theme.selection_text.color()
-            } else {
-                theme.text.color()
-            },
+        .galley(
+            position,
+            galley,
+            controls::readable_text(theme, foreground, fill),
         );
+    controls::focus_outline(ui, &response);
     response
 }
 
+fn row_context(response: egui::Response, detail: &str) -> egui::Response {
+    if response.has_focus() && !response.hovered() {
+        egui::Tooltip::for_widget(&response).show(|ui| ui.add(egui::Label::new(detail).wrap()));
+        response
+    } else {
+        response.on_hover_text(detail)
+    }
+}
 #[derive(Clone, Copy)]
 enum Row {
     File(usize),
@@ -196,24 +258,28 @@ impl HeditApp {
     pub(super) fn folder_search_sidebar(&mut self, root: &mut egui::Ui) {
         let context = root.ctx().clone();
         let ctx = &context;
-        let theme = self.theme.clone();
         egui::Panel::left("search-sidebar")
             .default_size(310.0)
             .min_size(230.0)
             .max_size((ctx.viewport_rect().width() * 0.45).max(230.0))
-            .frame(egui::Frame::new().fill(theme.panel.color()).inner_margin(8))
+            .frame(controls::sidebar_frame(&self.theme))
             .show(root, |ui| self.folder_sidebar_content(ui, ctx));
     }
 
     fn folder_sidebar_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let metrics = hedit::ui_style::Metrics::for_ui(ui);
+        let compact = ui.available_width() < 17.0 * metrics.font;
         let roots = self.folder_search_roots();
         let searching = self.quality.folder_task.is_some();
         let mut run = false;
         let mut apply = false;
-        ui.horizontal(|ui| {
-            ui.strong("Search");
-            ui.menu_button("More…", |ui| {
+        controls::sidebar_header(ui, Some("Search"), |ui| {
+            let menu = hedit::icons::button(ui, hedit::icons::Icon::More, "Search options");
+            egui::Popup::menu(&menu).show(|ui| {
+                if compact {
+                    match_options(ui, &mut self.quality.folder_options);
+                    ui.separator();
+                }
                 run |= self.saved_search_menu(ui);
                 if ui.button("Files").clicked() {
                     self.sidebar = workbench_navigation::Sidebar::Files;
@@ -246,6 +312,7 @@ impl HeditApp {
                     ui.close();
                 }
                 if ui.button("Open search window").clicked() {
+                    overlays::record_opener(&menu, overlays::Overlay::Folders);
                     self.sidebar = workbench_navigation::Sidebar::Files;
                     self.quality.folders_open = true;
                     self.quality.folder_focus = true;
@@ -284,14 +351,9 @@ impl HeditApp {
                         .hint_text("Files, e.g. *.rs, *.cu")
                         .desired_width(f32::INFINITY),
                 );
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.quality.folder_options.regex, "Regex");
-                    ui.checkbox(
-                        &mut self.quality.folder_options.case_sensitive,
-                        "Match case",
-                    );
-                    ui.checkbox(&mut self.quality.folder_options.whole_word, "Whole words");
-                });
+                if !compact {
+                    ui.horizontal_wrapped(|ui| match_options(ui, &mut self.quality.folder_options));
+                }
                 if searching {
                     if ui.button("Cancel search").clicked() {
                         self.quality
@@ -648,7 +710,8 @@ impl HeditApp {
             .result_current
             .and_then(|i| self.quality.results.hits.get(i))
             .map(|h| (h.path.clone(), h.line));
-        let row_height = ROW_HEIGHT.max(hedit::ui_style::Metrics::for_ui(ui).row);
+        let metrics = hedit::ui_style::Metrics::for_ui(ui);
+        let row_height = ROW_HEIGHT.max(metrics.row);
         let cache = &mut self.quality.folder_rows;
         let scroll = self.quality.result_current != self.quality.result_shown
             || cache.row_height != row_height
@@ -717,15 +780,11 @@ impl HeditApp {
                         let file = &files[f];
                         let collapsed = self.quality.folder_collapsed.contains(&file.path);
                         let name = hedit::folder::display_path(roots, &file.path);
-                        let label = format!(
-                            "{name}  ·  {} {}",
-                            file.count,
-                            if file.count == 1 { "match" } else { "matches" }
-                        );
                         let response = file_row(
                             ui,
                             &self.theme,
-                            &label,
+                            &name,
+                            Some(file.count),
                             false,
                             Some(if collapsed {
                                 hedit::icons::Icon::ChevronRight
@@ -740,7 +799,7 @@ impl HeditApp {
                                 self.quality.folder_collapsed.insert(file.path.clone());
                             }
                         }
-                        response.on_hover_text(file.path.display().to_string());
+                        row_context(response, &file.path.to_string_lossy());
                     }
                     Row::Line(f, l) => {
                         let file = &files[f];
@@ -753,47 +812,75 @@ impl HeditApp {
                             egui::Sense::click(),
                         );
                         response.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Button, true, &line.text)
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                true,
+                                selected,
+                                format!(
+                                    "{} line {}, {}",
+                                    file.path.display(),
+                                    line.line,
+                                    line.text
+                                ),
+                            )
                         });
-                        if selected || response.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                2.0,
-                                if selected {
-                                    self.theme.selection.color()
-                                } else {
-                                    self.theme.elevated.color()
-                                },
-                            );
-                        }
+                        let background = if selected {
+                            self.theme.selection
+                        } else if response.hovered() {
+                            self.theme.hover()
+                        } else {
+                            self.theme.panel
+                        };
+                        ui.painter().rect_filled(rect, 2.0, background.color());
                         let number = egui::Rect::from_min_max(
                             rect.min,
-                            egui::pos2(rect.left() + 48.0, rect.bottom()),
+                            egui::pos2(rect.left() + 4.0 * metrics.small, rect.bottom()),
                         );
                         ui.painter().text(
                             number.right_center() - egui::vec2(8.0, 0.0),
                             egui::Align2::RIGHT_CENTER,
                             line.line.to_string(),
-                            FontId::monospace(12.0),
-                            self.theme.muted.color(),
+                            FontId::monospace(metrics.small),
+                            controls::readable_text(&self.theme, self.theme.muted, background),
                         );
                         let text_rect = egui::Rect::from_min_max(
                             egui::pos2(number.right(), rect.top()),
                             rect.max,
                         );
                         let color = if selected {
-                            self.theme.selection_text.color()
+                            self.theme.selection_text
                         } else if line.column.is_none() {
-                            self.theme.muted.color()
+                            self.theme.muted
                         } else {
-                            self.theme.text.color()
+                            self.theme.text
                         };
-                        let job = highlighted(
-                            &line.text,
-                            regex.filter(|_| line.column.is_some()),
-                            &self.theme,
-                            color,
-                        );
+                        let color = controls::readable_text(&self.theme, color, background);
+                        let match_regex = regex.filter(|_| line.column.is_some());
+                        let context = match_regex
+                            .and_then(|regex| regex.find(&line.text))
+                            .map_or_else(
+                                || std::borrow::Cow::Borrowed(line.text.as_str()),
+                                |found| {
+                                    let before = &line.text[..found.start()];
+                                    let keep = (text_rect.width() / (metrics.small * 1.8)) as usize;
+                                    before.char_indices().rev().nth(keep).map_or_else(
+                                        || std::borrow::Cow::Borrowed(line.text.as_str()),
+                                        |(start, ch)| {
+                                            std::borrow::Cow::Owned(format!(
+                                                "…{}",
+                                                &line.text[start + ch.len_utf8()..]
+                                            ))
+                                        },
+                                    )
+                                },
+                            );
+                        let mut job = highlighted(&context, match_regex, &self.theme, color);
+                        for section in &mut job.sections {
+                            section.format.font_id.size = metrics.small;
+                        }
+                        job.wrap.max_width = (text_rect.width() - 6.0).max(0.0);
+                        job.wrap.max_rows = 1;
+                        job.wrap.break_anywhere = true;
                         let galley = ui.painter().layout_job(job);
                         ui.painter()
                             .with_clip_rect(text_rect.intersect(ui.clip_rect()))
@@ -808,7 +895,8 @@ impl HeditApp {
                         if response.clicked() {
                             clicked = Some((file.path.clone(), line.line, line.column));
                         }
-                        response.on_hover_text(&line.text);
+                        controls::focus_outline(ui, &response);
+                        row_context(response, &line.text);
                     }
                 }
             }
@@ -891,15 +979,16 @@ impl HeditApp {
                                     ui.horizontal(|ui| {
                                         ui.checkbox(&mut plan.selected, "");
                                         let label = hedit::folder::display_path(roots, &plan.path);
-                                        if file_row(
+                                        let response = file_row(
                                             ui,
                                             &self.theme,
                                             &label,
+                                            None,
                                             self.quality.preview_diff == Some(i),
                                             None,
-                                        )
-                                        .on_hover_text(plan.path.display().to_string())
-                                        .clicked()
+                                        );
+                                        if row_context(response, &plan.path.to_string_lossy())
+                                            .clicked()
                                         {
                                             self.quality.preview_diff = Some(i);
                                         }
@@ -1009,4 +1098,46 @@ fn diff_job(diff: &str, theme: &Theme) -> egui::text::LayoutJob {
         );
     }
     job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::{run_pass, text_rect};
+
+    #[test]
+    fn a_focused_search_row_shows_the_full_path_without_a_pointer() {
+        let ctx = egui::Context::default();
+        let detail = "source tree/find/results.txt";
+        let render = || {
+            run_pass(
+                &ctx,
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        let response =
+                            file_row(ui, &Theme::default(), "results.txt", Some(12), false, None);
+                        response.request_focus();
+                        assert!(response.has_focus());
+                        assert!(!response.hovered());
+                        row_context(response, detail);
+                    });
+                },
+            )
+        };
+        // A newly opened egui popup measures itself before painting.
+        render();
+        render();
+        let output = render();
+        assert!(output.shapes.iter().any(|shape| {
+            text_rect(&shape.shape, detail).is_some_and(|rect| shape.clip_rect.contains_rect(rect))
+        }));
+    }
 }

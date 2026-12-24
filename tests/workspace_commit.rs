@@ -53,14 +53,24 @@ fn replacement_requires_exact_lease_and_keeps_revisions_increasing() {
     let (_directory, path, mut document) = clean();
     let revision = document.info().revision;
     let backup = document.workspace_backup(1024).unwrap();
+    let mut rejected = backup.clone();
+    rejected
+        .replace(0, 3, "wrong draft".into(), rejected.info().revision)
+        .unwrap();
     document.freeze_workspace(revision, 7).unwrap();
-    assert!(document.accept_workspace_copy(8, backup.clone()).is_err());
+    assert!(document.accept_workspace_copy(8, rejected).is_err());
+    assert!(document.workspace_frozen());
+    assert_eq!(document.info().revision, revision);
+    assert!(!document.info().dirty);
+    assert_eq!(document.text(1024).unwrap(), "new café\r\n");
     // Backup is independent even if the external writer changes the old inode.
     std::fs::write(&path, "external writer").unwrap();
     assert_eq!(backup.text(1024).unwrap(), "new café\r\n");
     document.accept_workspace_copy(7, backup).unwrap();
+    assert!(!document.workspace_frozen());
     assert!(document.info().dirty);
     assert_eq!(document.info().revision, revision + 1);
+    assert_eq!(document.text(1024).unwrap(), "new café\r\n");
     assert!(document.save(None).is_err());
     assert_eq!(std::fs::read_to_string(path).unwrap(), "external writer");
 }
@@ -75,11 +85,15 @@ fn membership_follow_mode_and_partial_freeze_fail_without_stranding_buffers() {
     assert!(editor
         .freeze_workspace(generation, 9, &[(1, revision)])
         .is_err());
+    assert!(!editor.workspace_commit_pending());
+    assert!(!editor.get(1).unwrap().lock().unwrap().workspace_frozen());
     let (generation, _) = editor.document_set().unwrap();
     assert!(editor
         .freeze_workspace(generation, 9, &[(1, revision), (2, 1)])
         .is_err());
+    assert!(!editor.workspace_commit_pending());
     assert!(!editor.get(1).unwrap().lock().unwrap().workspace_frozen());
+    assert!(!editor.get(2).unwrap().lock().unwrap().workspace_frozen());
     editor.set_followed(1, true).unwrap();
     assert!(editor
         .freeze_workspace(generation, 9, &[(1, revision)])

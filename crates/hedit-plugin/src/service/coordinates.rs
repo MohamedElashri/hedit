@@ -1,37 +1,24 @@
 //! Indexed UTF-8/UTF-16 conversion with no surrogate or CRLF splits.
-use crate::{sdk, Error};
-pub(crate) struct Positions {
-    points: Vec<(usize, usize, usize)>,
-}
+use crate::Error;
+use hedit_protocol::text::{Encoding, Position, PositionIndex};
+
+pub(crate) struct Positions(PositionIndex);
+
 impl Positions {
     pub(crate) fn new(text: &str) -> Self {
-        let mut points = Vec::with_capacity(text.chars().count() + 1);
-        let (mut line, mut column) = (0, 0);
-        for (byte, ch) in text.char_indices() {
-            if sdk::boundary(text, byte) {
-                points.push((byte, line, column));
-            }
-            if ch == '\n' {
-                line += 1;
-                column = 0;
-            } else {
-                column += ch.len_utf16();
-            }
-        }
-        points.push((text.len(), line, column));
-        Self { points }
+        Self(PositionIndex::new(Encoding::Utf16, text))
     }
     pub(crate) fn position(&self, byte: usize) -> Result<(usize, usize), Error> {
-        self.points
-            .binary_search_by_key(&byte, |p| p.0)
-            .map(|at| (self.points[at].1, self.points[at].2))
-            .map_err(|_| Error::Request)
+        let position = self.0.position(byte).ok_or(Error::Request)?;
+        Ok((position.line as usize, position.character as usize))
     }
     pub(crate) fn offset(&self, line: usize, column: usize) -> Result<usize, Error> {
-        self.points
-            .binary_search_by_key(&(line, column), |p| (p.1, p.2))
-            .map(|at| self.points[at].0)
-            .map_err(|_| Error::Request)
+        self.0
+            .byte(Position {
+                line: line.try_into().map_err(|_| Error::Request)?,
+                character: column.try_into().map_err(|_| Error::Request)?,
+            })
+            .ok_or(Error::Request)
     }
 }
 pub fn utf16_position(text: &str, byte: usize) -> Result<(usize, usize), Error> {
@@ -43,6 +30,7 @@ pub fn utf16_offset(text: &str, line: usize, column: usize) -> Result<usize, Err
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sdk;
     #[test]
     fn indexed_units_match_independent_slices_and_reject_split_pairs() {
         for text in ["", "λ\r\n東京🦀\n", "e\u{301}\r", "🦀\r\n\n"] {

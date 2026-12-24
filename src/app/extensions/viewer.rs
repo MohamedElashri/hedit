@@ -13,6 +13,7 @@ pub(super) enum Target {
     #[serde(rename = "linux-x86_64")]
     LinuxX86_64,
     LinuxAarch64,
+    MacosAarch64,
     MacosUniversal,
     #[serde(rename = "windows-x86_64")]
     WindowsX86_64,
@@ -23,7 +24,7 @@ impl Target {
         match (std::env::consts::OS, std::env::consts::ARCH) {
             ("linux", "x86_64") => Some(Self::LinuxX86_64),
             ("linux", "aarch64") => Some(Self::LinuxAarch64),
-            ("macos", "aarch64" | "x86_64") => Some(Self::MacosUniversal),
+            ("macos", "aarch64") => Some(Self::MacosAarch64),
             ("windows", "x86_64") => Some(Self::WindowsX86_64),
             _ => None,
         }
@@ -33,6 +34,7 @@ impl Target {
         match self {
             Self::LinuxX86_64 => "linux-x86_64",
             Self::LinuxAarch64 => "linux-aarch64",
+            Self::MacosAarch64 => "macos-aarch64",
             Self::MacosUniversal => "macos-universal",
             Self::WindowsX86_64 => "windows-x86_64",
         }
@@ -50,6 +52,7 @@ impl Target {
         let (platform, architectures): (_, &[_]) = match self {
             Self::LinuxX86_64 => (Platform::Linux, &[X86_64]),
             Self::LinuxAarch64 => (Platform::Linux, &[Aarch64]),
+            Self::MacosAarch64 => (Platform::Macos, &[Aarch64]),
             Self::MacosUniversal => (Platform::Macos, &[X86_64, Aarch64]),
             Self::WindowsX86_64 => (Platform::Windows, &[X86_64]),
         };
@@ -176,7 +179,17 @@ impl Definition {
         })
     }
 
-    pub(super) fn artifact(&self, target: Target) -> Option<&Artifact> {
-        self.artifacts.get(&target)
+    pub(super) fn artifact(&self, target: Target) -> Option<(Target, &Artifact)> {
+        if let Some(artifact) = self.artifacts.get(&target) {
+            return Some((target, artifact));
+        }
+        // Previously installed signed bundles describe the original universal image.
+        if target == Target::MacosAarch64 {
+            return self
+                .artifacts
+                .get(&Target::MacosUniversal)
+                .map(|artifact| (Target::MacosUniversal, artifact));
+        }
+        None
     }
 }

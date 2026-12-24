@@ -53,18 +53,12 @@ pub(super) struct Macros {
 }
 
 /// The keys that record and play macros, which are never recorded.
+#[cfg(test)]
 pub(super) fn macro_keys() -> (Modifiers, Modifiers) {
-    let record = if cfg!(target_os = "macos") {
-        Modifiers::CTRL
-    } else {
-        Modifiers::COMMAND | Modifiers::ALT
-    };
+    let modifiers = |command: Command| command.default_keys().next().unwrap().modifiers;
     (
-        record,
-        Modifiers {
-            shift: true,
-            ..record
-        },
+        modifiers(Command::RecordMacro),
+        modifiers(Command::PlayMacro),
     )
 }
 
@@ -101,23 +95,18 @@ impl HeditApp {
     }
     /// Whether a key press is one that records or plays macros, as bound now.
     fn is_macro_key(&self, key: Key, modifiers: Modifiers) -> bool {
-        let (record, play) = macro_keys();
-        let defaults = [(Command::RecordMacro, record), (Command::PlayMacro, play)];
-        defaults.iter().any(|(command, default)| {
-            let bound = self
-                .quality
-                .config
-                .keybindings
-                .iter()
-                .filter(|b| b.command == *command)
-                .filter_map(|b| quality_windows::shortcut(&b.shortcut).ok().flatten())
-                .collect::<Vec<_>>();
-            if bound.is_empty() {
-                key == Key::Q && modifiers.matches_exact(*default)
+        let matches = |shortcut: &egui::KeyboardShortcut| {
+            shortcut.logical_key == key && modifiers.matches_exact(shortcut.modifiers)
+        };
+        let commands = [Command::RecordMacro, Command::PlayMacro];
+        commands.into_iter().any(|command| {
+            if self.overridden(command) {
+                self.configured_bindings().iter().any(|resolved| {
+                    resolved.binding.command == command
+                        && matches!(resolved.keys.as_slice(), [key] if matches(key))
+                })
             } else {
-                bound
-                    .iter()
-                    .any(|s| s.logical_key == key && modifiers.matches_exact(s.modifiers))
+                command.default_keys().any(|key| matches(&key))
             }
         })
     }
@@ -170,13 +159,13 @@ impl HeditApp {
         }
     }
     /// Feed the next recorded step to the editor, as if it were typed now.
-    pub(super) fn play_step(&mut self, ctx: &egui::Context) {
+    pub(super) fn play_step(&mut self, ctx: &egui::Context, now: Instant) {
         // A requested paste arrives as an event a frame or so later; wait for
         // it, but not forever when the clipboard is empty.
         if let Some(until) = self.macros.waiting_paste {
             let arrived =
                 ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
-            if !arrived && Instant::now() < until {
+            if !arrived && now < until {
                 ctx.request_repaint();
                 return;
             }
@@ -199,7 +188,7 @@ impl HeditApp {
                 self.paste_indent = step == Step::PasteIndent;
                 self.quality.paste_requested = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-                self.macros.waiting_paste = Some(Instant::now() + Duration::from_secs(1));
+                self.macros.waiting_paste = Some(now + Duration::from_secs(1));
                 ctx.request_repaint();
                 return;
             }

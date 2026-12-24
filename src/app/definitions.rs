@@ -120,6 +120,9 @@ impl HeditApp {
             let mut found: Vec<Location> = vec![];
             let mut seen = std::collections::HashSet::new();
             for o in &open {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Search cancelled.".into());
+                }
                 let path = o.path.clone().unwrap_or_default();
                 if let Some(p) = &o.path {
                     seen.insert(p.clone());
@@ -136,19 +139,13 @@ impl HeditApp {
             }
             if !roots.is_empty() && found.len() < LIMIT {
                 for file in search::walk(&roots, "", &cancel)? {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Search cancelled.".into());
+                    }
                     if seen.contains(&file) {
                         continue;
                     }
-                    if std::fs::metadata(&file).map_or(true, |m| m.len() > search::FILE_LIMIT) {
-                        continue;
-                    }
-                    let Ok(bytes) = std::fs::read(&file) else {
-                        continue;
-                    };
-                    // The decoder rejects binary NULs after decoding; UTF-16
-                    // naturally contains zero bytes in otherwise valid text.
-                    let Ok((text, _)) =
-                        hedit::text_encoding::decode(&bytes, hedit::text_encoding::detect(&bytes))
+                    let Ok(text) = hedit::text_encoding::read_detected(&file, search::FILE_LIMIT)
                     else {
                         continue;
                     };

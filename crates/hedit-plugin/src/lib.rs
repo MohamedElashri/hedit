@@ -1,5 +1,6 @@
 //! Shared Lua engine, bounded invocation protocol, and native process adapters.
 mod error;
+mod lua_table;
 pub mod options;
 mod runtime;
 mod sandbox;

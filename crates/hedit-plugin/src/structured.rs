@@ -87,27 +87,7 @@ pub(crate) fn from_lua(
                     | "changes"
             );
             if array {
-                let len = table.raw_len();
-                if len > MAX_ITEMS {
-                    return Err(Error::ReturnSize);
-                }
-                let mut count = 0;
-                for pair in table.clone().pairs::<Value, Value>() {
-                    let (key, _) = pair.map_err(failure)?;
-                    let Value::Integer(key) = key else {
-                        return Err(Error::ReturnType);
-                    };
-                    if key < 1 || key as usize > len {
-                        return Err(Error::ReturnType);
-                    }
-                    count += 1;
-                    if count > MAX_ITEMS {
-                        return Err(Error::ReturnSize);
-                    }
-                }
-                if count != len {
-                    return Err(Error::ReturnType);
-                }
+                let len = crate::lua_table::dense_array_len(&table, MAX_ITEMS)?;
                 let mut values = Vec::with_capacity(len);
                 for at in 1..=len {
                     values.push(from_lua(

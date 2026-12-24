@@ -1,9 +1,9 @@
-name: Universal macOS and protocol security
+name: Apple Silicon macOS and protocol security
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Rebuild the universal package for an existing release tag
+        description: Rebuild an existing Apple Silicon release tag
         type: string
         required: false
       protocol_security:
@@ -23,9 +23,9 @@ permissions:
   contents: read
 
 jobs:
-  universal:
+  apple-silicon:
     if: github.event_name != 'schedule' && !inputs.protocol_security
-    name: Universal macOS app
+    name: Apple Silicon macOS app
     runs-on: macos-15
     timeout-minutes: 65
     env:
@@ -46,7 +46,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
           components: rustfmt, clippy
       - uses: actions/setup-python@v7.1.0
         with:
@@ -58,51 +58,42 @@ jobs:
         run: make static
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          key: macos-universal
-      # Clippy also type-checks; the Intel slice is compiled by the release
-      # build below, so lint the runner's native Apple Silicon slice only.
+          key: macos-aarch64
       - name: Clippy
         if: ${{ !inputs.package_only }}
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         if: ${{ !inputs.package_only }}
         run: make test-macos
-      - name: Build architecture slices and assemble universal app
+      - name: Build and assemble the Apple Silicon app
         run: make macos
       - name: Verify the distributed app
         shell: bash
         run: |
           work=$(mktemp -d)
-          ditto -x -k dist/hedit-*-macos-universal.zip "$work"
+          ditto -x -k dist/hedit-*-macos-aarch64.zip "$work"
           binary="$work/hedit.app/Contents/MacOS/hedit"
-          lipo "$binary" -verify_arch arm64
-          lipo "$binary" -verify_arch x86_64
+          test "$(lipo -archs "$binary")" = arm64
           codesign --verify --deep --strict "$work/hedit.app"
           expected=$(python3 -c 'import tomllib; print("hedit " + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           test "$("$binary" --version)" = "$expected"
           "$binary" --help
           helper="$work/hedit.app/Contents/MacOS/hedit-remote"
-          lipo "$helper" -verify_arch arm64
-          lipo "$helper" -verify_arch x86_64
+          test "$(lipo -archs "$helper")" = arm64
           helper_expected=$(python3 -c 'import tomllib; print("hedit-remote " + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           test "$("$helper" --version)" = "$helper_expected"
           worker="$work/hedit.app/Contents/Helpers/hedit-plugin.app/Contents/MacOS/hedit"
-          lipo "$worker" -verify_arch arm64
-          lipo "$worker" -verify_arch x86_64
+          test "$(lipo -archs "$worker")" = arm64
           python3 -c 'import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps([{"command":"markdown-quote.quote","input":"café\r\n東京","expected":"> café\n> 東京","language":"markdown"}]))' "$work/lua-fixtures.json"
           "$binary" plugin test "$work/hedit.app/Contents/Resources/Documentation/examples/extensions/markdown-quote.json" "$work/lua-fixtures.json"
           reference="$work/hedit.app/Contents/MacOS/hedit-json-tools"
-          lipo "$reference" -verify_arch arm64
-          lipo "$reference" -verify_arch x86_64
+          test "$(lipo -archs "$reference")" = arm64
           test "$("$reference" --version)" = "hedit-json-tools ${expected#hedit }"
           HEDIT_REFERENCE_TOOL="$reference" HEDIT_REFERENCE_EDITOR="$binary" cargo test --locked -p hedit-json-tools --test native_reference
           examples="$work/hedit.app/Contents/Resources/Documentation/examples/extensions"
           for name in sdk-markdown sdk-table sdk-trim scoped-json scoped-rename scoped-markdown-html; do
             "$binary" plugin test "$examples/$name.json" "$examples/$name.fixtures.json"
           done
-          if arch -x86_64 /usr/bin/true 2>/dev/null; then
-            test "$(arch -x86_64 "$binary" --version)" = "$expected"
-          fi
       - name: Verify packaged SSH install, upgrade, and rollback
         env:
           GH_TOKEN: ${{ github.token }}
@@ -114,17 +105,17 @@ jobs:
           legacy=hedit-remote-0.7.9-macos-universal
           gh release download v0.7.9 --repo "$GITHUB_REPOSITORY" --dir "$work" --pattern "$legacy" --pattern "$legacy.sha256"
           chmod u+x "$work/$legacy"
-          ditto -x -k dist/hedit-*-macos-universal.zip "$work"
+          ditto -x -k dist/hedit-*-macos-aarch64.zip "$work"
           python3 scripts/test-remote-packaged.py \
             --editor "$work/hedit.app/Contents/MacOS/hedit" \
-            --helper-asset dist/hedit-remote-*-macos-universal \
+            --helper-asset dist/hedit-remote-*-macos-aarch64 \
             --legacy-helper "$work/$legacy" --work-dir "$work"
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: hedit-macos-universal
+          name: hedit-macos-aarch64
           path: |
-            dist/hedit-*-macos-universal.zip*
-            dist/hedit-remote-*-macos-universal*
+            dist/hedit-*-macos-aarch64.zip*
+            dist/hedit-remote-*-macos-aarch64*
           if-no-files-found: error
 
   codec:

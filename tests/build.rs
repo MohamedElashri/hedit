@@ -1,4 +1,6 @@
-use hedit::build::{all, choose, defaults, locations, BuildSystem, Event, Running, Variables};
+use hedit::build::{
+    all, choose, defaults, locations, BuildSystem, Event, Location, Running, Variables,
+};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -10,57 +12,93 @@ fn variables_expand_longest_names_first() {
     };
     assert_eq!(
         vars.expand(r#"nvcc "$file" -o "$file_base_name" in $file_path ($file_name, $file_extension) at $folder"#),
-        r#"nvcc "/work/src/kernel.cu" -o "kernel" in /work/src ($file_name, cu) at /work"#
-            .replace("$file_name", "kernel.cu")
+        r#"nvcc "/work/src/kernel.cu" -o "kernel" in /work/src (kernel.cu, cu) at /work"#
     );
 }
 
 #[test]
 fn errors_are_found_with_each_default_file_regex() {
+    let systems = defaults();
     let regex = |name: &str| {
-        defaults()
-            .into_iter()
+        systems
+            .iter()
             .find(|s| s.name == name)
             .unwrap()
             .file_regex
+            .as_str()
     };
     let dir = Path::new("/work");
     let nvcc = locations(
         "kernel.cu(12): error: identifier \"x\" is undefined\n",
-        &regex("CUDA (nvcc)"),
-        dir,
-        0,
-    );
-    assert_eq!(nvcc[0].file, PathBuf::from("/work/kernel.cu"));
-    assert_eq!((nvcc[0].line, nvcc[0].column), (12, None));
-    assert!(nvcc[0].message.starts_with("error: identifier"));
-    let gcc = locations(
-        "ok\nsrc/a.c:3:7: warning: unused\n",
-        &regex("C (gcc)"),
-        dir,
-        10,
-    );
-    assert_eq!(gcc[0].output_line, 11);
-    assert_eq!((gcc[0].line, gcc[0].column), (3, Some(7)));
-    assert_eq!(gcc[0].message, "warning: unused");
-    let rust = locations(
-        "error[E0425]: x\n  --> src/main.rs:2:5\n",
-        &regex("Rust (cargo build)"),
+        regex("CUDA (nvcc)"),
         dir,
         0,
     );
     assert_eq!(
-        (rust[0].file.clone(), rust[0].line),
-        (PathBuf::from("/work/src/main.rs"), 2)
+        nvcc,
+        [Location {
+            output_line: 0,
+            file: dir.join("kernel.cu"),
+            line: 12,
+            column: None,
+            message: "error: identifier \"x\" is undefined".into(),
+        }]
+    );
+    for (name, file) in [
+        ("C (gcc)", "src/a.c"),
+        ("C++ (g++)", "src/a.cpp"),
+        ("Make", "src/a.c"),
+    ] {
+        assert_eq!(
+            locations(
+                &format!("ok\n{file}:3:7: warning: unused\n"),
+                regex(name),
+                dir,
+                10
+            ),
+            [Location {
+                output_line: 11,
+                file: dir.join(file),
+                line: 3,
+                column: Some(7),
+                message: "warning: unused".into(),
+            }],
+            "{name}"
+        );
+    }
+    let rust = locations(
+        "error[E0425]: x\n  --> src/main.rs:2:5\n",
+        regex("Rust (cargo build)"),
+        dir,
+        0,
+    );
+    assert_eq!(
+        rust,
+        [Location {
+            output_line: 1,
+            file: dir.join("src/main.rs"),
+            line: 2,
+            column: Some(5),
+            message: String::new(),
+        }]
     );
     let file = std::env::temp_dir().join("t.py");
     let python = locations(
         &format!("  File \"{}\", line 4, in <module>\n", file.display()),
-        &regex("Python"),
+        regex("Python"),
         dir,
         0,
     );
-    assert_eq!((python[0].file.clone(), python[0].line), (file, 4));
+    assert_eq!(
+        python,
+        [Location {
+            output_line: 0,
+            file,
+            line: 4,
+            column: None,
+            message: String::new(),
+        }]
+    );
 }
 
 #[test]
@@ -72,6 +110,13 @@ fn systems_are_chosen_by_syntax_or_name_and_user_ones_replace_defaults() {
         ..Default::default()
     };
     let systems = all(std::slice::from_ref(&user));
+    assert_eq!(
+        systems
+            .iter()
+            .filter(|system| system.name == "Python")
+            .count(),
+        1
+    );
     assert_eq!(choose(&systems, "automatic", "python"), Some(&user));
     assert_eq!(
         choose(&systems, "automatic", "cuda").unwrap().name,
@@ -90,17 +135,19 @@ fn systems_are_chosen_by_syntax_or_name_and_user_ones_replace_defaults() {
 }
 
 fn collect(running: &Running) -> (String, Option<i32>) {
+    collect_until(running, Instant::now() + Duration::from_secs(10))
+}
+
+fn collect_until(running: &Running, deadline: Instant) -> (String, Option<i32>) {
     let mut output = String::new();
-    let started = Instant::now();
     loop {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "build did not finish"
-        );
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("build did not finish before the deadline");
         match running
             .events
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap()
+            .recv_timeout(remaining)
+            .expect("waiting for build output")
         {
             Event::Output(text) => output.push_str(&text),
             Event::Finished(code, _) => return (output, code),
@@ -147,8 +194,12 @@ fn build_output_waits_for_the_consumer_instead_of_growing_an_unbounded_queue() {
     let finished_while_unread = directory.path().join("done").exists();
     // Drain before asserting so both fixed and unfixed builds exit cleanly.
     let (output, code) = collect(&running);
-    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(code, Some(0), "the noisy build did not exit successfully");
     assert_eq!(output.len(), 4 * 1024 * 1024);
+    assert!(
+        output.bytes().all(|byte| byte == b'x'),
+        "stream contents changed"
+    );
     assert!(
         !finished_while_unread,
         "all output was queued without a consumer"
@@ -269,17 +320,15 @@ fn cancelling_while_the_shell_starts_a_command_still_stops_it() {
     let dir = tempfile::tempdir().unwrap();
     for _ in 0..20 {
         let running = Running::start(slow_build(false), dir.path(), || {}).unwrap();
-        let _ = running.events.recv_timeout(Duration::from_secs(5)).unwrap();
-        let started = Instant::now();
+        let Event::Output(output) = running.events.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("build exited before its startup marker");
+        };
+        assert_eq!(output.trim_end_matches(['\r', '\n']), "started");
+        let deadline = Instant::now() + Duration::from_secs(3);
         running.cancel();
-        loop {
-            match running.events.recv_timeout(Duration::from_secs(3)) {
-                Ok(Event::Finished(..)) => break,
-                Ok(Event::Output(_)) => {}
-                Err(_) => panic!("cancel did not stop the build"),
-            }
-        }
-        assert!(started.elapsed() < Duration::from_secs(3));
+        let (_, code) = collect_until(&running, deadline);
+        assert_ne!(code, Some(0), "cancelled build reported success");
     }
 }
 

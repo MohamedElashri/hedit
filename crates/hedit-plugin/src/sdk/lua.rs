@@ -39,27 +39,7 @@ fn index(table: &Table, key: &str) -> Result<usize, Error> {
     usize::try_from(value).map_err(|_| Error::ReturnType)
 }
 fn array(table: &Table, max: usize) -> Result<Vec<Table>, Error> {
-    let len = table.raw_len();
-    if len > max {
-        return Err(Error::ReturnSize);
-    }
-    let mut count = 0;
-    for pair in table.clone().pairs::<Value, Value>() {
-        let (key, _) = pair.map_err(failure)?;
-        let Value::Integer(key) = key else {
-            return Err(Error::ReturnType);
-        };
-        if key < 1 || key as usize > len {
-            return Err(Error::ReturnType);
-        }
-        count += 1;
-        if count > max {
-            return Err(Error::ReturnSize);
-        }
-    }
-    if count != len {
-        return Err(Error::ReturnType);
-    }
+    let len = crate::lua_table::dense_array_len(table, max)?;
     (1..=len)
         .map(|at| table.raw_get::<Table>(at).map_err(|_| Error::ReturnType))
         .collect()

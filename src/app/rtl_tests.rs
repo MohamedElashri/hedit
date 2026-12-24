@@ -10,7 +10,7 @@ fn app_with(text: &str) -> (tempfile::TempDir, egui::Context, HeditApp) {
     workspace.open[0].page.text = text.into();
     workspace.edit(0, "").unwrap();
     let ctx = egui::Context::default();
-    settings_store::fallback_fonts();
+    settings_store::initialize_fallback_fonts();
     settings_store::set_editor_font(&ctx, None);
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
     app.focus_editor = true;

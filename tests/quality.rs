@@ -407,7 +407,7 @@ fn existing_instance_cli_forwards_paths_and_stdin_and_returns_without_a_display(
         );
     }
     let spool = incoming.request.stdin.as_ref().unwrap().path();
-    let mut doc = Document::from_stdin(ws.editor.id(), &spool).unwrap();
+    let mut doc = hedit::ipc::consume_stdin(directory.path(), &spool, ws.editor.id()).unwrap();
     let page = doc.page(0).unwrap();
     ws.add(doc, page).unwrap();
     ws.checkpoint().unwrap();

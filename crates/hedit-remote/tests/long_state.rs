@@ -1,6 +1,7 @@
 #![cfg(unix)]
 use hedit_core::{
     backend::{Call, FsQuery, TaskReply},
+    build::BuiltinBuild,
     wire_path,
 };
 use hedit_remote::{
@@ -218,4 +219,89 @@ fn workspace_tasks_preserve_distinct_file_bytes_across_the_wire() {
     assert_eq!(results.hits[0].path, root.join(&raw));
     assert_eq!(results.files[0].path, root.join(&raw));
     assert_eq!(results.plans[0].path, root.join(&raw));
+}
+
+#[test]
+fn builtin_build_requires_trust_and_streams_literal_filename_and_status() {
+    let directory = private_fixture();
+    let base = directory.path().canonicalize().unwrap();
+    let root = base.join("project");
+    let working = Path::new("scripts");
+    let filename = "literal & $name.py";
+    let file = working.join(filename);
+    std::fs::create_dir_all(root.join(working)).unwrap();
+    std::fs::write(
+        root.join(&file),
+        r#"import os
+import sys
+import time
+
+print(os.path.basename(sys.argv[0]), flush=True)
+deadline = time.monotonic() + 10
+while not os.path.exists("continue"):
+    if time.monotonic() >= deadline:
+        sys.exit("timed out waiting for the test to receive stdout")
+    time.sleep(0.01)
+print("from stderr", file=sys.stderr, flush=True)
+sys.exit(7)
+"#,
+    )
+    .unwrap();
+
+    let (_worker, mut client, session) = connect(&base.join("state"));
+    client
+        .call(Request::Workspace {
+            path: wire_path::bytes(&root),
+        })
+        .unwrap();
+    let Response::Owner { epoch, .. } = client.call(Request::Acquire { takeover: false }).unwrap()
+    else {
+        panic!("missing workspace writer");
+    };
+    let start = Request::BuiltinBuildStart {
+        session,
+        epoch,
+        directory: wire_path::bytes(working),
+        build: BuiltinBuild::Python,
+        file: wire_path::bytes(&file),
+    };
+    let wire = serde_json::to_value(&start).unwrap();
+    assert_eq!(wire["op"], "builtin_build_start");
+    assert_eq!(wire["build"], "python");
+    assert!(matches!(client.call(start.clone()), Err(Error::Permission)));
+    assert!(matches!(
+        client.call(Request::Trust { epoch, allow: true }).unwrap(),
+        Response::Pong {}
+    ));
+    let Response::Started { id } = client.call(start).expect("start an installed python3") else {
+        panic!("missing build process");
+    };
+
+    let stdout = format!("{filename}\n");
+    let resume = root.join(working).join("continue");
+    let started = Instant::now();
+    let mut output = Vec::new();
+    let mut received_stdout = false;
+    loop {
+        let Response::Process { bytes, done, exit } =
+            client.call(Request::ProcessPoll { id }).unwrap()
+        else {
+            panic!("missing process output");
+        };
+        output.extend(bytes);
+        if done {
+            assert_eq!(output, format!("{stdout}from stderr\n").into_bytes());
+            assert!(received_stdout, "stdout must arrive before exit");
+            assert_eq!(exit, Some(7));
+            break;
+        }
+        assert_eq!(exit, None);
+        if !received_stdout && output.len() >= stdout.len() {
+            assert_eq!(output, stdout.as_bytes());
+            std::fs::write(&resume, "").unwrap();
+            received_stdout = true;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

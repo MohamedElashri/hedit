@@ -109,12 +109,6 @@ fn check(cancel: &AtomicBool) -> io::Result<()> {
         Ok(())
     }
 }
-struct Lock(File);
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
 pub struct Runs {
     viewer: bool,
     directory: Dir,
@@ -228,34 +222,22 @@ impl Runs {
         protected: &Protected,
         viewer: bool,
     ) -> io::Result<Self> {
-        hedit_core::private_io::verify(&directory.try_clone()?.into_std_file())?;
-        let physical = identity::directory(&directory)?;
-        let store = Self {
-            viewer,
-            directory,
-            path: path.canonicalize()?,
-            identity: physical,
-        };
-        store.current()?;
-        protected.insert(store.directory.try_clone()?)?;
-        store::prepare_index(&store.directory)?;
+        let (path, identity) = store::open_index(&directory, path, protected, invalid)?;
         // Admission and payload checks run in prepare/reap. Callback setup
         // should not traverse live project projections.
-        Ok(store)
+        Ok(Self {
+            viewer,
+            directory,
+            path,
+            identity,
+        })
+    }
+
+    fn lock(&self) -> io::Result<store::Lock> {
+        store::lock_index(&self.directory, &self.path, self.identity, invalid)
     }
     fn current(&self) -> io::Result<()> {
-        let named = Dir::open_ambient_dir(&self.path, cap_std::ambient_authority())?;
-        if identity::directory(&named)? != self.identity {
-            return Err(invalid());
-        }
-        hedit_core::private_io::verify(&named.into_std_file())
-    }
-    fn lock(&self) -> io::Result<Lock> {
-        self.current()?;
-        let file = store::read(&self.directory, LOCK)?;
-        hedit_core::file_io::lock_with_timeout(&file, Duration::from_millis(100))
-            .map_err(io::Error::other)?;
-        Ok(Lock(file))
+        store::check_index(&self.path, self.identity, invalid)
     }
     fn child(&self, record: &Record) -> io::Result<Dir> {
         let directory = self.directory.open_dir_nofollow(record.id.to_string())?;

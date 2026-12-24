@@ -23,6 +23,12 @@ pub fn local_path_identity(path: &Path) -> io::Result<Identity> {
     local_file_identity(&std::fs::File::open(path)?)
 }
 
+/// Identifies an installation image, which may have additional hard links.
+/// The caller still verifies the file's ownership, permissions, and provenance.
+pub fn local_executable_stamp(file: &std::fs::File) -> io::Result<Stamp> {
+    identity::regular_descriptor(file).map(|(stamp, _)| stamp)
+}
+
 /// Pins a local directory so a replacement at the same path cannot reuse its
 /// identity while a workspace grant refers to the original.
 pub struct LocalDirectory {

@@ -12,8 +12,8 @@ Usage: sh install.sh [--version vX.Y.Z] [--prefix /absolute/path]
 
 Install the latest stable hedit release, or select a release tag.
 Linux: installs under the prefix (default ~/.local); requires tar and sha256sum.
-macOS: installs hedit.app in the app directory (default ~/Applications) and a
-hedit command under the prefix; requires ditto and shasum.
+macOS (Apple Silicon): installs hedit.app in the app directory (default
+~/Applications) and a hedit command under the prefix; requires ditto and shasum.
 Both need curl. Signed releases also need GitHub CLI with attestation support.
 HELP
     }
@@ -46,8 +46,9 @@ HELP
     esac
     case "$(uname -s)" in
         Linux) platform=linux; tools='tar sha256sum mktemp install' ;;
-        # The macOS app is universal, so one archive serves both architectures.
-        Darwin) platform=macos; tools='ditto shasum mktemp codesign' ;;
+        Darwin)
+            [ "$arch" = aarch64 ] || fail 'The macOS installer requires a native Apple Silicon shell.'
+            platform=macos; tools='ditto shasum mktemp codesign' ;;
         *) fail 'This installer supports Linux and macOS. On Windows, download the portable ZIP from GitHub Releases.' ;;
     esac
     for tool in $tools; do
@@ -77,9 +78,12 @@ HELP
         archive=$package.tar.gz
         label="Linux $arch"
     else
-        package=hedit-${version#v}-macos-universal
+        package=hedit-${version#v}-macos-aarch64
+        if [ "$version" = v0.8.0 ]; then
+            package=hedit-0.8.0-macos-universal
+        fi
         archive=$package.zip
-        label='macOS (universal)'
+        label='macOS (Apple Silicon)'
     fi
     work_dir=$(mktemp -d "${TMPDIR:-/tmp}/hedit-install.XXXXXXXX")
     trap 'rm -rf "$work_dir"' EXIT
@@ -108,7 +112,13 @@ HELP
                 fail 'Install a recent GitHub CLI (gh) with attestation verification.'
             fi
             printf 'Verifying the hedit %s release for %s…\n' "$version" "$label"
-            fetch "$archive.sha256" 4096 || fail 'Cannot download the release checksum.'
+            if ! fetch "$archive.sha256" 4096; then
+                [ "$platform" = macos ] || fail 'Cannot download the release checksum.'
+                # Older attested releases used a universal archive.
+                package=hedit-${version#v}-macos-universal
+                archive=$package.zip
+                fetch "$archive.sha256" 4096 || fail 'Cannot download the release checksum.'
+            fi
             fetch "$bundle" 1048576 || fail 'No signed provenance is available for this release.'
             source_ref=refs/tags/$version
             if ! (

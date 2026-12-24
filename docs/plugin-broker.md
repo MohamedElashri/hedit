@@ -155,8 +155,8 @@ from that workspace to check the full sequence of broker requests and edits.
 
 Packaged native images are located beside the editor: `hedit-json-tools` in a
 Linux installation's `bin` directory, `hedit-json-tools.exe` in a Windows portable
-directory, and `hedit.app/Contents/MacOS/hedit-json-tools` on macOS. Mac packages
-contain both native architecture slices. Select/import the image explicitly for
+directory, and `hedit.app/Contents/MacOS/hedit-json-tools` on Apple Silicon macOS.
+Select/import the image explicitly for
 each approved command/profile; installation or an app update never executes or
 silently grants the reference tool.
 

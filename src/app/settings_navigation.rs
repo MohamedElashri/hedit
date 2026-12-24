@@ -1,7 +1,57 @@
 //! Settings categories behave as a keyboard-navigable list without capturing text keys.
 use super::*;
 
+fn categories(
+    searching: bool,
+    counts: &[usize; PreferencesPage::ALL.len()],
+) -> impl Iterator<Item = (Option<PreferencesPage>, String)> + '_ {
+    searching
+        .then(|| (None, "All results".to_owned()))
+        .into_iter()
+        .chain(
+            PreferencesPage::ALL
+                .into_iter()
+                .filter(|page| page.available())
+                .map(move |page| {
+                    let label = if searching {
+                        format!("{} ({})", page.title(), counts[page as usize])
+                    } else {
+                        page.title().to_owned()
+                    };
+                    (Some(page), label)
+                }),
+        )
+}
+
 impl HeditApp {
+    pub(super) fn settings_category_selector(
+        &mut self,
+        ui: &mut egui::Ui,
+        searching: bool,
+        counts: &[usize; PreferencesPage::ALL.len()],
+    ) {
+        let mut active = if searching {
+            self.settings_browser.category
+        } else {
+            Some(self.preferences_page)
+        };
+        let original = active;
+        egui::ComboBox::from_id_salt("settings-category-picker")
+            .selected_text(active.map_or("All results", PreferencesPage::title))
+            .show_ui(ui, |ui| {
+                for (page, label) in categories(searching, counts) {
+                    if ui.selectable_value(&mut active, page, label).clicked() {
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Settings category");
+        if active != original {
+            self.select_settings_category(active, searching);
+        }
+    }
+
     pub(super) fn settings_navigation(
         &mut self,
         ui: &mut egui::Ui,
@@ -35,25 +85,7 @@ impl HeditApp {
             .max_height(height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut entries = Vec::new();
-                if searching {
-                    entries.push((None, "All results".to_owned()));
-                }
-                entries.extend(
-                    PreferencesPage::ALL
-                        .into_iter()
-                        .filter(|p| p.available())
-                        .map(|p| {
-                            (
-                                Some(p),
-                                if searching {
-                                    format!("{} ({})", p.title(), counts[p as usize])
-                                } else {
-                                    p.title().into()
-                                },
-                            )
-                        }),
-                );
+                let entries: Vec<_> = categories(searching, counts).collect();
                 let mut responses = Vec::new();
                 for (page, label) in &entries {
                     let selected = if searching {

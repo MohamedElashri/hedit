@@ -2,25 +2,23 @@
 use super::*;
 use egui::KeyboardShortcut;
 use quality::BindingCommand;
+use std::sync::LazyLock;
 
-/// Sublime's default chords. `Primary` is Ctrl on Linux and Cmd on macOS.
-pub(super) const DEFAULT_CHORDS: [(Command, &str); 15] = [
-    (Command::CloseAll, "Primary+K, Primary+W"),
-    (Command::NextChange, "Primary+K, Primary+Period"),
-    (Command::PreviousChange, "Primary+K, Primary+Comma"),
-    (Command::RevertChange, "Primary+K, Primary+Z"),
-    (Command::PasteHistory, "Primary+K, Primary+V"),
-    (Command::DeleteToLineEnd, "Primary+K, Primary+K"),
-    (Command::DeleteToLineStart, "Primary+K, Primary+Backspace"),
-    (Command::Sidebar, "Primary+K, Primary+B"),
-    (Command::SkipOccurrence, "Primary+K, Primary+D"),
-    (Command::Uppercase, "Primary+K, Primary+U"),
-    (Command::Lowercase, "Primary+K, Primary+L"),
-    (Command::FoldLevel1, "Primary+K, Primary+1"),
-    (Command::FoldLevel2, "Primary+K, Primary+2"),
-    (Command::FoldLevel3, "Primary+K, Primary+3"),
-    (Command::UnfoldAll, "Primary+K, Primary+J"),
-];
+static DEFAULT_CHORDS: LazyLock<Vec<(Command, KeyboardShortcut, KeyboardShortcut)>> =
+    LazyLock::new(|| {
+        Command::ALL
+            .iter()
+            .flat_map(|&command| {
+                command
+                    .default_shortcuts()
+                    .iter()
+                    .filter_map(move |keys| match keys.as_slice() {
+                        [first, second] => Some((command, *first, *second)),
+                        _ => None,
+                    })
+            })
+            .collect()
+    });
 
 /// A shortcut of one key or a two-key chord, as written in keybindings.json.
 pub(super) fn parse(value: &str) -> Result<Vec<KeyboardShortcut>, String> {
@@ -28,6 +26,8 @@ pub(super) fn parse(value: &str) -> Result<Vec<KeyboardShortcut>, String> {
         return Ok(vec![]);
     }
     let keys = value
+        .replace("+,", "+Comma")
+        .replace("++", "+Plus")
         .split(',')
         .map(|part| {
             quality_windows::shortcut(part)?.ok_or_else(|| format!("Invalid shortcut: {value}"))
@@ -77,21 +77,17 @@ impl HeditApp {
         let bindings = self.configured_bindings();
         let user = bindings
             .iter()
-            .filter(|binding| self.configured_shortcut_enabled(binding, editor_focused))
-            .filter_map(|b| match parse(&b.shortcut).ok()?.as_slice() {
-                [first, second] => Some((b.command.clone(), *first, *second)),
+            .filter(|resolved| self.configured_shortcut_enabled(&resolved.binding, editor_focused))
+            .filter_map(|resolved| match resolved.keys.as_slice() {
+                [first, second] => Some((resolved.binding.command.clone(), *first, *second)),
                 _ => None,
             });
         let defaults = DEFAULT_CHORDS
             .iter()
-            .filter(|(command, _)| {
-                !self.overridden(*command)
-                    && (!self.preferences_open || Self::settings_key_command(*command))
+            .filter(|(command, _, _)| {
+                !self.overridden(*command) && self.binding_context_allows(*command)
             })
-            .filter_map(|(command, text)| match parse(text).ok()?.as_slice() {
-                [first, second] => Some(((*command).into(), *first, *second)),
-                _ => None,
-            });
+            .map(|&(command, first, second)| (command.into(), first, second));
         user.chain(defaults).collect()
     }
     /// Start or finish a chord. Returns true when the keys were used, so no
