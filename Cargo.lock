@@ -1107,8 +1107,6 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.38.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45edb9465240e7d8b3837bacfeb690bce8bf9d8a63a02de7e6c1f8ae7285db26"
 dependencies = [
  "accesskit",
  "ahash",
@@ -1312,8 +1310,6 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.38.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e3c896059bf64a121101c8f6c2f45d067f95a8856e197f31a1b362c3e7380ba"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -6712,11 +6708,3 @@ dependencies = [
  "syn 3.0.10",
  "winnow",
 ]
-
-[[patch.unused]]
-name = "egui"
-version = "0.38.0"
-
-[[patch.unused]]
-name = "epaint"
-version = "0.38.0"
