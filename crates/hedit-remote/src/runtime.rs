@@ -312,6 +312,20 @@ impl Runtime {
         if call.needs_execution() && !self.trusted {
             return Err(Error::Permission);
         }
+        if matches!(
+            &call,
+            Call::Git {
+                query: GitQuery::Execute(
+                    hedit_core::git::Operation::Repository(
+                        hedit_core::git::RepositoryOperation::AddWorktree { .. }
+                            | hedit_core::git::RepositoryOperation::RemoveWorktree(_),
+                    ) | hedit_core::git::Operation::StageResolved { .. }
+                ),
+                ..
+            }
+        ) {
+            return Err(Error::Permission);
+        }
         if self.jobs.len() >= 8 {
             return Err(Error::Busy);
         }
@@ -1179,6 +1193,7 @@ fn execute(
             }
             if let GitQuery::Execute(
                 hedit_core::git::Operation::Discard { backup, .. }
+                | hedit_core::git::Operation::DiscardLines { backup, .. }
                 | hedit_core::git::Operation::Resolve { backup, .. },
             ) = &mut query
             {

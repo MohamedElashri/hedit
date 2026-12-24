@@ -2,18 +2,22 @@ use crate::app::workspace_trust::{Grant, Grants};
 use hedit::git::Git;
 use hedit_broker::workspace::{self, Identity, LocalDirectory};
 use hedit_core::{backend, file_io};
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc},
 };
+mod store;
+use store::SavedApproval;
+pub(super) use store::Store;
 
 struct Pointer {
     path: PathBuf,
     identity: Identity,
     bytes: Vec<u8>,
-    _file: File,
+    file: File,
 }
 
 impl Pointer {
@@ -23,7 +27,7 @@ impl Pointer {
             path,
             identity: workspace::local_file_identity(&file)?,
             bytes: file_io::read_bounded(file.try_clone()?, 8192)?,
-            _file: file,
+            file,
         })
     }
 
@@ -41,10 +45,16 @@ pub(super) struct Repository {
     git_pointer: Option<Pointer>,
     common_pointer: Option<Pointer>,
     common_path: PathBuf,
+    approval: Option<SavedApproval>,
 }
 
 impl Repository {
     pub(super) fn capture(git: &Git, root: &Path) -> Result<Grant<Self>, String> {
+        let (worktree, proof) = Self::pin(git, root)?;
+        Ok(Grant::new(worktree, proof))
+    }
+
+    fn pin(git: &Git, root: &Path) -> Result<(LocalDirectory, Self), String> {
         let open = |path| LocalDirectory::open(path).map_err(|error| error.to_string());
         let worktree = open(root)?;
         if worktree.canonical() != root || git.discover(root)? != root {
@@ -80,16 +90,46 @@ impl Repository {
             git_pointer,
             common_pointer,
             common_path,
+            approval: None,
         };
-        let grant = Grant::new(worktree, proof);
         // A linked worktree's pointers and resolved directories are read
         // separately. Ensure Git still resolves the locations we just pinned.
-        if !grant.check(|_, proof| proof.is_current())
+        if !worktree.is_current()
+            || !proof.is_current()
             || git.metadata_directories(root)? != [directory, common]
         {
             return Err("The Git metadata changed while recording trust.".into());
         }
-        Ok(grant)
+        Ok((worktree, proof))
+    }
+
+    fn fingerprint(&self, worktree: &LocalDirectory) -> Result<[u8; 32], String> {
+        fn location(directory: &LocalDirectory) -> io::Result<(&[u8], Identity, u64)> {
+            let (identity, created) = directory.persistent_identity()?;
+            Ok((
+                directory.canonical().as_os_str().as_encoded_bytes(),
+                identity,
+                created,
+            ))
+        }
+        fn pointer(pointer: &Pointer) -> io::Result<(Identity, u64, &[u8])> {
+            Ok((
+                pointer.identity,
+                workspace::local_creation_time(&pointer.file)?,
+                &pointer.bytes,
+            ))
+        }
+        let fingerprint = || -> io::Result<[u8; 32]> {
+            let evidence = (
+                location(worktree)?,
+                location(&self.directory)?,
+                self.common.as_ref().map(location).transpose()?,
+                self.git_pointer.as_ref().map(pointer).transpose()?,
+                self.common_pointer.as_ref().map(pointer).transpose()?,
+            );
+            Ok(Sha256::digest(serde_json::to_vec(&evidence)?).into())
+        };
+        fingerprint().map_err(|error| error.to_string())
     }
 
     fn is_current(&self) -> bool {
@@ -104,6 +144,7 @@ impl Repository {
                 },
                 Pointer::is_current,
             )
+            && self.approval.as_ref().is_none_or(SavedApproval::is_current)
     }
 }
 
@@ -138,7 +179,7 @@ impl GitTrust {
             .get(root)
             .ok_or("Trust this repository before running Git.")?;
         if !grant.check(|_, proof| proof.is_current()) {
-            return Err("The Git repository changed. Review it again before running Git.".into());
+            return Err("The Git repository changed or its trust was revoked. Review it again before running Git.".into());
         }
         Ok(())
     }

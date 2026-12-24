@@ -1,4 +1,4 @@
-//! Native, cached syntax coloring and line selection shared by both layouts.
+//! Navigation, accessibility, and syntax coloring shared by both diff layouts.
 use super::*;
 use hedit::syntax;
 use std::{
@@ -193,36 +193,415 @@ pub(super) fn line_background(kind: char, theme: &Theme) -> Option<egui::Color32
     }
 }
 
-pub(super) fn layout_controls(ui: &mut egui::Ui, prefer_split: &mut bool, can_split: bool) {
-    let split = *prefer_split && can_split;
-    if ui.selectable_label(!split, "Unified").clicked() {
-        *prefer_split = false;
-    }
-    if ui
-        .add_enabled(can_split, egui::Button::selectable(split, "Side by side"))
-        .on_disabled_hover_text("Widen the review area to show side-by-side diffs.")
-        .clicked()
-    {
-        *prefer_split = true;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Layout {
+    #[default]
+    Automatic,
+    Inline,
+    SideBySide,
+}
+
+impl Layout {
+    const ALL: [Self; 3] = [Self::Automatic, Self::Inline, Self::SideBySide];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic",
+            Self::Inline => "Inline",
+            Self::SideBySide => "Side by Side",
+        }
     }
 }
 
-pub(super) fn context_menu(response: &egui::Response, line: &git::DiffLine, diff: &Diff) {
-    response.context_menu(|ui| {
-        if ui.button("Copy line").clicked() {
-            let text = if matches!(line.kind, '+' | '-' | ' ') {
-                line.text.get(1..).unwrap_or("")
+struct ActiveDiff {
+    root: Option<PathBuf>,
+    selection: Selection,
+    diff: Arc<Diff>,
+    hunk_lines: Vec<usize>,
+    changed_inline: Arc<[usize]>,
+    changed_split: Arc<[usize]>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    layout: Layout,
+    hide_context: bool,
+    active: Option<ActiveDiff>,
+    hunk: Option<usize>,
+    last_split: Option<bool>,
+    reveal: Option<usize>,
+    visual_focus: Option<usize>,
+    accessible_line: Option<usize>,
+    accessible_focus: Option<egui::Id>,
+    focus_accessible_line: bool,
+}
+
+impl State {
+    pub(super) fn prepare(&mut self, root: Option<&Path>, selection: &Selection, diff: &Arc<Diff>) {
+        if let Some(active) = self.active.as_mut().filter(|active| {
+            active.root.as_deref() == root
+                && active.selection == *selection
+                && (Arc::ptr_eq(&active.diff, diff) || active.diff.patch == diff.patch)
+        }) {
+            active.diff = diff.clone();
+            return;
+        }
+        let hunk_lines = diff
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| (line.kind == '@').then_some(index))
+            .collect();
+        let changed_inline: Arc<[usize]> = diff
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| (line.kind != ' ').then_some(index))
+            .collect();
+        let changed_split = diff
+            .split_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &(old, new))| {
+                old.into_iter()
+                    .chain(new)
+                    .any(|line| diff.lines[line].kind != ' ')
+                    .then_some(index)
+            })
+            .collect();
+        *self = Self {
+            layout: self.layout,
+            hide_context: self.hide_context,
+            active: Some(ActiveDiff {
+                root: root.map(Path::to_path_buf),
+                selection: selection.clone(),
+                diff: diff.clone(),
+                hunk_lines,
+                changed_inline,
+                changed_split,
+            }),
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn split(&self, width: f32) -> bool {
+        match self.layout {
+            Layout::Automatic => width >= 900.0,
+            Layout::Inline => false,
+            Layout::SideBySide => true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_split(&mut self, split: bool) {
+        self.layout = if split {
+            Layout::SideBySide
+        } else {
+            Layout::Inline
+        };
+    }
+
+    pub(super) fn layout_controls(&mut self, ui: &mut egui::Ui) {
+        egui::ComboBox::from_id_salt("git-diff-layout")
+            .selected_text(self.layout.label())
+            .show_ui(ui, |ui| {
+                for layout in Layout::ALL {
+                    ui.selectable_value(&mut self.layout, layout, layout.label());
+                }
+            })
+            .response
+            .on_hover_text("Diff layout");
+    }
+
+    pub(super) fn navigation_controls(&mut self, ui: &mut egui::Ui, diff: &Diff) {
+        if diff.hunks.is_empty() {
+            return;
+        }
+        if ui
+            .toggle_value(&mut self.hide_context, "Hide unchanged lines")
+            .changed()
+        {
+            self.reveal = Some(self.hunk_lines(diff).start);
+        }
+        for (forward, label, keys) in [
+            (false, "Previous hunk", Modifiers::ALT | Modifiers::SHIFT),
+            (true, "Next hunk", Modifiers::ALT),
+        ] {
+            let shortcut = ui
+                .ctx()
+                .format_shortcut(&egui::KeyboardShortcut::new(keys, Key::F5));
+            if ui.small_button(label).on_hover_text(shortcut).clicked() {
+                self.navigate_hunk(diff, forward, self.accessible_line.is_some());
+            }
+        }
+        if self.accessible_line.is_none()
+            && ui
+                .small_button("Accessible Diff Viewer")
+                .on_hover_text("F7")
+                .clicked()
+        {
+            self.open_accessible_viewer(diff);
+        }
+    }
+
+    pub(super) fn navigate_hunk(&mut self, diff: &Diff, forward: bool, accessible: bool) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let count = active.hunk_lines.len();
+        if count == 0 {
+            return;
+        }
+        let index = match self.hunk {
+            Some(index) if forward => (index + 1) % count,
+            Some(0) | None if !forward => count - 1,
+            Some(index) => index - 1,
+            None => 0,
+        };
+        self.show_hunk(diff, index, accessible);
+    }
+
+    pub(super) fn open_accessible_viewer(&mut self, diff: &Diff) {
+        self.show_hunk(diff, self.hunk.unwrap_or(0), true);
+    }
+
+    fn show_hunk(&mut self, diff: &Diff, index: usize, accessible: bool) {
+        let Some(&line) = self
+            .active
+            .as_ref()
+            .and_then(|active| active.hunk_lines.get(index))
+        else {
+            return;
+        };
+        self.hunk = Some(index);
+        self.accessible_line = accessible.then_some(line);
+        self.focus_accessible_line = accessible;
+        self.accessible_focus = None;
+        self.reveal = (!accessible && line < diff.lines.len()).then_some(line);
+        self.visual_focus = None;
+    }
+
+    pub(super) fn handle_keys(&mut self, ctx: &egui::Context, diff: &Diff) {
+        if diff.hunks.is_empty() {
+            return;
+        }
+        for (modifiers, key, forward, accessible) in [
+            (Modifiers::ALT | Modifiers::SHIFT, Key::F5, false, false),
+            (Modifiers::ALT, Key::F5, true, false),
+            (Modifiers::SHIFT, Key::F7, false, true),
+            (Modifiers::NONE, Key::F7, true, true),
+        ] {
+            if tab_switch::take_exact(ctx, modifiers, key) {
+                self.navigate_hunk(diff, forward, accessible || self.accessible_line.is_some());
+                return;
+            }
+        }
+        let Some(line) = self.accessible_line else {
+            return;
+        };
+        if tab_switch::take_exact(ctx, Modifiers::NONE, Key::Escape)
+            || tab_switch::take_exact(ctx, Modifiers::SHIFT, Key::Escape)
+        {
+            self.close_accessible_viewer(self.hunk_lines(diff).start);
+        } else if self.accessible_focus.is_some()
+            && ctx.memory(|memory| memory.focused()) == self.accessible_focus
+        {
+            if tab_switch::take_exact(ctx, Modifiers::NONE, Key::Enter) {
+                self.reveal_accessible_line(diff, line);
             } else {
-                &line.text
-            };
-            ui.ctx().copy_text(text.to_owned());
-            ui.close();
+                let range = self.hunk_lines(diff);
+                let next = if tab_switch::take_exact(ctx, Modifiers::NONE, Key::ArrowUp) {
+                    Some(line.saturating_sub(1).max(range.start))
+                } else if tab_switch::take_exact(ctx, Modifiers::NONE, Key::ArrowDown) {
+                    Some((line + 1).min(range.end - 1))
+                } else {
+                    None
+                };
+                if let Some(next) = next {
+                    // egui resolves directional focus at the end of the pass.
+                    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                    self.accessible_line = Some(next);
+                    self.focus_accessible_line = next != line;
+                }
+            }
         }
-        if ui.button("Copy diff").clicked() {
-            ui.ctx().copy_text(diff.patch.clone());
-            ui.close();
+    }
+
+    fn hunk_lines(&self, diff: &Diff) -> Range<usize> {
+        let Some((active, hunk)) = self.active.as_ref().zip(self.hunk) else {
+            return 0..0;
+        };
+        active.hunk_lines[hunk]
+            ..active
+                .hunk_lines
+                .get(hunk + 1)
+                .copied()
+                .unwrap_or(diff.lines.len())
+    }
+
+    fn close_accessible_viewer(&mut self, visual_line: usize) {
+        self.accessible_line = None;
+        self.accessible_focus = None;
+        self.focus_accessible_line = false;
+        self.reveal = Some(visual_line);
+        self.visual_focus = Some(visual_line);
+    }
+
+    fn reveal_accessible_line(&mut self, diff: &Diff, line: usize) {
+        let line = if diff.lines[line].kind == '-' {
+            self.hunk_lines(diff)
+                .filter(|&index| diff.lines[index].new.is_some())
+                .min_by_key(|&index| (index.abs_diff(line), index < line))
+                .unwrap_or(line)
+        } else {
+            line
+        };
+        self.close_accessible_viewer(line);
+    }
+
+    pub(super) fn accessible_canvas(&mut self, ui: &mut egui::Ui, diff: &Diff) -> bool {
+        let Some(line) = self.accessible_line else {
+            return false;
+        };
+        let range = self.hunk_lines(diff);
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Accessible Diff Viewer");
+            ui.label(format!(
+                "Hunk {} of {}",
+                self.hunk.unwrap_or(0) + 1,
+                diff.hunks.len()
+            ));
+            if ui.small_button("Close").clicked() {
+                self.close_accessible_viewer(range.start);
+            }
+        });
+        if self.accessible_line.is_none() {
+            return false;
         }
-    });
+        ui.label("Up and Down to read lines. Enter to reveal a line in the diff.");
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let height = ui.spacing().interact_size.y;
+            let mut scroll = egui::ScrollArea::both()
+                .id_salt("git-accessible-diff")
+                .auto_shrink([false, false]);
+            if self.focus_accessible_line {
+                let offset = (line - range.start) as f32 * height;
+                scroll =
+                    scroll.vertical_scroll_offset((offset - ui.available_height() * 0.25).max(0.0));
+            }
+            scroll.show_rows(ui, height, range.len(), |ui, rows| {
+                for row in rows {
+                    let index = range.start + row;
+                    let label = accessible_label(&diff.lines[index]);
+                    let button =
+                        egui::Button::selectable(index == line, RichText::new(&label).monospace())
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .min_size(egui::vec2(ui.available_width(), height));
+                    let response = ui.push_id(index, |ui| ui.add(button)).inner;
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::ListItem,
+                            true,
+                            index == line,
+                            &label,
+                        )
+                    });
+                    if response.double_clicked() {
+                        self.reveal_accessible_line(diff, index);
+                        return;
+                    }
+                    if self.focus_accessible_line && index == line {
+                        response.request_focus();
+                    }
+                    if response.has_focus() {
+                        self.accessible_focus = Some(response.id);
+                        self.accessible_line = Some(index);
+                    }
+                }
+            });
+            self.focus_accessible_line = false;
+        });
+        true
+    }
+
+    pub(super) fn is_current_hunk(&self, line: &git::DiffLine) -> bool {
+        line.kind == '@' && self.hunk.is_some() && self.hunk == line.hunk
+    }
+
+    pub(super) fn visible_rows(&self, split: bool) -> Option<Arc<[usize]>> {
+        let active = self.active.as_ref().filter(|_| self.hide_context)?;
+        Some(if split {
+            active.changed_split.clone()
+        } else {
+            active.changed_inline.clone()
+        })
+    }
+
+    pub(super) fn scroll_area(
+        &mut self,
+        area: egui::ScrollArea,
+        diff: &Diff,
+        split: bool,
+        row_height: f32,
+    ) -> egui::ScrollArea {
+        let layout_changed = self
+            .last_split
+            .replace(split)
+            .is_some_and(|last| last != split);
+        let line = self.reveal.take().or_else(|| {
+            (layout_changed && self.hunk.is_some()).then(|| self.hunk_lines(diff).start)
+        });
+        let Some(line) = line else {
+            return area;
+        };
+        let row = if split {
+            diff.split_rows
+                .iter()
+                .position(|&(old, new)| old == Some(line) || new == Some(line))
+                .unwrap_or(line)
+        } else {
+            line
+        };
+        let row = self
+            .visible_rows(split)
+            .map_or(row, |visible| visible.partition_point(|index| *index < row));
+        area.vertical_scroll_offset(row.saturating_sub(1) as f32 * row_height)
+    }
+
+    pub(super) fn focus_visual_line(&mut self, response: &egui::Response, index: usize) {
+        if self.visual_focus == Some(index) {
+            self.visual_focus = None;
+            response.request_focus();
+        }
+        if let Some(line) = self
+            .active
+            .as_ref()
+            .and_then(|active| active.diff.lines.get(index))
+            .filter(|_| response.has_focus())
+        {
+            let label = accessible_label(line);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, true, &label));
+        }
+    }
+}
+
+fn accessible_label(line: &git::DiffLine) -> String {
+    let text = &line.text[..line
+        .text
+        .char_indices()
+        .nth(16_384)
+        .map_or(line.text.len(), |(i, _)| i)];
+    let content = text.get(1..).unwrap_or_default();
+    match (line.kind, line.old, line.new) {
+        ('+', _, Some(new)) => format!("Added, new line {new}: {content}"),
+        ('-', Some(old), _) => format!("Removed, old line {old}: {content}"),
+        (' ', Some(old), Some(new)) => {
+            format!("Context, old line {old}, new line {new}: {content}")
+        }
+        ('@', _, _) => format!("Hunk {text}"),
+        _ => text.to_owned(),
+    }
 }
 
 impl SourceControl {
@@ -249,6 +628,67 @@ impl SourceControl {
 }
 
 impl HeditApp {
+    pub(super) fn git_diff_line_menu(
+        &mut self,
+        response: &egui::Response,
+        index: usize,
+        selection: &Selection,
+        diff: &Diff,
+        pending: bool,
+    ) {
+        let line = &diff.lines[index];
+        response.context_menu(|ui| {
+            if matches!(line.kind, '+' | '-') && diff.supports_partial() {
+                let selected = self.source_control.selected_lines.contains(&index);
+                let label = match (selection.kind == DiffKind::Staged, selected) {
+                    (false, true) => "Stage Selected Ranges",
+                    (false, false) => "Stage This Line",
+                    (true, true) => "Unstage Selected Ranges",
+                    (true, false) => "Unstage This Line",
+                };
+                if ui.add_enabled(!pending, egui::Button::new(label)).clicked() {
+                    let lines = if selected {
+                        self.source_control.selected_lines.iter().copied().collect()
+                    } else {
+                        vec![index]
+                    };
+                    self.git_apply_lines(ui.ctx(), selection, diff, lines);
+                    ui.close();
+                }
+                if selection.kind == DiffKind::Working
+                    && ui
+                        .add_enabled(
+                            !pending,
+                            egui::Button::new("Discard Changes in Selection..."),
+                        )
+                        .clicked()
+                {
+                    let lines = if selected {
+                        self.source_control.selected_lines.iter().copied().collect()
+                    } else {
+                        vec![index]
+                    };
+                    self.git_confirm_discard_lines(selection, diff, lines);
+                    ui.close();
+                }
+                ui.separator();
+            }
+            if ui.button("Copy line").clicked() {
+                let text = if matches!(line.kind, '+' | '-' | ' ') {
+                    line.text.get(1..).unwrap_or("")
+                } else {
+                    &line.text
+                };
+                ui.ctx().copy_text(text.to_owned());
+                ui.close();
+            }
+            if ui.button("Copy diff").clicked() {
+                ui.ctx().copy_text(diff.patch.clone());
+                ui.close();
+            }
+        });
+    }
+
     pub(super) fn git_hunk_action(
         &mut self,
         ui: &mut egui::Ui,
@@ -337,14 +777,15 @@ impl HeditApp {
                     "Stage selected"
                 };
                 if ui.small_button(format!("{action} ({count})")).clicked() {
-                    self.git_action(
-                        ctx,
-                        Operation::Lines {
-                            selection: selection.clone(),
-                            expected: diff.patch.clone(),
-                            lines: self.source_control.selected_lines.iter().copied().collect(),
-                        },
-                    );
+                    let lines = self.source_control.selected_lines.iter().copied().collect();
+                    self.git_apply_lines(ctx, selection, diff, lines);
+                }
+                if selection.kind == DiffKind::Working
+                    && count > 0
+                    && ui.small_button("Discard selected...").clicked()
+                {
+                    let lines = self.source_control.selected_lines.iter().copied().collect();
+                    self.git_confirm_discard_lines(selection, diff, lines);
                 }
             });
             if count > 0 && ui.small_button("Clear selection").clicked() {
@@ -356,6 +797,39 @@ impl HeditApp {
                     .color(self.theme.muted.color()),
             );
         });
+    }
+
+    fn git_confirm_discard_lines(&mut self, selection: &Selection, diff: &Diff, lines: Vec<usize>) {
+        self.git_confirm(
+            "Discard selected changes",
+            format!(
+                "Discard the selected changes in {}? The file is backed up first.",
+                selection.path.display()
+            ),
+            Operation::DiscardLines {
+                selection: selection.clone(),
+                expected: diff.patch.clone(),
+                lines,
+                backup: self.workspace.store.directory().join("git-backups"),
+            },
+        );
+    }
+
+    fn git_apply_lines(
+        &mut self,
+        ctx: &egui::Context,
+        selection: &Selection,
+        diff: &Diff,
+        lines: Vec<usize>,
+    ) {
+        self.git_action(
+            ctx,
+            Operation::Lines {
+                selection: selection.clone(),
+                expected: diff.patch.clone(),
+                lines,
+            },
+        );
     }
 
     pub(super) fn git_diff_line_selection(
@@ -389,5 +863,109 @@ impl HeditApp {
                 .rect_filled(content, 0.0, self.theme.selection.color());
         }
         self.source_control.selected_lines.contains(&index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn comparison(patch: String) -> (State, Arc<Diff>) {
+        let diff = Arc::new(Diff::parse(patch, false));
+        let mut state = State::default();
+        state.prepare(
+            None,
+            &Selection {
+                path: "test.txt".into(),
+                kind: DiffKind::Commit("HEAD".into()),
+                original: None,
+            },
+            &diff,
+        );
+        (state, diff)
+    }
+
+    #[test]
+    fn hunk_navigation_reveals_offscreen_headers_in_both_layouts() {
+        let mut patch = String::from("@@ -1,60 +1,60 @@\n");
+        patch.push_str(&"-before\n".repeat(60));
+        patch.push_str(&"+after\n".repeat(60));
+        patch.push_str("@@ -90 +90 @@\n-old\n+new\n");
+        let (mut state, diff) = comparison(patch);
+        assert!(state.split(900.0));
+        assert!(!state.split(899.0));
+        state.layout = Layout::Inline;
+        assert!(!state.split(1000.0));
+        state.layout = Layout::SideBySide;
+        assert!(state.split(400.0));
+        state.navigate_hunk(&diff, false, false);
+
+        for split in [false, true] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(440.0, 180.0),
+                )),
+                ..Default::default()
+            };
+            let target = if split { 61 } else { 121 };
+            let count = if split {
+                diff.split_rows.len()
+            } else {
+                diff.lines.len()
+            };
+            ctx.run_ui(input, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let area = state.scroll_area(egui::ScrollArea::vertical(), &diff, split, 20.0);
+                area.show_rows(ui, 20.0, count, |_, visible| {
+                    assert!(visible.start > 0);
+                    assert!(visible.contains(&target));
+                });
+            })
+            .textures_delta
+            .clear();
+        }
+        state.navigate_hunk(&diff, true, false);
+        assert_eq!(state.reveal, Some(0));
+    }
+
+    #[test]
+    fn accessible_viewer_uses_the_keyboard_and_reveals_a_modified_line() {
+        let (mut state, diff) =
+            comparison("@@ -1 +1 @@\n-old\n+new\n@@ -30 +30 @@\n-before\n+after\n".into());
+        let ctx = egui::Context::default();
+        let press = |state: &mut State, key, modifiers| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                state.handle_keys(ui.ctx(), &diff);
+                state.accessible_canvas(ui, &diff);
+            })
+            .textures_delta
+            .clear();
+        };
+        press(&mut state, Key::F7, Modifiers::NONE);
+        assert_eq!(state.accessible_line, Some(0));
+        press(&mut state, Key::F7, Modifiers::NONE);
+        assert_eq!(state.accessible_line, Some(3));
+        press(&mut state, Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(state.accessible_line, Some(4));
+        press(&mut state, Key::Enter, Modifiers::NONE);
+        assert_eq!(state.accessible_line, None);
+        assert_eq!(state.reveal, Some(5));
+        assert_eq!(state.visual_focus, Some(5));
+        press(&mut state, Key::F7, Modifiers::SHIFT);
+        assert_eq!(state.accessible_line, Some(0));
+        press(&mut state, Key::Escape, Modifiers::NONE);
+        assert_eq!(state.accessible_line, None);
     }
 }

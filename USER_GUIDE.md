@@ -665,35 +665,43 @@ Leave the keys out or use `null` to follow the app appearance.
 
 ## Source Control
 
-**Ctrl+Shift+G** opens Source Control beside the editor. Select a file to see
-its diff in **Git review**. Hedit uses Git 2.30+ and honors your Git credential
-helpers, SSH agent, signing, and hooks.
+**Ctrl+Shift+G** opens Source Control beside the editor. Select a changed file
+to open a diff preview. Double-click the file or preview tab to keep the diff
+open. Choose **Pin Diff** from its tab menu to move it to the front of the tab
+strip and protect it from bulk close. Hedit restores kept and pinned diff tabs.
+Hedit uses Git 2.30+ and honors your Git credential helpers, SSH agent, signing,
+and hooks.
 
 Choose **Trust Git Repository** in Source Control to allow status, diffs,
 and Explorer Git badges for a local repository. Git can run programs configured
-by the repository. Trust applies to the current repository and window, and is
-cleared if you detach its folder or replace its Git metadata. Mini Diff can read
-the stored HEAD version before trust is granted.
+by the repository. Hedit remembers your approval across windows, restarts, and
+folder reattachments. If the repository or its Git metadata directory is
+replaced, approve it again. Choose **More Actions > Revoke Git Trust** to remove
+the saved approval, or **Trust for This Window** to grant temporary access.
+Mini Diff can read the stored HEAD version before trust is granted.
 
 | Task | Usage |
 | --- | --- |
-| Review | **Staged Changes** shows what will be committed. **Changes** shows edits outside the index. Conflicts appear under **Merge Changes**. |
-| Stage | Hover a file or group and click **+** to stage or **−** to unstage. In a diff, stage individual hunks or lines. Bulk actions apply to matching files when the list is filtered. |
-| Commit | Enter a message and click **Commit** or press **Ctrl+Enter** (**Cmd+Enter** on macOS). If nothing is staged, Hedit lists the matching files before staging them. If a listed file changes before confirmation, review the updated changes and try again. After resolving conflicts, click **Continue**. |
+| Review | **Staged Changes** shows what will be committed. **Changes** shows edits outside the index. Conflicts appear under **Merge Changes**. File rows show short status marks such as **M** for modified and **U** for untracked. Hover over the row to read the full status. |
+| Stage | Use the plus and minus buttons to stage or unstage a file, folder, or group. Ctrl-click (Cmd-click on macOS) to select several files or Shift-click for a range. Drag the selection between **Changes** and **Staged Changes**, or run **Git: Stage selected files** or **Git: Unstage selected files**. In the diff, use the hunk buttons or right-click to stage or unstage selected lines. Bulk actions apply to matching files when the list is filtered. |
+| Diff | Choose **Automatic**, **Inline**, or **Side by Side**. Use **Previous hunk** and **Next hunk**, toggle **Hide unchanged lines**, or press **F7** for the Accessible Diff Viewer. Choose **Edit beside diff** to edit the working file in a neighboring editor group. |
+| Commit | Enter a message and click **Commit** or press **Ctrl+Enter** (**Cmd+Enter** on macOS). An empty message opens the full commit editor. Use Up and Down in the sidebar message field to recall messages and return to your draft. If nothing is staged, Hedit asks you to review the matching files before staging them. After resolving conflicts, click **Continue**. |
 | Commit options | Use the arrow beside **Commit** to amend, commit and push, or commit and sync. A rejected commit keeps the message and staging. |
-| Branches | Select the branch name in the status bar to switch or create a branch. Use **More Actions → Branch** to manage branches. |
-| Remotes | Use the status bar to publish or sync. Sync pulls with fast-forward only, then pushes. Open **Reconcile Branch** when branches diverge, or choose **More Actions → Branch → Reconcile with Upstream**. Fetch to update the incoming and outgoing lists. The view marks equivalent patches and offers rebase and merge. **More Actions** also has separate Fetch, Pull, Push, and Add Remote commands. |
-| History | Open **Source Control Graph** and select a commit to review its files. **More Actions → History** also has Compare Revisions, Tags, Reflog, and Line History. |
-| Stashes | **More Actions → Stash** creates and manages stashes. Choose **Preview** to review staged, unstaged, and untracked files before applying or dropping a stash. Applying a stash keeps it available. |
-| Discard and undo | In a diff, **Discard…** backs up the working version before discarding it. **More Actions → Commit → Undo Last Commit…** leaves the changes staged. |
-| Repositories | Use **More Actions** to open or clone a repository. When several repositories are open, switch between them at the top of Source Control. Removing an Explorer folder closes its repository view when no other open folder shares the repository. Open editor tabs and commit drafts are kept. |
+| Branches | Select the branch name in the status bar to switch or create a branch. Use **More Actions > Branch** to create a branch from another reference or manage branches. Remove linked worktrees from **Worktrees**. Worktree management is available locally with Git 2.36 or later. |
+| Remotes | Use the status bar to publish or sync. Sync pulls with fast-forward only, then pushes. **More Actions** includes Fetch, Fetch (Prune), Pull from, Pull (Rebase), Push, and Add Remote. Use the graph to see incoming and outgoing commits. Open **Reconcile with upstream** to review divergent branches and choose merge or rebase. |
+| History | Select a commit in **Source Control Graph** and choose **View all changed files** to inspect several diffs together. Expand **Timeline** in Explorer for the active file's Git commits and local saved versions. Click an editor gutter change marker to preview a hunk. Right-click in the editor and select **Show Inline Git Blame** to see commit attribution on the current line. |
+| Stashes | **More Actions > Stash** can save tracked changes, include untracked files, or save only staged changes (Git 2.35 or later). Preview a stash before applying, popping, or dropping it. **Apply** keeps the stash. **Pop** removes it after a successful apply. |
+| Discard and undo | Right-click a tracked working file or select changed lines in its diff to discard changes. Hedit backs up the file before applying a confirmed discard. **Undo Last Commit** leaves the changes staged, including when undoing the first commit on a branch. |
+| Repositories | Use **More Actions** to open or clone a repository. Expand **Repositories** to see changes from open repositories and select a file to switch to its diff. Removing the last attached folder for a repository closes its repository view. Open files and commit drafts are kept. |
 
 <!-- docs-screenshot docs/images/git.png | Source Control with a syntax-colored file diff -->
 
 Conflicts show **Current · ours**, **Incoming · theirs**, and the ancestor.
 **Resolve conflict blocks…** opens a local text conflict and lets you take either
-side or both for each block. Edit the result, then choose **Apply to Editor**.
-Save and stage when ready. Undo restores the original markers.
+side or both for each block. Edit the result, then choose **Complete Merge** to
+save and stage a local resolution, or choose **Apply to Editor** to review the
+result before saving and staging. Undo restores the original markers in the
+editor.
 
 **Use Current/Incoming…** confirms and backs up; **Open to resolve** combines in
 the editor. Review and stage afterwards, including deletions. During rebase,
@@ -778,7 +786,7 @@ jump to the source. Edits in the source update the table.
 | Workspace control | Behavior |
 | --- | --- |
 | Search and Source Control | Keep search inputs, results, and commit drafts while switching sidebars. Search has its own query. **Search options → Open search window** detaches it. |
-| **Git review** tab | Open a changed file from Source Control. Switch back to an editor tab or close the review independently. |
+| Git diff tabs | Select a changed file to reuse the preview tab. Double-click to keep it open. Use the tab menu to pin or unpin it. |
 | Activity bar | Open Files, Source Control, Find in files, Remote Explorer, or Settings. Click the active sidebar icon to hide that view. Turn off `show_activity_bar` for the text switcher. |
 
 The status bar shows position, selected characters and lines, indentation, line

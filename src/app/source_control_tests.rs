@@ -1,5 +1,6 @@
 use super::super::tests::{
-    click_at, click_label, finish_app_job, frame, frame_size, key, sidebar_options_rect, text_rect,
+    click_at, click_label, finish_app_job, frame, frame_size, key, run_app_frame,
+    sidebar_options_rect, text_rect,
 };
 use super::*;
 
@@ -266,7 +267,72 @@ fn reattaching_a_folder_requires_fresh_git_trust() {
 }
 
 #[test]
-fn sidebar_navigation_preserves_documents_and_review_is_an_explicit_reusable_tab() {
+fn saved_git_trust_follows_the_repository_across_windows_and_reattaches() {
+    let (directory, ctx, mut app, _git) = fixture_untrusted();
+    let data = directory.path().join("data");
+    let root = app.source_control.root.clone().unwrap();
+    app.source_control.use_saved_trust(&data);
+    app.trust_git_repository(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot.is_some());
+
+    let folders = app.workspace.folders.clone();
+    let (mut other, errors) = Workspace::restore(directory.path().join("second-session")).unwrap();
+    other.folders = folders;
+    let other_ctx = egui::Context::default();
+    let mut other = HeditApp::from_context(&other_ctx, None, other, errors, vec![]);
+    other.source_control.use_saved_trust(&data);
+    other.open_source_control(&other_ctx);
+    finish_git(&other_ctx, &mut other);
+    assert!(other.source_control.snapshot.is_some());
+
+    app.close_folder();
+    app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
+    app.open_source_control(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot.is_some());
+
+    let old_worker = other
+        .source_control
+        .git_trust()
+        .runner(Arc::new(AtomicBool::new(false)));
+    assert!(old_worker.status_files(&root).is_ok());
+    open_git_menu(&ctx, &mut app, &["Revoke Git Trust"]);
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.trust_required(), Some(root.as_path()));
+    assert!(app.source_control.snapshot.is_none());
+    assert!(Store::new(&data).restore(&root).unwrap().is_none());
+    assert!(other.source_control.git_trust().check(&root).is_err());
+
+    app.trust_git_repository(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot.is_some());
+    assert!(old_worker.status_files(&root).is_err());
+}
+
+#[test]
+fn saved_git_trust_rejects_replaced_repository_metadata() {
+    let (directory, ctx, mut app, git) = fixture_untrusted();
+    let data = directory.path().join("data");
+    let root = app.source_control.root.clone().unwrap();
+    app.source_control.use_saved_trust(&data);
+    app.trust_git_repository(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot.is_some());
+    let store = Store::new(&data);
+    assert!(store.restore(&root).unwrap().is_some());
+
+    std::fs::rename(
+        root.join(".git"),
+        directory.path().join("previous-metadata"),
+    )
+    .unwrap();
+    git.command(&root, &["init", "-b", "replacement"]).unwrap();
+    assert!(store.restore(&root).unwrap().is_none());
+}
+
+#[test]
+fn sidebar_navigation_preserves_documents_and_opens_a_named_diff_preview() {
     let (_directory, ctx, mut app, _git) = fixture();
     app.leave_review();
     app.source_control.review_tab = false;
@@ -283,12 +349,13 @@ fn sidebar_navigation_preserves_documents_and_review_is_an_explicit_reusable_tab
     assert!(app.source_control.open && app.source_control.review_tab);
     frame(&ctx, &mut app, vec![]);
     let out = frame(&ctx, &mut app, vec![]);
-    assert!(visible(&out, "Git review"));
+    let preview = "main.rs (Working Tree)";
+    assert!(visible(&out, preview));
     app.select_tab(app.workspace.active);
     assert!(!app.source_control.open && app.source_control.review_tab);
     assert_eq!(app.sidebar, workbench_navigation::Sidebar::SourceControl);
     assert_eq!(app.active().page.text, "Keep this unsaved editor text");
-    click_label(&ctx, &mut app, "Git review");
+    click_label(&ctx, &mut app, preview);
     assert!(app.source_control.open);
     let root = app.source_control.root.clone().unwrap();
     app.open(&ctx, Some(root.join("main.rs")));
@@ -298,14 +365,14 @@ fn sidebar_navigation_preserves_documents_and_review_is_an_explicit_reusable_tab
         app.active().page.info.path.as_deref(),
         root.join("main.rs").to_str()
     );
-    click_label(&ctx, &mut app, "Git review");
+    click_label(&ctx, &mut app, preview);
     app.open(&ctx, Some(root.join("main.rs")));
     finish_app_job(&mut app, &ctx);
     assert!(
         !app.source_control.open,
         "Opening an already open file leaves review"
     );
-    click_label(&ctx, &mut app, "Git review");
+    click_label(&ctx, &mut app, preview);
     app.execute(&ctx, Command::Close);
     assert!(!app.source_control.review_tab);
     assert_eq!(app.workspace.open.len(), count + 1);
@@ -332,6 +399,45 @@ fn visible(output: &egui::FullOutput, label: &str) -> bool {
         .shapes
         .iter()
         .any(|s| text_rect(&s.shape, label).is_some_and(|r| s.clip_rect.contains_rect(r)))
+}
+
+#[test]
+fn pinning_a_diff_keeps_it_open_when_the_next_preview_is_replaced() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    std::fs::write(root.join("second.txt"), "Second change\n").unwrap();
+    std::fs::write(root.join("third.txt"), "Third change\n").unwrap();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+
+    click_label(&ctx, &mut app, "main.rs");
+    finish_git(&ctx, &mut app);
+    app.execute(&ctx, Command::PinTab);
+    assert_eq!(app.git_diff_pinned(), Some(true));
+    click_label(&ctx, &mut app, "second.txt");
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.git_diff_pinned(), Some(false));
+    click_label(&ctx, &mut app, "third.txt");
+    finish_git(&ctx, &mut app);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(visible(&out, "main.rs (Working Tree)"));
+    assert!(visible(&out, "third.txt (Working Tree)"));
+    assert!(!visible(&out, "second.txt (Working Tree)"));
+
+    click_label(&ctx, &mut app, "main.rs (Working Tree)");
+    finish_git(&ctx, &mut app);
+    assert_eq!(
+        app.source_control.selection.as_ref().unwrap().path,
+        Path::new("main.rs")
+    );
+    assert!(app.source_control.diff.is_some());
+    app.execute(&ctx, Command::Close);
+    finish_git(&ctx, &mut app);
+    assert_eq!(
+        app.source_control.selection.as_ref().unwrap().path,
+        Path::new("third.txt")
+    );
+    assert!(app.source_control.diff.is_some());
 }
 
 fn sidebar_bounds(ctx: &egui::Context) -> egui::Rect {
@@ -363,7 +469,11 @@ fn open_git_menu(ctx: &egui::Context, app: &mut HeditApp, items: &[&str]) {
 }
 
 fn click_group_action(ctx: &egui::Context, app: &mut HeditApp, group: &str, glyph: &str) {
-    let output = frame(ctx, app, vec![]);
+    let output = frame(
+        ctx,
+        app,
+        vec![egui::Event::PointerMoved(egui::pos2(700.0, 350.0))],
+    );
     let header = output
         .shapes
         .iter()
@@ -372,7 +482,6 @@ fn click_group_action(ctx: &egui::Context, app: &mut HeditApp, group: &str, glyp
                 .filter(|rect| sidebar_bounds(ctx).contains(rect.center()))
         })
         .expect("Git changes group");
-    let output = frame(ctx, app, vec![egui::Event::PointerMoved(header.center())]);
     let action = output
         .shapes
         .iter()
@@ -384,6 +493,147 @@ fn click_group_action(ctx: &egui::Context, app: &mut HeditApp, group: &str, glyp
         })
         .expect("Git changes group action");
     click_at(ctx, app, action.center(), egui::vec2(1280.0, 820.0));
+}
+
+#[test]
+fn dragging_a_file_between_groups_stages_and_unstages_it() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let sidebar_position = |output: &egui::FullOutput, label| {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| text_rect(&shape.shape, label))
+            .find(|rect| sidebar_bounds(&ctx).contains(rect.center()))
+            .unwrap_or_else(|| panic!("Missing sidebar row {label}"))
+            .center()
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for (group, staged) in [("Staged Changes", true), ("Changes", false)] {
+        let output = frame(&ctx, &mut app, vec![]);
+        let start = sidebar_position(&output, "main.rs");
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(start + egui::vec2(12.0, 0.0))],
+        );
+        let output = frame(&ctx, &mut app, vec![]);
+        let target = sidebar_position(&output, group);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(target)]);
+        frame(&ctx, &mut app, vec![button(target, false)]);
+        finish_git(&ctx, &mut app);
+        let files = git.status_files(&root).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].staged(), staged);
+        assert_eq!(files[0].working(), !staged);
+    }
+}
+
+#[test]
+fn staging_a_multi_selection_preserves_unselected_files() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    std::fs::write(root.join("extra.txt"), "Selected\n").unwrap();
+    std::fs::write(root.join("unselected.txt"), "Unselected\n").unwrap();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+    click_label(&ctx, &mut app, "main.rs");
+    finish_git(&ctx, &mut app);
+    let pos = frame(&ctx, &mut app, vec![])
+        .shapes
+        .iter()
+        .find_map(|shape| text_rect(&shape.shape, "extra.txt"))
+        .expect("a second file row")
+        .center();
+    for pressed in [true, false] {
+        run_app_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 820.0),
+                )),
+                focused: true,
+                events: vec![
+                    egui::Event::ModifiersChanged(Modifiers::COMMAND),
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .textures_delta
+        .clear();
+    }
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::ModifiersChanged(Modifiers::NONE)],
+    );
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.change_selection.rows.len(), 2);
+    assert!(app.command_enabled(Command::GitStageSelection));
+    app.execute(&ctx, Command::GitStageSelection);
+    finish_git(&ctx, &mut app);
+    let files = git.status_files(&root).unwrap();
+    assert_eq!(files.iter().filter(|file| file.staged()).count(), 2);
+    assert!(files
+        .iter()
+        .any(|file| file.path == Path::new("unselected.txt") && file.untracked()));
+}
+
+#[test]
+fn kept_and_pinned_diff_tabs_round_trip_without_restoring_a_preview() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut source = SourceControl::default();
+    let selection = |path: &str| Selection {
+        path: path.into(),
+        kind: DiffKind::Working,
+        original: None,
+    };
+    source
+        .diff_tabs
+        .open(root.to_owned(), selection("kept.txt"));
+    source.diff_tabs.keep_active();
+    source
+        .diff_tabs
+        .open(root.to_owned(), selection("pinned.txt"));
+    source.diff_tabs.pin_active();
+    source
+        .diff_tabs
+        .open(root.to_owned(), selection("preview.txt"));
+    let mut storage = Storage::default();
+    source.save(&mut storage);
+    let mut restored = SourceControl::load(Some(&storage));
+    assert!(restored.review_tab);
+    assert!(restored
+        .diff_tabs
+        .keeps_comparison(root, &selection("kept.txt")));
+    assert!(restored
+        .diff_tabs
+        .keeps_comparison(root, &selection("pinned.txt")));
+    assert!(!restored
+        .diff_tabs
+        .keeps_comparison(root, &selection("preview.txt")));
+    restored.diff_tabs.retain(|_| false);
+    assert!(restored.diff_tabs.is_empty());
 }
 
 #[cfg(target_os = "macos")]
@@ -414,27 +664,21 @@ fn compact_diff_layout_controls_report_the_actual_layout_and_restore_the_prefere
         },
     );
     finish_git(&ctx, &mut app);
-    app.source_control.split_diff = true;
     let output = frame_size(&ctx, &mut app, vec![], egui::vec2(800.0, 600.0));
-    assert_eq!(
-        accessible_node(&output, "Unified").toggled(),
-        Some(egui::accesskit::Toggled::True)
-    );
-    assert_eq!(
-        accessible_node(&output, "Side by side").toggled(),
-        Some(egui::accesskit::Toggled::False)
-    );
-    assert!(accessible_node(&output, "Side by side").is_disabled());
-    assert!(
-        app.source_control.split_diff,
-        "Resizing must keep the chosen layout preference"
-    );
-    let output = frame(&ctx, &mut app, vec![]);
-    assert_eq!(
-        accessible_node(&output, "Side by side").toggled(),
-        Some(egui::accesskit::Toggled::True)
-    );
-    assert!(!accessible_node(&output, "Side by side").is_disabled());
+    assert!(visible(&output, "Automatic"));
+    assert!(!visible(&output, "Before"));
+    let output = frame_size(&ctx, &mut app, vec![], egui::vec2(1500.0, 600.0));
+    assert!(visible(&output, "Before"));
+
+    app.source_control.diff_view.set_test_split(true);
+    let output = frame_size(&ctx, &mut app, vec![], egui::vec2(800.0, 600.0));
+    assert!(visible(&output, "Side by Side"));
+    assert!(visible(&output, "Before"));
+
+    app.source_control.diff_view.set_test_split(false);
+    let output = frame_size(&ctx, &mut app, vec![], egui::vec2(1500.0, 600.0));
+    assert!(visible(&output, "Inline"));
+    assert!(!visible(&output, "Before"));
 }
 
 #[cfg(target_os = "macos")]
@@ -464,7 +708,7 @@ fn pending_diff_actions_stay_visible_disabled_and_keep_the_selection_highlight()
     app.source_control.selected_lines.insert(index);
     app.source_control.pending = true;
     for split in [false, true] {
-        app.source_control.split_diff = split;
+        app.source_control.diff_view.set_test_split(split);
         let output = frame(&ctx, &mut app, vec![]);
         assert!(visible(&output, "Stage hunk"));
         assert!(accessible_node(&output, "Stage hunk").is_disabled());
@@ -518,7 +762,7 @@ fn horizontal_diff_scrolling_keeps_line_numbers_fixed_in_both_layouts() {
             .unwrap_or_else(|| panic!("Missing painted text {value}"))
     };
     for split in [false, true] {
-        app.source_control.split_diff = split;
+        app.source_control.diff_view.set_test_split(split);
         app.source_control.last_refresh = Instant::now();
         let before = frame(&ctx, &mut app, vec![]);
         let number = x(&before, "1");
@@ -581,7 +825,7 @@ fn diff_context_menus_copy_the_same_source_and_patch_in_both_layouts() {
         modifiers: Modifiers::NONE,
     };
     for (split, pending) in [(false, false), (true, false), (false, true), (true, true)] {
-        app.source_control.split_diff = split;
+        app.source_control.diff_view.set_test_split(split);
         app.source_control.pending = pending;
         app.source_control.last_refresh = Instant::now();
         for (label, expected) in [("Copy line", source), ("Copy diff", patch.as_str())] {
@@ -621,6 +865,62 @@ fn diff_context_menus_copy_the_same_source_and_patch_in_both_layouts() {
                 matches!(command, egui::OutputCommand::CopyText(text) if text == expected)),
                 "Clipboard action must match in both layouts, split={split}, pending={pending}, action={label}");
         }
+    }
+}
+
+#[test]
+fn diff_context_menu_stages_selected_ranges_in_both_layouts() {
+    for split in [false, true] {
+        let (_directory, ctx, mut app, git) = fixture();
+        let root = app.source_control.root.clone().unwrap();
+        let selection = Selection {
+            original: None,
+            path: "main.rs".into(),
+            kind: DiffKind::Working,
+        };
+        app.source_control.select(&ctx, selection.clone());
+        finish_git(&ctx, &mut app);
+        app.source_control.diff_view.set_test_split(split);
+        app.source_control.selected_lines = app
+            .source_control
+            .diff
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| matches!(line.kind, '+' | '-').then_some(index))
+            .collect();
+        let output = frame(&ctx, &mut app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                text_rect(&shape.shape, "    std::fs::read_to_string(path).unwrap()")
+                    .filter(|rect| shape.clip_rect.contains_rect(*rect))
+            })
+            .unwrap()
+            .center();
+        for pressed in [true, false] {
+            frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        click_label(&ctx, &mut app, "Stage Selected Ranges");
+        finish_git(&ctx, &mut app);
+        let files = git.status_files(&root).unwrap();
+        assert!(files[0].staged());
+        assert!(!files[0].working());
     }
 }
 
@@ -706,7 +1006,7 @@ fn review_controls_remain_visible_across_themes_fonts_gutters_and_window_sizes()
                 app.settings.line_numbers = numbers;
                 for width in [800.0, 1280.0] {
                     for split in [false, true] {
-                        app.source_control.split_diff = split;
+                        app.source_control.diff_view.set_test_split(split);
                         app.source_control.last_refresh = Instant::now();
                         let output = frame_size(&ctx, &mut app, vec![], egui::vec2(width, 600.0));
                         for label in [
@@ -738,7 +1038,7 @@ fn changed_lines_can_be_selected_and_staged_in_both_layouts() {
     for split in [false, true] {
         let (_directory, ctx, mut app, git) = fixture();
         let root = app.source_control.root.clone().unwrap();
-        app.source_control.split_diff = split;
+        app.source_control.diff_view.set_test_split(split);
         click_label(&ctx, &mut app, "main.rs");
         finish_git(&ctx, &mut app);
         let before = "    std::fs::read_to_string(path).unwrap()";
@@ -791,7 +1091,7 @@ fn diff_layouts_shape_and_reorder_rtl_without_changing_reviewed_text() {
     );
     finish_git(&ctx, &mut app);
     for split in [false, true] {
-        app.source_control.split_diff = split;
+        app.source_control.diff_view.set_test_split(split);
         let output = frame(&ctx, &mut app, vec![]);
         let galley = output
             .shapes
@@ -879,7 +1179,7 @@ fn diff_code_matches_editor_typography_syntax_and_selection_for_custom_themes() 
             );
             finish_git(&ctx, &mut app);
             for split in [false, true] {
-                app.source_control.split_diff = split;
+                app.source_control.diff_view.set_test_split(split);
                 app.source_control.clear_line_selection();
                 app.source_control.last_refresh = Instant::now();
                 let output = frame(&ctx, &mut app, vec![]);
@@ -1028,7 +1328,7 @@ fn diff_font_changes_and_zoom_stay_in_sync_with_the_editor() {
                 assert_eq!(app.settings.font_size, size);
                 let first = find(&output, source.trim_end());
                 for split in [false, true] {
-                    app.source_control.split_diff = split;
+                    app.source_control.diff_view.set_test_split(split);
                     let output = frame(&ctx, &mut app, vec![]);
                     let diff = find(&output, source.trim_end());
                     app.leave_review();
@@ -1239,7 +1539,7 @@ fn line_selection_clears_after_a_changed_diff_and_unsaved_text_blocks_staging() 
 }
 
 #[test]
-fn change_status_labels_distinguish_staged_and_working_rows_in_both_layouts() {
+fn change_status_marks_distinguish_staged_and_working_rows_in_both_layouts() {
     let (_directory, ctx, mut app, git) = fixture();
     let root = app.source_control.root.clone().unwrap();
     std::fs::write(root.join("old.txt"), "Old notes\n").unwrap();
@@ -1267,20 +1567,90 @@ fn change_status_labels_distinguish_staged_and_working_rows_in_both_layouts() {
             })
         };
         for (file, status) in [
-            ("new.rs", "Added"),
-            ("new.rs", "Modified"),
-            ("main.rs", "Modified"),
-            ("old.txt", "Deleted"),
-            ("notes.md", "Untracked"),
+            ("new.rs", "A"),
+            ("new.rs", "M"),
+            ("main.rs", "M"),
+            ("old.txt", "D"),
+            ("notes.md", "U"),
         ] {
             assert!(
                 text_bounds(file).any(|name| text_bounds(status).any(|badge| {
-                    name.right() < badge.left() && (name.center().y - badge.center().y).abs() < 3.0
+                    ["+", "−"].into_iter().flat_map(text_bounds).any(|action| {
+                        name.right() < action.left()
+                            && action.right() < badge.left()
+                            && (name.center().y - action.center().y).abs() < 3.0
+                            && (name.center().y - badge.center().y).abs() < 3.0
+                    })
                 })),
-                "Missing {status} beside {file} (tree view: {tree_view})"
+                "Missing stage action between {file} and {status} (tree view: {tree_view})"
             );
         }
+        let marks: Vec<_> = ["A", "M", "D", "U"]
+            .into_iter()
+            .flat_map(text_bounds)
+            .collect();
+        assert_eq!(marks.len(), 5);
+        let column = marks[0].center().x;
+        assert!(marks
+            .iter()
+            .all(|rect| (rect.center().x - column).abs() < 1.0));
     }
+}
+
+#[test]
+fn source_control_uses_compact_row_and_action_dimensions() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.as_ref().unwrap();
+    std::fs::write(root.join("next.txt"), "A second change\n").unwrap();
+    app.source_control.draft = "Review two files".into();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    let bounds = |label| {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| text_rect(&shape.shape, label))
+            .find(|rect| sidebar_bounds(&ctx).contains(rect.center()))
+            .unwrap_or_else(|| panic!("Missing Source Control label {label}"))
+    };
+    let first = bounds("main.rs");
+    let next = bounds("next.txt");
+    assert_eq!(next.center().y - first.center().y, 22.0);
+    let commit = bounds("Commit");
+    let primary = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if rect.fill == app.theme.accent.color() && rect.rect.contains(commit.center()) =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!((primary.height() - 28.0).abs() <= 1.0, "{primary:?}");
+    let inline = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if (rect.rect.center().y - first.center().y).abs() < 1.5
+                    && rect.rect.left() > first.right()
+                    && rect.rect.right() < bounds("M").left()
+                    && (rect.rect.width() - 19.0).abs() <= 0.1 =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        inline.height(),
+        19.0,
+        "20-point target inset for its outline"
+    );
 }
 
 #[test]
@@ -1888,7 +2258,7 @@ fn source_control_history_and_compact_layout_keep_actions_visible() {
     assert!(app.source_control.body.contains("Read project notes"));
     let output = frame(&ctx, &mut app, vec![]);
     assert!(
-        visible(&output, "Added"),
+        visible(&output, "A"),
         "Commit review must show the file's added status"
     );
     click_label(&ctx, &mut app, "main.rs");
@@ -2201,7 +2571,7 @@ fn source_control_visual_preview() {
     for name in ["Hedit Ink", "Hedit Paper"] {
         app.set_theme(&ctx, hedit::theme::builtin(name).unwrap());
         for split in [false, true] {
-            app.source_control.split_diff = split;
+            app.source_control.diff_view.set_test_split(split);
             let output = frame(&ctx, &mut app, vec![]);
             let bytes =
                 super::super::rtl_tests::rasterize(&ctx, output, egui::vec2(1280.0, 820.0), 1.0);
@@ -2595,13 +2965,13 @@ fn commit_readiness_shortcut_feedback_and_amend_confirmation_are_consistent() {
     ctx.enable_accesskit();
     let root = app.source_control.root.clone().unwrap();
     let output = frame(&ctx, &mut app, vec![]);
-    assert!(accessible_node(&output, "Commit").is_disabled());
+    assert!(!accessible_node(&output, "Commit").is_disabled());
     let editor_text = app.active().page.text.clone();
     app.git_action(&ctx, Operation::Stage(vec!["main.rs".into()]));
     finish_git(&ctx, &mut app);
     let output = frame(&ctx, &mut app, vec![]);
     assert!(visible(&output, "Files staged"));
-    assert!(accessible_node(&output, "Commit").is_disabled());
+    assert!(!accessible_node(&output, "Commit").is_disabled());
     app.source_control.draft = "Commit with a shortcut".into();
     frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::COMMAND)]);
     finish_git(&ctx, &mut app);
@@ -2838,12 +3208,20 @@ fn comparison_starts_with_a_useful_base_and_swap_applies_immediately() {
 #[test]
 fn git_commands_are_available_in_the_catalog_and_respect_custom_bindings() {
     let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let before = git.resolve_commit(&root, "HEAD").unwrap();
     assert!(Command::ALL.contains(&Command::GitCommit));
     assert!(Command::ALL.contains(&Command::GitNextFile));
-    assert!(!app.command_enabled(Command::GitCommit));
+    assert!(app.command_enabled(Command::GitCommit));
+    app.execute(&ctx, Command::GitCommit);
+    assert!(app.git_commit_editor_visible());
+    frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::COMMAND)]);
+    assert!(app.git_commit_editor_visible());
+    assert!(!app.source_control.pending);
+    assert_eq!(git.resolve_commit(&root, "HEAD").unwrap(), before);
+    app.close_git_commit_editor();
     assert!(app.command_enabled(Command::GitNextFile));
     assert!(!app.command_enabled(Command::GitPreviousFile));
-    let root = app.source_control.root.clone().unwrap();
     app.git_action(&ctx, Operation::Stage(vec!["main.rs".into()]));
     finish_git(&ctx, &mut app);
     app.source_control.draft = "Use a custom Git binding".into();
@@ -2852,7 +3230,6 @@ fn git_commands_are_available_in_the_catalog_and_respect_custom_bindings() {
         shortcut: "F9".into(),
         editor_only: false,
     });
-    let before = git.resolve_commit(&root, "HEAD").unwrap();
     frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::COMMAND)]);
     assert!(!app.source_control.pending);
     assert!(app.source_control.open);
@@ -3367,7 +3744,7 @@ fn git_review_stays_in_its_group_while_another_group_edits_the_shared_document()
     click_label(&ctx, &mut app, "main.rs");
     finish_git(&ctx, &mut app);
     let out = frame(&ctx, &mut app, vec![]);
-    assert!(visible(&out, "Git review"));
+    assert!(visible(&out, "main.rs (Working Tree)"));
     assert!(visible(&out, "Keep this shared draft"));
     app.focus_group(1, false);
     assert!(!app.source_control.open && app.source_control.review_selected);

@@ -122,21 +122,7 @@ impl SelectedScope {
     }
 }
 fn created(root: &Root) -> io::Result<u64> {
-    let time = root
-        .directory()
-        .try_clone()?
-        .into_std_file()
-        .metadata()?
-        .created()?;
-    time.duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|age| age.as_nanos().try_into().ok())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "This filesystem cannot preserve a workspace approval identity.",
-            )
-        })
+    workspace::local_creation_time(&root.directory().try_clone()?.into_std_file())
 }
 /// Bound to the existing exact-source command approval token. This record is
 /// configuration data, never accepted as authority over the worker transport.

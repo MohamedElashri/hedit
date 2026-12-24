@@ -176,7 +176,7 @@ pub(super) struct SymbolLookup {
 
 #[derive(Default)]
 pub(super) struct Quality {
-    pub conflict_path: Option<(PathBuf, usize)>,
+    pub conflict_path: Option<super::conflict_blocks::Request>,
     pub conflict_draft: Option<super::conflict_blocks::Draft>,
     pub options: search::Options,
     pub selection_only: bool,
@@ -350,6 +350,8 @@ pub(super) enum DiskVersion {
 }
 
 pub(super) enum Event {
+    ConflictApplied(super::conflict_blocks::Applied),
+    ConflictSaved(super::conflict_blocks::Stage),
     RunRustTests {
         run: super::rust_tests::Run,
         document: u64,
@@ -470,6 +472,8 @@ impl HeditApp {
     }
     pub(super) fn quality_event(&mut self, ctx: &egui::Context, event: Event) {
         match event {
+            Event::ConflictApplied(applied) => self.finish_conflict_edit(applied),
+            Event::ConflictSaved(stage) => self.finish_conflict_save(ctx, stage),
             Event::RunRustTests {
                 run,
                 document,

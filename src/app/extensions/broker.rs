@@ -23,7 +23,6 @@ use hedit_broker::{
     declaration::Capability,
     host::{self, Event, Host},
     plan::Plan,
-    state::State,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},

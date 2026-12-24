@@ -10,11 +10,14 @@ pub(super) const ENTRY_NAME_ID: &str = "explorer-entry-name";
 pub(super) struct State {
     pub selected: Option<String>,
     pub scroll: bool,
+    // Keep the displayed row order available while directory listings refresh.
+    pub last_complete_tree: Option<Arc<project::tree::Tree>>,
     typed: String,
     typed_at: Option<Instant>,
     reveal: Option<(String, Vec<String>)>,
     next_entry: u64,
     pub badges: badges::State,
+    pub timeline: source_control::timeline::State,
 }
 pub(super) enum EntryOutcome {
     Created(String, bool),
@@ -417,7 +420,44 @@ impl HeditApp {
             self.focus_editor = true;
             return true;
         }
-        let Some(tree) = self.project.tree.clone() else {
+        let move_keys = [
+            (Key::ArrowDown, 1isize),
+            (Key::ArrowUp, -1),
+            (Key::PageDown, 10),
+            (Key::PageUp, -10),
+        ];
+        let cached_tree = self.explorer.last_complete_tree.as_ref().filter(|tree| {
+            self.project
+                .tree
+                .as_ref()
+                .is_none_or(|current| !current.missing.is_empty())
+                && tree.current_with(
+                    &self.workspace.folders,
+                    &self.project.expanded,
+                    project::tree::Options {
+                        compact: self.settings.explorer_compact_folders,
+                        ..Default::default()
+                    },
+                )
+                && ctx.input(|input| {
+                    input.events.iter().any(|event| {
+                        let egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } = event
+                        else {
+                            return false;
+                        };
+                        modifiers.matches_exact(Modifiers::NONE)
+                            && (matches!(key, Key::Home | Key::End)
+                                || move_keys.iter().any(|(movement, _)| movement == key))
+                    })
+                })
+        });
+        let using_cached_tree = cached_tree.is_some();
+        let Some(tree) = cached_tree.or(self.project.tree.as_ref()).cloned() else {
             return false;
         };
         let valid: Vec<_> = tree
@@ -436,12 +476,7 @@ impl HeditApp {
             .unwrap_or(0);
         let node = &tree.rows[valid[at]];
         let mut target = None;
-        for (key, offset) in [
-            (Key::ArrowDown, 1isize),
-            (Key::ArrowUp, -1),
-            (Key::PageDown, 10),
-            (Key::PageUp, -10),
-        ] {
+        for (key, offset) in move_keys {
             if tab_switch::take_exact(ctx, Modifiers::NONE, key) {
                 target = Some((at as isize + offset).clamp(0, valid.len() as isize - 1) as usize);
                 break;
@@ -453,7 +488,7 @@ impl HeditApp {
         if tab_switch::take_exact(ctx, Modifiers::NONE, Key::End) {
             target = Some(valid.len() - 1);
         }
-        if tab_switch::take_exact(ctx, Modifiers::NONE, Key::ArrowRight) {
+        if !using_cached_tree && tab_switch::take_exact(ctx, Modifiers::NONE, Key::ArrowRight) {
             if directory(&node.kind) {
                 if !node.expanded {
                     self.toggle_explorer_node(node);
@@ -465,7 +500,7 @@ impl HeditApp {
                 return true;
             }
         }
-        if tab_switch::take_exact(ctx, Modifiers::NONE, Key::ArrowLeft) {
+        if !using_cached_tree && tab_switch::take_exact(ctx, Modifiers::NONE, Key::ArrowLeft) {
             if directory(&node.kind) && node.expanded {
                 self.toggle_explorer_node(node);
                 return true;
@@ -481,6 +516,9 @@ impl HeditApp {
             self.explorer.selected = Some(tree.rows[valid[target]].path.clone());
             self.explorer.scroll = true;
             return true;
+        }
+        if using_cached_tree {
+            return false;
         }
         if tab_switch::take_exact(ctx, Modifiers::NONE, Key::F2) {
             if !self.personally_bound(Command::ExplorerRename) {

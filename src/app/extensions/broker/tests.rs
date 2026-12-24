@@ -3,6 +3,7 @@ use crate::app::extensions::manifest::{self, ExtensionAction};
 use crate::app::extensions::tests::app_with;
 #[cfg(target_os = "macos")]
 use crate::app::{extensions::tests::prepare_native, tests::frame};
+use hedit_broker::state::State;
 fn install(config: &std::path::Path, source: &str, capabilities: serde_json::Value) {
     let directory = config.join("extensions");
     std::fs::create_dir_all(&directory).unwrap();
@@ -41,6 +42,30 @@ fn install(config: &std::path::Path, source: &str, capabilities: serde_json::Val
         },
     )
     .unwrap();
+}
+
+#[test]
+fn workspace_grants_cannot_read_saved_git_trust() {
+    use hedit_broker::workspace::{Budget, Policy, Right, Root};
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config");
+    let session = directory.path().join("session");
+    let git_trust = directory.path().join("data/git-trust-v1");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::create_dir(&session).unwrap();
+    let state =
+        super::super::open_workspace_broker(&config, session, Some(git_trust.clone())).unwrap();
+    std::fs::write(git_trust.join("approval.json"), "fixture").unwrap();
+
+    let policy = Policy::new([Right::Read]).unwrap();
+    assert!(Root::open_selected(&git_trust, policy.clone(), state.protected()).is_err());
+    let root = Root::open_selected(directory.path(), policy, state.protected()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut budget = Budget::new(&cancel, std::time::Duration::from_secs(2), 1024);
+    assert!(root
+        .read("data/git-trust-v1/approval.json", &mut budget)
+        .is_err());
 }
 
 #[test]
