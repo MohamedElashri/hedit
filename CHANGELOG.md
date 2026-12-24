@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Underline matching brackets to distinguish them from the typing caret.
+
 ## [0.8.5] - 2026-12-24
 
 ### Changed
