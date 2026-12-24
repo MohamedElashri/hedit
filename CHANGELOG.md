@@ -2,65 +2,19 @@
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-24
+
 ### Changed
 
-- macOS releases, bundled PDF workers, and managed SSH helpers now require Apple Silicon. Upgrade from a universal app on Apple Silicon using the installer or the new ZIP.
-- Keep project drafts in private, per-session recovery. Read existing adjacent drafts when needed and preserve their original files.
-- Review SSH builds before launch and run built-in tools with direct arguments on local and SSH workspaces. Reject queued SSH process starts when the session or execution grant has changed.
-- Upgrade the SSH helper to protocol 16. Managed connections install the matching helper automatically. Replace a manually installed helper before reconnecting.
-- Keep automatic Markdown images inside the document folder. Confirm links that open an existing file outside that folder.
-- Share tab actions between single and split views. Use the same activity-bar behavior across sidebars, add Focus Sidebar, and support dragging a two-pane divider.
-- Keep the selected bottom panel and its output when entering and leaving distraction-free mode. Put secondary status actions in a compact menu when space is limited.
-- Reveal the bottom panel when invoking its commands from distraction-free mode. Keep the panel selector and close action available at narrow widths. Show the full path of a Search result on keyboard focus.
-
-- Review the command and working directory before each local project task run, including reruns. Changes to the project definition or working directory require a fresh review.
-- Review the command and working directory before each local build or Rust test run.
-- Align the Files, Search, and Source Control headers, and show dividers between split editor panes.
+- **Intel macOS support has ended.** v0.8.4 is the last Intel release. On Apple Silicon, upgrade from a universal build with the installer or the new ZIP.
+- Review local builds, Rust tests, and project tasks before running them. SSH helpers now use protocol 16. Replace manually installed helpers before reconnecting.
+- Improve split tabs, keyboard focus, and narrow layouts across the workbench.
 
 ### Fixed
 
-- Restore keyboard focus to the Explorer rename field when a folder refresh temporarily hides its row.
-- Validate ownership and permissions before accepting session handoffs. Bind stdin and wait files to their private launch directory and limit stdin to 64 MiB.
-- Keep project settings reads and writes off the UI thread, retain drafts on conflicts, and enforce the project size limit before publishing.
-- Save project definitions on Windows while a reader still holds the previous version open.
-- Bound retained language-server diagnostics and configuration replies. Keep text coordinates consistent across language-service backends.
-- Require verification before starting a managed language server installed without an executable digest. Verify its recorded release in Settings or with `--lsp verify ID` to keep the installed version.
-- Use the checked executable when starting managed language servers and probing adjacent SSH helpers where the platform supports it.
-- Drain pending PDF replies when macOS reports a worker exit during resource accounting.
-- Return focus to the control that opened a transient surface. Use the same shortcut definitions for labels, conflict detection, and dispatch.
-- Keep CUDA debugger input, output, and process cleanup off the UI thread.
-- Reject unsafe extension storage permissions without rewriting the access policy on existing Windows directories.
-- Reject non-regular theme files and enforce import size limits while reading both Hedit and TextMate themes.
-- Recognize macOS `/tmp` and `/var` aliases and Windows local directory aliases for Markdown images inside the document folder.
-- Keep preview tabs open when double-clicked in any pane. Double-clicking another tab leaves the current preview eligible for replacement.
-- Keep SSH execution status and menu actions reachable in narrow windows.
-- Enforce file-read limits during local symbol and reference lookup and while verifying search replacements in open paged files.
-- Honor the target tab position when dropping over a tab's close button, including across split panes.
-- Finish saves when File History is busy and reject history snapshots whose contents have changed.
-- Enforce the 2 MiB limit while reading Git previews of untracked files and conflict working files.
-- Keep keyboard focus on the Problems and Output tabs when activating them from the bottom panel toolbar.
-- Enforce font file size limits during reads, including system fallbacks, and keep the terminal responsive while discovering those fallbacks.
-- Navigate matches with Enter and Shift+Enter from either Find/Replace field without leaving that field.
-- Protect the active local recovery directory and its contents from Explorer rename, move, duplicate, trash, and delete actions.
-- Validate regular source files when opening them for duplication.
-- Return keyboard focus to the Files tree when clicking Cancel on an inline name field.
-- Reject linked session logs before reading stdin and enforce a size limit on detached startup reports.
-- Keep startup reports bound to their verified directory. Reject hardlinked session logs and recovery locks.
-- Retry cleanup of completed Windows launch handoffs while the editor releases its directory handle.
-- Focus the Notifications filter on open and after returning from a captured log.
-- Preserve unrelated directories during session recovery. Validate session locks and manifests as regular files, and retain recovery data when a backup cannot be read.
-- Preserve the previous session manifest byte for byte and restore valid backups when the latest manifest path is unusable.
-- Keep session directories when empty windows close and skip those windows during automatic restore. Keep named notes eligible for restore.
-- Use exclusive creation for command-line wait markers and enforce matching read and write limits on launcher handoffs.
-- Validate project and workspace settings before publishing them. Read drafts and save the outgoing project workspace in the background when switching projects.
-- Check both output streams when SSH setup and update tools finish, and reap their subprocesses on timeout, cancellation, or error.
-- Keep edits outside a stale widget range and leave the document revision unchanged when the text is identical.
-- Restore the Files tree when using Show folders from another sidebar or distraction-free mode. Keep Find and Output open when leaving a sidebar control with Escape.
-- Focus the file name on Rename and Duplicate, and return focus to the editor on cancel. Clear Replace mode when closing Find.
-- Keep Go to Symbol results tied to their source tab, page, and project scope. Discard stale results after switching or editing documents.
-- Give same-stem projects separate workspace files. Preserve legacy drafts and report their location when more than one project could own them.
-- Finish older autosaves before publishing a project save or switch. Run the outgoing session checkpoint in the background and keep the current workspace if it changes during the switch.
-- Preserve the original disk version and unsaved encoding when reopening project drafts. Refuse to overwrite an existing file when a legacy draft lacks that version, and reject changed disk sources when capturing paged drafts.
+- Harden launch handoffs, recovery files, and extension storage.
+- Preserve unsaved edits through workspace switches and keep saves working when File History is busy.
+- Improve PDF worker reliability and verify older managed language-server installs before launching them.
 
 ## [0.8.4] - 2026-12-18
 
