@@ -1,18 +1,36 @@
 //! `hedit -w`: signal the waiting terminal once the files are closed.
 use super::pdf_viewer::TabTarget;
 use super::*;
+#[cfg(test)]
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 pub(super) struct Wait {
     /// The files to wait for; empty waits for the window to close.
     paths: Vec<PathBuf>,
     /// Created to release the terminal.
-    file: PathBuf,
+    marker: Marker,
     /// IDs of opened files, which stay stable through rename and Save As.
     documents: std::collections::HashSet<TabTarget>,
     seen: std::collections::HashSet<PathBuf>,
     since: Instant,
     retry_release: bool,
+}
+
+enum Marker {
+    Launch(hedit::ipc::WaitHandoff),
+    #[cfg(test)]
+    TestPath(PathBuf),
+}
+
+impl Marker {
+    fn release(&self) -> bool {
+        match self {
+            Self::Launch(marker) => marker.complete(),
+            #[cfg(test)]
+            Self::TestPath(file) => release(file),
+        }
+    }
 }
 
 /// The path part of `file:line:column`, resolved like an open file's path.
@@ -40,8 +58,17 @@ fn resolve(path: &Path) -> PathBuf {
         .unwrap_or(path)
 }
 
+#[cfg(test)]
 fn release(file: &Path) -> bool {
-    std::fs::write(file, b"closed").is_ok()
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)
+    {
+        Ok(mut marker) => marker.write_all(b"closed").is_ok(),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => file.exists(),
+        Err(_) => false,
+    }
 }
 
 fn open_targets<'a>(
@@ -77,10 +104,19 @@ impl Wait {
 
 impl HeditApp {
     /// Release `file` once every one of `paths` has been opened and closed.
+    #[cfg(test)]
     pub fn wait_for(&mut self, paths: &[PathBuf], file: PathBuf) {
+        self.add_wait(paths, Marker::TestPath(file));
+    }
+
+    pub fn wait_for_handoff(&mut self, paths: &[PathBuf], marker: hedit::ipc::WaitHandoff) {
+        self.add_wait(paths, Marker::Launch(marker));
+    }
+
+    fn add_wait(&mut self, paths: &[PathBuf], marker: Marker) {
         let mut wait = Wait {
             paths: paths.iter().map(|p| resolve(p)).collect(),
-            file,
+            marker,
             documents: Default::default(),
             seen: Default::default(),
             since: Instant::now(),
@@ -118,7 +154,7 @@ impl HeditApp {
             let gave_up = !loading && wait.since.elapsed() > Duration::from_secs(5);
             let resolved = wait.paths.iter().all(|path| wait.seen.contains(path));
             if resolved || gave_up || wait.retry_release {
-                wait.retry_release = !release(&wait.file);
+                wait.retry_release = !wait.marker.release();
                 return wait.retry_release;
             }
             true
@@ -127,7 +163,7 @@ impl HeditApp {
     /// Release every wait, as the window closes.
     pub(super) fn release_waits(&mut self) {
         for wait in self.waits.drain(..) {
-            let _ = release(&wait.file);
+            let _ = wait.marker.release();
         }
     }
     /// When to check again for files that have not opened yet.
@@ -143,6 +179,29 @@ impl HeditApp {
 mod tests {
     use super::*;
     use crate::app::{close::Choice, tests::finish_app_job};
+
+    #[test]
+    fn releasing_a_wait_preserves_an_existing_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wait-marker");
+        std::fs::write(&path, "existing content").unwrap();
+
+        assert!(release(&path));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "existing content");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn releasing_a_wait_leaves_an_existing_link_intact() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("missing");
+        let path = directory.path().join("wait-marker");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert!(!release(&path));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_link(path).unwrap(), target);
+    }
 
     #[test]
     fn a_remote_wait_preserves_the_remote_path_and_removes_location_suffixes() {

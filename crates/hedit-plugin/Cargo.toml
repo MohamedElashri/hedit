@@ -1,6 +1,6 @@
 [package]
 name = "hedit-plugin"
-version = "0.8.4"
+version = "0.8.5"
 edition = "2021"
 rust-version = "1.99"
 license = "MIT"
@@ -15,6 +15,7 @@ test-support = []
 fuzzing = []
 
 [dependencies]
+hedit-protocol = { path = "../hedit-protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.4"

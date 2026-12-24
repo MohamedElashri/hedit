@@ -216,16 +216,16 @@ impl Renderer {
         run: &Run,
         cell: egui::Vec2,
         font_size: f32,
-        editor: Option<&(Vec<u8>, u32)>,
+        editor: Option<&egui::FontData>,
     ) -> Option<egui::TextureHandle> {
         let candidates = editor
-            .map(|(data, index)| (data.as_slice(), *index))
+            .map(|font| (font.bytes(), font.index))
             .into_iter()
             .chain(std::iter::once((ARABIC, 0)))
             .chain(
                 settings_store::fallback_fonts()
                     .iter()
-                    .map(|(_, data, index)| (*data, *index)),
+                    .map(|(_, font)| (font.bytes(), font.index)),
             );
         let (data, index) = candidates.into_iter().find(|(data, index)| {
             rustybuzz::Face::from_slice(data, *index).is_some_and(|face| {

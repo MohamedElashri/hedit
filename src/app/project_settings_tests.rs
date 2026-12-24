@@ -19,6 +19,7 @@ fn fixture() -> (tempfile::TempDir, egui::Context, HeditApp, PathBuf) {
     app.quality.project_path = Some(path.clone());
     app.quality.project_settings = serde_json::from_value(definition["settings"].clone()).unwrap();
     app.execute(&ctx, Command::ProjectSettings);
+    super::tests::finish_app_job(&mut app, &ctx);
     (directory, ctx, app, path)
 }
 
@@ -65,7 +66,7 @@ fn gui_edits_and_json_round_trip_without_losing_overrides_or_metadata() {
     );
     app.workspace.open[app.workspace.active].set_language(Some(syntax::Language::Rust));
     assert_eq!(
-        app.formatting().unwrap().trim_trailing_whitespace,
+        app.formatting_for(None).unwrap().trim_trailing_whitespace,
         Some(false)
     );
     app.quality
@@ -78,7 +79,7 @@ fn gui_edits_and_json_round_trip_without_losing_overrides_or_metadata() {
     app.sync_project_settings_gui();
     app.save_project_settings_draft().unwrap();
     assert_eq!(
-        app.formatting().unwrap().trim_trailing_whitespace,
+        app.formatting_for(None).unwrap().trim_trailing_whitespace,
         Some(true),
         "Inherit uses the project default"
     );
@@ -97,11 +98,13 @@ fn closing_preserves_an_unsaved_project_settings_draft_without_applying_it() {
     assert_eq!(std::fs::read(path).unwrap(), before);
     assert_eq!(app.quality.project_settings.formatting.indent_size, Some(4));
     app.execute(&ctx, Command::ProjectSettings);
+    super::tests::finish_app_job(&mut app, &ctx);
     assert_eq!(
         app.quality.project_editor.draft.formatting.indent_size,
         Some(8)
     );
-    app.open_project_settings();
+    app.open_project_settings(&ctx);
+    super::tests::finish_app_job(&mut app, &ctx);
     assert_eq!(
         app.quality.project_editor.draft.formatting.indent_size,
         Some(4)
@@ -147,7 +150,8 @@ fn project_utf8_choices_control_the_saved_byte_order_mark() {
     std::fs::write(&path, b"\xef\xbb\xbfcafe\n").unwrap();
     app.open(&ctx, Some(path.clone()));
     tests::finish_app_job(&mut app, &ctx);
-    app.open_project_settings();
+    app.open_project_settings(&ctx);
+    super::tests::finish_app_job(&mut app, &ctx);
     for (charset, expected) in [
         ("utf-8", b"cafe\n".as_slice()),
         ("utf-8-bom", b"\xef\xbb\xbfcafe\n".as_slice()),
@@ -202,6 +206,7 @@ fn invalid_json_is_kept_when_switching_to_gui() {
     let ctx = egui::Context::default();
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
     app.execute(&ctx, Command::ProjectSettings);
+    super::tests::finish_app_job(&mut app, &ctx);
     app.switch_project_settings_view(View::Json);
     for draft in ["{ invalid draft", r#"{"formatting":{"indent_size":0}}"#] {
         app.quality.settings_json = draft.into();

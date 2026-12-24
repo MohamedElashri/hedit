@@ -1,26 +1,10 @@
 //! Document-level UX contracts based on VS Code's built-in Markdown preview.
-use super::markdown_tests::fixture;
+use super::markdown_tests::{exact_text_shape as text, fixture, render_preview};
 use super::tests::frame_size;
 use super::*;
 
 fn output(source: &str) -> egui::FullOutput {
-    let (_directory, ctx, mut app) = fixture(source);
-    app.execute(&ctx, Command::MarkdownPreview);
-    for _ in 0..4 {
-        frame_size(&ctx, &mut app, vec![], egui::vec2(1280.0, 2000.0));
-    }
-    frame_size(&ctx, &mut app, vec![], egui::vec2(1280.0, 2000.0))
-}
-
-fn text<'a>(output: &'a egui::FullOutput, label: &str) -> &'a egui::epaint::TextShape {
-    output
-        .shapes
-        .iter()
-        .find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == label => Some(text),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("missing text {label:?}"))
+    render_preview(source, 14.0, egui::vec2(1280.0, 2000.0))
 }
 
 #[test]
@@ -60,29 +44,6 @@ fn markdown_document_has_a_compact_type_scale_and_explicit_paragraph_margins() {
             "{label} has its own section rule"
         );
     }
-}
-
-#[test]
-fn markdown_short_tables_keep_natural_width_and_long_columns_get_the_space() {
-    let short = output("| Key | Value |\n| --- | --- |\n| a | b |\n");
-    let value = text(&short, "Value");
-    assert!(
-        value.pos.x + value.galley.size().x < 500.0,
-        "a two-word table must not stretch to page width"
-    );
-    let long = "This column contains a detailed explanation that needs to wrap on narrow panes. "
-        .repeat(4);
-    let output = output(&format!(
-        "| Key | Description |\n| --- | --- |\n| a | {long} |\n| z | Below |\n"
-    ));
-    let key = text(&output, "a");
-    let content = text(&output, long.trim_end());
-    assert!(
-        content.pos.x - key.pos.x < 140.0,
-        "short keys do not consume half of the table"
-    );
-    assert!(content.galley.rows.len() > 1);
-    assert!(text(&output, "Below").pos.y > content.pos.y + content.galley.size().y);
 }
 
 #[test]

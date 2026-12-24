@@ -5,7 +5,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
-    io::{Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -16,6 +16,7 @@ use std::{
 };
 
 const OUTPUT_LIMIT: usize = 24 * 1024 * 1024;
+const PREVIEW_LIMIT: u64 = 2 * 1024 * 1024;
 pub type Result<T> = std::result::Result<T, String>;
 mod inspect;
 mod notebooks;
@@ -139,6 +140,10 @@ impl Git {
         stdin.rewind().map_err(|e| e.to_string())?;
         let mut command = Command::new("git");
         command.args(["--no-pager", "-c", "color.ui=false"]);
+        if matches!(invocation, Invocation::Passive) && args == ["rev-parse", "--show-toplevel"] {
+            // Discovery recognizes Git's ordinary no-repository diagnostic.
+            command.env("LC_ALL", "C");
+        }
         // --literal-pathspecs is inherited by Git's own subprocesses. Applying
         // it to `stash` prevents Git 2.43 from cleaning saved untracked files.
         // Only path-taking commands need it; ref/remote commands have no paths.
@@ -565,19 +570,12 @@ impl Git {
 
         if selection.kind == DiffKind::Conflict {
             let path = safe_path(root, &selection.path)?;
-            let metadata = std::fs::symlink_metadata(&path).ok();
-            if metadata
-                .as_ref()
-                .is_some_and(|m| !m.is_file() || m.len() > 2 * 1024 * 1024)
-            {
-                return Err(
-                    "Resolve this link, submodule, or large conflict in the editor or a terminal."
-                        .into(),
-                );
-            }
-            let working = match std::fs::read(&path) {
+            let working = match read_worktree_preview(&path) {
                 Ok(bytes) => bytes,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+                Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+                Err(e) if unavailable_preview(&e) => {
+                    return Err("Resolve this link, submodule, or large conflict in the editor or a terminal.".into());
+                }
                 Err(e) => return Err(e.to_string()),
             };
             let mut sides = Vec::new();
@@ -586,7 +584,7 @@ impl Git {
                 object.push(selection.path.as_os_str());
                 let output = self.run(root, &["show".into(), object], None, false)?;
                 sides.push(if output.success {
-                    if output.stdout.len() > 2 * 1024 * 1024 || output.stdout.contains(&0) { return Err("Binary or large conflict. Resolve it in the editor or a terminal, then stage the file.".into()); }
+                    if output.stdout.len() as u64 > PREVIEW_LIMIT || output.stdout.contains(&0) { return Err("Binary or large conflict. Resolve it in the editor or a terminal, then stage the file.".into()); }
                     Some(String::from_utf8(output.stdout).map_err(|_| "This conflict is not UTF-8 text. Resolve it in the editor or a terminal.")?)
                 } else { None });
             }
@@ -658,11 +656,13 @@ impl Git {
             }
             DiffKind::Untracked => {
                 let path = safe_path(root, &selection.path)?;
-                let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-                if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 {
-                    return Ok(Diff::message("New file. Preview is unavailable for folders, links, or files larger than 2 MiB."));
-                }
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let bytes = match read_worktree_preview(&path) {
+                    Ok(bytes) => bytes,
+                    Err(e) if unavailable_preview(&e) => {
+                        return Ok(Diff::message("New file. Preview is unavailable for folders, links, or files larger than 2 MiB."));
+                    }
+                    Err(e) => return Err(e.to_string()),
+                };
                 if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
                     return Ok(Diff::message(
                         "New binary file. Use Stage file to include it in the next commit.",
@@ -1405,6 +1405,25 @@ fn safe_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     }
     Ok(path)
 }
+
+fn read_worktree_preview(path: &Path) -> io::Result<Vec<u8>> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose a regular file.",
+        ));
+    }
+    let file = crate::file_io::open_regular_nofollow(path)?;
+    crate::file_io::read_bounded(file, PREVIEW_LIMIT)
+}
+
+fn unavailable_preview(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+    )
+}
+
 fn backup_file(path: &Path, directory: &Path) -> Result<Option<PathBuf>> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1417,7 +1436,7 @@ fn backup_file(path: &Path, directory: &Path) -> Result<Option<PathBuf>> {
         .prefix("git-file-")
         .tempfile_in(directory)
         .map_err(|e| e.to_string())?;
-    let mut source = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut source = crate::file_io::open_regular_nofollow(path).map_err(|e| e.to_string())?;
     std::io::copy(&mut source, &mut copy).map_err(|e| e.to_string())?;
     copy.as_file().sync_all().map_err(|e| e.to_string())?;
     let (_, saved) = copy.keep().map_err(|e| e.to_string())?;

@@ -17,10 +17,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / 'extensions/pdf'
 TARGETS = {
-    'linux-x86_64': ('x86_64-unknown-linux-gnu',),
-    'linux-aarch64': ('aarch64-unknown-linux-gnu',),
-    'macos-universal': ('aarch64-apple-darwin', 'x86_64-apple-darwin'),
-    'windows-x86_64': ('x86_64-pc-windows-msvc',),
+    'linux-x86_64': 'x86_64-unknown-linux-gnu',
+    'linux-aarch64': 'aarch64-unknown-linux-gnu',
+    'macos-aarch64': 'aarch64-apple-darwin',
+    'windows-x86_64': 'x86_64-pc-windows-msvc',
 }
 MAX_BINARY = 64 * 1024 * 1024
 
@@ -74,39 +74,10 @@ def check_target(target, source, size):
                          and struct.unpack_from('<H', pe, 22)[0] & 0x2002 == 2
                          and struct.unpack_from('<H', pe, 24)[0] == 0x20B)
     else:
-        valid = is_universal_macos(source, header, size)
+        valid = (len(header) >= 32 and header.startswith(struct.pack('<II', 0xFEEDFACF, 0x0100000C))
+                 and struct.unpack_from('<I', header, 12)[0] == 2)
     if not valid:
         raise ValueError(f'The worker is not an executable for {target}.')
-
-
-def is_universal_macos(source, header, size):
-    fat = {b'\xca\xfe\xba\xbe': '>IIIII', b'\xca\xfe\xba\xbf': '>IIQQII'}
-    layout = fat.get(header[:4])
-    if layout is None or len(header) < 8:
-        return False
-    count = struct.unpack_from('>I', header, 4)[0]
-    if not 2 <= count <= 16:
-        return False
-    length = count * struct.calcsize(layout)
-    source.seek(8)
-    table = source.read(length)
-    if len(table) != length:
-        return False
-    expected = {0x01000007, 0x0100000C}
-    seen = set()
-    ranges = []
-    for cpu, subtype, offset, length, align, *_ in struct.iter_unpack(layout, table):
-        end = offset + length
-        if (cpu not in expected or (cpu, subtype) in seen or offset < 8 + len(table)
-                or length < 32 or end > size or align > 31 or offset % (1 << align)
-                or any(offset < stop and start < end for start, stop in ranges)):
-            return False
-        source.seek(offset)
-        if source.read(16) != struct.pack('<IIII', 0xFEEDFACF, cpu, subtype, 2):
-            return False
-        seen.add((cpu, subtype))
-        ranges.append((offset, end))
-    return {cpu for cpu, _ in seen} == expected
 
 
 def file_identity(info):
@@ -172,16 +143,10 @@ def write_json(path, value):
 def metadata(target, output, cargo=('cargo',)):
     command = [*cargo, 'metadata', '--locked', '--offline', '--format-version', '1',
                '--manifest-path', str(WORKER / 'Cargo.toml'), '--filter-platform']
-    locked_packages = {}
-    dependencies = {}
-    for platform in TARGETS[target]:
-        graph = json.loads(subprocess.check_output(command + [platform], cwd=ROOT))
-        locked_packages.update((item['id'], item) for item in graph['packages'])
-        for node in graph['resolve']['nodes']:
-            dependencies.setdefault(node['id'], set()).update(node['dependencies'])
+    graph = json.loads(subprocess.check_output(command + [TARGETS[target]], cwd=ROOT))
     packages = []
     refs = {}
-    for item in sorted(locked_packages.values(), key=lambda package: (package['name'], package['version'])):
+    for item in sorted(graph['packages'], key=lambda package: (package['name'], package['version'])):
         name, version = item['name'], item['version']
         refs[item['id']] = f'pkg:cargo/{name}@{version}'
         root = Path(item['manifest_path']).parent
@@ -201,8 +166,8 @@ def metadata(target, output, cargo=('cargo',)):
                 shutil.copyfile(notice, destination)
                 component['notices'].append(relative.as_posix())
         packages.append(component)
-    edges = [{'ref': refs[item], 'dependsOn': sorted(refs[dep] for dep in deps)}
-             for item, deps in dependencies.items()]
+    edges = [{'ref': refs[node['id']], 'dependsOn': sorted(refs[dep] for dep in node['dependencies'])}
+             for node in graph['resolve']['nodes']]
     components = [{'type': 'library', 'name': p['name'], 'version': p['version'],
                    'bom-ref': p['purl'], 'purl': p['purl'],
                    **({'licenses': [{'expression': p['license']}]} if p['license'] else {})}
@@ -219,8 +184,7 @@ def build_worker(output, cargo):
     target = {
         ('linux', 'x86_64'): 'linux-x86_64',
         ('linux', 'aarch64'): 'linux-aarch64',
-        ('darwin', 'arm64'): 'macos-universal',
-        ('darwin', 'x86_64'): 'macos-universal',
+        ('darwin', 'arm64'): 'macos-aarch64',
         ('win32', 'amd64'): 'windows-x86_64',
     }.get(host)
     if target is None:
@@ -229,17 +193,14 @@ def build_worker(output, cargo):
     build_dir = output.parent / 'pdf-worker-build'
     command = [*cargo, 'build', '--locked', '--release', '--manifest-path', str(WORKER / 'Cargo.toml'),
                '--target-dir', str(build_dir)]
-    if target == 'macos-universal':
-        slices = []
-        for triple in TARGETS[target]:
-            subprocess.run(command + ['--target', triple], check=True, cwd=ROOT)
-            slices.append(build_dir / triple / 'release' / binary)
-        path = build_dir / binary
-        subprocess.run(['lipo', '-create', *slices, '-output', path], check=True)
+    subprocess.run(command, check=True, cwd=ROOT)
+    path = build_dir / 'release' / binary
+    if target == 'macos-aarch64':
+        # Sign a copy so Cargo's cached worker stays untouched.
+        signed = build_dir / binary
+        shutil.copy2(path, signed)
+        path = signed
         subprocess.run(['codesign', '--force', '--sign', '-', path], check=True)
-    else:
-        subprocess.run(command, check=True, cwd=ROOT)
-        path = build_dir / 'release' / binary
     return target, path
 
 

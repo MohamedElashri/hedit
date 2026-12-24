@@ -83,7 +83,7 @@ fn wait(service: &Service, ticket: u64) -> (Result<Value, String>, Vec<Event>) {
 }
 #[test]
 fn unicode_positions_roundtrip_for_every_scalar_and_encoding() {
-    for text in ["", "abc", "a😀éאב\r\nβ\n", "عربي\n\n😀終", "\n"] {
+    for text in ["", "abc", "x\ry\r", "a😀éאב\r\nβ\n", "عربي\n\n😀終", "\n"] {
         for encoding in [
             text::Encoding::Utf8,
             text::Encoding::Utf16,
@@ -97,6 +97,7 @@ fn unicode_positions_roundtrip_for_every_scalar_and_encoding() {
                 // CRLF's interior is not a valid LSP content position.
                 if text[byte..].starts_with('\n') && byte > 0 && text.as_bytes()[byte - 1] == b'\r'
                 {
+                    assert!(encoding.position(text, scalar).is_err());
                     continue;
                 }
                 let pos = encoding.position(text, scalar).unwrap();
@@ -380,6 +381,7 @@ fn manager_rejects_invalid_ids_configurations_and_forged_receipts() {
         source: "fake".into(),
         directory: "install-fake".into(),
         executable: "server".into(),
+        executable_digest: None,
         arguments: vec![],
     });
     manager.configure("fixture", r).unwrap();

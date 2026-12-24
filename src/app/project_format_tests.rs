@@ -45,6 +45,7 @@ fn unsuccessful_project_save_does_not_replace_existing_companion_data() {
     drain(&mut app, &ctx);
     assert!(app.error.is_some() && path.is_dir());
     assert_eq!(fs::read_to_string(companion).unwrap(), "{}\n");
+    assert!(!hedit::projects::workspace_path(&path).exists());
 }
 
 #[test]
@@ -57,6 +58,30 @@ fn a_project_without_personal_state_does_not_change_word_wrap() {
     app.load_project(&ctx, Some(path));
     finish_app_job(&mut app, &ctx);
     assert!(app.settings.word_wrap);
+}
+
+#[test]
+fn opening_a_project_with_ambiguous_legacy_drafts_records_a_recovery_warning() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("work.hedit-project");
+    let legacy = path.with_extension("hedit-workspace");
+    fs::write(&path, "{}").unwrap();
+    fs::write(path.with_extension("custom"), "{}").unwrap();
+    let original = br#"{"wrap":false}"#;
+    fs::write(&legacy, original).unwrap();
+    let (ctx, mut app) = app_at(d.path());
+    app.settings.word_wrap = true;
+
+    app.load_project(&ctx, Some(path.clone()));
+    finish_app_job(&mut app, &ctx);
+
+    assert_eq!(app.quality.project_path, Some(path.canonicalize().unwrap()));
+    assert_eq!(
+        app.notifications.unread_kind(),
+        notifications::Kind::Warning
+    );
+    assert!(app.settings.word_wrap);
+    assert_eq!(fs::read(legacy).unwrap(), original);
 }
 
 #[test]

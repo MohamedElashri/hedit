@@ -19,8 +19,7 @@ cargo build --release --locked -p hedit-remote
 ```
 
 `make dev` and `make build` include the PDF viewer worker. On macOS these
-commands require Xcode tools and both Rust targets
-(`rustup target add aarch64-apple-darwin x86_64-apple-darwin`).
+commands run on Apple Silicon and require Xcode tools.
 Plain Cargo builds include the worker when `HEDIT_BUNDLED_PDF` points to a
 [staged worker and manifest](docs/extensions.md#package-the-pdf-viewer).
 
@@ -30,9 +29,10 @@ CI). Override with `ZIG` or select the setup interpreter with `PYTHON`. First se
 needs network access and pip. Offline builds can supply `GHOSTTY_SOURCE_DIR` and
 `GHOSTTY_ZIG_SYSTEM_DIR`; see the [bindings build instructions](https://github.com/Uzaaft/libghostty-rs#building).
 
-Launches detach after window readiness; later errors go to the session's
-`hedit.log`. Isolate GUI tests with a fresh session and temporary XDG
-config/data/cache/state roots.
+The launcher returns once the window is ready. It opens the session's
+`hedit.log` as a regular file before reading stdin. The child writes diagnostics
+there. Isolate GUI tests with a fresh session and temporary XDG config, data,
+cache, and state roots.
 
 ## Build storage and cleanup
 
@@ -57,7 +57,7 @@ directory, which also contains worktree-specific fixtures and reports.
 make build-space                              # All registered worktrees
 make clean-incremental                        # Keep compiled dependencies
 make clean-dev                                # Discard dev/test compiler output
-make clean-release                            # Discard release/universal slices
+make clean-release                            # Discard release output
 make clean                                    # Both, in the current worktree
 make clean-worktrees                          # Preview all compiler output
 make clean-worktrees CLEAN_KIND=incremental APPLY=1
@@ -76,7 +76,7 @@ an investigation; they are not automatically deleted.
 Disabling incremental compilation trades some edit/rebuild speed for disk space.
 Use `CARGO_INCREMENTAL=1 make dev` when that cache is worthwhile, then clear it
 afterwards. Routine editor builds use the host architecture. `make macos`
-remains the universal release build. Prefer focused crate tests while iterating,
+builds the Apple Silicon release. Prefer focused crate tests while iterating,
 and run the full platform checks before submitting application changes.
 
 ## Checks
@@ -97,7 +97,7 @@ required platform checks.
 | `make test-renderer` | Patched egui/epaint tests |
 | `make test-remote` | Headless helper and recovery tests |
 | `make test-remote-live` | Disposable SSH, crashes, reconnects; requires `sshd` |
-| `cargo test --locked --no-default-features` | Without terminal support |
+| `(umask 077 && cargo test --locked --no-default-features)` | Without terminal support on Unix, with private session fixtures |
 | `make test-macos` | macOS-applicable tests |
 | `make workflow-lint` | Actions checks; requires `actionlint` |
 | `make help` | Targets and overrides |
@@ -252,7 +252,7 @@ pinned verifier for supported platforms.
 For cross-platform development before a tag is published, build the remote
 helper from the editor's checkout for the target host. Place it next to the
 editor in `ssh-helpers/hedit-remote-<version>-linux-<arch>` or
-`ssh-helpers/hedit-remote-<version>-macos-universal`. These local files have
+`ssh-helpers/hedit-remote-<version>-macos-aarch64`. These local files have
 the same trust as the editor installation. The host checks both the package
 and setup protocol versions before installing a helper. Use a new version tag
 when shipping a protocol change so its signed assets can be fetched by that build.
@@ -570,18 +570,18 @@ glibc and GPU drivers come from the host. Managed packages disable in-app replac
 
 ## macOS builds
 
-Install Xcode command-line tools, then:
+On Apple Silicon, install Xcode command-line tools. Run the tests and package the app:
 
 ```sh
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
+rustup target add aarch64-apple-darwin
 make test-macos
 make macos
 ```
 
-The universal app targets macOS 11+. Packaging verifies both slices/resources,
-signs, verifies, and checksums the ZIP. Default signing is ad hoc, not notarized;
+The Apple Silicon app targets macOS 11+. Packaging verifies the ARM64 binaries,
+signs the bundle, and checksums the ZIP. Default signing is ad hoc.
 `--identity` on `scripts/package-macos.py` selects a Developer ID. CI checks the
-shipped executable/signature; desktop checks cover clipboard, scaling,
+shipped executable and signature. Desktop checks cover clipboard, scaling,
 accessibility, dialogs, and windows.
 
 ## Windows builds
@@ -645,7 +645,7 @@ offline documentation and extension examples shared by all three packagers and
 
 Release validation and packaging run in parallel. Once both succeed, the tag
 workflow publishes Linux x86-64/ARM64 tarballs, DEB/RPM/AppImage packages,
-a universal macOS ZIP, and a Windows x86-64 ZIP with checksums and changelog notes.
+an Apple Silicon macOS ZIP, and a Windows x86-64 ZIP with checksums and changelog notes.
 Hyphenated tags are prereleases. Manual workflows build without publishing.
 
 The release workflow signs the asset digests with GitHub artifact attestations.
@@ -653,7 +653,8 @@ The updater pins verification to that workflow and the exact release tag before
 unpacking. It also checks asset checksums, archive paths, candidate versions, and
 the macOS bundle signature. macOS swaps the whole bundle. Keep rollback and
 checkpoint behavior intact.
-The installer is served from `main`; keep published asset names compatible.
+The installer is served from `main` and can still select older signed universal
+macOS archives when running on Apple Silicon.
 
 ## Provenance and license
 

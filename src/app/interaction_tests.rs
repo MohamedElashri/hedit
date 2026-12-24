@@ -259,9 +259,15 @@ fn coalesced_selection_replacement_and_undo_preserve_crlf_and_clear_secondary_cu
         ),
     );
     assert!(app.active().view.selections.is_empty());
-    assert_ne!(app.active().view.anchor, app.active().view.head);
+    let view = &app.active().view;
+    let (start, end) = (view.anchor.min(view.head), view.anchor.max(view.head));
+    assert!(start < end);
+    let splits_crlf = |at| source.as_bytes()[at - 1..at + 1] == *b"\r\n";
+    assert!(start == 0 || !splits_crlf(start));
+    assert!(end == source.len() || !splits_crlf(end));
+    let expected = format!("{}X{}", &source[..start], &source[end..]);
     frame(&ctx, &mut app, vec![egui::Event::Text("X".into())]);
-    assert_ne!(app.active().page.text, source);
+    assert_eq!(app.active().page.text, expected);
     app.execute(&ctx, Command::Undo);
     crate::app::tests::finish_app_job(&mut app, &ctx);
     frame(&ctx, &mut app, vec![]);
@@ -271,7 +277,7 @@ fn coalesced_selection_replacement_and_undo_preserve_crlf_and_clear_secondary_cu
 #[test]
 fn coalesced_rtl_drag_maps_expanded_tabs_back_to_source_characters() {
     let (_dir, ctx, mut app) = app("\tשלום α🦀\r\nnext\r\n");
-    settings_store::fallback_fonts();
+    settings_store::initialize_fallback_fonts();
     settings_store::set_editor_font(&ctx, None);
     for _ in 0..3 {
         frame(&ctx, &mut app, vec![]);

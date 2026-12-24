@@ -102,9 +102,15 @@ fn failed_folder_duplication_leaves_no_partial_destination_and_can_be_retried() 
     let target = root.path().join("copy");
     let error = folder::duplicate_path(&source, &target).unwrap_err();
     assert!(error.contains("symlinks"), "{error}");
-    assert!(
-        !target.exists(),
+    assert_eq!(
+        fs::symlink_metadata(&target).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound,
         "a failed copy must not occupy the requested destination"
+    );
+    assert_eq!(fs::read_link(source.join("link")).unwrap(), outside);
+    assert_eq!(
+        fs::read_to_string(source.join("keep.txt")).unwrap(),
+        "complete original"
     );
     assert_eq!(fs::read_to_string(&outside).unwrap(), "outside data");
     fs::remove_file(source.join("link")).unwrap();
@@ -129,7 +135,9 @@ fn failed_folder_duplication_leaves_no_partial_destination_and_can_be_retried() 
 #[test]
 fn creation_refuses_overwrites_and_path_traversal() {
     let root = tempfile::tempdir().unwrap();
-    let parent = root.path().to_str().unwrap().to_owned();
+    let inside = root.path().join("inside");
+    fs::create_dir(&inside).unwrap();
+    let parent = inside.to_str().unwrap().to_owned();
     let path = folder::create_file(parent.clone(), "notes.rs".into()).unwrap();
     fs::write(&path, "keep this").unwrap();
     assert!(folder::create_file(parent.clone(), "notes.rs".into()).is_err());
@@ -141,6 +149,13 @@ fn creation_refuses_overwrites_and_path_traversal() {
     }
     let sub = folder::create_folder(parent, "sources".into()).unwrap();
     assert!(std::path::Path::new(&sub).is_dir());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    let mut names: Vec<_> = fs::read_dir(&inside)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["notes.rs", "sources"]);
 }
 
 #[test]
@@ -324,7 +339,8 @@ fn exclusion_patterns_hide_folders_and_files_everywhere() {
     let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["keep.txt"]);
     let all = folder::quick_open(root.path().into(), "").unwrap();
-    assert!(all.entries.iter().all(|e| e.name == "keep.txt"));
+    let names: Vec<_> = all.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["keep.txt"]);
     assert!(folder::set_excludes(&["[".into()], &[])
         .unwrap_err()
         .contains("Invalid pattern"));
@@ -410,19 +426,26 @@ fn case_only_rename_preserves_entries_and_never_replaces_distinct_names() {
 
 #[cfg(unix)]
 #[test]
-fn duplicate_preserves_directory_mode() {
+fn duplicate_preserves_file_and_directory_modes() {
     use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
     let source = d.path().join("source");
     let target = d.path().join("copy");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("notes.txt"), "notes").unwrap();
+    fs::set_permissions(source.join("notes.txt"), fs::Permissions::from_mode(0o640)).unwrap();
     fs::set_permissions(&source, fs::Permissions::from_mode(0o710)).unwrap();
     folder::duplicate_path(&source, &target).unwrap();
     assert_eq!(
-        fs::metadata(target).unwrap().permissions().mode() & 0o777,
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
         0o710
     );
+    let copied = target.join("notes.txt");
+    assert_eq!(
+        fs::metadata(&copied).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(fs::read_to_string(copied).unwrap(), "notes");
 }
 
 #[cfg(unix)]

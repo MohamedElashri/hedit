@@ -49,6 +49,11 @@ fn image_bytes(target: Target, content: u8) -> Vec<u8> {
             image[24..32].copy_from_slice(&4096u64.to_le_bytes());
             image[52..54].copy_from_slice(&64u16.to_le_bytes());
         }
+        Target::MacosAarch64 => {
+            image[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+            image[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+            image[12..16].copy_from_slice(&2u32.to_le_bytes());
+        }
         Target::MacosUniversal => {
             image[..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
             image[4..8].copy_from_slice(&2u32.to_be_bytes());
@@ -154,6 +159,7 @@ fn api_six_is_closed_and_checks_all_artifact_targets() {
     let mut full = source.clone();
     for target in [
         Target::LinuxAarch64,
+        Target::MacosAarch64,
         Target::MacosUniversal,
         Target::WindowsX86_64,
     ] {
@@ -199,6 +205,24 @@ fn api_six_is_closed_and_checks_all_artifact_targets() {
     let mut invalid = source;
     invalid["commands"] = json!([]);
     assert!(manifest::parse_manifest(&invalid.to_string()).is_err());
+}
+
+#[test]
+fn apple_silicon_prefers_native_artifacts_and_keeps_legacy_approvals_valid() {
+    let arm = Target::MacosAarch64;
+    let legacy = Target::MacosUniversal;
+    let mut definition = manifest_value(legacy, &image_bytes(legacy, 1));
+    let parsed = Definition::parse(&definition.to_string()).unwrap();
+    assert_eq!(parsed.artifact(arm).unwrap().0, legacy);
+    assert!(parsed.artifact(Target::LinuxAarch64).is_none());
+
+    let image = image_bytes(arm, 2);
+    definition["viewer"]["artifacts"][arm.name()] =
+        manifest_value(arm, &image)["viewer"]["artifacts"][arm.name()].clone();
+    let parsed = Definition::parse(&definition.to_string()).unwrap();
+    let (selected, artifact) = parsed.artifact(arm).unwrap();
+    assert_eq!(selected, arm);
+    assert_eq!(artifact.sha256, manifest::digest(&image));
 }
 
 #[test]

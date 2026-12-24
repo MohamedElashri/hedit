@@ -185,7 +185,7 @@ fn archived_output_opens_the_original_run_and_expired_logs_keep_the_message() {
         app.notifications.log(expected),
         Some("Captured build output for run 10")
     );
-    assert!(!app.build.open);
+    assert_ne!(app.active_panel(), Some(workbench_panel::Panel::Output));
 }
 
 #[test]
@@ -867,6 +867,50 @@ fn filtering_history_leaves_hidden_alerts_unread() {
 }
 
 #[test]
+fn notification_filter_and_log_keep_keyboard_input_out_of_the_editor() {
+    let (_directory, ctx, mut app) = fixture();
+    frame(&ctx, &mut app, vec![]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Text("Unsaved work".into())],
+    );
+    assert_eq!(app.active().page.text, "Unsaved work");
+    assert!(app.active().page.info.dirty);
+    let revision = app.active().page.info.revision;
+
+    app.publish_notification(
+        Event {
+            scope: Scope::Editor,
+            kind: Kind::Success,
+            message: "Captured report".into(),
+            context: None,
+            action: None,
+        },
+        Some("report output".into()),
+    );
+    app.notifications.tab = Tab::History;
+    app.execute(&ctx, Command::Notifications);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    frame(&ctx, &mut app, vec![egui::Event::Text("Captured".into())]);
+    assert_eq!(app.notifications.query, "Captured");
+    assert_eq!(app.active().page.info.revision, revision);
+
+    click_label(&ctx, &mut app, "Open log");
+    assert!(app.notifications.shown_log.is_some());
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(app.notifications.shown_log.is_none());
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![egui::Event::Text(" report".into())]);
+    assert_eq!(app.notifications.query, "Captured report");
+    assert_eq!(app.active().page.text, "Unsaved work");
+    assert_eq!(app.active().page.info.revision, revision);
+}
+
+#[test]
 fn long_alert_keeps_details_reachable_in_narrow_git_review() {
     let (_dir, ctx, mut app) = fixture();
     app.settings.show_folders = false;
@@ -904,7 +948,7 @@ fn replaced_build_output_cannot_be_opened_from_history() {
     app.build.run_id += 1;
     assert!(!action.available(&app));
     app.notification_action(&ctx, action);
-    assert!(!app.build.open);
+    assert_ne!(app.active_panel(), Some(workbench_panel::Panel::Output));
 }
 
 #[test]
@@ -1025,6 +1069,20 @@ fn clearing_history_does_not_dismiss_recovery_errors_or_cancel_work() {
 #[test]
 fn dismissing_recovery_in_notifications_keeps_the_retry_after_clearing_history() {
     let (_dir, ctx, mut app) = fixture();
+    // Let startup recovery persist before simulating a later checkpoint failure.
+    app.checkpoint(&ctx);
+    let started = Instant::now();
+    while app.checkpoint_pending {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            app.error
+        );
+        frame(&ctx, &mut app, vec![]);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.generation, app.persisted);
+    assert!(app.error.is_none());
     app.checkpoint_failed("Scratch storage is full".into());
     app.toggle_notifications();
     for _ in 0..3 {

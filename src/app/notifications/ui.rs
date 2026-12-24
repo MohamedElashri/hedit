@@ -16,8 +16,13 @@ impl State {
         let Some((id, page)) = self.shown_log else {
             return;
         };
-        if ui.small_button("Back to notifications").clicked() {
+        let back = ui.small_button("Back to notifications");
+        if std::mem::take(&mut self.focus_requested) {
+            back.request_focus();
+        }
+        if back.clicked() {
             self.shown_log = None;
+            self.focus_requested = true;
             return;
         }
         let Some(text) = self.log(id) else {
@@ -103,16 +108,21 @@ impl HeditApp {
         } else {
             RichText::new(label).color(self.notifications.unread_kind().color(&self.theme))
         };
-        if ui
+        let response = ui
             .add(
                 egui::Button::new(text)
                     .small()
                     .selected(self.notifications.open),
             )
-            .on_hover_text("Show notification history and running work")
-            .clicked()
-        {
+            .on_hover_text("Show notification history and running work");
+        if response.clicked() {
+            if !self.notifications.open {
+                overlays::record_opener(&response, overlays::Overlay::Notifications);
+            }
             self.toggle_notifications();
+            if !self.notifications.open {
+                response.request_focus();
+            }
         }
     }
 
@@ -310,13 +320,16 @@ impl HeditApp {
                                 );
                             }
                         });
-                    ui.add(
+                    let search = ui.add(
                         egui::TextEdit::singleline(&mut self.notifications.query)
                             .id_salt("notification-search")
                             .hint_text("Filter notifications")
                             .char_limit(256)
                             .desired_width(176.0),
                     );
+                    if std::mem::take(&mut self.notifications.focus_requested) {
+                        search.request_focus();
+                    }
                     if self.notifications.tab == Tab::History {
                         clear = ui
                             .add_enabled(
@@ -475,6 +488,9 @@ impl HeditApp {
                     });
             });
         self.notifications.open = open;
+        if !open {
+            self.restore_transient_focus(ctx, overlays::Overlay::Notifications);
+        }
         if ctx.input(|input| input.focused) {
             let top = ctx.top_layer_id();
             for (id, center, layer) in read {
@@ -496,6 +512,7 @@ impl HeditApp {
         }
         if let Some(id) = open_log {
             self.notifications.shown_log = Some((id, 0));
+            self.notifications.focus_requested = true;
         }
         if clear {
             self.notifications.clear_history();

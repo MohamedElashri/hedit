@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn saved_search_submenu_keeps_focus_while_naming_a_preset() {
-        use crate::app::tests::{click_label, frame};
+        use crate::app::tests::{click_at, click_label, frame, sidebar_options_rect};
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("project");
         std::fs::create_dir(&root).unwrap();
@@ -265,7 +265,9 @@ mod tests {
         app.set_folder(hedit::folder::read_directory(root).unwrap());
         app.show_search_sidebar();
         app.quality.folder_query = "TODO".into();
-        click_label(&ctx, &mut app, "More…");
+        let output = frame(&ctx, &mut app, vec![]);
+        let options = sidebar_options_rect(&ctx, &output, "search-sidebar");
+        click_at(&ctx, &mut app, options.center(), egui::vec2(1280.0, 820.0));
         click_label(&ctx, &mut app, "Saved Searches");
         click_label(&ctx, &mut app, "Search name");
         frame(

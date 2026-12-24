@@ -24,7 +24,12 @@ fn brace_glob_filter_keeps_commas_inside_alternatives() {
     fs::write(d.path().join("notes.md"), "needle").unwrap();
     fs::write(d.path().join("notes.txt"), "needle").unwrap();
     let results = search_files(d.path().into(), "*.{rs,md}", HashMap::new()).unwrap();
-    assert_eq!(results.hits.len(), 2);
+    let paths: Vec<_> = results
+        .hits
+        .iter()
+        .map(|hit| hit.path.file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["notes.md", "notes.rs"]);
 }
 
 #[test]
@@ -40,18 +45,28 @@ fn unsaved_named_files_honor_git_info_exclude() {
         .success());
     fs::write(root.join(".git/info/exclude"), "ignored-*.txt\n").unwrap();
     fs::write(root.join("ignored-disk.txt"), "needle").unwrap();
+    let included_disk = root.join("included-disk.txt");
+    let included_draft = root.join("included-draft.txt");
+    fs::write(&included_disk, "needle").unwrap();
     let control = search_files(root.clone(), "*.txt", HashMap::new()).unwrap();
-    assert!(control.hits.is_empty());
+    assert_eq!(control.hits.len(), 1);
+    assert_eq!(control.hits[0].path, included_disk);
     let results = search_files(
         root.clone(),
         "*.txt",
-        HashMap::from([(root.join("ignored-draft.txt"), "needle".into())]),
+        HashMap::from([
+            (root.join("ignored-draft.txt"), "needle".into()),
+            (included_draft.clone(), "needle".into()),
+        ]),
     )
     .unwrap();
-    assert!(
-        results.hits.is_empty(),
-        "ignored draft appeared in search: {:?}",
-        results.hits
+    assert_eq!(
+        results
+            .hits
+            .iter()
+            .map(|hit| hit.path.as_path())
+            .collect::<Vec<_>>(),
+        [included_disk.as_path(), included_draft.as_path()]
     );
 }
 
@@ -68,6 +83,10 @@ fn folder_named_like_workspace_state_remains_searchable() {
         .any(|e| e.name == "archive.hedit-workspace"));
     let results = search_files(d.path().into(), "*.txt", HashMap::new()).unwrap();
     assert_eq!(results.hits.len(), 1);
+    assert_eq!(
+        results.hits[0].path,
+        nested.join("notes.txt").canonicalize().unwrap()
+    );
 }
 
 #[cfg(unix)]
@@ -78,20 +97,17 @@ fn unreadable_subfolders_contribute_to_skipped_results() {
     let locked = d.path().join("restricted");
     fs::create_dir(&locked).unwrap();
     fs::write(locked.join("notes.txt"), "needle").unwrap();
-    fs::write(d.path().join("ordinary.txt"), "needle").unwrap();
+    let ordinary = d.path().join("ordinary.txt");
+    fs::write(&ordinary, "needle").unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    assert_eq!(
-        fs::read_dir(&locked).err().unwrap().kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
+    let read_error = fs::read_dir(&locked).err().map(|error| error.kind());
     let results = search_files(d.path().into(), "*.txt", HashMap::new());
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(read_error, Some(std::io::ErrorKind::PermissionDenied));
     let results = results.unwrap();
     assert_eq!(results.hits.len(), 1);
-    assert!(
-        results.skipped > 0 || results.truncated,
-        "incomplete search was reported as complete"
-    );
+    assert_eq!(results.hits[0].path, ordinary.canonicalize().unwrap());
+    assert_eq!(results.skipped, 1);
 }
 
 #[test]

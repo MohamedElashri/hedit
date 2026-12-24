@@ -83,7 +83,7 @@ clippy: ## Run clippy with warnings denied
 lint: static clippy ## Run all static checks: quick checks first, then clippy
 
 test: ## Run Linux workspace, renderer, installer, and script tests
-	$(CARGO) test --locked --workspace
+	umask 077 && $(CARGO) test --locked --workspace
 	$(MAKE) test-renderer
 	$(MAKE) test-scripts
 	$(PYTHON) scripts/test-install.py
@@ -91,7 +91,7 @@ test: ## Run Linux workspace, renderer, installer, and script tests
 test-macos: ## Run the tests that apply on macOS (Rust tests and the app bundle checks)
 	$(CARGO) build --locked --bin hedit
 	$(PYTHON) scripts/macos_plugin_helper.py --editor target/debug/hedit
-	$(CARGO) test --locked --workspace --no-fail-fast
+	umask 077 && $(CARGO) test --locked --workspace --no-fail-fast
 	$(MAKE) test-renderer
 	$(MAKE) test-scripts
 
@@ -110,6 +110,7 @@ test-scripts: ## Run offline Python toolchain and package tests (Linux/macOS)
 
 test-renderer: ## Test the patched native text renderer and widget library
 	$(CARGO) test --locked -p egui -p epaint --lib
+	$(CARGO) test --locked -p egui --test drop_zone --test ime --test sizing_pass
 
 test-remote: ## Test the SSH workspace helper and recovery engine
 	$(CARGO) test --locked -p hedit-remote
@@ -163,7 +164,7 @@ clean: ## Remove this worktree's compiler output; retain tools and validation ev
 clean-dev: ## Remove this worktree's dev/test/debugging compiler output
 	$(PYTHON) scripts/build-storage.py clean --kind dev --apply
 
-clean-release: ## Remove this worktree's release output, including universal architecture slices
+clean-release: ## Remove this worktree's release output, including target-specific builds
 	$(PYTHON) scripts/build-storage.py clean --kind release --apply
 
 clean-incremental: ## Remove only this worktree's incremental compiler caches
@@ -176,7 +177,6 @@ clean-shared: ## Preview shared intermediate cleanup; APPLY=1 deletes it
 	$(PYTHON) scripts/build-storage.py clean --target-dir "$(shell $(PYTHON) scripts/build-storage.py shared-dir)" --kind $(CLEAN_KIND) $(if $(filter 1,$(APPLY)),--apply,)
 
 macos: export MACOSX_DEPLOYMENT_TARGET=11.0
-macos: bundled-pdf ## Build and package one universal macOS app (requires macOS and Xcode)
+macos: bundled-pdf ## Build and package the Apple Silicon macOS app (requires macOS and Xcode)
 	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) build --release --locked --workspace --target aarch64-apple-darwin
-	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) build --release --locked --workspace --target x86_64-apple-darwin
 	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(PYTHON) scripts/package-macos.py

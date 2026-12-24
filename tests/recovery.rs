@@ -204,6 +204,18 @@ fn second_process_cannot_write_the_same_session() {
 }
 
 #[test]
+fn session_restore_rejects_a_hard_linked_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("notes.txt");
+    fs::write(&original, b"keep these bytes").unwrap();
+    fs::hard_link(&original, directory.path().join("session.lock")).unwrap();
+
+    assert!(Workspace::restore(directory.path().into()).is_err());
+    assert_eq!(fs::read(original).unwrap(), b"keep these bytes");
+    assert!(!directory.path().join("session.json").exists());
+}
+
+#[test]
 fn invalid_checkpoint_leaves_previous_manifest_intact() {
     let directory = tempfile::tempdir().unwrap();
     let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
@@ -217,6 +229,62 @@ fn invalid_checkpoint_leaves_previous_manifest_intact() {
         fs::read(directory.path().join("session.json")).unwrap(),
         previous
     );
+}
+
+#[test]
+fn session_checkpoint_and_archive_leave_unrelated_buffer_directories_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let unrelated = directory.path().join("buffers-backup");
+    fs::create_dir(&unrelated).unwrap();
+    let notes = unrelated.join("notes.txt");
+    fs::write(&notes, "kept in the original directory").unwrap();
+
+    let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
+    edit(&mut ws, "a recovery buffer");
+    ws.checkpoint().unwrap();
+    assert!(notes.exists());
+    drop(ws);
+
+    fs::write(directory.path().join("session.json"), "invalid").unwrap();
+    let (_, warnings) = Workspace::restore(directory.path().into()).unwrap();
+    assert!(!warnings.is_empty());
+    assert_eq!(
+        fs::read_to_string(notes).unwrap(),
+        "kept in the original directory"
+    );
+}
+
+#[test]
+fn an_unrelated_archive_directory_with_a_non_marker_does_not_move_the_live_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
+    edit(&mut ws, "live draft");
+    ws.checkpoint().unwrap();
+    drop(ws);
+
+    let unrelated = directory.path().join("preserved-notes");
+    fs::create_dir_all(unrelated.join("preserving")).unwrap();
+    let (ws, warnings) = Workspace::restore(directory.path().into()).unwrap();
+
+    assert!(warnings.is_empty());
+    assert_eq!(ws.open[0].page.text, "live draft");
+    assert!(unrelated.join("preserving").is_dir());
+    assert!(!unrelated.join("session.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_session_manifest_is_archived_without_creating_its_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let manifest = directory.path().join("session.json");
+    let target = directory.path().join("missing-manifest");
+    std::os::unix::fs::symlink(&target, &manifest).unwrap();
+
+    let (ws, warnings) = Workspace::restore(directory.path().into()).unwrap();
+    assert!(!warnings.is_empty());
+    ws.checkpoint().unwrap();
+    assert!(fs::symlink_metadata(&manifest).unwrap().is_file());
+    assert!(!target.exists());
 }
 
 #[test]
@@ -245,13 +313,67 @@ fn corrupt_latest_manifest_falls_back_without_deleting_newer_buffers() {
 }
 
 #[test]
+fn fallback_restores_the_backup_when_the_primary_manifest_is_a_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
+    edit(&mut ws, "previous generation");
+    ws.checkpoint().unwrap();
+    edit(&mut ws, "latest generation");
+    ws.checkpoint().unwrap();
+    drop(ws);
+
+    let primary = directory.path().join("session.json");
+    fs::rename(&primary, directory.path().join("saved-latest.json")).unwrap();
+    fs::create_dir(&primary).unwrap();
+    fs::write(primary.join("notes.txt"), "preserve this entry").unwrap();
+
+    let (ws, warnings) = Workspace::restore(directory.path().into()).unwrap();
+    assert!(warnings
+        .iter()
+        .any(|message| message.contains("previous checkpoint")));
+    assert_eq!(ws.open[0].page.text, "previous generation");
+    let mut archives = fs::read_dir(directory.path().join("preserved-manifests")).unwrap();
+    let archived = archives.next().unwrap().unwrap().path();
+    assert!(archives.next().is_none());
+    assert_eq!(
+        fs::read_to_string(archived.join("session.json").join("notes.txt")).unwrap(),
+        "preserve this entry"
+    );
+    ws.checkpoint().unwrap();
+    assert!(primary.is_file());
+}
+
+#[test]
+fn checkpoint_keeps_the_previous_manifest_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
+    edit(&mut ws, "previous generation");
+    ws.checkpoint().unwrap();
+
+    let primary = directory.path().join("session.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&primary).unwrap()).unwrap();
+    manifest["additionalMetadata"] = serde_json::json!({"note": "kept for recovery"});
+    let previous = serde_json::to_vec_pretty(&manifest).unwrap();
+    fs::write(&primary, &previous).unwrap();
+
+    edit(&mut ws, "latest generation");
+    ws.checkpoint().unwrap();
+    let backup = fs::read(directory.path().join("session.previous.json")).unwrap();
+    assert!(backup == previous, "backup changed the original manifest");
+}
+
+#[test]
 fn corrupt_only_manifest_is_archived_with_its_buffers() {
     let directory = tempfile::tempdir().unwrap();
     let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
     edit(&mut ws, "rescue me");
     ws.checkpoint().unwrap();
     drop(ws);
-    fs::write(directory.path().join("session.json"), "invalid").unwrap();
+    let manifest = directory.path().join("session.json");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let buffer = saved["open"][0]["document"]["buffer"].as_str().unwrap();
+    fs::write(&manifest, "invalid").unwrap();
     let (_, errors) = Workspace::restore(directory.path().into()).unwrap();
     assert!(!errors.is_empty());
     let archive = fs::read_dir(directory.path())
@@ -259,11 +381,11 @@ fn corrupt_only_manifest_is_archived_with_its_buffers() {
         .flatten()
         .find(|e| e.file_name().to_string_lossy().starts_with("preserved-"))
         .unwrap();
-    assert!(archive.path().join("session.json").exists());
-    assert!(fs::read_dir(archive.path())
-        .unwrap()
-        .flatten()
-        .any(|e| e.file_name().to_string_lossy().starts_with("buffers-")));
+    assert_eq!(
+        fs::read(archive.path().join("session.json")).unwrap(),
+        b"invalid"
+    );
+    assert_eq!(fs::read(archive.path().join(buffer)).unwrap(), b"rescue me");
 }
 
 #[test]
@@ -477,7 +599,8 @@ fn multi_gigabyte_open_uses_bounded_pages() {
     let page = doc.page(0).unwrap();
     assert!(page.info.paged);
     assert_eq!(page.info.size, 3 * 1024 * 1024 * 1024);
-    assert!(page.text.len() <= PAGE_SIZE as usize);
+    assert_eq!(page.text.len(), PAGE_SIZE as usize);
+    assert!(page.text.bytes().all(|byte| byte == b'a'));
 }
 
 #[test]
@@ -485,7 +608,8 @@ fn paged_edits_recover_even_after_original_file_disappears() {
     let directory = tempfile::tempdir().unwrap();
     let session = directory.path().join("session");
     let path = directory.path().join("big.log");
-    let content = "log record\n".repeat(SMALL_LIMIT as usize / 10 + 100);
+    let mut content = "log record\n".repeat(SMALL_LIMIT as usize / 10 + 100);
+    content.push_str("last record\n");
     fs::write(&path, &content).unwrap();
     let (mut ws, _) = Workspace::restore(session.clone()).unwrap();
     let mut doc = Document::open(ws.editor.id(), &path).unwrap();
@@ -499,8 +623,16 @@ fn paged_edits_recover_even_after_original_file_disappears() {
     drop(ws);
     let (ws, errors) = Workspace::restore(session).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
-    assert!(ws.open[ws.active].page.text.starts_with("kept\n"));
-    assert_eq!(ws.open[ws.active].page.info.size, content.len() as u64 + 5);
+    let buffer = &ws.open[ws.active];
+    assert!(buffer.page.text.starts_with("kept\n"));
+    let size = content.len() as u64 + 5;
+    assert_eq!(buffer.page.info.size, size);
+    let document = ws.editor.get(buffer.view.id).unwrap();
+    let recovered = document.lock().unwrap().text(size).unwrap();
+    assert!(
+        recovered.strip_prefix("kept\n") == Some(content.as_str()),
+        "every page must retain the original text after the recovered edit"
+    );
 }
 
 #[test]

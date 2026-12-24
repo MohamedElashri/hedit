@@ -3,15 +3,16 @@ mod preview;
 pub use preview::{browse_directories, DirectoryPreview};
 
 use super::{diagnostics::SetupPhase, Config};
+use crate::process_output::{self, WaitError};
+use hedit_broker::workspace::{local_executable_stamp, Stamp};
 use hedit_core::file_io;
 use hedit_remote::client::{SetupInfo, SETUP_VERSION};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    path::Path,
     process::{Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -48,6 +49,9 @@ impl Account {
             "aarch64" | "arm64" => "aarch64",
             _ => return Err("SSH helpers support x86-64 and ARM64 hosts.".into()),
         };
+        if os == "macos" && arch != "aarch64" {
+            return Err("Automatic SSH setup on macOS requires Apple Silicon.".into());
+        }
         absolute(lines[4])?;
         if lines[4] == "/" {
             return Err("The remote account needs its own home directory.".into());
@@ -66,11 +70,7 @@ impl Account {
         )
     }
     fn asset(&self) -> String {
-        if self.os == "macos" {
-            format!("hedit-remote-{VERSION}-macos-universal")
-        } else {
-            format!("hedit-remote-{VERSION}-linux-{}", self.arch)
-        }
+        format!("hedit-remote-{VERSION}-{}-{}", self.os, self.arch)
     }
     fn resolve(&self, mut config: Config, output: &str) -> Result<Config, String> {
         let info: SetupInfo =
@@ -278,9 +278,11 @@ fn bundled(account: &Account, cancel: &AtomicBool) -> Result<Option<File>, Strin
     // These are installation files, under the same trust boundary as the
     // adjacent native helper. Cross-platform source builds can stage exact
     // candidate binaries here without contacting the public release channel.
-    let asset = parent.join("ssh-helpers").join(account.asset());
-    match file_io::open_regular(&asset) {
-        Ok(file) => return Ok(Some(file)),
+    let assets = parent.join("ssh-helpers");
+    let asset = assets.join(account.asset());
+    let packaged = trusted_helper_directory(&assets).and_then(|()| open_helper_file(&asset));
+    match packaged {
+        Ok((file, _)) => return Ok(Some(file)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(format!(
@@ -303,41 +305,81 @@ fn bundled(account: &Account, cancel: &AtomicBool) -> Result<Option<File>, Strin
             candidates.push(parent.join("hedit-remote"));
         }
     }
-    let version = format!("hedit-remote {VERSION}");
-    let setup_version = SETUP_VERSION.to_string();
     for path in candidates {
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= HELPER_LIMIT)
-            && [
-                ("--version", version.as_str()),
-                ("--setup-version", setup_version.as_str()),
-            ]
-            .into_iter()
-            .all(|(flag, expected)| {
-                let mut command = Command::new(&path);
-                command.arg(flag);
-                run(command, None, cancel)
-                    .is_ok_and(|(status, output)| status.success() && output.trim() == expected)
-            })
-        {
-            let file = file_io::open_regular(&path).map_err(|e| e.to_string())?;
+        if let Some(file) = matching_native_helper(&path, cancel) {
             return Ok(Some(file));
         }
     }
     Ok(None)
 }
 
-fn read(file: &File) -> Result<String, String> {
-    let mut file = file.try_clone().map_err(|e| e.to_string())?;
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    let mut result = String::new();
-    file.take(LIMIT + 1)
-        .read_to_string(&mut result)
-        .map_err(|e| e.to_string())?;
-    if result.len() as u64 > LIMIT {
-        return Err("SSH setup output exceeded its size limit.".into());
-    }
-    Ok(result)
+fn matching_native_helper(path: &Path, cancel: &AtomicBool) -> Option<File> {
+    let (file, stamp) = open_helper_file(path).ok()?;
+    let version = format!("hedit-remote {VERSION}");
+    let setup_version = SETUP_VERSION.to_string();
+    let compatible = [
+        ("--version", version.as_str()),
+        ("--setup-version", setup_version.as_str()),
+    ]
+    .into_iter()
+    .all(|(flag, expected)| {
+        let mut command = file_io::command_for_pinned_file(path, &file);
+        command.arg(flag);
+        run(command, None, cancel)
+            .is_ok_and(|(status, output)| status.success() && output.trim() == expected)
+    });
+    (compatible && open_helper_file(path).is_ok_and(|(_, current)| current == stamp))
+        .then_some(file)
 }
+
+fn trusted_helper_directory(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Err(std::io::Error::other(
+            "SSH helper assets require a real directory.",
+        ));
+    }
+    trusted_helper_metadata(&metadata)
+}
+
+fn open_helper_file(path: &Path) -> std::io::Result<(File, Stamp)> {
+    let file = file_io::open_pinned_regular(path)?;
+    let stamp = local_executable_stamp(&file)?;
+    file_io::reject_extended_acl_grants(&file)?;
+    let metadata = file.metadata()?;
+    if metadata.len() == 0 || metadata.len() > HELPER_LIMIT {
+        return Err(std::io::Error::other("Invalid SSH helper size."));
+    }
+    trusted_helper_metadata(&metadata)?;
+    Ok((file, stamp))
+}
+
+fn trusted_helper_metadata(metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = rustix::process::geteuid().as_raw();
+        if ![0, uid, std::fs::metadata("/")?.uid()].contains(&metadata.uid())
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(std::io::Error::other(
+                "The SSH helper installation is writable by other users.",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::other(
+                "The SSH helper installation cannot use reparse points.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run(
     mut command: Command,
     input: Option<File>,
@@ -353,51 +395,49 @@ fn run(
         .stdout(output.try_clone().map_err(|e| e.to_string())?)
         .stderr(stderr.try_clone().map_err(|e| e.to_string())?);
     let timeout = super::askpass::setup_timeout(&command);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let started = Instant::now();
-    loop {
-        let cancelled = cancel.load(Ordering::Relaxed);
-        let oversized = output.metadata().map_err(|e| e.to_string())?.len() > LIMIT
-            || stderr.metadata().map_err(|e| e.to_string())?.len() > LIMIT;
-        if cancelled || oversized || started.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(if cancelled {
-                "SSH connection cancelled."
-            } else if oversized {
-                "SSH setup output exceeded its size limit."
-            } else {
-                "SSH setup timed out."
-            }
-            .into());
-        }
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            let text = if status.success() {
-                read(&output)?
-            } else {
-                read(&stderr)?
-            };
-            return Ok((
-                status,
-                if text.trim().is_empty() && !status.success() {
-                    format!("SSH setup failed ({status}). Check the account's home directory permissions.")
-                } else {
-                    text
-                },
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let child = command.spawn().map_err(|e| e.to_string())?;
+    let status = process_output::wait(
+        child,
+        (&output, LIMIT),
+        (&stderr, LIMIT),
+        timeout,
+        Some(cancel),
+    )
+    .map_err(|error| match error {
+        WaitError::Cancelled => "SSH connection cancelled.".into(),
+        WaitError::TooLarge => "SSH setup output exceeded its size limit.".into(),
+        WaitError::TimedOut => "SSH setup timed out.".into(),
+        WaitError::Io(error) => error.to_string(),
+    })?;
+    let stream = if status.success() { &output } else { &stderr };
+    let mut text = process_output::read_text(stream, LIMIT).map_err(|e| e.to_string())?;
+    if text.trim().is_empty() && !status.success() {
+        text =
+            format!("SSH setup failed ({status}). Check the account's home directory permissions.");
     }
+    Ok((status, text))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
     #[test]
     fn identifies_supported_accounts_and_refuses_root_and_malformed_probes() {
         let account = Account::parse("HEDIT_SETUP_V1\n1000\nLinux\naarch64\n/home/me").unwrap();
         assert_eq!(account.os, "linux");
         assert_eq!(account.arch, "aarch64");
+        let account = Account::parse("HEDIT_SETUP_V1\n1000\nDarwin\narm64\n/Users/me").unwrap();
+        assert_eq!(
+            account.asset(),
+            format!("hedit-remote-{VERSION}-macos-aarch64")
+        );
+        assert!(
+            Account::parse("HEDIT_SETUP_V1\n1000\nDarwin\nx86_64\n/Users/me")
+                .unwrap_err()
+                .contains("Apple Silicon")
+        );
         assert!(Account::parse("HEDIT_SETUP_V1\n0\nLinux\nx86_64\n/root")
             .unwrap_err()
             .contains("non-root"));
@@ -416,6 +456,37 @@ mod tests {
                 .unwrap_err()
                 .contains("cancelled")
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bundled_native_helper_can_be_hard_linked_by_the_installation() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let built_helper = directory.path().join("hedit-remote-artifact");
+        let bundled_helper = directory.path().join("hedit-remote");
+        fs::write(
+            &built_helper,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+    --version) printf '%s\n' 'hedit-remote {VERSION}' ;;
+    --setup-version) printf '%s\n' '{SETUP_VERSION}' ;;
+    *) exit 1 ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&built_helper, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::hard_link(&built_helper, &bundled_helper).unwrap();
+
+        let file = matching_native_helper(&bundled_helper, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            local_executable_stamp(&file).unwrap(),
+            local_executable_stamp(&File::open(&built_helper).unwrap()).unwrap()
+        );
+        assert!(hedit_broker::workspace::local_file_identity(&file).is_err());
     }
     #[test]
     fn setup_replies_cannot_change_account_version_workspace_or_install_location() {
@@ -484,11 +555,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn setup_process_output_is_bounded_and_running_work_can_be_cancelled() {
-        let mut oversized = Command::new("sh");
-        oversized.args(["-c", "head -c 131072 /dev/zero"]);
-        assert!(run(oversized, None, &AtomicBool::new(false))
-            .unwrap_err()
-            .contains("size limit"));
+        for script in [
+            "head -c 131072 /dev/zero",
+            "head -c 131072 /dev/zero >&2",
+            "head -c 131072 /dev/zero; exit 1",
+        ] {
+            let mut oversized = Command::new("sh");
+            oversized.args(["-c", script]);
+            assert!(run(oversized, None, &AtomicBool::new(false))
+                .unwrap_err()
+                .contains("size limit"));
+        }
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let thread = std::thread::spawn(move || {

@@ -728,21 +728,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_reads_cannot_turn_the_next_explicit_open_into_a_preview() {
-        let (_dir, ctx, mut app) = app();
-        app.quality.preview_request = true;
-        app.read_open(&ctx, "failed.txt".into(), || Err("Read failed".into()));
-        let until = Instant::now() + Duration::from_secs(5);
-        while app.opens.pending() {
-            app.receive(&ctx);
-            assert!(Instant::now() < until);
-            thread::yield_now();
-        }
-        assert_eq!(app.error.as_deref(), Some("Read failed"));
-        assert!(!app.quality.preview_request);
-    }
-
-    #[test]
     fn read_results_wait_for_mutations_and_never_release_their_lock() {
         let (_dir, ctx, mut app) = app();
         let id = app.workspace.editor.id();

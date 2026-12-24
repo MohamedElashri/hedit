@@ -56,9 +56,21 @@ fn paste_indented_preserves_relative_tab_width_at_a_different_tab_stop() {
 #[test]
 fn quick_find_moves_in_a_dense_document_beyond_the_highlight_limit() {
     let (_dir, _ctx, mut app) = app_with(&"item ".repeat(search::MATCH_LIMIT + 2));
-    app.set_selections(vec![range(0, 4)]);
+    let last_highlight = (search::MATCH_LIMIT - 1) * 5;
+    let first_unhighlighted = search::MATCH_LIMIT * 5;
+    app.set_selections(vec![range(last_highlight, last_highlight + 4)]);
     app.quick_find(true);
-    assert_eq!(app.selections(), [range(5, 9)]);
+    assert_eq!(
+        app.selections(),
+        [range(first_unhighlighted, first_unhighlighted + 4)]
+    );
+    app.quick_find(true);
+    assert_eq!(
+        app.selections(),
+        [range(first_unhighlighted + 5, first_unhighlighted + 9)]
+    );
+    app.quick_find(true);
+    assert_eq!(app.selections(), [range(0, 4)]);
 }
 
 #[test]
@@ -78,13 +90,26 @@ fn select_all_find_does_not_use_stale_selection_scope_from_another_tab() {
 
 #[test]
 fn macro_paste_timeout_does_not_change_the_next_ordinary_paste() {
-    let (_dir, ctx, mut app) = app_with("");
+    let (_dir, ctx, mut app) = app_with("fn f() {\n    \n}\n");
+    app.set_selections(vec![S::caret(13)]);
+    frame(&ctx, &mut app, vec![]);
     app.play_macro(vec![macros::Step::PasteIndent]);
-    let _ = crate::app::tests::run_pass(&ctx, Default::default(), |ctx| app.play_step(ctx));
+    let now = Instant::now();
+    let _ = crate::app::tests::run_pass(&ctx, Default::default(), |ctx| app.play_step(ctx, now));
     assert!(app.paste_indent);
-    thread::sleep(Duration::from_millis(1050));
-    let _ = crate::app::tests::run_pass(&ctx, Default::default(), |ctx| app.play_step(ctx));
+    let _ = crate::app::tests::run_pass(&ctx, Default::default(), |ctx| {
+        app.play_step(ctx, now + Duration::from_secs(1));
+    });
     assert!(!app.paste_indent);
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Paste("if a {\n  b();\n}".into())],
+    );
+    assert_eq!(
+        app.active().page.text,
+        "fn f() {\n    if a {\n  b();\n}\n}\n"
+    );
 }
 
 #[test]

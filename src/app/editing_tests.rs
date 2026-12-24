@@ -368,6 +368,7 @@ fn ctrl_b_saves_builds_and_f4_visits_errors() {
         std::fs::read_to_string(&file).unwrap(),
         "line one\nline two!\nline three\n"
     );
+    super::tests::approve_local_run(&ctx, &mut app, "Run build");
     app.execute(&ctx, Command::LanguageProblems);
     let started = Instant::now();
     while app.build.running() {
@@ -375,8 +376,9 @@ fn ctrl_b_saves_builds_and_f4_visits_errors() {
         thread::sleep(Duration::from_millis(10));
         app.poll_build(&ctx);
     }
-    assert!(
-        app.languages.problems && !app.build.open,
+    assert_eq!(
+        app.active_panel(),
+        Some(workbench_panel::Panel::Problems),
         "Build completion keeps the selected panel"
     );
     assert!(
@@ -412,7 +414,7 @@ fn ctrl_b_saves_builds_and_f4_visits_errors() {
     assert_eq!(app.build.current, Some(1));
     // Escape hides the panel.
     frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
-    assert!(!app.build.open);
+    assert_ne!(app.active_panel(), Some(workbench_panel::Panel::Output));
 }
 
 #[test]
@@ -493,28 +495,30 @@ fn hedit_w_waits_until_the_files_are_closed() {
     // A request from another `hedit -w` waits the same way.
     let other = directory.path().join("other.txt");
     std::fs::write(&other, "x").unwrap();
-    let released = directory.path().join("released");
-    let requests = directory.path().join("session/requests");
-    std::fs::create_dir_all(&requests).unwrap();
-    let request = hedit::ipc::Request {
-        files: vec![hedit::ipc::WirePath::new(&other)],
-        stdin: None,
-        new_buffer: false,
-        wait: Some(hedit::ipc::WirePath::new(&released)),
-        activation: Default::default(),
-    };
-    std::fs::write(
-        requests.join("1.request"),
-        serde_json::to_vec(&request).unwrap(),
-    )
-    .unwrap();
+    let session = directory.path().join("session");
+    let launch =
+        hedit_core::private_io::temp_directory(&session, hedit::ipc::LAUNCH_PREFIX).unwrap();
+    let released = launch.path().join(hedit::ipc::WAIT_MARKER);
+    let options = hedit::cli::Options::parse(["-w".into(), other.into_os_string()]).unwrap();
+    let wait = released.clone();
+    let sender = thread::spawn(move || {
+        hedit::ipc::forward(&session, &options, None, Some(&wait), &Default::default())
+    });
     let started = Instant::now();
-    while app.quality.incoming.is_none() {
-        assert!(started.elapsed() < Duration::from_secs(5));
-        app.poll_incoming(&ctx);
+    while !sender.is_finished() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            app.error
+        );
+        frame(&ctx, &mut app, vec![]);
         thread::sleep(Duration::from_millis(5));
     }
-    finish_app_job(&mut app, &ctx);
+    assert!(
+        sender.join().unwrap().unwrap(),
+        "running editor must acknowledge the request"
+    );
+    assert_eq!(app.active().page.text, "x");
     app.track_waits();
     assert!(!released.exists());
     // Closing the window releases every wait.
@@ -523,21 +527,42 @@ fn hedit_w_waits_until_the_files_are_closed() {
 }
 
 #[test]
-fn an_empty_extra_window_removes_its_session_on_close() {
+fn closing_an_empty_extra_window_keeps_its_directory_and_skips_auto_restore() {
     let data = tempfile::tempdir().unwrap();
-    for (text, kept) in [("", false), ("draft", true)] {
-        let session = hedit::windows::new_session(&data.path().join("session"));
+    let main = data.path().join("session");
+    for (text, name, kept) in [
+        ("", None, false),
+        ("draft", None, true),
+        ("", Some("Named note"), true),
+    ] {
+        let session = hedit::windows::new_session(&main);
         let (mut workspace, _) = Workspace::restore(session.clone()).unwrap();
+        let unrelated = session.join("notes.txt");
+        std::fs::write(&unrelated, "keep this file").unwrap();
         workspace.open[0].page.text = text.into();
         workspace.edit(0, "").unwrap();
+        if let Some(name) = name {
+            workspace.name_scratchpad(0, name).unwrap();
+        }
         let ctx = egui::Context::default();
         let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
         eframe::App::on_exit(&mut app, None);
         drop(app);
-        assert_eq!(session.exists(), kept, "{text:?}");
+        assert_eq!(
+            std::fs::read_to_string(unrelated).unwrap(),
+            "keep this file"
+        );
+        assert_eq!(
+            hedit::windows::to_restore(&main).contains(&session),
+            kept,
+            "{text:?} {name:?}"
+        );
+        if !kept {
+            hedit::windows::forget_empty_close(&session).unwrap();
+            assert!(hedit::windows::to_restore(&main).contains(&session));
+        }
     }
     // The main window's session is never removed.
-    let main = data.path().join("session");
     let (workspace, _) = Workspace::restore(main.clone()).unwrap();
     let ctx = egui::Context::default();
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
@@ -914,7 +939,8 @@ fn f12_jumps_to_a_definition_and_shift_f12_lists_references() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(
         root.join("lib.c"),
-        "int helper(int x) {\n    return x;\n}\n",
+        hedit::text_encoding::encode("int helper(int x) {\n    return x;\n}\n", "UTF-16LE", true)
+            .unwrap(),
     )
     .unwrap();
     std::fs::write(root.join("blob.bin"), b"helper\0helper").unwrap();
@@ -931,6 +957,7 @@ fn f12_jumps_to_a_definition_and_shift_f12_lists_references() {
     frame(&ctx, &mut app, vec![]);
     finish_app_job(&mut app, &ctx);
     assert_eq!(app.active().view.name, "lib.c", "the only definition opens");
+    assert_eq!(app.active().view.head, 4, "jump to the UTF-16 definition");
     // Back returns to the call.
     app.execute(&ctx, Command::NavBack);
     finish_app_job(&mut app, &ctx);
@@ -2157,9 +2184,24 @@ fn split_into_lines_keeps_crlf() {
 
 #[test]
 fn select_all_occurrences_uses_the_word_at_the_caret() {
-    use hedit::advanced::{self, Selection};
-    let result = advanced::occurrences("cat cat cat", &[Selection::caret(1)], true);
-    assert_eq!(result.len(), 3);
+    use hedit::advanced::Selection;
+    let (_directory, ctx, mut app) = app_with("cat dog cat cat");
+    app.set_selections(vec![Selection::caret(1)]);
+    app.execute(&ctx, Command::AllOccurrences);
+    assert_eq!(
+        app.selections(),
+        [
+            Selection { anchor: 0, head: 3 },
+            Selection {
+                anchor: 8,
+                head: 11
+            },
+            Selection {
+                anchor: 12,
+                head: 15
+            },
+        ]
+    );
 }
 
 #[test]

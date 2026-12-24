@@ -1,6 +1,6 @@
 //! Scope selection shares the existing project draft; provenance is on demand.
 use super::*;
-use hedit::projects::{Defaults, FormattingSource, ResolvedFormatting};
+use hedit::projects::{FormattingSource, ResolvedFormatting};
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Scope {
     #[default]
@@ -9,10 +9,7 @@ pub(super) enum Scope {
 }
 #[derive(Clone, PartialEq, Eq)]
 struct ResolutionKey {
-    path: PathBuf,
-    language: String,
-    user: Defaults,
-    project: Defaults,
+    formatting: quality::FormattingInput,
     epoch: u64,
 }
 type Resolution = Result<ResolvedFormatting, String>;
@@ -64,12 +61,7 @@ impl Inspector {
             match thread::Builder::new()
                 .name("hedit-settings-inspector".into())
                 .spawn(move || {
-                    let result = hedit::projects::resolved_formatting(
-                        &key.path,
-                        &key.language,
-                        &key.user,
-                        Some(&key.project),
-                    );
+                    let result = key.formatting.resolve();
                     let _ = tx.send((key, result));
                     wake.request_repaint();
                 }) {
@@ -86,14 +78,12 @@ impl HeditApp {
             Command::Save | Command::Close | Command::Quit | Command::Palette | Command::Settings
         )
     }
-    pub(super) fn save_scope_settings(&mut self) {
+    pub(super) fn save_scope_settings(&mut self, ctx: &egui::Context) {
         if self.jobs.is_running() || self.closing {
             return;
         }
         if self.settings_scope.scope == Scope::Project {
-            if let Err(error) = self.save_project_settings_draft() {
-                self.quality.project_editor.error = Some(error);
-            }
+            self.start_project_settings_save(ctx);
         } else {
             self.flush_settings();
         }
@@ -105,44 +95,26 @@ impl HeditApp {
         if self.handle_chords(ctx) {
             return;
         }
-        let bindings = self.configured_bindings().to_vec();
-        for binding in bindings {
-            let Some(command) = binding
-                .command
-                .builtin()
-                .filter(|&command| !binding.editor_only && Self::settings_key_command(command))
-            else {
-                continue;
-            };
-            if let Ok(keys) = chords::parse(&binding.shortcut) {
-                if let [key] = keys.as_slice() {
-                    if tab_switch::take_exact(ctx, key.modifiers, key.logical_key) {
-                        self.execute(ctx, command);
-                        return;
-                    }
-                }
-            }
+        if self.dispatch_configured_keys(ctx, false, true) {
+            return;
         }
-        for (modifiers, key, command) in [
-            (Modifiers::COMMAND, Key::S, Command::Save),
-            (Modifiers::COMMAND, Key::W, Command::Close),
-            (Modifiers::COMMAND, Key::Q, Command::Quit),
-            (Modifiers::COMMAND, Key::Comma, Command::Settings),
-            (
-                Modifiers::COMMAND | Modifiers::SHIFT,
-                Key::P,
+        self.dispatch_default_keys(
+            ctx,
+            &[
+                Command::Save,
+                Command::Close,
+                Command::Quit,
+                Command::Settings,
                 Command::Palette,
-            ),
-        ] {
-            if !self.overridden(command) && tab_switch::take_exact(ctx, modifiers, key) {
-                self.execute(ctx, command);
-                return;
-            }
-        }
+            ],
+        );
     }
-    pub(super) fn prepare_project_scope(&mut self) {
-        if !self.settings_scope.ready || self.settings_scope.origin != self.quality.project_path {
-            self.open_project_settings();
+    pub(super) fn prepare_project_scope(&mut self, ctx: &egui::Context) {
+        if !self.jobs.is_running()
+            && (!self.settings_scope.ready
+                || self.settings_scope.origin != self.quality.project_path)
+        {
+            self.open_project_settings(ctx);
             self.quality.settings_open = false;
             self.settings_scope.ready = true;
             self.settings_scope.origin = self.quality.project_path.clone();
@@ -161,15 +133,15 @@ impl HeditApp {
                 .selectable_label(self.settings_scope.scope == Scope::Project, "Project")
                 .clicked()
             {
-                self.prepare_project_scope();
+                self.prepare_project_scope(ui.ctx());
             }
         });
     }
     pub(super) fn project_scope_contents(&mut self, ui: &mut egui::Ui) {
-        if self.settings_scope.origin != self.quality.project_path
+        if (!self.settings_scope.ready || self.settings_scope.origin != self.quality.project_path)
             && !self.quality.project_editor.dirty
         {
-            self.prepare_project_scope();
+            self.prepare_project_scope(ui.ctx());
         }
         ui.weak("Project formatting defaults and language overrides. Changes apply when you choose Save settings.");
         self.effective_settings_ui(ui);
@@ -195,40 +167,8 @@ impl HeditApp {
         }
     }
     fn effective_key(&self) -> ResolutionKey {
-        let b = self.active();
-        let language = b.language().id();
-        let path = b
-            .page
-            .info
-            .path
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                self.workspace.folders.first().map_or_else(
-                    || PathBuf::from("untitled"),
-                    |f| PathBuf::from(&f.path).join("untitled"),
-                )
-            });
-        let mut user = Defaults {
-            formatting: self.settings.format.to_formatting(),
-            ..Default::default()
-        };
-        if let Some(value) = self.settings.syntax_specific.get(language) {
-            user.languages
-                .insert(language.into(), value.to_formatting());
-        }
-        let mut project = Defaults {
-            formatting: self.quality.project_settings.formatting.clone(),
-            ..Default::default()
-        };
-        if let Some(value) = self.quality.project_settings.languages.get(language) {
-            project.languages.insert(language.into(), value.clone());
-        }
         ResolutionKey {
-            path,
-            language: language.into(),
-            user,
-            project,
+            formatting: self.formatting_input(None),
             epoch: self.settings_scope.epoch,
         }
     }
@@ -240,7 +180,7 @@ impl HeditApp {
         let mut source = None;
         egui::CollapsingHeader::new("Resolved settings for the active file").id_salt("effective-settings").default_open(false).show(ui,|ui| {
             if ui.small_button("Refresh sources").clicked() {self.settings_scope.invalidate();}
-            let key=self.effective_key();let path=key.path.clone();
+            let key=self.effective_key();let path=key.formatting.path.clone();
             self.settings_scope.inspector.poll(ui.ctx(),key);
             ui.add(egui::Label::new(path.display().to_string()).truncate()).on_hover_text(path.display().to_string());
             let Some(result)=&self.settings_scope.inspector.result else {ui.spinner();return;};
@@ -309,14 +249,16 @@ mod tests {
         let (_dir, ctx, mut app) = app();
         let user = app.settings.clone();
         app.open_preferences(PreferencesPage::Formatting);
-        app.prepare_project_scope();
+        app.prepare_project_scope(&ctx);
+        super::super::tests::finish_app_job(&mut app, &ctx);
         app.quality.project_editor.draft.formatting.indent_size = Some(6);
         app.sync_project_settings_gui();
         let draft = app.quality.settings_json.clone();
         assert!(app.quality.project_editor.dirty);
         app.settings_scope.scope = Scope::User;
         frame(&ctx, &mut app, vec![]);
-        app.prepare_project_scope();
+        app.prepare_project_scope(&ctx);
+        super::super::tests::finish_app_job(&mut app, &ctx);
         frame(&ctx, &mut app, vec![]);
         assert_eq!(app.quality.settings_json, draft);
         assert!(app.quality.project_editor.dirty);
@@ -338,6 +280,7 @@ mod tests {
         let (_dir, ctx, mut app) = app();
         app.settings.ui_font_size = 20.0;
         app.execute(&ctx, Command::ProjectSettings);
+        super::super::tests::finish_app_job(&mut app, &ctx);
         assert!(app.preferences_open && !app.quality.settings_open);
         assert!(app.settings_scope.scope == Scope::Project);
         for _ in 0..3 {
@@ -382,9 +325,11 @@ mod interaction_tests {
         app.workspace.edit(0, "").unwrap();
         let id = app.active().view.id;
         app.execute(&ctx, Command::ProjectSettings);
+        super::super::tests::finish_app_job(&mut app, &ctx);
         app.quality.project_editor.draft.formatting.indent_size = Some(6);
         app.sync_project_settings_gui();
         frame(&ctx, &mut app, vec![key(Key::S, Modifiers::COMMAND)]);
+        super::super::tests::finish_app_job(&mut app, &ctx);
         assert!(!app.jobs.is_running() && app.preferences_open);
         assert!(app.active().page.info.dirty);
         assert_eq!(app.active().page.text, "Keep the unsaved document");
@@ -401,6 +346,7 @@ mod interaction_tests {
     fn project_json_keeps_direct_ime_commits_in_its_text_field() {
         let (_dir, ctx, mut app) = fixture();
         app.execute(&ctx, Command::ProjectSettings);
+        super::super::tests::finish_app_job(&mut app, &ctx);
         app.switch_project_settings_view(project_settings::View::Json);
         for _ in 0..3 {
             frame(&ctx, &mut app, vec![]);
@@ -423,6 +369,7 @@ mod interaction_tests {
     fn concurrent_project_changes_are_rejected_without_losing_the_draft_or_editor_edits() {
         let (_dir, ctx, mut app) = fixture();
         app.execute(&ctx, Command::ProjectSettings);
+        super::super::tests::finish_app_job(&mut app, &ctx);
         app.quality.project_editor.draft.formatting.indent_size = Some(6);
         app.sync_project_settings_gui();
         let draft = app.quality.settings_json.clone();
@@ -436,7 +383,8 @@ mod interaction_tests {
             .contains("changed on disk"));
         assert_eq!(std::fs::read_to_string(&project).unwrap(), external);
         assert_eq!(app.quality.settings_json, draft);
-        app.open_project_settings();
+        app.open_project_settings(&ctx);
+        super::super::tests::finish_app_job(&mut app, &ctx);
         app.quality.settings_open = false;
         let mut document = Document::open(app.workspace.editor.id(), &project).unwrap();
         let page = document.page(0).unwrap();
@@ -456,6 +404,7 @@ mod interaction_tests {
     fn project_changes_do_not_retarget_a_pending_draft() {
         let (dir, ctx, mut app) = fixture();
         app.execute(&ctx, Command::ProjectSettings);
+        super::super::tests::finish_app_job(&mut app, &ctx);
         app.quality.project_editor.draft.formatting.indent_size = Some(6);
         app.sync_project_settings_gui();
         let original = app.quality.project_path.clone().unwrap();

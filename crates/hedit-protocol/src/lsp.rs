@@ -362,6 +362,15 @@ fn structure(value: &Value, depth: usize, remaining: &mut usize) -> io::Result<(
     }
     Ok(())
 }
+
+/// Check the depth and total node budget of values embedded in a reply's
+/// result array before cloning them into an owned envelope.
+pub fn check_result_array(values: &[&Value], limits: Limits) -> io::Result<()> {
+    let mut remaining = limits.nodes - 8;
+    values
+        .iter()
+        .try_for_each(|value| structure(value, 2, &mut remaining))
+}
 struct Encoded {
     bytes: Vec<u8>,
     maximum: usize,

@@ -180,6 +180,9 @@ impl HeditApp {
     }
 
     pub(super) fn run_rust_tests(&mut self, ctx: &egui::Context, entire_file: bool) {
+        if self.closing || self.close_flow.is_some() || !self.rust_tests_available() {
+            return;
+        }
         let buffer = self.active();
         if buffer.page.info.dirty {
             self.error = Some("Save the Rust file before running its tests.".into());
@@ -188,6 +191,8 @@ impl HeditApp {
         let Some(file) = buffer.page.info.path.as_ref().map(PathBuf::from) else {
             return;
         };
+        let document = buffer.page.info.id;
+        let revision = buffer.page.info.revision;
         let source = buffer.page.text.clone();
         let line = (!entire_file).then(|| {
             source
@@ -199,7 +204,11 @@ impl HeditApp {
         });
         self.job(ctx, move || {
             let run = prepare(file, &source, line)?;
-            Ok(Action::Quality(Box::new(quality::Event::RunRustTests(run))))
+            Ok(Action::Quality(Box::new(quality::Event::RunRustTests {
+                run,
+                document,
+                revision,
+            })))
         });
     }
 }
@@ -222,4 +231,83 @@ fn rust_test_at_cursor_selects_only_the_enclosing_case() {
         file.command,
         "cargo test --lib -- --exact example::first example::second"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_rust_tests_cannot_start_after_quit_or_a_document_change() {
+    use super::tests::finish_app_job;
+
+    for quitting in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"sample\"\n").unwrap();
+        let file = root.join("src/lib.rs");
+        let source = "#[test]\nfn example() {}\n";
+        std::fs::write(&file, source).unwrap();
+        let (workspace, _) = Workspace::restore(root.join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.open(&ctx, Some(file));
+        finish_app_job(&mut app, &ctx);
+
+        let info = &app.active().page.info;
+        let mut run = prepare(PathBuf::from(info.path.as_deref().unwrap()), source, None).unwrap();
+        run.command = "echo unexpected test run".into();
+        let document = info.id;
+        let revision = info.revision;
+        let build = app.build.run_id;
+        app.start_test_job(None);
+        if quitting {
+            app.request_quit();
+        } else {
+            app.workspace.open[app.workspace.active].page.info.revision += 1;
+        }
+        app.send_test_job_result(Ok(Action::Quality(Box::new(
+            quality::Event::RunRustTests {
+                run,
+                document,
+                revision,
+            },
+        ))));
+        app.receive(&ctx);
+        assert_eq!(app.build.run_id, build);
+        assert!(!app.build.running());
+        assert!(!app.jobs.is_running());
+        assert!(app.quality.local_run_review.is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_rust_tests_require_approval_before_starting_the_command() {
+    use super::tests::{approve_local_run, finish_app_job};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"sample\"\n").unwrap();
+    let file = root.join("src/lib.rs");
+    let source = "#[test]\nfn example() {}\n";
+    std::fs::write(&file, source).unwrap();
+    let (workspace, _) = Workspace::restore(root.join("session")).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    app.open(&ctx, Some(file));
+    finish_app_job(&mut app, &ctx);
+
+    let info = &app.active().page.info;
+    let mut run = prepare(PathBuf::from(info.path.as_deref().unwrap()), source, None).unwrap();
+    run.command = "echo approved test run".into();
+    app.start_rust_tests(&ctx, run, info.id, info.revision);
+    approve_local_run(&ctx, &mut app, "Run tests");
+
+    let started = Instant::now();
+    while app.build.running() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        app.poll_build(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.build.output.starts_with("approved test run"));
 }

@@ -788,7 +788,7 @@ impl HeditApp {
                 .or_else(|| directories.first().cloned());
             let snapshot = match roots.first() {
                 Some((_, root)) => snapshot(&git, &trust, root, 200),
-                None => Err(error.unwrap_or_else(|| "Choose a repository folder to begin.".into())),
+                None => error.map_or(Ok(None), Err),
             };
             let _ = tx.send(Some(Reply {
                 repositories: roots,
@@ -1001,7 +1001,11 @@ impl HeditApp {
                 if state.root.as_ref() != Some(&root) {
                     state.set_root(Some(root.clone()));
                 }
-                if !state.repos.contains(&root) {
+                // Discovery also returns the folder to initialize when it found no Git root.
+                if !state.repos.contains(&root)
+                    && (state.explicit_roots.contains(&root)
+                        || reply.snapshot.as_ref().is_ok_and(Option::is_some))
+                {
                     state.repos.push(root);
                 }
             }
@@ -1084,7 +1088,13 @@ impl HeditApp {
                         }
                     }
                 }
-                Ok(_) => {}
+                Ok(None) => {
+                    state.resolve_operation_error(
+                        &mut self.notifications,
+                        Some("Refresh repository"),
+                    );
+                }
+                Ok(Some(_)) => {}
                 Err(error) => {
                     state.snapshot = None;
                     state.change_groups = ChangeGroups::default();
@@ -1253,16 +1263,11 @@ impl HeditApp {
     pub(super) fn source_control_sidebar(&mut self, root: &mut egui::Ui) {
         let context = root.ctx().clone();
         let ctx = &context;
-        let theme = self.theme.clone();
         egui::Panel::left("source-control")
             .default_size(310.0)
             .min_size(260.0)
             .max_size((ctx.viewport_rect().width() * 0.4).clamp(260.0, 520.0))
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.panel.color())
-                    .inner_margin(egui::Margin::symmetric(8, 10)),
-            )
+            .frame(controls::sidebar_frame(&self.theme))
             .show(root, |ui| {
                 if !self.settings.show_activity_bar
                     && self.workspace_header(ui, true) == Some(false)
@@ -1281,7 +1286,7 @@ impl HeditApp {
                 let pending = self.source_control.pending || self.jobs.is_running() || self.closing;
                 let Some(snapshot) = self.source_control.snapshot.clone() else {
                     self.git_sidebar_feedback(ui, ctx);
-                    ui.add_space(18.0);
+                    ui.add_space(hedit::ui_style::Metrics::for_ui(ui).gap);
                     if self.git_trust_prompt(ui, ctx) {
                         return;
                     }
@@ -1290,7 +1295,7 @@ impl HeditApp {
                         {
                             "Looking for a Git repository…"
                         } else {
-                            "Open a repository to review and commit changes."
+                            "No Git repository found."
                         },
                     );
                     if !pending && ui.button("Open repository…").clicked() {
@@ -3017,12 +3022,19 @@ fn discover_git_roots(
     for directory in directories {
         match git.discover(directory) {
             Ok(root) => roots.push((directory.clone(), root)),
-            Err(message) => {
+            Err(message) if !no_repository(&message) => {
                 error.get_or_insert(message);
             }
+            Err(_) => {}
         }
     }
     (roots, error)
+}
+
+fn no_repository(error: &str) -> bool {
+    let first = error.lines().next().unwrap_or_default();
+    first == "fatal: not a git repository (or any of the parent directories): .git"
+        || first.starts_with("fatal: not a git repository (or any parent up to mount point ")
 }
 
 fn staging_paths(file: &FileStatus, kind: &DiffKind) -> Vec<PathBuf> {

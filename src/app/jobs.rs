@@ -1,5 +1,6 @@
 //! Foreground operation ownership and worker completion.
 use super::*;
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Id(u64);
@@ -7,6 +8,25 @@ pub(super) struct Id(u64);
 pub(super) struct Completion {
     pub id: Id,
     pub event: Result<Action, String>,
+}
+
+#[derive(Clone)]
+pub(super) struct CheckpointWorker(Arc<Mutex<Option<thread::JoinHandle<()>>>>);
+
+impl CheckpointWorker {
+    pub(super) fn wait(&self) {
+        let mut worker = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(worker) = worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_finished(&self) -> bool {
+        self.0
+            .try_lock()
+            .is_ok_and(|worker| worker.as_ref().is_none_or(thread::JoinHandle::is_finished))
+    }
 }
 
 struct Active {
@@ -132,11 +152,12 @@ impl HeditApp {
         let sender = self.checkpoint_tx.clone();
         let ctx = ctx.clone();
         self.checkpoint_pending = true;
-        self.checkpoint_worker = Some(thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let result = run(work);
             let _ = sender.send(Checkpoint { generation, result });
             ctx.request_repaint();
-        }));
+        });
+        self.checkpoint_worker = Some(CheckpointWorker(Arc::new(Mutex::new(Some(worker)))));
     }
 }
 
@@ -242,7 +263,7 @@ mod tests {
         app.checkpoint_job(&ctx, app.generation, || {
             panic!("injected checkpoint failure")
         });
-        app.checkpoint_worker.take().unwrap().join().unwrap();
+        app.checkpoint_worker.take().unwrap().wait();
         app.receive(&ctx);
         assert!(!app.checkpoint_pending && !app.closing && !app.exit_ready);
         assert_eq!(app.persisted, persisted);
@@ -250,7 +271,7 @@ mod tests {
         assert_eq!(app.active().page.text, TEXT);
 
         app.checkpoint(&ctx);
-        app.checkpoint_worker.take().unwrap().join().unwrap();
+        app.checkpoint_worker.take().unwrap().wait();
         app.receive(&ctx);
         assert_eq!(app.persisted, app.generation);
         drop(app);

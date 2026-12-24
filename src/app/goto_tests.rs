@@ -481,6 +481,47 @@ fn find_reveals_offscreen_matches_without_leaving_the_search_field() {
 }
 
 #[test]
+fn replacement_field_enter_steps_in_both_directions_and_keeps_focus() {
+    use hedit::advanced::Selection;
+
+    let text = "hit one\nhit two\nhit three\n";
+    for paged in [false, true] {
+        let (directory, ctx, mut app) = app_with(text);
+        if paged {
+            let path = directory.path().join("paged.txt");
+            std::fs::write(&path, format!("{text}{}", "padding\n".repeat(300_000))).unwrap();
+            app.open(&ctx, Some(path));
+            finish_app_job(&mut app, &ctx);
+        }
+        assert_eq!(app.active().page.info.paged, paged);
+        let revision = app.active().page.info.revision;
+        app.set_selections(vec![Selection { anchor: 0, head: 3 }]);
+        app.query = "hit".into();
+        app.execute(&ctx, Command::Replace);
+        frame(&ctx, &mut app, vec![]);
+        click_label(&ctx, &mut app, "Replacement text");
+        let replacement_has_focus =
+            || ctx.memory(|memory| memory.has_focus(egui::Id::unique(chrome::REPLACE_INPUT)));
+        assert!(replacement_has_focus());
+
+        for (modifiers, anchor) in [(Modifiers::NONE, 8), (Modifiers::SHIFT, 0)] {
+            frame(&ctx, &mut app, vec![key(Key::Enter, modifiers)]);
+            finish_app_job(&mut app, &ctx);
+            frame(&ctx, &mut app, vec![]);
+            assert!(replacement_has_focus());
+            assert_eq!(
+                (app.active().view.anchor, app.active().view.head),
+                (anchor, anchor + 3)
+            );
+        }
+        frame(&ctx, &mut app, vec![egui::Event::Text("draft".into())]);
+        assert_eq!(app.replacement, "draft");
+        assert_eq!(app.query, "hit");
+        assert_eq!(app.active().page.info.revision, revision);
+    }
+}
+
+#[test]
 fn live_find_respects_selection_only_and_updates_when_toggled() {
     let text = "hit α hit β hit";
     let directory = tempfile::tempdir().unwrap();

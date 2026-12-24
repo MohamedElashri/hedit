@@ -1,6 +1,10 @@
 use super::tests::finish_app_job;
 use super::*;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{Seek, SeekFrom, Write},
+    path::Path,
+};
 
 fn app_at(directory: &Path) -> (egui::Context, HeditApp) {
     let (workspace, _) = Workspace::restore(directory.join("session")).unwrap();
@@ -27,7 +31,11 @@ fn saving_project_with_workspace_extension_keeps_the_workspace_snapshot() {
     app.save_project(&ctx, false);
     finish_app_job(&mut app, &ctx);
     let saved = app.quality.project_path.as_ref().unwrap();
-    let (_, state) = hedit::projects::load(saved).unwrap();
+    let state = hedit::projects::open_project_for_session(saved, &app.workspace.store)
+        .unwrap()
+        .state
+        .unwrap();
+    assert!(!hedit::projects::workspace_path(saved).exists());
     assert_eq!(state.tabs.len(), expected);
     assert!(state
         .tabs
@@ -79,4 +87,268 @@ fn project_load_deduplicates_aliases_of_the_same_folder() {
         1,
         "project open registered the same root twice"
     );
+}
+
+#[test]
+fn restored_drafts_keep_their_unsaved_encoding_and_original_disk_baseline() {
+    for changed in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.txt");
+        let project = directory.path().join("work.hedit-project");
+        fs::write(&path, "old\n!").unwrap();
+        let (ctx, mut app) = app_at(directory.path());
+        open(&mut app, &ctx, &path);
+        let document = app.workspace.editor.get(app.active().view.id).unwrap();
+        {
+            let mut document = document.lock().unwrap();
+            let info = document.info();
+            document
+                .replace(0, info.size, "draft text\n".into(), info.revision)
+                .unwrap();
+            document.set_encoding("UTF-16LE").unwrap();
+            app.workspace.open[app.workspace.active].set_page(document.page(0).unwrap());
+        }
+        app.quality.project_path = Some(project.clone());
+        app.save_project(&ctx, false);
+        finish_app_job(&mut app, &ctx);
+        drop(app);
+        if changed {
+            fs::write(&path, "external edit").unwrap();
+        }
+
+        let (ctx, mut app) = app_at(directory.path());
+        app.load_project(&ctx, Some(project));
+        finish_app_job(&mut app, &ctx);
+        assert_eq!(app.active().page.text, "draft text\n");
+        assert_eq!(app.active().page.info.encoding, "UTF-16LE");
+        assert!(app.active().page.info.bom && app.active().page.info.dirty);
+        let document = app.workspace.editor.get(app.active().view.id).unwrap();
+        let saved = document.lock().unwrap().save(None);
+        if changed {
+            assert!(matches!(saved, Err(error) if error.contains("changed on disk")));
+            assert_eq!(fs::read(path).unwrap(), b"external edit");
+        } else {
+            saved.unwrap();
+            assert_eq!(
+                fs::read(path).unwrap(),
+                hedit::text_encoding::encode("draft text\n", "UTF-16LE", true).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_legacy_named_draft_can_be_recovered_without_overwriting_its_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("notes.txt");
+    let project = directory.path().join("work.hedit-project");
+    fs::write(&source, "current disk text").unwrap();
+    fs::write(&project, "{}").unwrap();
+    let (ctx, mut app) = app_at(directory.path());
+    let state = hedit::projects::State {
+        tabs: vec![hedit::projects::Tab {
+            path: Some(source.clone()),
+            text: Some("legacy draft".into()),
+            view: app.active().view.clone(),
+            encoding: "UTF-8".into(),
+            bom: None,
+            baseline: None,
+        }],
+        ..Default::default()
+    };
+    hedit::projects::atomic_json(&project.with_extension("hedit-workspace"), &state).unwrap();
+    app.load_project(&ctx, Some(project));
+    finish_app_job(&mut app, &ctx);
+
+    assert_eq!(app.active().page.text, "legacy draft");
+    let document = app.workspace.editor.get(app.active().view.id).unwrap();
+    let mut document = document.lock().unwrap();
+    assert!(matches!(document.save(None), Err(error) if error.contains("no saved disk version")));
+    let recovered = directory.path().join("recovered.txt");
+    document.save(Some(recovered.clone())).unwrap();
+    assert_eq!(fs::read(source).unwrap(), b"current disk text");
+    assert_eq!(fs::read(recovered).unwrap(), b"legacy draft");
+}
+
+#[test]
+fn saving_a_project_with_a_changed_paged_source_keeps_its_previous_draft() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("paged.txt");
+    let project = directory.path().join("work.hedit-project");
+    fs::write(&path, "one line\n".repeat(400_000)).unwrap();
+    let (ctx, mut app) = app_at(directory.path());
+    open(&mut app, &ctx, &path);
+    assert!(app.active().page.info.paged);
+    let index = app.workspace.active;
+    let old = app.active().page.text.clone();
+    app.workspace.open[index]
+        .page
+        .text
+        .replace_range(..3, "new");
+    app.workspace.edit(index, &old).unwrap();
+    app.quality.project_path = Some(project.clone());
+    app.save_project(&ctx, false);
+    finish_app_job(&mut app, &ctx);
+    let mut snapshots = fs::read_dir(app.workspace.store.directory())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("project-")
+        });
+    let companion = snapshots.next().unwrap();
+    assert!(snapshots.next().is_none());
+    let saved = fs::read(&companion).unwrap();
+    let mut source = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    source.seek(SeekFrom::Start(3_000_000)).unwrap();
+    source.write_all(b"changed").unwrap();
+    source.sync_all().unwrap();
+
+    app.save_project(&ctx, false);
+    let started = Instant::now();
+    while app.jobs.is_running() {
+        app.receive(&ctx);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("disk source")));
+    assert_eq!(fs::read(companion).unwrap(), saved);
+    assert!(app.active().page.text.starts_with("new line"));
+}
+
+fn set_draft(app: &mut HeditApp, text: &str) {
+    let active = app.workspace.active;
+    let old = std::mem::replace(&mut app.workspace.open[active].page.text, text.into());
+    app.workspace.edit(active, &old).unwrap();
+    app.changed();
+}
+
+#[test]
+fn two_sessions_keep_independent_drafts_and_leave_the_legacy_copy_intact() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("shared.hedit-project");
+    let (left, _) = Workspace::restore(directory.path().join("left")).unwrap();
+    let (right, _) = Workspace::restore(directory.path().join("right")).unwrap();
+    let state = |draft: &str| hedit::projects::State {
+        tabs: vec![hedit::projects::Tab {
+            path: None,
+            text: Some(draft.to_owned()),
+            view: left.open[0].view.clone(),
+            encoding: "UTF-8".into(),
+            bom: None,
+            baseline: None,
+        }],
+        ..Default::default()
+    };
+    hedit::projects::save(&path, &Default::default(), &state("legacy")).unwrap();
+    let companion = hedit::projects::workspace_path(&path);
+    let original = fs::read(&companion).unwrap();
+    let path = path.canonicalize().unwrap();
+    let load = |store| {
+        hedit::projects::open_project_for_session(&path, store)
+            .unwrap()
+            .state
+            .unwrap()
+            .tabs
+            .remove(0)
+            .text
+            .unwrap()
+    };
+    assert_eq!(load(&left.store), "legacy");
+    hedit::projects::save_workspace_for_session(&path, &state("left draft"), &left.store).unwrap();
+    hedit::projects::save_workspace_for_session(&path, &state("right draft"), &right.store)
+        .unwrap();
+    assert_eq!(load(&left.store), "left draft");
+    assert_eq!(load(&right.store), "right draft");
+    assert_eq!(fs::read(companion).unwrap(), original);
+}
+
+#[test]
+fn an_older_checkpoint_cannot_overwrite_a_project_save_or_switch() {
+    for switch in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = app_at(directory.path());
+        let project = directory.path().join("current.hedit-project");
+        let next = directory.path().join("next.hedit-project");
+        hedit::projects::save(&next, &Default::default(), &Default::default()).unwrap();
+        app.quality.project_path = Some(project.clone());
+        set_draft(&mut app, "first draft");
+        app.save_project(&ctx, false);
+        finish_app_job(&mut app, &ctx);
+
+        let older = app.project_snapshot().unwrap().read().unwrap();
+        let checkpoint_path = app.quality.project_path.clone().unwrap();
+        let store = Arc::clone(&app.workspace.store);
+        let (release, delay) = mpsc::channel();
+        app.checkpoint_job(&ctx, app.generation, move || {
+            delay
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| error.to_string())?;
+            hedit::projects::save_workspace_for_session(&checkpoint_path, &older, &store)
+        });
+        set_draft(&mut app, "newest draft");
+        if switch {
+            app.start_project_load(&ctx, Some(next.clone())).unwrap();
+        } else {
+            app.save_project(&ctx, false);
+        }
+        let until = Instant::now() + Duration::from_millis(100);
+        while app.jobs.is_running() && Instant::now() < until {
+            app.receive(&ctx);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let waiting = app.jobs.is_running();
+        release.send(()).unwrap();
+        finish_app_job(&mut app, &ctx);
+
+        assert!(
+            waiting,
+            "project operation completed ahead of its older checkpoint"
+        );
+        let workspace = hedit::projects::open_project_for_session(&project, &app.workspace.store)
+            .unwrap()
+            .state
+            .unwrap();
+        assert_eq!(workspace.tabs[0].text.as_deref(), Some("newest draft"));
+        if switch {
+            assert_eq!(app.quality.project_path, Some(next.canonicalize().unwrap()));
+        }
+    }
+}
+
+#[test]
+fn a_project_switch_discards_its_result_after_the_outgoing_draft_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_at(directory.path());
+    let project = directory.path().join("next.hedit-project");
+    hedit::projects::save(&project, &Default::default(), &Default::default()).unwrap();
+    set_draft(&mut app, "outgoing draft");
+    let (release, delay) = mpsc::channel();
+    app.checkpoint_job(&ctx, app.generation, move || {
+        delay
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| error.to_string())
+    });
+
+    app.start_project_load(&ctx, Some(project)).unwrap();
+    set_draft(&mut app, "newer outgoing draft");
+    release.send(()).unwrap();
+    let started = Instant::now();
+    while app.jobs.is_running() {
+        app.receive(&ctx);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(app.quality.project_path.is_none());
+    assert_eq!(app.active().page.text, "newer outgoing draft");
+    assert!(app
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("workspace changed")));
 }

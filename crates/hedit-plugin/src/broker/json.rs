@@ -201,26 +201,7 @@ fn from_lua(value: Value, depth: usize, budget: &mut Budget) -> mlua::Result<Jso
                     .metatable()
                     .is_some_and(|table| table.raw_get::<bool>(ARRAY).unwrap_or(false));
             if array {
-                if len > ITEMS {
-                    return Err(failed());
-                }
-                let mut count = 0;
-                for pair in table.clone().pairs::<Value, Value>() {
-                    let (key, _) = pair.map_err(|_| failed())?;
-                    let Value::Integer(key) = key else {
-                        return Err(failed());
-                    };
-                    if key < 1 || key as usize > len {
-                        return Err(failed());
-                    }
-                    count += 1;
-                    if count > ITEMS {
-                        return Err(failed());
-                    }
-                }
-                if count != len {
-                    return Err(failed());
-                }
+                let len = crate::lua_table::dense_array_len(&table, ITEMS).map_err(|_| failed())?;
                 let mut values = Vec::with_capacity(len);
                 for index in 1..=len {
                     values.push(from_lua(table.raw_get(index)?, depth + 1, budget)?);

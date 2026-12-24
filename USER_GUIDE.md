@@ -26,7 +26,7 @@ Download packages and their `.sha256` checksums from
 | Platform | Requirements | Package |
 | --- | --- | --- |
 | Linux | X11 or Wayland desktop, OpenGL; releases built on Ubuntu 24.04 | x86-64 or ARM64 DEB, RPM, AppImage, or tarball |
-| macOS | macOS 11+, Apple Silicon or Intel | Universal app ZIP |
+| macOS | macOS 11+ on Apple Silicon | Apple Silicon app ZIP |
 | Windows | Windows 10+, x86-64, OpenGL-capable graphics driver | Portable ZIP |
 
 ### Linux and macOS
@@ -51,6 +51,10 @@ verify with `sha256sum -c ARCHIVE.sha256` (Linux) or `shasum -a 256 -c ARCHIVE.s
 (macOS), then extract the archive. On Linux, run the included `install.sh` or
 `./hedit`; on macOS, move **hedit.app** to Applications. The app is not notarized;
 use **Open Anyway** in Privacy & Security only for a download you trust.
+
+When upgrading from a universal build on Apple Silicon, use the installer or
+replace `hedit.app` with the Apple Silicon release. Older in-app updaters look for
+the universal archive name.
 
 ### Linux packages
 
@@ -137,10 +141,22 @@ open. Windows share settings, key bindings, snippets, macros, and themes.
 | Project or file setting | Where |
 | --- | --- |
 | Folder list and formatting | **Project → Save project as…** writes `.hedit-project`. Open it from Project or the CLI. |
-| Personal tabs, unsaved text, layout | The adjacent `.hedit-workspace`. Exclude it from version control. |
+| Personal tabs, unsaved text, layout | Hedit keeps project drafts in the local recovery session. Reopen the project in that session to restore its tabs and drafts. Separate windows keep separate copies. |
 | Defaults and language overrides | **Project settings…** offers GUI and JSON views. **Save settings** applies a valid draft. `.editorconfig` can override project settings. |
 | Encoding | UTF-8 and BOM-marked UTF-16 open directly. **File → File encoding…** reopens or saves other supported encodings. Unrepresentable text and binary files are refused. |
 | Line endings | **Edit → Line endings** converts LF and CRLF. |
+
+Hedit can read older adjacent workspace files when the current session has no
+snapshot for the project. The next checkpoint writes to the local recovery
+session and keeps the original file. Keep any existing `*.hedit-workspace.json`
+and `*.hedit-workspace` files out of version control.
+When multiple project files could own the drafts, Hedit opens the project and
+shows the preserved file's location in Notifications. Open that file as text
+to recover the drafts you recognize.
+
+A restored draft keeps the disk version it was based on. Save protects an
+existing file if that version changed or is unknown. Use **Compare with disk…**
+before replacing it, or use **Save As** to keep a separate copy.
 
 ### Explorer interaction
 
@@ -202,6 +218,9 @@ for another platform requires `curl` and a GitHub CLI with `gh attestation verif
 The client checks the checksum and signed release provenance before transfer.
 Future connections reuse the versioned user-local helper. The host needs SSH
 and compatible storage. Setup progress and cancellation appear in the sidebar.
+Direct-argument SSH builds require the matching helper with protocol 16.
+Managed connections update it automatically. If you installed the helper
+manually, replace it with the one shipped with this editor before reconnecting.
 
 | Connection option | Behavior |
 | --- | --- |
@@ -308,10 +327,10 @@ Install script fonts if glyphs are missing.
 
 | Task | Usage |
 | --- | --- |
-| Find/replace | **Ctrl+F / Ctrl+H**; Enter/Shift+Enter navigates. Options: regex, case, whole words, selection only. Replacements support `${1}` groups; Replace all is one undo step |
+| Find/replace | **Ctrl+F / Ctrl+H**. Enter and Shift+Enter step through matches from either field and keep it focused. Options include regex, case, whole words, and selection only. Replacements support `${1}` groups. Replace all is one undo step |
 | Select matches | **Alt+Enter**; Find highlights up to 20,000 matches but navigates beyond. Replacement/select-all requires at most 20,000; narrow larger queries |
 | Find in folders | **Ctrl+Shift+F** searches open folders and unsaved buffers, honoring Git ignores. Filter with `*.rs, *.cu`; Context shows surrounding lines; **F4/Shift+F4** navigates |
-| Saved searches | In the local Search sidebar, open **More… → Saved Searches**. Name and save a query with its filters and scope, then select its name to run it again. |
+| Saved searches | In the local Search sidebar, open **Search options → Saved Searches**. Name and save a query with its filters and scope, then select its name to run it again. |
 | Search one folder | Right-click an Explorer folder and choose **Find in This Folder**. Use **Clear scope** in Search to return to all open folders |
 | Replace in folders | Enable Replace, enter text, then **Preview**. Review/select files and **Apply**. Open files remain unsaved. Closed files are written only if unchanged since preview. **Undo replacements** reviews the last batch, including open files, and skips files that changed afterward |
 | Go to anything | **Ctrl+P** finds by letters in order (`srcprj` → `src/project.rs`). Append `@symbol`, `:42:7`, or `#text`; alone these search the current file. Esc cancels previews |
@@ -342,7 +361,7 @@ Other hosts and workspaces that exceed watch limits use bounded polling. Hover
 External changes reload a clean active file. A conflict banner protects
 unsaved text and guards the next save.
 
-After a folder search, choose **More… → Pin search results**. Each tab keeps
+After a folder search, choose **Search options → Pin search results**. Each tab keeps
 the matches from that run for the current session. Select a match to open its
 source. To see two result sets side by side, split the editor and select a
 different search tab in each group.
@@ -386,11 +405,16 @@ Change markers compare with Git HEAD or the saved file outside Git
 text. Stage changes in [Source Control](#source-control).
 
 Built-in build systems cover CUDA, C/C++, Rust, Python, and Make. Install the
-tools separately. Builds use `sh` on Linux/macOS and `cmd.exe` on Windows.
+tools separately. Built-in builds pass arguments directly to the tool on local
+and SSH workspaces. Custom builds use `sh` on local Linux/macOS and on the SSH
+host, and `cmd.exe` on local Windows.
 A custom `build_systems` entry accepts `name`, `shell_cmd`, `selector`, and
 `file_regex` (file, line, optional column, and message groups).
 Commands expand `$file`, `$file_path`, `$file_name`, `$file_base_name`,
 `$file_extension`, and `$folder`. A matching name overrides a built-in.
+For each build, review the command and working directory and choose **Run
+build**. SSH build reviews also show the host. Hedit saves edits to the active
+file before opening the review.
 
 ### Project tasks
 
@@ -404,9 +428,12 @@ Add a `tasks` array to a `.hedit-project` file. Reopen the project if it is loca
 ]
 ```
 
-Choose **Tools → Run Project Task…**. Output and diagnostics use the existing
-Output and Problems panels. **Ctrl+Alt+Shift+B** (**Cmd+Option+Shift+B** on macOS) reruns the
-last task. The default working directory is the directory containing the project
+Choose **Tools → Run Project Task…**, pick a task, and review its command and
+working directory before choosing **Run task**. Output and diagnostics use the
+existing Output and Problems panels. **Ctrl+Alt+Shift+B**
+(**Cmd+Option+Shift+B** on macOS) reviews the last task again before running it.
+If the definition or working directory changes during review, start a fresh review.
+The default working directory is the directory containing the project
 file. A `working_dir` must stay inside it. Tasks use the files saved on disk and
 accept the same variables and optional `file_regex` as custom build systems.
 
@@ -417,14 +444,14 @@ Project Task** reads the current definition and opens the review again. Use
 **Cancel** in Output to stop a running task.
 
 In a saved local Rust file, choose **Tools → Run Test at Cursor** or
-**Run Tests in File**. Hedit runs matching tests from conventional Cargo
-library, binary, or integration-test targets and streams the result to Output.
+**Run Tests in File**. Review the Cargo command and working directory each
+time, then choose **Run tests**. Hedit runs matching tests from conventional
+Cargo library, binary, or integration-test targets and streams results to Output.
 
 ### Language servers
 
 Open **Settings → Language Servers**, **Preferences → Language servers: manage…**,
-or **LSP** in the status bar. Use **Refresh** to update logs. Managed downloads
-start when you choose **Install**.
+or **LSP** in the status bar. Use **Refresh** to update logs.
 
 For local editing, choose **Trust Workspace for Language Servers** in the
 manager before a server can start in a folder. Servers may run project code.
@@ -437,6 +464,13 @@ folder, select a file in that folder and return to Language Servers.
 | Managed | rust-analyzer, clangd, ty, Ruff, LuaLS, Tombi. Install, repair, or remove in Settings. Upstream GitHub releases need a SHA-256 digest. Downloads need `curl`. Updates are manual. |
 | External preset | gopls, TypeScript/JavaScript, HTML, CSS, JSON, YAML, shell, pylsp, Taplo. **Configure → Detect installed on PATH** finds an installed executable without running or installing it. |
 | Other external server | **Add external server…**. Supply an ID, comma-separated syntax IDs, an absolute executable, arguments as a JSON array, and settings as a JSON object. Install its runtime separately. |
+
+Managed servers installed before executable digests require a one-time check
+before launch. Choose **Verify installed version** to compare the executable
+with the exact recorded release. This can download the release archive and
+keeps your installed version and settings. If the executable changed or the
+recorded archive is unavailable, choose **Update / Repair** to install a
+verified release.
 
 Rust projects need a Rust toolchain and `rust-src` for standard-library sources.
 C/C++ projects can use `compile_commands.json`. Use an external server if its
@@ -480,6 +514,7 @@ stay in memory. Navigation stays inside the remote workspace.
 ```sh
 hedit --lsp list
 hedit --lsp install rust-analyzer
+hedit --lsp verify rust-analyzer
 hedit --lsp remove rust-analyzer
 hedit --lsp-dir /absolute/private/server-store --lsp list
 ```
@@ -489,7 +524,8 @@ latest stable release and records its version, hash, and source. Temporary
 directories and a bounded version check protect the active installation before
 atomic activation. If a receipt is uncertain, hedit keeps the package files.
 Refresh to inspect the active version. The previous managed package stays
-until the next successful update or removal. `remove` deletes only the
+until the next successful update or removal. `verify` checks the existing
+managed executable against its recorded release. `remove` deletes only the
 registration and hedit-owned packages.
 
 #### Rename Symbol and Quick Fixes
@@ -556,7 +592,7 @@ build and language diagnostics. The catalogue holds up to 10,000 entries and
 | --- | --- |
 | **Toggle last used panel** | **View → Panel**. The VS Code preset uses **Primary+J**. |
 | **Maximize or restore panel** | **View → Panel**. Restore returns to the remembered height. |
-| **Focus editor**, **Focus Explorer**, **Focus Search**, **Focus terminal** | Command Palette or your own key bindings. The VS Code preset uses **Primary+1–4** to focus editor groups. |
+| **Focus editor**, **Focus Sidebar**, **Focus Explorer**, **Focus Search**, **Focus terminal** | Command Palette or your own key bindings. **Focus Sidebar** opens the selected sidebar and focuses its controls. The VS Code preset uses **Primary+1–4** to focus editor groups. |
 
 Hiding the panel preserves the selected tab, output, and shell. Sidebar focus
 keeps the current document and panel. Explicit terminal focus can start a
@@ -566,11 +602,13 @@ session when enabled. Restoring a disabled terminal shows Problems.
 
 Open **Notifications** from the status bar, **View → Panel**, or the Command
 Palette. **Needs attention** shows current errors and warnings. **History**
-shows completed, resolved, replaced, and dismissed messages. Filter by severity or
-search by message, source, or path.
+shows completed, resolved, replaced, and dismissed messages. The filter field
+receives focus when you open Notifications. Filter by severity or search by
+message, source, or path.
 
 Expand **Details** to copy a message. **Open log** shows output captured for
-that operation. When the saved output ages out, the entry shows **Log expired**.
+that operation and focuses **Back to notifications**. Press Enter to return to
+the filter. When the saved output ages out, the entry shows **Log expired**.
 Clearing history keeps current issues. Dismissing the alert above the editor
 keeps its save or recovery retry available in Notifications.
 
@@ -699,8 +737,8 @@ Markdown syntax for an untitled note. The mode survives a restart.
 | --- | --- |
 | Jump to a heading | **Contents** |
 | Copy text or code | Select it or use **Copy** on a code block. |
-| Follow a link | Section links stay in the document. Markdown links open in Preview. Other files open in the editor. Right-click to copy the address. |
-| Show local images | PNG or JPEG next to the file. **Save As** changes the base path. Remote images, `file://`, and Windows network/device image paths are blocked. |
+| Follow a link | Section links stay in the document. Links to existing Markdown files open in Preview. Other existing files open in the editor. Confirm before opening a file outside the document's folder. Right-click to copy the address. |
+| Show local images | PNG or JPEG in the document's folder or a subfolder. **Save As** changes the base path. Open external images explicitly through the file browser. |
 | Add an equation | Use `$E = mc^2$` inline or `$$ … $$` and fenced `math` for display. Escape a dollar as `\$`. |
 | Add a diagram | Use a fenced `mermaid` block. |
 | Refresh media | Click **Refresh** or return from Source. |
@@ -728,10 +766,10 @@ jump to the source. Edits in the source update the table.
 
 | Feature | Usage |
 | --- | --- |
-| Panes | **Alt+Shift+1–4**: columns; **Alt+Shift+5**: four-pane grid; **Alt+Shift+8/9**: two/three rows. **Ctrl+1–4** focuses a group; **Ctrl+Alt+Shift+Right** moves a file. Shared files keep separate cursor/scroll positions |
+| Panes | **Alt+Shift+1–4**: columns; **Alt+Shift+5**: four-pane grid; **Alt+Shift+8/9**: two/three rows. Drag the divider to resize a two-pane split. **Ctrl+1–4** focuses a group; **Ctrl+Alt+Shift+Right** moves a file. Shared files keep separate cursor/scroll positions |
 | Folding | Gutter arrows or **Ctrl+Shift+[/]** fold/unfold. **View → Code folding** includes nesting levels and Fold all. **Ctrl+K, Ctrl+1/2/3** folds a level; **Ctrl+K, Ctrl+J** unfolds all |
 | Wrap/rulers | **Ctrl+Shift+W** toggles wrapping; View sets wrap column/rulers (up to eight) |
-| Focus | **F11** full screen; **Shift+F11** distraction-free; independent modes |
+| Focus | **F11** full screen; **Shift+F11** distraction-free. Distraction-free mode hides the bottom panel and restores its previous state on exit. Opening a panel exits distraction-free mode. |
 | Font | **Preferences → Editor font…** filters installed fonts by family/script. **Ctrl++ / Ctrl+- / Ctrl+0** changes/resets size |
 | Editor details | **View → Editor** toggles numbers, current-line highlight, whitespace, guides, minimap, tabs, and status bar |
 
@@ -739,13 +777,13 @@ jump to the source. Edits in the source update the table.
 
 | Workspace control | Behavior |
 | --- | --- |
-| Search and Source Control | Keep search inputs, results, and commit drafts while switching sidebars. Search has its own query. **More… → Open search window** detaches it. |
+| Search and Source Control | Keep search inputs, results, and commit drafts while switching sidebars. Search has its own query. **Search options → Open search window** detaches it. |
 | **Git review** tab | Open a changed file from Source Control. Switch back to an editor tab or close the review independently. |
-| Activity bar | Open Files, Source Control, Find in files, Remote Explorer, or Settings. Click an active Files or Source Control icon to hide it. Turn off `show_activity_bar` for the text switcher. |
+| Activity bar | Open Files, Source Control, Find in files, Remote Explorer, or Settings. Click the active sidebar icon to hide that view. Turn off `show_activity_bar` for the text switcher. |
 
 The status bar shows position, selected characters and lines, indentation, line
-endings, encoding, syntax, and recovery. Hover for details or click the recovery
-dot for settings.
+endings, encoding, syntax, and recovery. Open **Status** in narrow windows to
+reach secondary actions. Select the recovery indicator for recovery settings.
 
 **View → Editor → Show sticky scope** keeps the enclosing declaration or
 Markdown heading above the visible source while you scroll. Click it to jump
@@ -805,7 +843,7 @@ The scope label shows whether a setting belongs to this computer or an SSH host.
 
 Use **Choose installed font…** to filter by family or script. Settings apply to
 menus, tabs, and panels. Editor zoom and terminal overrides have separate
-controls. Font files load in the background with a built-in fallback.
+controls. Font files up to 64 MiB load in the background with a built-in fallback.
 
 ### The settings file
 
@@ -912,12 +950,12 @@ hedit [--session-dir DIR] [--new] [-w] [FILE[:LINE[:COLUMN]] | FOLDER ...] [-]
 | Argument | Effect |
 | --- | --- |
 | File/folder | Open, or create a file on first save; `:LINE[:COLUMN]` sets the location |
-| `-` | Read stdin into an unsaved file |
+| `-` | Read up to 64 MiB from stdin into an unsaved file |
 | `--new` | Add an empty note |
 | `-w`, `--wait` | Wait until files close; use `git config --global core.editor "hedit -w"` |
-| `--session-dir DIR` | Separate session/window; default from `HEDIT_SESSION_DIR` |
+| `--session-dir DIR` | Separate session/window in a directory you own, writable only by you. Defaults to `HEDIT_SESSION_DIR` when set. |
 | `plugin check`, `plugin test`, `plugin pack`, `plugin keygen` | Validate, test, package, and sign [extensions](docs/extensions.md#develop-and-package) without a window |
-| `--lsp list`, `--lsp install ID`, `--lsp remove ID` | Manage local language servers without a window; optional `--lsp-dir DIR` selects another server store |
+| `--lsp list`, `--lsp install ID`, `--lsp verify ID`, `--lsp remove ID` | Manage local language servers without a window. Use `--lsp-dir DIR` to select another server store. |
 | `--` | Remaining arguments are filenames |
 | `-h`, `--version` | Help/version |
 
@@ -1016,11 +1054,15 @@ Use **File → File History…** or the tab menu to compare a local saved versio
 with the editor. **Restore into Editor** replaces the buffer as one undoable
 edit and leaves saving to you. History holds up to 20 versions per file, with a
 64 MiB total budget and a 1 MiB limit per version. Snapshots stay on this computer.
+If the history store stays busy, Hedit finishes saving the file and skips the
+history snapshot.
 
 Recovery checkpoints keep tabs, unsaved notes, and fully loaded undo history.
 They run every few seconds. A power loss can interrupt the latest checkpoint.
 Save important work to write the source file. Closing waits for a final
 checkpoint. [SSH recovery](#privacy-and-recovery) lives on the host.
+Explorer protects the active local recovery directory, its contents, and folders
+that contain it from rename, move, duplicate, trash, and delete actions.
 
 | Situation | What to do |
 | --- | --- |

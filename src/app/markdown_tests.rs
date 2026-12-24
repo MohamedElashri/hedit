@@ -62,6 +62,30 @@ pub(super) fn fixture(text: &str) -> (tempfile::TempDir, egui::Context, HeditApp
     (directory, ctx, app)
 }
 
+pub(super) fn render_preview(source: &str, font_size: f32, size: egui::Vec2) -> egui::FullOutput {
+    let (_directory, ctx, mut app) = fixture(source);
+    app.settings.font_size = font_size;
+    app.execute(&ctx, Command::MarkdownPreview);
+    for _ in 0..4 {
+        frame_size(&ctx, &mut app, vec![], size);
+    }
+    frame_size(&ctx, &mut app, vec![], size)
+}
+
+pub(super) fn exact_text_shape<'a>(
+    output: &'a egui::FullOutput,
+    label: &str,
+) -> &'a egui::epaint::TextShape {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing text {label:?}"))
+}
+
 fn visible(output: &egui::FullOutput, label: &str) -> bool {
     output.shapes.iter().any(|shape| {
         text_rect(&shape.shape, label).is_some_and(|rect| shape.clip_rect.contains_rect(rect))
@@ -350,6 +374,33 @@ fn markdown_section_links_scroll_the_preview_and_local_file_links_open_in_editor
 }
 
 #[test]
+fn markdown_links_outside_the_document_folder_require_one_explicit_open() {
+    let (directory, ctx, mut app) = fixture("# First tab\n");
+    let folder = directory.path().join("notes");
+    std::fs::create_dir(&folder).unwrap();
+    let source = folder.join("index.md");
+    std::fs::write(&source, "[Outside note](../outside.md)\n").unwrap();
+    std::fs::write(directory.path().join("outside.md"), "# Outside document\n").unwrap();
+    app.open_existing(&ctx, source);
+    finish_app_job(&mut app, &ctx);
+    app.execute(&ctx, Command::MarkdownPreview);
+    frame(&ctx, &mut app, vec![]);
+    let source = app.active().view.id;
+
+    click_label(&ctx, &mut app, "Outside note");
+    finish_app_job(&mut app, &ctx);
+    assert_eq!(app.active().view.id, source);
+    assert!(app.markdown.link_review.is_some());
+    frame(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "Open file");
+    finish_app_job(&mut app, &ctx);
+
+    assert_eq!(app.active().page.text, "# Outside document\n");
+    assert_eq!(app.active().view.markdown_view, MarkdownView::Preview);
+    assert!(app.markdown.link_review.is_none());
+}
+
+#[test]
 fn markdown_file_urls_cannot_bypass_bounded_image_loading() {
     let (directory, ctx, mut app) = fixture("# Images\n\n![Image](normal.png)\n");
     let path = directory.path().join("outside-loader.png");
@@ -378,7 +429,13 @@ fn markdown_local_images_resolve_relative_and_absolute_paths_without_blocking() 
         path.to_string_lossy().into_owned(),
     ] {
         let uri = format!("hedit-markdown://{}/{target}", app.active().view.id);
-        assert_eq!(loaded_image(&ctx, &uri).unwrap().resolution(), [12, 12]);
+        let image = loaded_image(&ctx, &uri).unwrap_or_else(|error| {
+            panic!(
+                "loading image target {target:?} for {:?}: {error:?}",
+                app.active().page.info.path
+            )
+        });
+        assert_eq!(image.resolution(), [12, 12]);
     }
     let moved = directory.path().join("moved");
     std::fs::create_dir(&moved).unwrap();

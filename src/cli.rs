@@ -8,6 +8,7 @@ use std::{
 pub enum LanguageServerCommand {
     List,
     Install(String),
+    Verify(String),
     Remove(String),
 }
 
@@ -52,22 +53,23 @@ impl Options {
                     if options.language_server.is_some() {
                         return Err("Specify --lsp only once.".into());
                     }
-                    let action = args.next().ok_or("--lsp needs list, install, or remove")?;
+                    let usage = "--lsp needs list, install, verify, or remove.";
+                    let action = args.next().ok_or(usage)?;
                     options.language_server = Some(match action.to_str() {
                         Some("list") => LanguageServerCommand::List,
-                        Some("install" | "remove") => {
+                        Some(command @ ("install" | "verify" | "remove")) => {
                             let id = args
                                 .next()
                                 .and_then(|s| s.into_string().ok())
-                                .ok_or("--lsp install/remove needs a server ID")?;
+                                .ok_or_else(|| format!("--lsp {command} needs a server ID"))?;
                             crate::language_server::manager::Manager::validate_id(&id)?;
-                            if action == "install" {
-                                LanguageServerCommand::Install(id)
-                            } else {
-                                LanguageServerCommand::Remove(id)
+                            match command {
+                                "install" => LanguageServerCommand::Install(id),
+                                "verify" => LanguageServerCommand::Verify(id),
+                                _ => LanguageServerCommand::Remove(id),
                             }
                         }
-                        _ => return Err("--lsp needs list, install, or remove.".into()),
+                        _ => return Err(usage.into()),
                     });
                 }
                 Some("--lsp-dir") => {
@@ -316,10 +318,19 @@ mod language_server_tests {
                 .language_server,
             Some(LanguageServerCommand::Install("rust-analyzer".into()))
         );
+        assert_eq!(
+            parse(&["--lsp", "verify", "rust-analyzer"])
+                .unwrap()
+                .language_server,
+            Some(LanguageServerCommand::Verify("rust-analyzer".into()))
+        );
         for args in [
             vec!["--lsp"],
             vec!["--lsp", "unknown"],
             vec!["--lsp", "install"],
+            vec!["--lsp", "verify"],
+            vec!["--lsp", "verify", "../escape"],
+            vec!["--lsp", "verify", "rust-analyzer", "file.rs"],
             vec!["--lsp", "remove", "../escape"],
             vec!["--lsp", "list", "file.rs"],
             vec!["--lsp", "list", "--new"],

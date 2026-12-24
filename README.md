@@ -42,7 +42,7 @@ matching `.sha256` checksum. No compiler is needed for a stable download.
 | Platform | Stable download | Requirements |
 | --- | --- | --- |
 | Linux | [DEB, RPM, AppImage, or tarball](https://github.com/MohamedElashri/hedit/releases/latest) | x86-64 or ARM64; X11/Wayland and OpenGL |
-| macOS | [Universal app ZIP](https://github.com/MohamedElashri/hedit/releases/latest) | macOS 11+; Apple Silicon or Intel |
+| macOS | [Apple Silicon app ZIP](https://github.com/MohamedElashri/hedit/releases/latest) | macOS 11+ on Apple Silicon |
 | Windows | [Portable x86-64 ZIP](https://github.com/MohamedElashri/hedit/releases/latest) | Windows 10+; OpenGL-capable driver |
 
 For DEB/RPM/AppImage instructions, see [Linux packages](USER_GUIDE.md#linux-packages).

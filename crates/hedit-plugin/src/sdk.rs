@@ -184,10 +184,7 @@ impl Storage {
     }
 }
 
-pub fn boundary(text: &str, byte: usize) -> bool {
-    text.is_char_boundary(byte)
-        && !(byte > 0 && text.as_bytes().get(byte - 1..=byte) == Some(b"\r\n"))
-}
+pub use hedit_protocol::text::boundary;
 
 pub(crate) struct Coordinates {
     text: std::sync::Arc<str>,

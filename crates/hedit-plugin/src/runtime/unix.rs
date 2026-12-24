@@ -34,12 +34,24 @@ impl Drop for ReapChild {
     }
 }
 
+fn worker_io(stage: &str, error: io::Error) -> Error {
+    #[cfg(test)]
+    eprintln!(
+        "worker {stage} failed: {:?} (OS error {:?})",
+        error.kind(),
+        error.raw_os_error()
+    );
+    #[cfg(not(test))]
+    let _ = (stage, error);
+    Error::Worker
+}
+
 fn set_nonblocking(pipe: impl AsFd) -> Result<(), Error> {
     let fd = pipe.as_fd().as_raw_fd();
     // The pipe remains open while we change its status flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
-        return Err(Error::Worker);
+        return Err(worker_io("pipe setup", io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -69,7 +81,7 @@ pub(super) fn supervise_profiled(
     trace: &crate::telemetry::Recorder,
 ) -> Result<Vec<u8>, Error> {
     supervise_traced(
-        executable,
+        Command::new(executable),
         request,
         cancelled,
         timeout,
@@ -88,7 +100,7 @@ pub(super) fn supervise_service(
     trace: &crate::telemetry::Recorder,
 ) -> Result<Vec<u8>, Error> {
     supervise_traced(
-        executable,
+        Command::new(executable),
         request,
         cancelled,
         timeout,
@@ -100,15 +112,19 @@ pub(super) fn supervise_service(
 
 #[cfg(test)]
 fn supervise_verified(
-    executable: &Path,
+    script: &Path,
     request: Vec<u8>,
     cancelled: &AtomicBool,
     timeout: Duration,
     approval: Option<File>,
     verify: impl FnOnce(&Child) -> io::Result<()>,
 ) -> Result<Vec<u8>, Error> {
+    // Execute the installed shell directly. Concurrent fixture launches can
+    // briefly inherit a writable descriptor to a freshly created script.
+    let mut command = Command::new("/bin/sh");
+    command.arg(script);
     supervise_traced(
-        executable,
+        command,
         request,
         cancelled,
         timeout,
@@ -118,7 +134,7 @@ fn supervise_verified(
     )
 }
 fn supervise_traced(
-    executable: &Path,
+    mut command: Command,
     request: Vec<u8>,
     cancelled: &AtomicBool,
     timeout: Duration,
@@ -141,7 +157,7 @@ fn supervise_traced(
             timeout
         };
     let mut child = ReapChild(
-        Command::new(executable)
+        command
             .arg(if service {
                 super::SERVICE_HELPER_ARG
             } else {
@@ -153,7 +169,7 @@ fn supervise_traced(
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| Error::Worker)?,
+            .map_err(|error| worker_io("spawn", error))?,
     );
     verify(&child.0).map_err(|_| Error::Sandbox)?;
     if !service {
@@ -188,7 +204,7 @@ fn supervise_traced(
                 Err(error) if error.kind() == io::ErrorKind::BrokenPipe => input = None,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(Error::Worker),
+                Err(error) => return Err(worker_io("request write", error)),
             }
         }
 
@@ -201,17 +217,23 @@ fn supervise_traced(
             }
             drop(approval.take());
         }
-        let mut status = child.0.try_wait().map_err(|_| Error::Worker)?;
+        let mut status = child
+            .0
+            .try_wait()
+            .map_err(|error| worker_io("wait", error))?;
         if status.is_none() {
             match crate::sandbox::over_memory_limit(&child.0) {
                 Ok(true) => return Err(Error::Memory),
                 Ok(false) => {}
-                Err(_) => {
+                Err(error) => {
                     // A short-lived worker can exit between try_wait and the
                     // OS resource query. Accept that race only after reaping.
-                    status = child.0.try_wait().map_err(|_| Error::Worker)?;
+                    status = child
+                        .0
+                        .try_wait()
+                        .map_err(|error| worker_io("wait", error))?;
                     if status.is_none() {
-                        return Err(Error::Worker);
+                        return Err(worker_io("memory query", error));
                     }
                 }
             }
@@ -219,7 +241,7 @@ fn supervise_traced(
         let output_open = match output.read_to_end(&mut reply) {
             Ok(_) => false,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => true,
-            Err(_) => return Err(Error::Worker),
+            Err(error) => return Err(worker_io("reply read", error)),
         };
         if !ready && !reply.is_empty() {
             if reply.remove(0) != crate::service::READY {
@@ -237,6 +259,8 @@ fn supervise_traced(
         }
         if let Some(status) = status {
             if !status.success() {
+                #[cfg(test)]
+                eprintln!("worker exited unsuccessfully: {status}");
                 return Err(Error::Worker);
             }
             if !output_open {
@@ -273,14 +297,23 @@ fn supervise_traced(
     if !ready {
         return Err(Error::Worker);
     }
-    super::protocol::worker_reply(reply, sent == request.len())
+    #[cfg(test)]
+    let reply_len = reply.len();
+    let result = super::protocol::worker_reply(reply, sent == request.len());
+    #[cfg(test)]
+    if matches!(&result, Err(Error::Worker)) {
+        eprintln!(
+            "worker reply rejected: {reply_len} bytes received after sending {sent}/{} request bytes",
+            request.len()
+        );
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     fn supervise(
         executable: &Path,
@@ -301,8 +334,7 @@ mod tests {
 
     fn fixture(dir: &Path, script: &str) -> std::path::PathBuf {
         let worker = dir.join("test-worker");
-        fs::write(&worker, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&worker, format!("{script}\n")).unwrap();
         worker
     }
 
@@ -312,9 +344,16 @@ mod tests {
         let worker = fixture(dir.path(), "exec /bin/cat");
         let text = "café".repeat(18_000);
         let reply = [b"\0".as_slice(), text.as_bytes()].concat();
+        let received = supervise(&worker, reply, &AtomicBool::new(false), DEADLINE, None)
+            .expect("supervisor must complete the pipe exchange");
+        assert_eq!(received.len(), text.len());
         assert_eq!(
-            supervise(&worker, reply, &AtomicBool::new(false), DEADLINE, None),
-            Ok(text.into_bytes()),
+            received
+                .iter()
+                .zip(text.bytes())
+                .position(|(&actual, expected)| actual != expected),
+            None,
+            "first mismatched byte in the echoed reply"
         );
     }
 

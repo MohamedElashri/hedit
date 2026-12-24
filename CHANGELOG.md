@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+## [0.8.5] - 2026-12-24
+
+### Changed
+
+- **Intel macOS support has ended.** v0.8.4 is the last Intel release. On Apple Silicon, upgrade from a universal build with the installer or the new ZIP.
+- Review local builds, Rust tests, and project tasks before running them. SSH helpers now use protocol 16. Replace manually installed helpers before reconnecting.
+- Improve split tabs, keyboard focus, and narrow layouts across the workbench.
+
+### Fixed
+
+- Harden launch handoffs, recovery files, and extension storage.
+- Preserve unsaved edits through workspace switches and keep saves working when File History is busy.
+- Improve PDF worker reliability and verify older managed language-server installs before launching them.
+
 ## [0.8.4] - 2026-12-18
 
 ### Added

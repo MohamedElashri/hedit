@@ -6,17 +6,19 @@ fn paint(ctx: &egui::Context, app: &mut HeditApp, events: Vec<egui::Event>) {
 }
 fn settle(ctx: &egui::Context, app: &mut HeditApp) {
     let at = Instant::now();
+    let mut previous_frame_complete = false;
     loop {
         paint(ctx, app, vec![]);
-        if app
+        let complete = app
             .project
             .tree
             .as_ref()
-            .is_some_and(|t| t.missing.is_empty())
-        {
-            paint(ctx, app, vec![]);
+            .is_some_and(|t| t.missing.is_empty());
+        // A directory notification may invalidate the tree during the next frame.
+        if previous_frame_complete && complete {
             return;
         }
+        previous_frame_complete = complete;
         assert!(at.elapsed() < Duration::from_secs(10));
         thread::sleep(Duration::from_millis(5));
     }
@@ -75,15 +77,16 @@ fn inline_creation_preserves_existing_unsaved_text_and_opens_the_new_file() {
     app.workspace.open[0].page.text = "keep unsaved".into();
     app.workspace.edit(0, "").unwrap();
     let original = app.active().view.id;
-    app.start_explorer_entry(&ctx, root.to_string_lossy().into_owned(), false, false);
+    app.execute(&ctx, Command::ExplorerNewFile);
     settle(&ctx, &mut app);
-    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("explorer-entry-name"))));
-    app.project.create.as_mut().unwrap().name = "new.rs".into();
-    app.submit_explorer_entry(&ctx);
+    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(ENTRY_NAME_ID))));
+    paint(&ctx, &mut app, vec![egui::Event::Text("new.rs".into())]);
+    paint(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
     finish_app_job(&mut app, &ctx);
     assert!(app.project.create.is_none());
-    assert!(root.join("new.rs").is_file());
+    assert_eq!(std::fs::read_to_string(root.join("new.rs")).unwrap(), "");
     assert_eq!(app.active().page.info.name, "new.rs");
+    assert!(app.active().page.text.is_empty());
     let prior = app
         .workspace
         .open
@@ -158,6 +161,61 @@ fn f2_renames_the_explorer_selection_and_escape_cancels_the_inline_field() {
     assert!(root.join("alpha.txt").exists());
     assert!(app.active().page.text.is_empty());
 }
+
+#[test]
+fn clicking_inline_cancel_returns_keyboard_focus_to_explorer() {
+    use crate::app::tests::{click_at, text_rect};
+
+    let (_dir, ctx, mut app, root) = fixture();
+    app.workspace.open[0].page.text = "keep unsaved".into();
+    app.workspace.edit(0, "").unwrap();
+    let original = app.active().view.id;
+    app.focus_explorer(&ctx);
+    paint(&ctx, &mut app, vec![]);
+    paint(&ctx, &mut app, vec![key(Key::End, Modifiers::NONE)]);
+    app.execute(&ctx, Command::ExplorerNewFile);
+    settle(&ctx, &mut app);
+    paint(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Text("uncreated.txt".into())],
+    );
+
+    let output = frame(&ctx, &mut app, vec![]);
+    let create = output
+        .shapes
+        .iter()
+        .find_map(|s| text_rect(&s.shape, "Create"))
+        .expect("inline Create button");
+    let cancel = output
+        .shapes
+        .iter()
+        .find_map(|s| {
+            let egui::Shape::Mesh(mesh) = &s.shape else {
+                return None;
+            };
+            let rect = mesh.calc_bounds();
+            (hedit::icons::Icon::Close.matches_texture(&ctx, mesh.texture_id)
+                && s.clip_rect.contains_rect(rect)
+                && rect.left() > create.right()
+                && (rect.center().y - create.center().y).abs() < 4.0)
+                .then_some(rect.center())
+        })
+        .expect("visible Cancel button beside Create");
+    click_at(&ctx, &mut app, cancel, egui::vec2(1280.0, 820.0));
+    assert!(app.project.create.is_none());
+    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("explorer-tree"))));
+    paint(&ctx, &mut app, vec![]);
+    paint(&ctx, &mut app, vec![key(Key::ArrowUp, Modifiers::NONE)]);
+    assert_eq!(
+        app.explorer.selected.as_deref(),
+        root.join("alpha.txt").to_str()
+    );
+    assert!(!root.join("uncreated.txt").exists());
+    assert_eq!(app.active().view.id, original);
+    assert_eq!(app.active().page.text, "keep unsaved");
+}
+
 #[test]
 fn automatic_reveal_keeps_the_search_sidebar_and_its_inputs_intact() {
     let (_dir, ctx, mut app, root) = fixture();
@@ -312,7 +370,12 @@ fn compact_folder_refresh_keeps_selection_and_an_inline_rename_target() {
         .rows
         .iter()
         .any(|n| n.path == nested.to_string_lossy()));
-    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("explorer-entry-name"))));
+    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(ENTRY_NAME_ID))));
+
+    app.refresh_folder();
+    paint(&ctx, &mut app, vec![]);
+    settle(&ctx, &mut app);
+    assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(ENTRY_NAME_ID))));
 }
 #[test]
 fn vscode_f2_renames_files_when_explorer_has_focus() {

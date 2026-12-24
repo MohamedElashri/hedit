@@ -8,14 +8,35 @@ pub(super) enum Panel {
     Terminal,
 }
 
+impl Panel {
+    const ALL: [Self; 3] = [Self::Problems, Self::Output, Self::Terminal];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Problems => "Problems",
+            Self::Output => "Output",
+            Self::Terminal => "Terminal",
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum OutputChannel {
     #[default]
     Build,
     Ssh,
 }
+impl OutputChannel {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Build => "Build",
+            Self::Ssh => "SSH",
+        }
+    }
+}
 
 pub(super) struct State {
+    active: Option<Panel>,
     pub last: Panel,
     pub maximized: bool,
     pub normal_height: f32,
@@ -24,6 +45,7 @@ pub(super) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            active: None,
             last: Panel::Problems,
             maximized: false,
             normal_height: 230.0,
@@ -33,23 +55,20 @@ impl Default for State {
 }
 
 impl HeditApp {
-    fn active_panel(&self) -> Option<Panel> {
-        if self.terminal.open && self.settings.terminal_enabled {
-            Some(Panel::Terminal)
-        } else if self.build.open {
-            Some(Panel::Output)
-        } else if self.languages.problems {
-            Some(Panel::Problems)
-        } else {
-            None
-        }
+    pub(super) fn active_panel(&self) -> Option<Panel> {
+        self.panel_state.active.filter(|&panel| {
+            panel != Panel::Terminal
+                || (cfg!(feature = "terminal") && self.settings.terminal_enabled)
+        })
+    }
+
+    pub(super) fn visible_panel(&self) -> Option<Panel> {
+        self.active_panel().filter(|_| !self.distraction_free)
     }
 
     pub(super) fn set_panel(&mut self, panel: Panel) {
+        self.panel_state.active = Some(panel);
         self.panel_state.last = panel;
-        self.terminal.open = panel == Panel::Terminal;
-        self.build.open = panel == Panel::Output;
-        self.languages.problems = panel == Panel::Problems;
         if panel != Panel::Terminal {
             self.terminal.release_input();
             self.focus_editor = true;
@@ -57,14 +76,16 @@ impl HeditApp {
     }
 
     pub(super) fn toggle_panel(&mut self, panel: Panel) {
-        if self.active_panel() == Some(panel) {
+        if self.visible_panel() == Some(panel) {
             self.hide_panel();
         } else {
+            self.distraction_free = false;
             self.set_panel(panel);
         }
     }
 
     pub(super) fn show_ssh_output(&mut self) {
+        self.distraction_free = false;
         self.panel_state.output = OutputChannel::Ssh;
         self.set_panel(Panel::Output);
     }
@@ -75,19 +96,24 @@ impl HeditApp {
     }
 
     pub(super) fn hide_panel(&mut self) {
-        if let Some(panel) = self.active_panel() {
-            self.panel_state.last = panel;
-        }
-        self.terminal.open = false;
+        self.panel_state.active = None;
         self.terminal.release_input();
-        self.build.open = false;
-        self.languages.problems = false;
         self.focus_editor = true;
     }
 
-    pub(super) fn toggle_last_panel(&mut self, ctx: &egui::Context) {
-        if self.active_panel().is_some() {
+    pub(super) fn close_terminal_panel(&mut self) {
+        if self.panel_state.active == Some(Panel::Terminal) {
             self.hide_panel();
+        }
+    }
+
+    pub(super) fn toggle_last_panel(&mut self, ctx: &egui::Context) {
+        if self.visible_panel().is_some() {
+            self.hide_panel();
+            return;
+        }
+        self.distraction_free = false;
+        if self.active_panel().is_some() {
             return;
         }
         match self.panel_state.last {
@@ -99,6 +125,7 @@ impl HeditApp {
         }
     }
     pub(super) fn maximize_panel(&mut self, ctx: &egui::Context) {
+        self.distraction_free = false;
         if self.active_panel().is_none() {
             self.toggle_last_panel(ctx);
         }
@@ -121,6 +148,7 @@ impl HeditApp {
             self.notice = "Enable the integrated terminal in Settings first.".into();
             return;
         }
+        self.distraction_free = false;
         if self.active_panel() != Some(Panel::Terminal) {
             self.toggle_terminal(ctx);
         }
@@ -134,12 +162,21 @@ impl HeditApp {
     pub(super) fn workbench_panel(&mut self, root: &mut egui::Ui) {
         let context = root.ctx().clone();
         let ctx = &context;
-        let Some(panel) = self.active_panel() else {
+        let Some(panel) = self.visible_panel() else {
+            self.terminal.release_input();
+            let terminal = terminal_panel::input_id();
+            ctx.memory_mut(|memory| {
+                if memory.has_focus(terminal) {
+                    memory.surrender_focus(terminal);
+                    self.focus_editor = true;
+                }
+            });
             return;
         };
         let mut select = None;
         let mut hide = false;
         let mut maximize = false;
+        let mut output = self.panel_state.output;
         let maximized = self.panel_state.maximized;
         let builder = egui::Panel::bottom("workbench-panel");
         let builder = if maximized {
@@ -160,44 +197,110 @@ impl HeditApp {
             )
             .show(root, |ui| {
                 ui.set_min_height(ui.available_height());
-                ui.horizontal(|ui| {
-                    for (tab, label) in [
-                        (Panel::Problems, "Problems"),
-                        (Panel::Output, "Output"),
-                        (Panel::Terminal, "Terminal"),
-                    ] {
-                        let enabled = tab != Panel::Terminal
-                            || (cfg!(feature = "terminal") && self.settings.terminal_enabled);
-                        if ui
-                            .add_enabled_ui(enabled, |ui| ui.selectable_label(panel == tab, label))
-                            .inner
-                            .clicked()
-                        {
-                            select = Some(tab);
+                let metrics = hedit::ui_style::Metrics::for_ui(ui);
+                let compact = ui.available_width() < 36.0 * metrics.font;
+                let wrap_toolbar = compact
+                    && ui.available_width()
+                        < ui.spacing().combo_width
+                            + 2.0 * (metrics.control + ui.spacing().item_spacing.x);
+                let maximize_label = if maximized {
+                    "Restore panel"
+                } else {
+                    "Maximize panel"
+                };
+                let terminal_available =
+                    cfg!(feature = "terminal") && self.settings.terminal_enabled;
+                let choose_tab = |ui: &mut egui::Ui| {
+                    let mut selected = None;
+                    for tab in Panel::ALL {
+                        let response = ui.add_enabled(
+                            tab != Panel::Terminal || terminal_available,
+                            egui::Button::selectable(panel == tab, tab.label()),
+                        );
+                        if response.clicked() {
+                            selected =
+                                Some((tab, response.clicked_by(egui::PointerButton::Primary)));
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        hide = controls::close_button(ui, "Hide panel").clicked();
-                        maximize = ui
-                            .small_button(if maximized {
-                                "Restore panel"
-                            } else {
-                                "Maximize panel"
-                            })
-                            .clicked();
-                    });
-                });
+                    selected
+                };
+                let choose_channel = |ui: &mut egui::Ui, output: &mut OutputChannel| {
+                    for channel in [OutputChannel::Build, OutputChannel::Ssh] {
+                        if ui
+                            .selectable_value(output, channel, channel.label())
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                    }
+                };
+                let show_tabs = |ui: &mut egui::Ui| {
+                    if compact {
+                        let choices = egui::ComboBox::from_id_salt("workbench-panel-tabs")
+                            .selected_text(panel.label())
+                            .width(ui.available_width().min(ui.spacing().combo_width))
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                let selection = choose_tab(ui);
+                                if selection.is_some() {
+                                    ui.close();
+                                }
+                                selection
+                            });
+                        select = choices.inner.flatten();
+                        if matches!(select, Some((_, false))) {
+                            choices.response.request_focus();
+                        }
+                        choices.response.on_hover_text("Workbench panel");
+                    } else {
+                        select = choose_tab(ui);
+                    }
+                };
+                let show_actions = |ui: &mut egui::Ui| {
+                    hide = controls::close_button(ui, "Hide panel").clicked();
+                    if compact {
+                        let menu =
+                            hedit::icons::button(ui, hedit::icons::Icon::More, "Panel options");
+                        egui::Popup::menu(&menu).show(|ui| {
+                            maximize = ui.button(maximize_label).clicked();
+                            if maximize {
+                                ui.close();
+                            }
+                            if panel == Panel::Output {
+                                ui.separator();
+                                ui.label("Output channel");
+                                choose_channel(ui, &mut output);
+                            }
+                        });
+                        return;
+                    }
+                    maximize = ui.small_button(maximize_label).clicked();
+                    if panel == Panel::Output {
+                        egui::ComboBox::from_id_salt("output-channel")
+                            .selected_text(output.label())
+                            .show_ui(ui, |ui| choose_channel(ui, &mut output))
+                            .response
+                            .on_hover_text("Output channel");
+                    }
+                };
+                if wrap_toolbar {
+                    ui.horizontal(show_tabs);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), metrics.control),
+                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                        show_actions,
+                    );
+                } else {
+                    egui::containers::Sides::new()
+                        .shrink_left()
+                        .truncate()
+                        .show(ui, show_tabs, show_actions);
+                }
                 ui.separator();
                 match panel {
                     Panel::Output => {
-                        ui.horizontal(|ui| {
-                            for (channel, label) in
-                                [(OutputChannel::Build, "Build"), (OutputChannel::Ssh, "SSH")]
-                            {
-                                ui.selectable_value(&mut self.panel_state.output, channel, label);
-                            }
-                        });
-                        match self.panel_state.output {
+                        self.panel_state.output = output;
+                        match output {
                             OutputChannel::Build => self.build_contents(ui),
                             OutputChannel::Ssh => self.ssh_output_contents(ui),
                         }
@@ -216,16 +319,18 @@ impl HeditApp {
         }
         if hide {
             self.hide_panel();
-        } else if let Some(tab) = select {
+        } else if let Some((tab, clicked_with_pointer)) = select {
             if tab == Panel::Terminal {
                 if panel != tab {
                     self.toggle_terminal(ctx);
                 }
             } else {
                 self.set_panel(tab);
+                // Keyboard activation leaves focus on the toolbar tab.
+                self.focus_editor = clicked_with_pointer;
             }
         }
-        if !self.terminal.open {
+        if self.visible_panel() != Some(Panel::Terminal) {
             ctx.memory_mut(|m| m.surrender_focus(terminal_panel::input_id()));
         }
     }
@@ -234,7 +339,7 @@ impl HeditApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::{click_label, frame, text_rect};
+    use crate::app::tests::{click_label, frame, key, text_rect};
 
     #[test]
     fn tab_switches_and_escape_keep_the_editor_and_output_intact() {
@@ -265,12 +370,17 @@ mod tests {
         click_label(&ctx, &mut app, "Output");
         assert_eq!(app.active_panel(), Some(Panel::Output));
         assert_eq!(app.build.output, "Only visible in Output\n");
+        let output_tab = ctx
+            .interaction_snapshot(|snapshot| snapshot.clicked)
+            .unwrap();
         app.execute(&ctx, Command::LanguageProblems);
-        frame(
-            &ctx,
-            &mut app,
-            vec![crate::app::tests::key(Key::Escape, Modifiers::NONE)],
-        );
+        frame(&ctx, &mut app, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(output_tab));
+        frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(app.active_panel(), Some(Panel::Output));
+        assert!(ctx.memory(|memory| memory.has_focus(output_tab)));
+        app.execute(&ctx, Command::LanguageProblems);
+        frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
         assert_eq!(app.active_panel(), None);
         assert_eq!(app.active().view.id, id);
         assert_eq!(app.active().page.text, "Keep this editor draft");
@@ -284,7 +394,7 @@ mod tests {
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
-    use crate::app::tests::frame;
+    use crate::app::tests::{click_at, frame, frame_size, key, text_rect};
     fn fixture() -> (tempfile::TempDir, egui::Context, HeditApp) {
         let dir = tempfile::tempdir().unwrap();
         settings_store::TEST_CONFIG_DIR.with(|d| *d.borrow_mut() = Some(dir.path().join("config")));
@@ -311,6 +421,131 @@ mod interaction_tests {
         #[cfg(feature = "terminal")]
         assert!(app.terminal.tabs.is_empty());
     }
+    #[test]
+    fn distraction_free_hides_and_restores_output_without_discarding_it() {
+        let (_dir, ctx, mut app) = fixture();
+        app.build.output = "retained workbench output".into();
+        app.show_build_output();
+        let has_output = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .any(|shape| text_rect(&shape.shape, "retained workbench output").is_some())
+        };
+        assert!(has_output(&frame(&ctx, &mut app, vec![])));
+        assert!(app.command_selected(Command::BuildResults));
+        app.execute(&ctx, Command::DistractionFree);
+        assert!(!has_output(&frame(&ctx, &mut app, vec![])));
+        assert_eq!(app.active_panel(), Some(Panel::Output));
+        assert!(!app.command_selected(Command::BuildResults));
+        app.execute(&ctx, Command::DistractionFree);
+        assert!(has_output(&frame(&ctx, &mut app, vec![])));
+
+        for command in [
+            Command::TogglePanel,
+            Command::BuildResults,
+            Command::MaximizePanel,
+        ] {
+            app.execute(&ctx, Command::DistractionFree);
+            assert!(!has_output(&frame(&ctx, &mut app, vec![])));
+            app.execute(&ctx, command);
+            assert!(has_output(&frame(&ctx, &mut app, vec![])), "{command:?}");
+            assert!(!app.distraction_free);
+        }
+        assert!(app.panel_state.maximized);
+    }
+
+    #[test]
+    fn escape_from_settings_restores_search_field_focus() {
+        let (_dir, ctx, mut app) = fixture();
+        app.show_search_sidebar();
+        frame(&ctx, &mut app, vec![]);
+        let search = egui::Id::unique(folder_search::FIELDS[0]);
+        assert!(ctx.memory(|memory| memory.has_focus(search)));
+        app.open_preferences(PreferencesPage::General);
+        frame(&ctx, &mut app, vec![]);
+        assert!(!ctx.memory(|memory| memory.has_focus(search)));
+        frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(!app.preferences_open);
+        assert!(ctx.memory(|memory| memory.has_focus(search)));
+    }
+
+    #[test]
+    fn narrow_panel_keeps_options_visible_and_activatable_at_large_font_size() {
+        let (_dir, ctx, mut app) = fixture();
+        let size = egui::vec2(720.0, 480.0);
+        app.settings.ui_font_size = 20.0;
+        app.settings.show_outline = true;
+        app.show_build_output();
+        frame_size(&ctx, &mut app, vec![], size);
+        let sidebar_id = ctx.viewport_id().root_ui_id().with("buffers");
+        let mut sidebar = egui::containers::panel::PanelState::load(&ctx, sidebar_id).unwrap();
+        sidebar.outer_rect.max.x = sidebar.outer_rect.min.x + 360.0;
+        ctx.data_mut(|d| d.insert_persisted(sidebar_id, sidebar));
+        let output = frame_size(&ctx, &mut app, vec![], size);
+        let panel = egui::containers::panel::PanelState::load(
+            &ctx,
+            ctx.viewport_id().root_ui_id().with("workbench-panel"),
+        )
+        .unwrap()
+        .outer_rect;
+        assert!(
+            panel.width() <= 100.0,
+            "expected a very narrow panel: {panel:?}"
+        );
+        let options = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::Shape::Mesh(mesh) = &shape.shape else {
+                    return None;
+                };
+                let bounds = mesh.calc_bounds();
+                (hedit::icons::Icon::More.matches_texture(&ctx, mesh.texture_id)
+                    && shape.clip_rect.contains_rect(bounds)
+                    && panel.contains_rect(bounds))
+                .then_some(bounds.center())
+            })
+            .expect("visible panel options");
+        let picker = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                text_rect(&shape.shape, "Output").filter(|&rect| {
+                    panel.contains_rect(rect) && shape.clip_rect.contains_rect(rect)
+                })
+            })
+            .expect("visible panel picker");
+        assert!(picker.bottom() < options.y);
+        click_at(&ctx, &mut app, picker.center(), size);
+        let output = frame_size(&ctx, &mut app, vec![], size);
+        let problems = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                text_rect(&shape.shape, "Problems")
+                    .filter(|&rect| shape.clip_rect.contains_rect(rect))
+            })
+            .expect("Problems choice fits in the panel picker");
+        click_at(&ctx, &mut app, problems.center(), size);
+        assert_eq!(app.visible_panel(), Some(Panel::Problems));
+        app.execute(&ctx, Command::BuildResults);
+        frame_size(&ctx, &mut app, vec![], size);
+        click_at(&ctx, &mut app, options, size);
+        let output = frame_size(&ctx, &mut app, vec![], size);
+        let maximize = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                text_rect(&shape.shape, "Maximize panel")
+                    .filter(|&rect| shape.clip_rect.contains_rect(rect))
+            })
+            .expect("maximize action fits in the options menu");
+        click_at(&ctx, &mut app, maximize.center(), size);
+        assert!(app.panel_state.maximized);
+        assert_eq!(app.visible_panel(), Some(Panel::Output));
+    }
+
     #[test]
     fn maximize_restore_and_hide_keep_the_normal_height_and_active_document() {
         let (_dir, ctx, mut app) = fixture();

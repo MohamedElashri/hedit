@@ -1,21 +1,26 @@
 //! Native CUDA-GDB/MI transport and bounded tool output. Commands never use a shell.
 use std::{
-    io::{Read, Write},
     path::Path,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Command, ExitStatus},
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+        mpsc::{Receiver, SyncSender, TryRecvError, TrySendError},
         Arc,
     },
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+#[cfg(target_os = "linux")]
+mod worker;
 
 pub const OUTPUT_LIMIT: usize = 512 * 1024;
 /// CUDA source editing is independent of local NVIDIA tool availability.
 pub const LOCAL_TOOLS_SUPPORTED: bool = cfg!(target_os = "linux");
-const RECORD_LIMIT: usize = 64 * 1024;
+const COMMAND_LIMIT: usize = 8192;
+const FRAME_OUTPUT_LIMIT: usize = 128 * 1024;
+const RUN: u8 = 0;
+const STOP: u8 = 1;
+const CANCEL: u8 = 2;
 
 fn require_local_tools() -> Result<(), String> {
     if LOCAL_TOOLS_SUPPORTED {
@@ -26,6 +31,7 @@ fn require_local_tools() -> Result<(), String> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum State {
     Ready,
     Running,
@@ -34,16 +40,18 @@ pub enum State {
 }
 
 pub struct DebugSession {
-    child: Child,
-    input: Option<ChildStdin>,
-    output: Receiver<String>,
+    input: SyncSender<String>,
+    output: Receiver<Vec<u8>>,
+    completed: Receiver<Result<ExitStatus, String>>,
+    control: Arc<AtomicU8>,
+    latest_state: Arc<AtomicU8>,
     dropped: Arc<AtomicUsize>,
     pub transcript: String,
     pub state: State,
     pub mi: bool,
     pub exit_code: Option<i32>,
     token: u64,
-    stopping: Option<Instant>,
+    error: Option<String>,
 }
 
 pub fn quote(value: &str) -> String {
@@ -116,37 +124,16 @@ impl DebugSession {
         ]);
         Self::spawn(command, false)
     }
-    fn spawn(mut command: Command, mi: bool) -> Result<Self, String> {
-        let name = command.get_program().to_string_lossy().into_owned();
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                format!("Could not start {name}: {e}. Install the NVIDIA tool and add it to PATH.")
-            })?;
-        let input = child.stdin.take();
-        let (sender, output) = mpsc::sync_channel(256);
-        let dropped = Arc::new(AtomicUsize::new(0));
-        if let Some(stdout) = child.stdout.take() {
-            read_output(stdout, sender.clone(), Arc::clone(&dropped));
+    fn spawn(command: Command, mi: bool) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        {
+            worker::spawn(command, mi)
         }
-        if let Some(stderr) = child.stderr.take() {
-            read_output(stderr, sender, Arc::clone(&dropped));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (command, mi);
+            Err(require_local_tools().unwrap_err())
         }
-        Ok(Self {
-            child,
-            input,
-            output,
-            dropped,
-            transcript: String::new(),
-            state: if mi { State::Ready } else { State::Running },
-            mi,
-            exit_code: None,
-            token: 0,
-            stopping: None,
-        })
     }
     pub fn send(&mut self, command: &str) -> Result<(), String> {
         if !self.mi {
@@ -155,79 +142,109 @@ impl DebugSession {
         if self.state == State::Exited {
             return Err("Debugger has exited.".into());
         }
-        if command.contains(['\n', '\r', '\0']) || command.len() > 8192 {
+        if self.control.load(Ordering::Acquire) != RUN {
+            return Err("Debugger is stopping.".into());
+        }
+        if command.len() > COMMAND_LIMIT || command.contains(['\n', '\r', '\0']) {
             return Err("Enter a single debugger command of at most 8192 bytes.".into());
         }
-        self.token += 1;
-        let input = self.input.as_mut().ok_or("Debugger input is closed.")?;
-        writeln!(input, "{}{command}", self.token)
-            .and_then(|_| input.flush())
-            .map_err(|e| e.to_string())
+        let token = self.token.wrapping_add(1);
+        self.input
+            .try_send(format!("{token}{command}\n"))
+            .map_err(|error| match error {
+                TrySendError::Full(_) => "Debugger command queue is full. Try again shortly.",
+                TrySendError::Disconnected(_) => "Debugger input is closed.",
+            })?;
+        self.token = token;
+        Ok(())
     }
     pub fn console(&mut self, command: &str) -> Result<(), String> {
-        if command.contains(['\n', '\r', '\0']) {
-            return Err("Enter one console command.".into());
+        if command.len() > COMMAND_LIMIT || command.contains(['\n', '\r', '\0']) {
+            return Err("Enter a single console command of at most 8192 bytes.".into());
         }
         self.send(&format!("-interpreter-exec console {}", quote(command)))
     }
     pub fn breakpoint(&mut self, location: &str) -> Result<(), String> {
-        if location.trim().is_empty() {
-            return Err("Enter a function or file:line breakpoint.".into());
+        if location.len() > COMMAND_LIMIT || location.trim().is_empty() {
+            return Err("Enter a function or file:line breakpoint of at most 8192 bytes.".into());
         }
         self.send(&format!("-break-insert -f {}", quote(location)))
     }
     pub fn stop(&mut self) {
+        if self.state != State::Exited {
+            self.control.store(STOP, Ordering::Release);
+        }
+    }
+    pub fn accepts_commands(&self) -> bool {
+        self.mi && self.state != State::Exited && self.control.load(Ordering::Acquire) == RUN
+    }
+    pub fn poll(&mut self) {
         if self.state == State::Exited {
             return;
         }
-        if self.mi {
-            let _ = self.send("-gdb-exit");
-        } else {
-            let _ = self.child.kill();
+        self.state = match self.latest_state.load(Ordering::Acquire) {
+            value if value == State::Running as u8 => State::Running,
+            value if value == State::Stopped as u8 => State::Stopped,
+            _ => State::Ready,
+        };
+        let mut remaining = FRAME_OUTPUT_LIMIT;
+        let mut disconnected = false;
+        for _ in 0..64 {
+            match self.output.try_recv() {
+                Ok(record) => {
+                    remaining = remaining.saturating_sub(record.len());
+                    let record = String::from_utf8_lossy(&record);
+                    let decoded = if self.mi && record.starts_with(['~', '@', '&']) {
+                        decode_stream(record[1..].trim_end())
+                    } else {
+                        None
+                    };
+                    self.append(decoded.as_deref().unwrap_or(&record));
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    disconnected = error == TryRecvError::Disconnected;
+                    break;
+                }
+            }
         }
-        self.stopping = Some(Instant::now());
-    }
-    pub fn poll(&mut self) {
         let dropped = self.dropped.swap(0, Ordering::Relaxed);
         if dropped > 0 {
             self.append(&format!(
                 "\n[Output truncated: {dropped} records dropped]\n"
             ));
         }
-        for _ in 0..512 {
-            let Ok(record) = self.output.try_recv() else {
-                break;
+        if disconnected {
+            let completion = match self.completed.try_recv() {
+                Ok(completion) => completion,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    Err("Debugger worker stopped unexpectedly.".into())
+                }
             };
-            if self.mi {
-                if record.starts_with("*running") {
-                    self.state = State::Running;
+            self.state = State::Exited;
+            match completion {
+                Ok(status) => {
+                    self.exit_code = status.code();
+                    self.append(&format!("\n[Process exited: {status}]\n"));
                 }
-                if record.starts_with("*stopped") {
-                    self.state = State::Stopped;
+                Err(error) => {
+                    self.append(&format!("\n[{error}]\n"));
+                    self.error = Some(error);
                 }
-                let bytes = record.as_bytes();
-                let display = if matches!(bytes.first(), Some(b'~' | b'@' | b'&')) {
-                    decode_stream(record[1..].trim_end()).unwrap_or(record.clone())
-                } else {
-                    record
-                };
-                self.append(&display);
-            } else {
-                self.append(&record);
             }
         }
-        if self
-            .stopping
-            .is_some_and(|at| at.elapsed() > Duration::from_secs(1))
-        {
-            let _ = self.child.kill();
-        }
-        if let Ok(Some(status)) = self.child.try_wait() {
-            if self.state != State::Exited {
-                self.exit_code = status.code();
-                self.state = State::Exited;
-                self.append(&format!("\n[Process exited: {status}]\n"));
-            }
+    }
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+    /// Cancel and give the worker time to clean up after the window stops rendering.
+    pub fn shutdown(self) {
+        if self.state != State::Exited {
+            self.control.store(CANCEL, Ordering::Release);
+            let _ = self.completed.recv_timeout(Duration::from_millis(250));
         }
     }
     fn append(&mut self, text: &str) {
@@ -243,54 +260,8 @@ impl DebugSession {
 }
 impl Drop for DebugSession {
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            if self.mi {
-                let _ = self.send("-gdb-exit");
-            }
-            // Child ownership cannot move out of Drop. Give the orderly exit a
-            // short grace period, then kill and reap the debugger process.
-            for _ in 0..10 {
-                if self.child.try_wait().ok().flatten().is_some() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        self.control.store(CANCEL, Ordering::Release);
     }
-}
-fn read_output(
-    mut input: impl Read + Send + 'static,
-    output: SyncSender<String>,
-    dropped: Arc<AtomicUsize>,
-) {
-    thread::spawn(move || {
-        let mut chunk = [0; 4096];
-        let mut record = Vec::new();
-        loop {
-            match input.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(count) => {
-                    for byte in &chunk[..count] {
-                        record.push(*byte);
-                        if *byte == b'\n' || record.len() >= RECORD_LIMIT {
-                            if output
-                                .try_send(String::from_utf8_lossy(&record).into_owned())
-                                .is_err()
-                            {
-                                dropped.fetch_add(1, Ordering::Relaxed);
-                            }
-                            record.clear();
-                        }
-                    }
-                }
-            }
-        }
-        if !record.is_empty() {
-            let _ = output.try_send(String::from_utf8_lossy(&record).into_owned());
-        }
-    });
 }
 
 /// Decode MI's C escapes, including octal bytes used for UTF-8 console text.

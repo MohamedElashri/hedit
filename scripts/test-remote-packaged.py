@@ -44,11 +44,15 @@ class PackageTests(LIVE.LiveTests):
         if sys.platform == 'linux':
             env['WINIT_UNIX_BACKEND'] = 'x11'
             env.pop('WAYLAND_DISPLAY', None)
-        ready = fixture / 'ready.json'
         # Use the same startup handoff as the desktop launcher, so the test
         # owns the actual GUI process and can always reap it.
+        session = fixture / 'session'
+        session.mkdir(mode=0o700)
+        launch = session / 'hedit-launch-package'
+        launch.mkdir(mode=0o700)
+        ready = launch / 'status.json'
         command = [str(LIVE.ARGS.editor), '--__hedit-detached', str(ready), '',
-                   '--session-dir', str(fixture / 'session'), '--ssh', 'lab',
+                   '--session-dir', str(session), '--ssh', 'lab',
                    '--ssh-config', str(LIVE.LAB.client_config), '--ssh-port', str(LIVE.LAB.port),
                    '--ssh-root', str(self.root), '--ssh-state', str(self.state)]
         if not managed:

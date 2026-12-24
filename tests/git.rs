@@ -66,16 +66,19 @@ fn initial_commit_unstage_and_staged_vs_working_text_are_independent() {
     write(root, "note.txt", "working\n");
     let snapshot = git.snapshot(root, 200).unwrap();
     assert!(snapshot.files[0].staged() && snapshot.files[0].working());
-    assert!(git
-        .diff(root, &select("note.txt", DiffKind::Staged))
-        .unwrap()
-        .patch
-        .contains("+staged"));
-    assert!(git
-        .diff(root, &select("note.txt", DiffKind::Working))
-        .unwrap()
-        .patch
-        .contains("+working"));
+    for (kind, expected) in [
+        (DiffKind::Staged, ["-first", "+staged"]),
+        (DiffKind::Working, ["-staged", "+working"]),
+    ] {
+        let diff = git.diff(root, &select("note.txt", kind)).unwrap();
+        let changed_lines: Vec<_> = diff
+            .lines
+            .iter()
+            .filter(|line| matches!(line.kind, '-' | '+'))
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(changed_lines, expected);
+    }
     commit(&git, root, "Only staged");
     assert_eq!(
         git.command(root, &["show", "HEAD:note.txt"]).unwrap(),
@@ -95,9 +98,8 @@ fn hunks_can_be_staged_and_unstaged_without_changing_other_text() {
     write(root, "file.txt", &base);
     stage(&git, root, "file.txt");
     commit(&git, root, "Base");
-    let changed = base
-        .replace("line 2\n", "edited 2\n")
-        .replace("line 25\n", "edited 25\n");
+    let first_edit = base.replace("line 2\n", "edited 2\n");
+    let changed = first_edit.replace("line 25\n", "edited 25\n");
     write(root, "file.txt", &changed);
     let selection = select("file.txt", DiffKind::Working);
     let diff = git.diff(root, &selection).unwrap();
@@ -111,8 +113,14 @@ fn hunks_can_be_staged_and_unstaged_without_changing_other_text() {
         },
     )
     .unwrap();
-    let staged = git.command(root, &["show", ":file.txt"]).unwrap();
-    assert!(staged.contains("edited 2\n") && !staged.contains("edited 25"));
+    assert_eq!(
+        git.command(root, &["show", ":file.txt"]).unwrap(),
+        first_edit
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("file.txt")).unwrap(),
+        changed
+    );
     let selection = select("file.txt", DiffKind::Staged);
     let diff = git.diff(root, &selection).unwrap();
     git.execute(
@@ -535,40 +543,74 @@ fn filenames_are_literal_and_renames_deletions_binary_and_empty_files_work() {
         .is_err());
 }
 
+#[test]
+fn untracked_text_preview_respects_the_disk_byte_limit() {
+    let (directory, git) = repo();
+    let root = directory.path();
+    let file = "boundary.txt";
+    let end = "\ntail\n";
+    let text = "x".repeat(2 * 1024 * 1024 - end.len()) + end;
+    write(root, file, &text);
+    let selection = select(file, DiffKind::Untracked);
+    let preview = git.diff(root, &selection).unwrap();
+    assert_eq!(preview.additions, 2);
+    let mut added = preview.lines.iter().filter(|line| line.kind == '+');
+    let shown = added.next().unwrap().text.strip_prefix('+').unwrap();
+    assert!(
+        shown == text.strip_suffix(end).unwrap(),
+        "the first preview line changed at the byte limit"
+    );
+    assert_eq!(added.next().unwrap().text, "+tail");
+    assert!(added.next().is_none());
+    assert!(preview.patch.ends_with("\n+tail\n"));
+    write(root, file, &(text + "x"));
+    let preview = git.diff(root, &selection).unwrap();
+    assert_eq!(
+        preview.patch,
+        "New file. Preview is unavailable for folders, links, or files larger than 2 MiB."
+    );
+    assert!(preview.hunks.is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn nul_status_preserves_filesystem_supported_paths() {
     use std::path::PathBuf;
     let (directory, git) = repo();
     let root = directory.path();
-    let paths = vec![
+    let mut paths = vec![
         PathBuf::from("line\nbreak.txt"),
         PathBuf::from("unicode-λ.txt"),
     ];
     // APFS rejects non-UTF-8 file names. Its raw Git-path parser is tested
     // independently, without asking the filesystem to create an invalid name.
     #[cfg(not(target_os = "macos"))]
-    let paths = {
+    {
         use std::os::unix::ffi::OsStringExt;
-        let mut paths = paths;
         paths.push(PathBuf::from(std::ffi::OsString::from_vec(
             b"non-utf8-\xff.txt".to_vec(),
         )));
-        paths
-    };
+    }
+    paths.sort();
     for path in &paths {
         std::fs::write(root.join(path), "hello\n").unwrap();
     }
     let snapshot = git.snapshot(root, 200).unwrap();
-    assert!(paths
-        .iter()
-        .all(|p| snapshot.files.iter().any(|f| &f.path == p)));
+    assert!(snapshot.files.iter().all(|file| file.untracked()));
+    let mut untracked_paths: Vec<_> = snapshot.files.into_iter().map(|file| file.path).collect();
+    untracked_paths.sort();
+    assert_eq!(untracked_paths, paths);
     git.execute(root, &Operation::Stage(paths.clone())).unwrap();
     commit(&git, root, "Literal paths");
     let oid = git.command(root, &["rev-parse", "HEAD"]).unwrap();
-    let files = git.commit_files(root, oid.trim()).unwrap();
-    assert_eq!(files.len(), paths.len());
-    assert!(paths.iter().all(|p| files.iter().any(|f| &f.path == p)));
+    let mut committed_paths: Vec<_> = git
+        .commit_files(root, oid.trim())
+        .unwrap()
+        .into_iter()
+        .map(|file| file.path)
+        .collect();
+    committed_paths.sort();
+    assert_eq!(committed_paths, paths);
 }
 
 #[test]

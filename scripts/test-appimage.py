@@ -10,6 +10,15 @@ import tempfile
 import time
 
 
+def recovered_drafts(manifest):
+    session = json.loads(manifest.read_text(encoding='utf-8'))
+    return [
+        (manifest.parent / document['buffer']).read_text(encoding='utf-8')
+        for tab in session['open']
+        if (document := tab['document'])['dirty'] and document['path'] is None
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('appimage', type=Path)
@@ -50,24 +59,34 @@ def main():
             xdo('windowfocus', '--sync', window)
             xdo('key', '--clearmodifiers', '--delay', '100', sequence)
 
+        def launch(session, *paths):
+            subprocess.run(
+                [str(args.appimage.resolve()), '--appimage-extract-and-run', '--session-dir', str(session), *map(str, paths)],
+                env=env, check=True, timeout=30,
+            )
+
         try:
             # The initial command returns, but its detached window must remain usable.
-            subprocess.run([str(args.appimage.resolve()), '--appimage-extract-and-run', '--session-dir', str(work / 'session'), str(file)], env=env, check=True, timeout=30)
+            launch(work / 'session', file)
             wait_for(lambda: len(windows()) == 1)
             first, = windows()
             keys(first, 'ctrl+shift+n')
             wait_for(lambda: len(windows()) == 2)
             second, = windows() - {first}
+            first_draft = 'Keep this AppImage note'
+            xdo('windowraise', second)
             xdo('windowfocus', '--sync', second)
-            xdo('type', '--clearmodifiers', '--delay', '25', 'Keep this AppImage note')
+            xdo('type', '--clearmodifiers', '--delay', '25', first_draft)
             keys(first, 'ctrl+q')
             wait_for(lambda: windows() == {second})
             # Opening another window after the original mount is gone catches stale paths.
             keys(second, 'ctrl+shift+n')
             wait_for(lambda: len(windows()) == 2)
             third, = windows() - {second}
+            second_draft = 'Another AppImage note'
+            xdo('windowraise', third)
             xdo('windowfocus', '--sync', third)
-            xdo('type', '--clearmodifiers', '--delay', '25', 'Another AppImage note')
+            xdo('type', '--clearmodifiers', '--delay', '25', second_draft)
             for window in windows():
                 keys(window, 'ctrl+q')
             wait_for(lambda: not windows())
@@ -75,6 +94,20 @@ def main():
             assert (work / 'session/session.json').is_file()
             sessions = list((work / 'windows').glob('*/session.json'))
             assert len(sessions) == 2, [str(p.relative_to(work)) for p in work.rglob('session.json')]
+            drafts = [recovered_drafts(session) for session in sessions]
+            assert sorted(drafts) == sorted([[first_draft], [second_draft]]), drafts
+            for session, (draft,) in zip(sessions, drafts, strict=True):
+                launch(session.parent)
+                wait_for(lambda: len(windows()) == 1)
+                restored, = windows()
+                # Typing a suffix verifies that the editor actually restored the draft.
+                keys(restored, 'ctrl+End')
+                suffix = ' after restart'
+                xdo('type', '--clearmodifiers', '--delay', '25', suffix)
+                keys(restored, 'ctrl+q')
+                wait_for(lambda: not windows())
+                wait_for(lambda: not list((work / 'runtime').glob('hedit-appimage.*')))
+                assert recovered_drafts(session) == [draft + suffix], session.relative_to(work)
             print('AppImage detach, new windows, original-window exit, recovery checkpoints, and runtime cleanup passed without FUSE.')
         finally:
             for window in windows():

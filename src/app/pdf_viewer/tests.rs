@@ -74,6 +74,34 @@ use crate::app::tests::{finish_app_job, frame};
 use crate::app::Workspace;
 
 #[test]
+fn a_custom_close_binding_works_when_a_pdf_tab_has_focus() {
+    let root = tempfile::tempdir().unwrap();
+    let (workspace, _) = Workspace::restore(root.path().join("session")).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    let group = app.panes.focused_id();
+    app.pdf_tabs
+        .open(group, root.path().join("paper.pdf"), true)
+        .unwrap();
+    app.set_binding(crate::app::Command::Close, Some("F8".into()));
+
+    use crate::app::tests::key;
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::W, egui::Modifiers::COMMAND)],
+    );
+    assert!(app.showing_pdf());
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::F8, egui::Modifiers::NONE)],
+    );
+    assert!(!app.showing_pdf());
+    assert_eq!(app.workspace.open.len(), 1);
+}
+
+#[test]
 fn ordinary_text_with_pdf_suffix_uses_the_text_open_path() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().canonicalize().unwrap().join("notes.PDF");
@@ -364,6 +392,9 @@ fn renders_and_reloads_read_only_tab(signed_worker: Option<PathBuf>) {
     let context = egui::Context::default();
     let mut app = HeditApp::from_context(&context, None, workspace, vec![], vec![]);
     app.settings_files.dir = Some(config.clone());
+    if app.terminal_onboarding_due() {
+        app.choose_terminal(false);
+    }
     app.pdf_tabs.fixture_publisher = signed_worker
         .as_ref()
         .map(|worker| crate::app::extensions::approve_fixture_pdf(&config, worker));

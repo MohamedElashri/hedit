@@ -8,8 +8,10 @@ fn range(anchor: usize, head: usize) -> S {
 #[test]
 fn title_case_keeps_decomposed_letters_in_the_same_word() {
     let text = "cafe\u{301}TEST";
-    let batch = t::change_case(text, &[range(0, text.chars().count())], true);
+    let selection = range(text.chars().count(), 0);
+    let batch = t::change_case(text, &[selection], true);
     assert_eq!(batch.text, "Cafe\u{301}test");
+    assert_eq!(batch.selections, [selection]);
 }
 
 #[test]
@@ -203,9 +205,10 @@ fn reindent_survives_lifetimes_unclosed_quotes_and_line_continuations() {
     );
     let text = "s = \"a\\\nb\";\n{\nx\n}";
     let end = text.chars().count();
-    assert!(t::reindent(text, &[range(0, end)], 2, false)
-        .text
-        .ends_with("{\n  x\n}"));
+    assert_eq!(
+        t::reindent(text, &[range(0, end)], 2, false).text,
+        "s = \"a\\\nb\";\n{\n  x\n}"
+    );
     let text = "let c = '{';\nif x {\ny\n}";
     let end = text.chars().count();
     assert_eq!(
