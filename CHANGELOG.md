@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Remember local Git repository approvals across windows and reattachments. Revoke an approval from Source Control.
+
 ## [0.8.5] - 2026-12-24
 
 ### Changed

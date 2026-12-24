@@ -16,7 +16,7 @@ mod tests;
 mod trust;
 mod ux;
 pub(super) use trust::GitTrust;
-use trust::Repository;
+use trust::{Repository, Store};
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum View {
@@ -123,7 +123,9 @@ pub(super) struct SourceControl {
     removed_folders: BTreeSet<PathBuf>,
     explicit_roots: BTreeSet<PathBuf>,
     trust: GitTrust,
-    trust_pending: Option<workspace_trust::GrantRequest<Repository>>,
+    trust_store: Option<Store>,
+    trust_reviewed: Option<PathBuf>,
+    trust_pending: Option<workspace_trust::Request<Option<workspace_trust::Grant<Repository>>>>,
     pub view: View,
     pub prompt: Option<Prompt>,
     pub pending: bool,
@@ -179,6 +181,14 @@ fn snapshot(
 impl SourceControl {
     pub(super) fn git_trust(&self) -> GitTrust {
         self.trust.clone()
+    }
+
+    pub(super) fn use_saved_trust(&mut self, data: &Path) {
+        self.trust_store = Some(Store::new(data));
+    }
+
+    pub(super) fn saved_git_trust_directory(&self) -> Option<&Path> {
+        self.trust_store.as_ref().map(Store::directory)
     }
 
     fn trust_required(&self) -> Option<&Path> {
@@ -263,6 +273,8 @@ impl Default for SourceControl {
             removed_folders: BTreeSet::new(),
             explicit_roots: BTreeSet::new(),
             trust: GitTrust::default(),
+            trust_store: None,
+            trust_reviewed: None,
             trust_pending: None,
             view: View::default(),
             prompt: None,
@@ -557,6 +569,7 @@ impl SourceControl {
     }
     fn set_root(&mut self, root: Option<PathBuf>) {
         if self.root != root {
+            self.trust_reviewed = None;
             self.output.clear();
             self.output_open = false;
         }
@@ -646,21 +659,84 @@ impl HeditApp {
         self.prepare_source_control(ctx);
     }
     pub(super) fn prepare_source_control(&mut self, ctx: &egui::Context) {
+        self.source_control.trust_reviewed = None;
         self.prepare_git_repositories(ctx, false);
     }
     pub(super) fn trust_git_repository(&mut self, ctx: &egui::Context) {
+        self.approve_git_trust(ctx, self.source_control.trust_store.clone());
+    }
+
+    fn approve_git_trust(&mut self, ctx: &egui::Context, store: Option<Store>) {
         if self.source_control.pending || self.closing {
             return;
         }
         let Some(root) = self.source_control.trust_required().map(Path::to_owned) else {
             return;
         };
+        self.request_git_trust(root, ctx, move |root| {
+            match store {
+                Some(store) => store.approve(root),
+                None => Repository::capture(&Git::default(), root),
+            }
+            .map(Some)
+            .map_err(|error| format!("Could not trust this Git repository: {error}"))
+        });
+    }
+
+    fn request_git_trust(
+        &mut self,
+        root: PathBuf,
+        ctx: &egui::Context,
+        request: impl FnOnce(&Path) -> Result<Option<workspace_trust::Grant<Repository>>, String>
+            + Send
+            + 'static,
+    ) {
+        self.source_control.trust_reviewed = Some(root.clone());
         self.source_control.error = None;
         self.source_control.pending = true;
         self.source_control.trust_pending =
-            Some(workspace_trust::GrantRequest::start(root, ctx, |root| {
-                Repository::capture(&Git::default(), root)
-            }));
+            Some(workspace_trust::Request::start(root, ctx, request));
+    }
+
+    fn restore_git_trust(&mut self, ctx: &egui::Context) {
+        let state = &self.source_control;
+        if state.pending || self.closing {
+            return;
+        }
+        let (Some(root), Some(store)) = (state.trust_required(), state.trust_store.clone()) else {
+            return;
+        };
+        if state.trust_reviewed.as_deref() == Some(root) {
+            return;
+        }
+        self.request_git_trust(root.to_owned(), ctx, move |root| {
+            store
+                .restore(root)
+                .map_err(|error| format!("Could not read saved Git trust: {error}"))
+        });
+    }
+
+    fn revoke_git_trust(&mut self, ctx: &egui::Context) {
+        let state = &self.source_control;
+        let Some(root) = state
+            .root
+            .as_ref()
+            .filter(|root| !hedit_core::backend::is_remote(root) && state.trust.permits(root))
+        else {
+            return;
+        };
+        if state.pending || self.closing {
+            return;
+        }
+        let store = state.trust_store.clone();
+        self.request_git_trust(root.clone(), ctx, move |root| {
+            if let Some(store) = store {
+                store
+                    .revoke(root)
+                    .map_err(|error| format!("Could not revoke Git trust: {error}"))?;
+            }
+            Ok(None)
+        });
     }
 
     fn poll_git_trust(&mut self, ctx: &egui::Context) {
@@ -668,7 +744,7 @@ impl HeditApp {
             .source_control
             .trust_pending
             .as_ref()
-            .and_then(workspace_trust::GrantRequest::poll)
+            .and_then(workspace_trust::Request::poll)
         else {
             return;
         };
@@ -678,11 +754,17 @@ impl HeditApp {
             return;
         }
         match result {
-            Ok(grant) => {
+            Ok(Some(grant)) => {
                 self.source_control.trust.insert(root, grant);
                 self.explorer.badges.invalidate();
                 self.source_control.request(ctx, None);
             }
+            Ok(None) if self.source_control.trust.permits(&root) => {
+                self.source_control.trust.retain(|trusted| trusted != root);
+                self.source_control.set_root(Some(root));
+                self.explorer.badges.invalidate();
+            }
+            Ok(None) => {}
             Err(error) => self
                 .source_control
                 .report_error(&mut self.notifications, error),
@@ -694,15 +776,24 @@ impl HeditApp {
             return false;
         };
         ui.label(root.display().to_string());
-        ui.label("Git can run programs configured by this repository. Trust it to enable Git for this window.");
+        ui.label("Git can run programs configured by this repository.");
+        let persistent = self.source_control.trust_store.is_some();
+        if persistent {
+            ui.label("hedit remembers this repository across windows until you revoke trust.");
+        }
+        let enabled = !self.source_control.pending && !self.closing;
         if ui
-            .add_enabled(
-                !self.source_control.pending && !self.closing,
-                egui::Button::new("Trust Git Repository"),
-            )
+            .add_enabled(enabled, egui::Button::new("Trust Git Repository"))
             .clicked()
         {
             self.trust_git_repository(ctx);
+        }
+        if persistent
+            && ui
+                .add_enabled(enabled, egui::Button::new("Trust for This Window"))
+                .clicked()
+        {
+            self.approve_git_trust(ctx, None);
         }
         true
     }
@@ -1174,6 +1265,7 @@ impl HeditApp {
         {
             self.prepare_git_repositories(ctx, !self.source_control.sidebar_visible);
         }
+        self.restore_git_trust(ctx);
         if self.source_control.due() == Some(Duration::ZERO) {
             self.source_control.request(ctx, None);
         }

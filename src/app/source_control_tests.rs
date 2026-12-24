@@ -266,6 +266,71 @@ fn reattaching_a_folder_requires_fresh_git_trust() {
 }
 
 #[test]
+fn saved_git_trust_follows_the_repository_across_windows_and_reattaches() {
+    let (directory, ctx, mut app, _git) = fixture_untrusted();
+    let data = directory.path().join("data");
+    let root = app.source_control.root.clone().unwrap();
+    app.source_control.use_saved_trust(&data);
+    app.trust_git_repository(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot.is_some());
+
+    let folders = app.workspace.folders.clone();
+    let (mut other, errors) = Workspace::restore(directory.path().join("second-session")).unwrap();
+    other.folders = folders;
+    let other_ctx = egui::Context::default();
+    let mut other = HeditApp::from_context(&other_ctx, None, other, errors, vec![]);
+    other.source_control.use_saved_trust(&data);
+    other.open_source_control(&other_ctx);
+    finish_git(&other_ctx, &mut other);
+    assert!(other.source_control.snapshot.is_some());
+
+    app.close_folder();
+    app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
+    app.open_source_control(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot.is_some());
+
+    let old_worker = other
+        .source_control
+        .git_trust()
+        .runner(Arc::new(AtomicBool::new(false)));
+    assert!(old_worker.status_files(&root).is_ok());
+    open_git_menu(&ctx, &mut app, &["Revoke Git Trust"]);
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.trust_required(), Some(root.as_path()));
+    assert!(app.source_control.snapshot.is_none());
+    assert!(Store::new(&data).restore(&root).unwrap().is_none());
+    assert!(other.source_control.git_trust().check(&root).is_err());
+
+    app.trust_git_repository(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot.is_some());
+    assert!(old_worker.status_files(&root).is_err());
+}
+
+#[test]
+fn saved_git_trust_rejects_replaced_repository_metadata() {
+    let (directory, ctx, mut app, git) = fixture_untrusted();
+    let data = directory.path().join("data");
+    let root = app.source_control.root.clone().unwrap();
+    app.source_control.use_saved_trust(&data);
+    app.trust_git_repository(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot.is_some());
+    let store = Store::new(&data);
+    assert!(store.restore(&root).unwrap().is_some());
+
+    std::fs::rename(
+        root.join(".git"),
+        directory.path().join("previous-metadata"),
+    )
+    .unwrap();
+    git.command(&root, &["init", "-b", "replacement"]).unwrap();
+    assert!(store.restore(&root).unwrap().is_none());
+}
+
+#[test]
 fn sidebar_navigation_preserves_documents_and_review_is_an_explicit_reusable_tab() {
     let (_directory, ctx, mut app, _git) = fixture();
     app.leave_review();

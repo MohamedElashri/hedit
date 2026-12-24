@@ -671,9 +671,11 @@ helpers, SSH agent, signing, and hooks.
 
 Choose **Trust Git Repository** in Source Control to allow status, diffs,
 and Explorer Git badges for a local repository. Git can run programs configured
-by the repository. Trust applies to the current repository and window, and is
-cleared if you detach its folder or replace its Git metadata. Mini Diff can read
-the stored HEAD version before trust is granted.
+by the repository. Hedit remembers your approval across windows, restarts, and
+folder reattachments. If the repository or its Git metadata directory is
+replaced, approve it again. Choose **More Actions > Revoke Git Trust** to remove
+the saved approval, or **Trust for This Window** to grant temporary access.
+Mini Diff can read the stored HEAD version before trust is granted.
 
 | Task | Usage |
 | --- | --- |

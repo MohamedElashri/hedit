@@ -17,7 +17,10 @@ use super::{pdf_viewer::StartFailure, snippet_fields, HeditApp};
 use eframe::egui;
 pub(super) use hedit::plugin_options::valid_command_id;
 use hedit::{intelligence, syntax::Language, workspace::Buffer};
-use std::path::Path;
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 pub(super) use broker::{BrokerCommand, Deferred as DeferredEvent, Refresh as WorkspaceRefresh};
 pub(crate) use distribution::run_cli as run_plugin_cli;
@@ -28,6 +31,20 @@ pub(super) use manifest::{load, Contribution};
 pub(super) use options::SaveResult;
 pub(super) use services::Services;
 pub(super) use templates::Template;
+
+fn open_workspace_broker(
+    config: &Path,
+    session: PathBuf,
+    git_trust: Option<PathBuf>,
+) -> io::Result<hedit_broker::state::State> {
+    // The configuration root is already protected by the broker. Also
+    // protect Git approvals stored under the platform data directory.
+    let git_trust = git_trust.filter(|directory| !directory.starts_with(config));
+    if let Some(directory) = &git_trust {
+        hedit::session::open_private_directory(directory, true)?;
+    }
+    hedit_broker::state::State::open(config, std::iter::once(session).chain(git_trust))
+}
 
 pub(super) fn start_pdf(
     config: std::path::PathBuf,

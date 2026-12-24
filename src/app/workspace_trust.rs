@@ -50,16 +50,18 @@ impl<T> Grant<T> {
     }
 }
 
-pub(super) struct GrantRequest<T> {
+pub(super) type GrantRequest<T> = Request<Grant<T>>;
+
+pub(super) struct Request<T> {
     root: PathBuf,
-    result: mpsc::Receiver<Result<Grant<T>, String>>,
+    result: mpsc::Receiver<Result<T, String>>,
 }
 
-impl<T: Send + 'static> GrantRequest<T> {
+impl<T: Send + 'static> Request<T> {
     pub(super) fn start(
         root: PathBuf,
         ctx: &egui::Context,
-        capture: impl FnOnce(&Path) -> Result<Grant<T>, String> + Send + 'static,
+        capture: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
     ) -> Self {
         let (sender, result) = mpsc::channel();
         let path = root.clone();
@@ -75,7 +77,7 @@ impl<T: Send + 'static> GrantRequest<T> {
         &self.root
     }
 
-    pub(super) fn poll(&self) -> Option<(PathBuf, Result<Grant<T>, String>)> {
+    pub(super) fn poll(&self) -> Option<(PathBuf, Result<T, String>)> {
         let result = match self.result.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return None,

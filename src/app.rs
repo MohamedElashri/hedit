@@ -491,6 +491,15 @@ impl HeditApp {
         restart_requested: Arc<AtomicBool>,
     ) -> Self {
         let mut app = Self::from_context(&cc.egui_ctx, cc.storage, workspace, errors, paths);
+        if let Some(data) = std::env::var_os("HEDIT_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                directories::ProjectDirs::from("", "hedit", "hedit")
+                    .map(|dirs| dirs.data_local_dir().to_owned())
+            })
+        {
+            app.source_control.use_saved_trust(&data);
+        }
         app.native_perf = native_perf::Trace::from_env(cc);
         app.restart_requested = restart_requested;
         // SAFETY: the app owns this value and releases it in on_exit, before

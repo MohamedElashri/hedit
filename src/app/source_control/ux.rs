@@ -669,6 +669,13 @@ impl HeditApp {
             ui.close();
         }
         ui.add_enabled_ui(!pending, |ui| {
+            if self.source_control.root.as_deref().is_some_and(|root| {
+                !hedit_core::backend::is_remote(root) && self.source_control.trust.permits(root)
+            }) && ui.button("Revoke Git Trust").clicked()
+            {
+                self.revoke_git_trust(ctx);
+                ui.close();
+            }
             if ui.button("Open Repository…").clicked() {
                 self.browse_git_repository(ctx);
                 ui.close();
