@@ -2,22 +2,26 @@
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-25
+
+### Added
+
+- Manage Git worktrees and stashes from Source Control. Fetch and pull from a selected remote, create branches from a reference, and delete remote branches with confirmation.
+- Review multi-file commits and per-file history in the Explorer Timeline. Inspect inline Git blame and navigate changes through editor gutter markers.
+- Pin diff tabs, restore them across restarts, switch layouts, navigate hunks, and review changes in an accessible diff viewer. Discard selected ranges with a backup.
+- Edit commit messages in a full editor with history, undo an initial commit, and save and stage reviewed conflict resolutions with Complete Merge.
+
 ### Changed
 
-- Remember local Git repository approvals across windows and reattachments. Revoke an approval from Source Control.
-- Keep Source Control staging buttons visible, support staging by folder and drag and drop, and add staging to diff context menus.
-- Open changed files in a reusable diff preview that can be pinned alongside other editor tabs.
-- Tighten the Source Control toolbar and commit area. Use a fixed-width column for Git status letters and line up file actions across the change list.
-- Separate the working tree from the branch graph, show changes across repositories, and support staging and unstaging multiple files from the sidebar or command palette.
-- Keep or pin diff tabs across restarts. Add diff layout controls, hunk navigation, an accessible diff viewer, and backup-backed range discard.
-- Add commit message history, a full commit message editor, initial commit undo, and a local Complete Merge action that saves and stages the reviewed resolution.
-- Add multi-file commit review, an Explorer Timeline, clickable editor change markers, and inline Git blame.
-- Keep Explorer keyboard navigation working during folder refreshes.
-- Add remote-specific fetch and pull, branch creation from a reference, guarded remote branch deletion, worktree management, and more stash options.
+- Remember local Git repository approvals across windows and reattachments until revoked from Source Control.
+- Align file status letters and keep stage and unstage controls visible. Stage changes by folder, drag and drop, multi-selection, or from the diff context menu. Separate the working tree from the branch graph and review multiple repositories from Source Control.
+- Update eframe and egui_extras to 0.38.1 with hedit's renderer patches, and update zip and toml_edit.
 
 ### Fixed
 
-- Underline matching brackets to distinguish them from the typing caret.
+- Underline matching brackets so the highlight stays distinct from the typing caret.
+- Keep Explorer keyboard navigation working during folder refreshes.
+- Fix Git worktree and index paths on Windows.
 
 ## [0.8.5] - 2026-12-24
 
