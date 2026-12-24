@@ -15,6 +15,10 @@
 - Keep Explorer keyboard navigation working during folder refreshes.
 - Add remote-specific fetch and pull, branch creation from a reference, guarded remote branch deletion, worktree management, and more stash options.
 
+### Fixed
+
+- Underline matching brackets to distinguish them from the typing caret.
+
 ## [0.8.5] - 2026-12-24
 
 ### Changed

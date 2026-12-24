@@ -3313,11 +3313,11 @@ impl HeditApp {
                                 let glyph = bidi_view::glyph_rect(&output.galley, display)
                                     .filter(|r| r.width() > 0.0);
                                 if let Some(glyph) = glyph {
-                                    ui.painter().rect_stroke(
-                                        glyph.translate(output.galley_pos.to_vec2()),
-                                        2.0,
+                                    let glyph = glyph.translate(output.galley_pos.to_vec2());
+                                    ui.painter().hline(
+                                        glyph.x_range(),
+                                        glyph.bottom() - 1.0,
                                         egui::Stroke::new(1.0_f32, self.theme.accent.color()),
-                                        egui::StrokeKind::Inside,
                                     );
                                 }
                             }
