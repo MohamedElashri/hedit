@@ -360,6 +360,15 @@ impl Git {
         let name = path
             .file_name()
             .ok_or("Enter a new worktree folder name.")?;
+        #[cfg(windows)]
+        if name
+            .as_encoded_bytes()
+            .iter()
+            .any(|byte| matches!(*byte, b'/' | b':'))
+            || matches!(name.as_encoded_bytes().last().copied(), Some(b'.' | b' '))
+        {
+            return Err("Choose a worktree folder name that Windows Git can address.".into());
+        }
         let parent = path
             .parent()
             .ok_or("Enter a new worktree folder path.")?
@@ -377,6 +386,7 @@ impl Git {
         {
             return Err("Choose a worktree path outside the Git metadata directories.".into());
         }
+        let path = git_existing_path(&parent)?.join(name);
         let mut arguments = args(&["worktree", "add", "--no-guess-remote"]);
         if create {
             arguments.extend(args(&["--no-track", "-b", branch]));
@@ -438,7 +448,7 @@ impl Git {
             return Err("The worktree contains changed, untracked or ignored files. Move or save them before removing it.".into());
         }
         let mut arguments = args(&["worktree", "remove", "--"]);
-        arguments.push(current.path.into_os_string());
+        arguments.push(git_existing_path(&current.path)?.into_os_string());
         Ok(arguments)
     }
 }
@@ -509,6 +519,7 @@ mod tests {
             &["config", "user.name", "Hedit Test"],
             &["config", "user.email", "hedit@example.invalid"],
             &["config", "commit.gpgsign", "false"],
+            &["config", "core.autocrlf", "false"],
             &["config", "core.hooksPath", "unused-test-hooks"],
         ] {
             git.command(&root, command).unwrap();

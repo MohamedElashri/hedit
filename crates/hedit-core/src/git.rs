@@ -206,7 +206,7 @@ impl Git {
                     .env("GIT_ALLOW_PROTOCOL", "");
             }
             Invocation::Repository { index: Some(index) } => {
-                command.env("GIT_INDEX_FILE", index);
+                command.env("GIT_INDEX_FILE", git_existing_path(index)?);
             }
             Invocation::Repository { index: None } => {}
         }
@@ -1499,6 +1499,43 @@ fn check_oid(oid: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Git for Windows rejects extended paths in worktree arguments and its
+/// index environment variable. Keep the canonical paths for our own checks.
+fn git_existing_path(path: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+
+        let mut components = path.components();
+        if let Some(Component::Prefix(prefix)) = components.next() {
+            let mut ordinary = match prefix.kind() {
+                Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:\\", char::from(drive))),
+                Prefix::VerbatimUNC(server, share) => {
+                    let mut unc = OsString::from(r"\\");
+                    unc.push(server);
+                    unc.push(r"\");
+                    unc.push(share);
+                    unc.push(r"\");
+                    PathBuf::from(unc)
+                }
+                _ => return Ok(path.to_owned()),
+            };
+            if components.next() != Some(Component::RootDir) {
+                return Err("Git requires an absolute filesystem path.".into());
+            }
+            ordinary.push(components.as_path());
+            if ordinary.canonicalize().map_err(|error| error.to_string())? != path {
+                return Err(
+                    "Git cannot address this Windows path without changing its meaning.".into(),
+                );
+            }
+            return Ok(ordinary);
+        }
+    }
+    Ok(path.to_owned())
+}
+
 fn valid_ref(name: &str) -> Result<()> {
     if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_control) {
         return Err("Invalid branch or remote name.".into());
