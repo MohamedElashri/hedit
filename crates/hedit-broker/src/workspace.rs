@@ -23,6 +23,20 @@ pub fn local_path_identity(path: &Path) -> io::Result<Identity> {
     local_file_identity(&std::fs::File::open(path)?)
 }
 
+pub fn local_creation_time(file: &std::fs::File) -> io::Result<u64> {
+    file.metadata()?
+        .created()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|age| age.as_nanos().try_into().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This filesystem cannot preserve a workspace approval identity.",
+            )
+        })
+}
+
 /// Identifies an installation image, which may have additional hard links.
 /// The caller still verifies the file's ownership, permissions, and provenance.
 pub fn local_executable_stamp(file: &std::fs::File) -> io::Result<Stamp> {
@@ -35,7 +49,7 @@ pub struct LocalDirectory {
     path: PathBuf,
     canonical: PathBuf,
     identity: Identity,
-    _directory: std::fs::File,
+    directory: std::fs::File,
 }
 
 impl LocalDirectory {
@@ -47,12 +61,16 @@ impl LocalDirectory {
             path: path.to_owned(),
             canonical,
             identity,
-            _directory: directory,
+            directory,
         })
     }
 
     pub fn canonical(&self) -> &Path {
         &self.canonical
+    }
+
+    pub fn persistent_identity(&self) -> io::Result<(Identity, u64)> {
+        Ok((self.identity, local_creation_time(&self.directory)?))
     }
 
     pub fn is_current(&self) -> bool {

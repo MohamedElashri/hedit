@@ -218,6 +218,10 @@ impl Context {
         let editor = self.editor.clone();
         let config = self.config.clone();
         let private_directory = app.workspace.store.directory().to_owned();
+        let git_trust = app
+            .source_control
+            .saved_git_trust_directory()
+            .map(PathBuf::from);
         let sender = app.tx.clone();
         let wake = ctx.clone();
         let commit_authority = self.clone();
@@ -229,7 +233,7 @@ impl Context {
             .map(|buffer| buffer.page.info.id)
             .collect();
         let setup = move |cancel| {
-            let state = State::open(&config, [private_directory])?;
+            let state = super::super::open_workspace_broker(&config, private_directory, git_trust)?;
             let sequence = setup.monitor.register(&cancel)?;
             let guard = setup.authorize(&AtomicBool::new(false))?;
             let epoch = catalog::broker_epoch(&config, &guard).map_err(|_| denied())?;

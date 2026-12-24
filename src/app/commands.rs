@@ -50,6 +50,8 @@ pub(super) enum Command {
     GitDiff,
     SourceControl,
     GitCommit,
+    GitStageSelection,
+    GitUnstageSelection,
     GitNextFile,
     GitPreviousFile,
     NextChange,
@@ -333,6 +335,8 @@ impl Command {
         Self::GitDiff,
         Self::SourceControl,
         Self::GitCommit,
+        Self::GitStageSelection,
+        Self::GitUnstageSelection,
         Self::GitNextFile,
         Self::GitPreviousFile,
         Self::NextChange,
@@ -633,6 +637,8 @@ impl Command {
             Self::ExplorerRename => "Explorer: rename…",
             Self::SourceControl => "Source Control",
             Self::GitCommit => "Git: Commit staged changes",
+            Self::GitStageSelection => "Git: Stage selected files",
+            Self::GitUnstageSelection => "Git: Unstage selected files",
             Self::GitNextFile => "Git: Next file",
             Self::GitPreviousFile => "Git: Previous file",
             Self::NextChange => "Next change",
@@ -1340,6 +1346,8 @@ impl HeditApp {
                 !self.workspace.folders.is_empty()
             }
             Command::GitCommit => self.git_commit_context() && self.source_control.can_commit(),
+            Command::GitStageSelection => self.git_selection_paths(true).is_some(),
+            Command::GitUnstageSelection => self.git_selection_paths(false).is_some(),
             Command::GitNextFile => {
                 self.source_control.open && self.source_control.can_move_review(true)
             }
@@ -1506,7 +1514,7 @@ impl HeditApp {
             Command::MarkdownPreview => {
                 self.active().view.markdown_view == hedit::session::MarkdownView::Preview
             }
-            Command::PinTab => self.active().view.pinned,
+            Command::PinTab => self.git_diff_pinned().unwrap_or(self.active().view.pinned),
             Command::AutoIndent => self.settings.auto_indent,
             Command::SmartIndent => self.settings.smart_indent,
             Command::SoftTabs => self.settings.smart_backspace,
@@ -1614,10 +1622,11 @@ impl HeditApp {
             return;
         }
         if self.source_control.open {
+            if command == Command::PinTab && self.toggle_git_diff_pin() {
+                return;
+            }
             if command == Command::Close {
-                self.source_control.review_tab = false;
-                self.leave_review();
-                self.focus_editor = true;
+                self.close_git_review(ctx);
                 return;
             }
             if !matches!(
@@ -1654,6 +1663,8 @@ impl HeditApp {
                     | Command::FindFiles
                     | Command::PinSearchResults
                     | Command::GitCommit
+                    | Command::GitStageSelection
+                    | Command::GitUnstageSelection
                     | Command::GitNextFile
                     | Command::GitPreviousFile
                     | Command::Palette
@@ -1775,6 +1786,8 @@ impl HeditApp {
             }
             Command::SourceControl => self.show_git_sidebar(ctx),
             Command::GitCommit => self.git_submit_commit(ctx),
+            Command::GitStageSelection => self.git_stage_selection(ctx, true),
+            Command::GitUnstageSelection => self.git_stage_selection(ctx, false),
             Command::GitNextFile => self.source_control.move_review(ctx, true),
             Command::GitPreviousFile => self.source_control.move_review(ctx, false),
             Command::NextChange => self.next_change(ctx, true),

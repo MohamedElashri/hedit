@@ -2,6 +2,32 @@
 use super::*;
 
 const SCM_ICON_SIZE: f32 = 14.0;
+const SCM_ACTION_ICON_SIZE: f32 = 16.0;
+pub(super) const SCM_INLINE_ACTION_SIZE: f32 = 20.0;
+pub(super) const SCM_ACTION_GAP: f32 = 3.0;
+pub(super) const SCM_TRAILING_INSET: f32 = 4.0;
+const SCM_TITLE_ACTION_SIZE: f32 = 22.0;
+const SCM_PRIMARY_ACTION_HEIGHT: f32 = 28.0;
+const SCM_DROPDOWN_WIDTH: f32 = 24.0;
+
+pub(super) fn scm_row_height(ui: &egui::Ui) -> f32 {
+    (hedit::ui_style::Metrics::for_ui(ui).row - 2.0).max(22.0)
+}
+
+pub(super) fn scm_status_width(ui: &egui::Ui) -> f32 {
+    (hedit::ui_style::Metrics::for_ui(ui).small * 2.5).max(24.0)
+}
+
+pub(super) fn scm_row<R>(
+    ui: &mut egui::Ui,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), scm_row_height(ui)),
+        egui::Layout::left_to_right(egui::Align::Center),
+        content,
+    )
+}
 
 pub(super) fn scm_icon(
     ui: &egui::Ui,
@@ -19,11 +45,99 @@ pub(super) fn git_icon_button(
     label: &str,
     enabled: bool,
 ) -> egui::Response {
-    let button = ui.add_enabled(enabled, egui::Button::new(glyph).small().frame(false));
-    button.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled() && enabled, label)
-    });
-    button.on_hover_text(label).on_disabled_hover_text(label)
+    scm_action(
+        ui,
+        SCM_INLINE_ACTION_SIZE,
+        label,
+        enabled,
+        true,
+        |ui, rect, color| {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                FontId::proportional(SCM_ACTION_ICON_SIZE),
+                color,
+            );
+        },
+    )
+}
+
+pub(super) fn git_open_file_button(ui: &mut egui::Ui) -> egui::Response {
+    scm_icon_button(
+        ui,
+        SCM_INLINE_ACTION_SIZE,
+        hedit::icons::Icon::File,
+        "Open File",
+        true,
+        false,
+    )
+}
+
+pub(super) fn scm_icon_action(
+    ui: &mut egui::Ui,
+    size: f32,
+    icon: hedit::icons::Icon,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    scm_icon_button(ui, size, icon, label, enabled, true)
+}
+
+fn scm_icon_button(
+    ui: &mut egui::Ui,
+    size: f32,
+    icon: hedit::icons::Icon,
+    label: &str,
+    enabled: bool,
+    framed: bool,
+) -> egui::Response {
+    scm_action(ui, size, label, enabled, framed, |ui, rect, color| {
+        icon.paint(
+            ui,
+            egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(SCM_ACTION_ICON_SIZE)),
+            color,
+        );
+    })
+}
+
+fn scm_action(
+    ui: &mut egui::Ui,
+    size: f32,
+    label: &str,
+    enabled: bool,
+    framed: bool,
+    paint_icon: impl FnOnce(&egui::Ui, egui::Rect, egui::Color32),
+) -> egui::Response {
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::click());
+            if ui.is_rect_visible(rect) {
+                let visuals = ui.style().interact(&response);
+                if framed
+                    || response.hovered()
+                    || response.has_focus()
+                    || response.is_pointer_button_down_on()
+                {
+                    ui.painter().rect(
+                        rect.shrink(0.5),
+                        3.0,
+                        visuals.weak_bg_fill,
+                        visuals.bg_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                paint_icon(ui, rect, visuals.fg_stroke.color);
+                controls::focus_outline(ui, &response);
+            }
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+            });
+            response
+        })
+        .inner;
+    response.on_hover_text(label).on_disabled_hover_text(label)
 }
 
 #[derive(Default)]
@@ -34,7 +148,8 @@ pub(super) struct State {
     pub(super) branch_menu_open: bool,
     pub(super) collapsed_changes: BTreeSet<&'static str>,
     pub(super) reveal_output: bool,
-    pub(super) graph_open: bool,
+    pub(super) graph_collapsed: bool,
+    pub(super) changes_collapsed: bool,
     pub(super) show_filter: bool,
     pub(super) focus_filter: bool,
     queue: ReviewQueue,
@@ -73,7 +188,17 @@ pub(super) struct ActionText {
 }
 pub(super) fn action_text(op: &Operation) -> ActionText {
     let (running, done, confirm) = match op {
+        Operation::Repository(operation) => (
+            operation.label(),
+            "Git operation completed",
+            operation.label(),
+        ),
         Operation::Stage(_) => ("Staging files…", "Files staged", "Stage files"),
+        Operation::StageResolved { .. } => (
+            "Staging merge resolution…",
+            "Merge resolution staged",
+            "Stage resolution",
+        ),
         Operation::Unstage(_) => ("Unstaging files…", "Files unstaged", "Unstage files"),
         Operation::Hunk { selection, .. } | Operation::Lines { selection, .. } => {
             if selection.kind == DiffKind::Staged {
@@ -149,6 +274,11 @@ pub(super) fn action_text(op: &Operation) -> ActionText {
             "Working file restored",
             "Discard changes",
         ),
+        Operation::DiscardLines { .. } => (
+            "Restoring selected lines...",
+            "Selected changes discarded",
+            "Discard selected changes",
+        ),
         Operation::Resolve { .. } => (
             "Restoring conflict side…",
             "Conflict side restored · review and stage the file",
@@ -170,6 +300,7 @@ pub(super) fn action_text(op: &Operation) -> ActionText {
 impl SourceControl {
     /// Each view remembers where the user was. Contextual links offer one step back.
     pub(super) fn visit(&mut self, ctx: &egui::Context, view: View, contextual: bool) {
+        self.commit_input.close_editor();
         self.navigate(view, contextual);
         self.prepare_inspection_view();
         self.request(ctx, None);
@@ -364,8 +495,6 @@ impl SourceControl {
                 .any(|file| file.staged() || file.working())
         {
             Some("There are no changes to commit.")
-        } else if self.draft.trim().is_empty() {
-            Some("Enter a commit message.")
         } else {
             None
         }
@@ -431,31 +560,49 @@ impl HeditApp {
         });
     }
     pub(super) fn git_repository_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        use hedit::icons::{self, Icon};
+        use hedit::icons::Icon;
 
         let pending = self.source_control.pending || self.jobs.is_running() || self.closing;
         let snapshot = self.source_control.snapshot.clone();
-        controls::sidebar_header(
-            ui,
-            self.settings.show_activity_bar.then_some("Source Control"),
-            |ui| {
-                let menu = icons::button(ui, Icon::More, "More Actions");
-                workbench_navigation::focus_sidebar_control(
-                    workbench_navigation::Sidebar::SourceControl,
-                    &menu,
-                );
-                egui::Popup::menu(&menu)
-                    .show(|ui| self.git_repository_actions(ui, ctx, snapshot.as_deref(), pending));
-                if ui
-                    .add_enabled_ui(!pending, |ui| icons::button(ui, Icon::Refresh, "Refresh"))
-                    .inner
-                    .clicked()
-                {
-                    self.source_control.error = None;
-                    self.prepare_source_control(ctx);
-                }
-            },
-        );
+        let changes_header = snapshot.is_some() && self.source_control.view == View::Changes;
+        let title = self.settings.show_activity_bar.then_some("Source Control");
+        controls::sidebar_header(ui, title, |ui| {
+            if changes_header {
+                return;
+            }
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let menu = scm_icon_action(ui, SCM_TITLE_ACTION_SIZE, Icon::More, "More Actions", true);
+            workbench_navigation::focus_sidebar_control(
+                workbench_navigation::Sidebar::SourceControl,
+                &menu,
+            );
+            egui::Popup::menu(&menu)
+                .show(|ui| self.git_repository_actions(ui, ctx, snapshot.as_deref(), pending));
+            if scm_icon_action(
+                ui,
+                SCM_TITLE_ACTION_SIZE,
+                Icon::Refresh,
+                "Refresh",
+                !pending,
+            )
+            .clicked()
+            {
+                self.source_control.error = None;
+                self.prepare_source_control(ctx);
+            }
+            if snapshot.is_some()
+                && scm_icon_action(
+                    ui,
+                    SCM_TITLE_ACTION_SIZE,
+                    Icon::Check,
+                    "Commit Changes",
+                    !pending && self.git_commit_context() && self.source_control.can_commit(),
+                )
+                .clicked()
+            {
+                self.git_submit_commit(ctx);
+            }
+        });
         if self.source_control.repos.len() > 1
             || (snapshot.is_none() && !self.source_control.repos.is_empty())
         {
@@ -503,6 +650,83 @@ impl HeditApp {
         }
     }
 
+    pub(super) fn git_changes_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snapshot: &Snapshot,
+        pending: bool,
+    ) {
+        use hedit::icons::Icon;
+
+        let collapsed = self.source_control.ux.changes_collapsed;
+        let muted = self.theme.muted.color();
+        let mut toggle = false;
+        egui::containers::Sides::new()
+            .height(scm_row_height(ui))
+            .shrink_left()
+            .truncate()
+            .show(
+                ui,
+                |ui| {
+                    let icon = if collapsed {
+                        Icon::ChevronRight
+                    } else {
+                        Icon::ChevronDown
+                    };
+                    let header = egui::Button::image_and_text(
+                        scm_icon(ui, icon, muted),
+                        RichText::new("Working Tree").strong(),
+                    )
+                    .small()
+                    .frame(false);
+                    toggle = ui.add(header).clicked();
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = SCM_ACTION_GAP;
+                    let menu = scm_icon_action(
+                        ui,
+                        SCM_TITLE_ACTION_SIZE,
+                        Icon::More,
+                        "More Actions",
+                        true,
+                    );
+                    workbench_navigation::focus_sidebar_control(
+                        workbench_navigation::Sidebar::SourceControl,
+                        &menu,
+                    );
+                    egui::Popup::menu(&menu)
+                        .show(|ui| self.git_repository_actions(ui, ctx, Some(snapshot), pending));
+                    if scm_icon_action(
+                        ui,
+                        SCM_TITLE_ACTION_SIZE,
+                        Icon::Refresh,
+                        "Refresh",
+                        !pending,
+                    )
+                    .clicked()
+                    {
+                        self.source_control.error = None;
+                        self.prepare_source_control(ctx);
+                    }
+                    if scm_icon_action(
+                        ui,
+                        SCM_TITLE_ACTION_SIZE,
+                        Icon::Check,
+                        "Commit Changes",
+                        !pending && self.git_commit_context() && self.source_control.can_commit(),
+                    )
+                    .clicked()
+                    {
+                        self.git_submit_commit(ctx);
+                    }
+                },
+            );
+        if toggle {
+            self.source_control.ux.changes_collapsed = !collapsed;
+        }
+    }
+
     fn git_repository_actions(
         &mut self,
         ui: &mut egui::Ui,
@@ -515,13 +739,7 @@ impl HeditApp {
                 let tracking =
                     !snapshot.upstream.is_empty() && !snapshot.upstream_missing && !snapshot.unborn;
                 let available = snapshot.operation.is_none();
-                if ui
-                    .add_enabled(!snapshot.remotes.is_empty(), egui::Button::new("Fetch"))
-                    .clicked()
-                {
-                    self.git_action(ctx, Operation::Fetch);
-                    ui.close();
-                }
+                self.git_remote_commands(ui, ctx, snapshot);
                 if ui
                     .add_enabled(
                         tracking && available && (snapshot.ahead == 0 || snapshot.behind == 0),
@@ -596,21 +814,13 @@ impl HeditApp {
                     }
                 });
                 ui.menu_button("Stash", |ui| {
-                    if ui
-                        .add_enabled(
-                            available && !snapshot.unborn && !snapshot.files.is_empty(),
-                            egui::Button::new("Stash Changes…"),
-                        )
-                        .clicked()
-                    {
-                        self.source_control.prompt = Some(Prompt::Stash(String::new()));
-                        ui.close();
-                    }
+                    self.git_stash_modes(ui, snapshot);
                     if ui.button("Manage Stashes").clicked() {
                         self.source_control.visit(ctx, View::Stashes, false);
                         ui.close();
                     }
                 });
+                self.git_worktree_commands(ui, ctx, snapshot);
                 if ui.button("Add Remote…").clicked() {
                     self.source_control.prompt = Some(Prompt::Remote {
                         name: "origin".into(),
@@ -669,6 +879,13 @@ impl HeditApp {
             ui.close();
         }
         ui.add_enabled_ui(!pending, |ui| {
+            if self.source_control.root.as_deref().is_some_and(|root| {
+                !hedit_core::backend::is_remote(root) && self.source_control.trust.permits(root)
+            }) && ui.button("Revoke Git Trust").clicked()
+            {
+                self.revoke_git_trust(ctx);
+                ui.close();
+            }
             if ui.button("Open Repository…").clicked() {
                 self.browse_git_repository(ctx);
                 ui.close();
@@ -870,20 +1087,22 @@ impl HeditApp {
         } else {
             counts.clone()
         };
+        let foreground = if !primary {
+            ui.visuals().text_color()
+        } else if pending {
+            self.theme.muted.color()
+        } else {
+            self.theme.accent_text().color()
+        };
         let button = if publish {
-            egui::Button::new(action)
+            egui::Button::new(RichText::new(action).color(foreground))
         } else {
             let icon = if diverged { Icon::Split } else { Icon::Refresh };
-            let foreground = if primary {
-                ui.visuals().selection.stroke.color
-            } else {
-                ui.visuals().text_color()
-            };
             let image = scm_icon(ui, icon, foreground);
             if title.is_empty() {
                 egui::Button::image(image)
             } else {
-                egui::Button::image_and_text(image, title)
+                egui::Button::image_and_text(image, RichText::new(title).color(foreground))
             }
         };
         let tooltip = if snapshot.upstream_missing {
@@ -899,14 +1118,18 @@ impl HeditApp {
             format!("Sync Changes with {}. {counts}", snapshot.upstream)
         };
         let button = button.frame(primary).fill(if primary {
-            self.theme.accent.color()
+            if pending {
+                self.theme.elevated.color()
+            } else {
+                self.theme.accent.color()
+            }
         } else {
             egui::Color32::TRANSPARENT
         });
         let response = ui
             .add_enabled_ui(!pending, |ui| {
                 if primary {
-                    ui.add_sized([ui.available_width(), 26.0], button)
+                    ui.add_sized([ui.available_width(), SCM_PRIMARY_ACTION_HEIGHT], button)
                 } else {
                     ui.add(button.small())
                 }
@@ -988,6 +1211,9 @@ impl HeditApp {
         });
     }
     pub(in crate::app) fn git_submit_commit(&mut self, ctx: &egui::Context) {
+        if self.request_git_commit_editor_submit() {
+            return;
+        }
         // A text event can arrive with the shortcut in the same input batch.
         // Let the commit field consume it before capturing the message.
         if self.git_sidebar_visible()
@@ -1012,12 +1238,16 @@ impl HeditApp {
     fn git_submit_current_message(&mut self, ctx: &egui::Context) {
         self.git_submit_message(ctx, None);
     }
-    fn git_submit_message(&mut self, ctx: &egui::Context, after: Option<Operation>) {
+    pub(super) fn git_submit_message(&mut self, ctx: &egui::Context, after: Option<Operation>) {
         if !self.git_commit_context()
             || self.jobs.is_running()
             || self.closing
             || !self.source_control.can_commit()
         {
+            return;
+        }
+        if self.source_control.draft.trim().is_empty() {
+            self.open_git_commit_editor(ctx, after);
             return;
         }
         if let Some(snapshot) = self
@@ -1082,18 +1312,36 @@ impl HeditApp {
         ctx: &egui::Context,
         snapshot: &Snapshot,
     ) {
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 4,
+                right: 4,
+                top: 2,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.git_commit_controls(ui, ctx, snapshot);
+            });
+    }
+
+    fn git_commit_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Snapshot) {
         use hedit::icons::Icon;
 
+        self.git_recall_commit_message(ctx);
         let message = if self.source_control.amend && snapshot.operation.is_none() {
             "Message for amended commit"
         } else {
             "Message"
         };
-        ui.add(
+        let editor_visible = self.git_commit_editor_visible();
+        ui.add_enabled(
+            !editor_visible,
             egui::TextEdit::multiline(&mut self.source_control.draft)
                 .id(egui::Id::unique("git-commit-message"))
                 .hint_text(message)
-                .desired_rows(2)
+                .desired_rows(1)
+                .min_size(egui::vec2(0.0, 26.0))
                 .desired_width(f32::INFINITY),
         )
         .on_hover_text(format!(
@@ -1115,6 +1363,7 @@ impl HeditApp {
             .any(|file| file.staged() || file.working() || file.conflict);
         let remote =
             !snapshot.remotes.is_empty() && !snapshot.unborn && snapshot.branch != "(detached)";
+        ui.add_space(4.0);
         if !has_changes
             && !self.source_control.amend
             && self.source_control.draft.trim().is_empty()
@@ -1126,12 +1375,13 @@ impl HeditApp {
                 || snapshot.behind > 0)
         {
             self.git_remote_action(ui, ctx, snapshot, !ready, true);
+            ui.add_space(4.0);
             return;
         }
 
         let accent = self.theme.accent.color();
-        let foreground = ui.visuals().selection.stroke.color;
-        let height = hedit::ui_style::Metrics::for_ui(ui).control;
+        let foreground = self.theme.accent_text().color();
+        let height = SCM_PRIMARY_ACTION_HEIGHT;
         let label = if snapshot.operation.is_some() {
             "Continue"
         } else if self.source_control.amend {
@@ -1141,17 +1391,25 @@ impl HeditApp {
         };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            let menu_width = height.max(SCM_ICON_SIZE + 2.0 * ui.spacing().button_padding.x);
-            let width = (ui.available_width() - menu_width - ui.spacing().item_spacing.x).max(0.0);
+            let width =
+                (ui.available_width() - SCM_DROPDOWN_WIDTH - ui.spacing().item_spacing.x).max(0.0);
             let can_continue =
                 snapshot.operation.is_some() && !snapshot.files.iter().any(|file| file.conflict);
+            let enabled = ready && (self.source_control.can_commit() || can_continue);
+            let (fill, text) = if enabled {
+                (accent, foreground)
+            } else {
+                (self.theme.elevated.color(), self.theme.muted.color())
+            };
             let commit = ui.add_enabled(
-                ready && (self.source_control.can_commit() || can_continue),
+                enabled,
                 egui::Button::image_and_text(
-                    scm_icon(ui, Icon::Check, foreground),
-                    RichText::new(label).color(foreground),
+                    scm_icon(ui, Icon::Check, text),
+                    RichText::new(label).color(text),
                 )
-                .fill(accent)
+                .small()
+                .frame(true)
+                .fill(fill)
                 .min_size(egui::vec2(width, height)),
             );
             if commit
@@ -1172,12 +1430,19 @@ impl HeditApp {
                     self.git_submit_current_message(ctx);
                 }
             }
-            let choices = ui.add_enabled(
-                ready,
-                egui::Button::image(scm_icon(ui, Icon::ChevronDown, foreground))
-                    .fill(accent)
-                    .min_size(egui::vec2(menu_width, height)),
-            );
+            let choices = ui
+                .scope(|ui| {
+                    ui.spacing_mut().button_padding.x = 4.0;
+                    ui.add_enabled(
+                        ready,
+                        egui::Button::image(scm_icon(ui, Icon::ChevronDown, foreground))
+                            .small()
+                            .frame(true)
+                            .fill(accent)
+                            .min_size(egui::vec2(SCM_DROPDOWN_WIDTH, height)),
+                    )
+                })
+                .inner;
             choices.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ready, "Commit Actions")
             });
@@ -1239,6 +1504,7 @@ impl HeditApp {
                 }
             });
         });
+        ui.add_space(4.0);
         let unsaved = self.git_unsaved(None);
         if !unsaved.is_empty() {
             ui.label(

@@ -15,6 +15,7 @@ pub(super) struct State {
     reveal: Option<(String, Vec<String>)>,
     next_entry: u64,
     pub badges: badges::State,
+    pub timeline: source_control::timeline::State,
 }
 pub(super) enum EntryOutcome {
     Created(String, bool),

@@ -353,6 +353,7 @@ impl HeditApp {
         if !self.settings.show_folders {
             return;
         }
+        self.explorer_timeline(ui);
         let tree_focus = ui.interact(
             ui.available_rect_before_wrap(),
             egui::Id::unique("explorer-tree"),

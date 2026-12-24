@@ -17,12 +17,19 @@ pub(super) struct Row<'a> {
 }
 
 pub(super) fn show(ui: &mut egui::Ui, theme: &Theme, row: Row<'_>) -> egui::Response {
+    let height = hedit::ui_style::Metrics::for_ui(ui).row;
+    show_with_height(ui, theme, row, height)
+}
+
+pub(super) fn show_with_height(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    row: Row<'_>,
+    height: f32,
+) -> egui::Response {
     ui.push_id(row.path, |ui| {
         let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(
-                ui.available_width(),
-                hedit::ui_style::Metrics::for_ui(ui).row,
-            ),
+            egui::vec2(ui.available_width(), height),
             if row.roving {
                 egui::Sense::click().difference(egui::Sense::focusable_noninteractive())
             } else {

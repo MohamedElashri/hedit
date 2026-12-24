@@ -1292,9 +1292,15 @@ impl HeditApp {
                     let rights=review.rights();
                     let command=review.source.command.clone();let token=review.token;
                     let private_directory = self.workspace.store.directory().to_owned();
+                    let git_trust = self.source_control.saved_git_trust_directory().map(PathBuf::from);
                     manager.work(ctx,move || {
                         let selected=rfd::FileDialog::new().set_title("Select a local extension workspace").pick_folder();
-                        let scope=selected.map(|path| {let state=hedit_broker::state::State::open(&config,[private_directory]).map_err(|e|e.to_string())?;hedit_broker::state::SelectedScope::select(&path,rights,&state).map_err(|e|e.to_string())}).transpose()?;
+                        let scope = selected.map(|path| {
+                            let state = super::open_workspace_broker(&config, private_directory, git_trust)
+                                .map_err(|error| error.to_string())?;
+                            hedit_broker::state::SelectedScope::select(&path, rights, &state)
+                                .map_err(|error| error.to_string())
+                        }).transpose()?;
                         Ok(Update::Scope {command,token,selected:scope})
                     });
                 }
