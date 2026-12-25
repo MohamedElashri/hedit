@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-25
+
 ### Added
 
 - Expand commits in the Source Control Graph and open individual file diffs without leaving the changes list.
@@ -18,7 +20,7 @@
 ### Fixed
 
 - Right-align Arabic-first prose in the editor and keep tashkeel attached in file names and other compact labels.
-- Support Arabic in notebook cells, file renaming, Git filters and tags, settings JSON, and terminal tab names. Highlight Arabic workspace search matches in reading order.
+- Support Arabic in notebook cells, file renaming, Git filters and tags, SSH workspace paths, settings JSON, and terminal tab names. Highlight Arabic workspace search matches in reading order.
 - Render Arabic in Settings search, preference values, font previews, and workspace search fields.
 - Draw Arabic vowel and pronunciation marks on their letters without duplicating the letters or adding space.
 - Discover SSH aliases through nested includes and retargeted configuration symlinks. Report skipped aliases and keep host discovery available when saved SSH settings cannot be read.
