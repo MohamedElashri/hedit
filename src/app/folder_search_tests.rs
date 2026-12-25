@@ -103,6 +103,34 @@ fn persistent_search_preserves_editor_find_state_and_reuses_grouped_rows() {
 }
 
 #[test]
+fn workspace_search_renders_arabic_and_matches_the_original_query() {
+    let (_directory, ctx, mut app) = fixture(0);
+    let query = "\u{0627}\u{064e}\u{0645}";
+    let path = PathBuf::from(&app.workspace.folders[0].path).join("arabic.txt");
+    fs::write(&path, format!("{query}\n")).unwrap();
+    app.quality.folder_query.clear();
+    app.execute(&ctx, Command::FindFiles);
+    let size = egui::vec2(960.0, 620.0);
+    frame_size(&ctx, &mut app, vec![], size);
+    frame_size(&ctx, &mut app, vec![egui::Event::Paste(query.into())], size);
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    assert_eq!(app.quality.folder_query, query);
+    let row = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == query => text.galley.rows.first(),
+            _ => None,
+        })
+        .expect("the workspace search query is painted");
+    assert!(row.glyphs[0].pos.x > row.glyphs[2].pos.x);
+    app.folder_search(&ctx, false);
+    finish_app_job(&mut app, &ctx);
+    assert_eq!(app.quality.results.hits.len(), 1);
+    assert_eq!(app.quality.results.hits[0].path, path);
+}
+
+#[test]
 fn search_sidebar_keeps_the_document_visible_at_large_ui_sizes() {
     let (_directory, ctx, mut app) = fixture(40);
     app.workspace.open[0].page.text = "Keep editing this unsaved note".into();

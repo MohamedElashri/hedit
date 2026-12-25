@@ -164,6 +164,9 @@ fn tree_row(ui: &mut egui::Ui, icon: Icon, label: &str, width: f32) -> egui::Res
             label_width,
             egui::TextStyle::Body,
         );
+        let galley = ui.fonts_mut(|fonts| {
+            crate::app::bidi_view::reorder_galley(fonts, galley, crate::app::bidi_view::Base::Ltr).0
+        });
         ui.painter()
             .with_clip_rect(rect.intersect(ui.clip_rect()))
             .galley(

@@ -430,11 +430,9 @@ impl HeditApp {
             });
         }
         ui.add_space(4.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut self.appearance.query)
-                .hint_text("Filter themes…")
-                .desired_width(220.0),
-        );
+        crate::app::bidi_view::prose_field(ui, &mut self.appearance.query, |edit| {
+            edit.hint_text("Filter themes…").desired_width(220.0)
+        });
         ui.add_space(4.0);
         let all = self.appearance.all();
         // Lead with the kind of theme in use when Preferences opened, without
@@ -572,11 +570,9 @@ impl HeditApp {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label("Name");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.theme.name)
-                    .char_limit(80)
-                    .desired_width(190.0),
-            );
+            crate::app::bidi_view::prose_field(ui, &mut self.theme.name, |edit| {
+                edit.char_limit(80).desired_width(190.0)
+            });
             ui.checkbox(&mut self.theme.dark, "Dark controls")
                 .on_hover_text("Use dark menus, scroll bars, and other native controls");
         });
@@ -716,12 +712,11 @@ impl HeditApp {
         if let Some(name) = &mut self.appearance.save_name {
             let mut cancel = false;
             ui.horizontal(|ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(name)
-                        .char_limit(80)
+                let response = crate::app::bidi_view::prose_field(ui, name, |edit| {
+                    edit.char_limit(80)
                         .desired_width(190.0)
-                        .hint_text("Theme name"),
-                );
+                        .hint_text("Theme name")
+                });
                 let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if ui
                     .add_enabled(!name.trim().is_empty(), egui::Button::new("Save"))
@@ -765,11 +760,11 @@ impl HeditApp {
             .anchor(egui::Align2::CENTER_TOP, [0.0, 70.0])
             .default_width(420.0)
             .show(ctx, |ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.palette_query)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Type a theme name, “dark”, or “light”…"),
-                );
+                let response =
+                    crate::app::bidi_view::prose_field(ui, &mut self.palette_query, |edit| {
+                        edit.desired_width(f32::INFINITY)
+                            .hint_text("Type a theme name, “dark”, or “light”…")
+                    });
                 if self.palette_focus {
                     response.request_focus();
                     self.palette_focus = false;
@@ -1029,7 +1024,10 @@ fn theme_card(
         },
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let galley = ui.fonts_mut(|fonts| {
+        let galley = fonts.layout_job(job);
+        crate::app::bidi_view::reorder_galley(fonts, galley, crate::app::bidi_view::Base::Ltr).0
+    });
     painter.galley(
         egui::pos2(rect.left() + 1.0, preview.bottom() + 4.0),
         galley,

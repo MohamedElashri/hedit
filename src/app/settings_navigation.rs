@@ -233,6 +233,59 @@ mod tests {
         }
     }
     #[test]
+    fn settings_search_renders_arabic_in_visual_order_and_keeps_the_query() {
+        let (_dir, ctx, mut app) = app();
+        let query = "API \u{0627}\u{064e}\u{0645}";
+        frame_size(&ctx, &mut app, vec![], SIZE);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("settings-search")));
+        frame_size(&ctx, &mut app, vec![egui::Event::Paste(query.into())], SIZE);
+        let output = frame_size(&ctx, &mut app, vec![], SIZE);
+        assert_eq!(app.settings_browser.query, query);
+        let row = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == query => text.galley.rows.first(),
+                _ => None,
+            })
+            .expect("the Settings search query is painted");
+        assert!(row.glyphs[4].pos.x > row.glyphs[6].pos.x);
+        assert_eq!(row.glyphs[5].advance_width, 0.0);
+    }
+
+    #[test]
+    fn editor_font_preview_uses_the_bidi_layout() {
+        let (_dir, ctx, mut app) = app();
+        app.open_preferences(PreferencesPage::Editor);
+        let size = egui::vec2(1280.0, 820.0);
+        for _ in 0..3 {
+            frame_size(&ctx, &mut app, vec![], size);
+        }
+        let output = frame_size(&ctx, &mut app, vec![], size);
+        let galley = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == font_picker::SAMPLE => {
+                    Some(&text.galley)
+                }
+                _ => None,
+            })
+            .expect("the font specimen is painted in Settings");
+        let (first, second) = galley
+            .rows
+            .iter()
+            .find_map(|row| {
+                row.glyphs.windows(2).find_map(|pair| {
+                    (pair[0].chr == '\u{0627}' && pair[1].chr == '\u{0644}')
+                        .then_some((&pair[0], &pair[1]))
+                })
+            })
+            .expect("the Arabic word is present in the font specimen");
+        assert!(first.pos.x > second.pos.x);
+    }
+
+    #[test]
     fn category_arrows_home_and_end_navigate_without_capturing_text_field_keys() {
         let (_dir, ctx, mut app) = app();
         for _ in 0..4 {

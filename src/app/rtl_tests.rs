@@ -77,6 +77,32 @@ fn clicks_and_arrows_follow_the_text_on_screen() {
     assert_eq!(app.active().view.head, 5);
 }
 
+#[test]
+fn arabic_paragraphs_follow_the_right_edge_of_the_editor() {
+    let text = "English\n\u{0645}\u{0631}\u{062d}\u{0628}\u{0627} 42\n\u{0628}\u{064e}\n";
+    let (_directory, ctx, mut app) = app_with(text);
+    for wrap in [false, true] {
+        app.settings.word_wrap = wrap;
+        let output = frame(&ctx, &mut app, vec![]);
+        let (_, galley) = drawn(&output, text);
+        assert_eq!(galley.rows[0].pos.x, 0.0);
+        let right = galley.rows[1].rect().right();
+        assert!(right > 400.0);
+        assert!((right - galley.rows[2].rect().right()).abs() <= 1.0);
+
+        let narrower = egui::vec2(920.0, SIZE.y);
+        let output = super::tests::frame_size(&ctx, &mut app, vec![], narrower);
+        let (_, galley) = drawn(&output, text);
+        assert!(galley.rows[1].rect().right() < right - 100.0);
+    }
+
+    app.set_syntax(Some(hedit::syntax::Language::Rust));
+    let output = frame(&ctx, &mut app, vec![]);
+    let (_, galley) = drawn(&output, text);
+    assert_eq!(galley.rows[1].pos.x, 0.0);
+    assert!(galley.rows[1].glyphs[0].pos.x > galley.rows[1].glyphs[4].pos.x);
+}
+
 /// Draw a whole frame in software, as the GPU would: tessellate the shapes and
 /// fill each textured triangle. `size` is in points and `scale` is pixels per
 /// point, which must match the context's. Writes a binary PPM.

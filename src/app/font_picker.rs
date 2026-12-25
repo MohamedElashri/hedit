@@ -17,6 +17,14 @@ pub(super) fn family_detail(family: &hedit::fonts::Family) -> String {
 /// chosen font lacks them.
 pub(super) const SAMPLE: &str = "Aa Bb 0O 1lI {}[]=> العربية עברית 日本語 한국어";
 
+fn font_label(ui: &egui::Ui, name: &str, width: f32) -> egui::WidgetText {
+    if hedit::bidi::has_rtl(name) {
+        bidi_view::prose_galley(ui, RichText::new(name), egui::TextWrapMode::Truncate, width).into()
+    } else {
+        name.to_owned().into()
+    }
+}
+
 impl HeditApp {
     /// Use the shared background inventory without loading each family for preview.
     pub(super) fn ui_font_choice(&mut self, ui: &mut egui::Ui) -> Option<String> {
@@ -31,12 +39,11 @@ impl HeditApp {
             .truncate()
             .show_ui(ui, |ui| {
                 ui.set_max_width(360.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut filter)
-                        .id(egui::Id::unique("ui-font-filter-input"))
+                bidi_view::prose_field(ui, &mut filter, |edit| {
+                    edit.id(egui::Id::unique("ui-font-filter-input"))
                         .hint_text("Filter fonts by family or script")
-                        .desired_width(f32::INFINITY),
-                );
+                        .desired_width(f32::INFINITY)
+                });
                 if ui
                     .selectable_label(
                         self.settings.ui_font_face.is_empty(),
@@ -66,10 +73,14 @@ impl HeditApp {
                             matches += 1;
                             if ui
                                 .add(
-                                    egui::Button::new(&family.name)
-                                        .selected(self.settings.ui_font_face == family.name)
-                                        .frame(false)
-                                        .truncate(),
+                                    egui::Button::new(font_label(
+                                        ui,
+                                        &family.name,
+                                        ui.available_width(),
+                                    ))
+                                    .selected(self.settings.ui_font_face == family.name)
+                                    .frame(false)
+                                    .truncate(),
                                 )
                                 .on_hover_text(detail)
                                 .clicked()
@@ -144,15 +155,14 @@ impl HeditApp {
         let mut filter: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
         let mut chosen = None;
         egui::ComboBox::from_id_salt("font-face")
-            .selected_text(current)
+            .selected_text(font_label(ui, &current, 220.0))
             .width(240.0)
             .height(320.0)
             .show_ui(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut filter)
-                        .hint_text("Filter, such as mono or arabic")
-                        .desired_width(f32::INFINITY),
-                );
+                bidi_view::prose_field(ui, &mut filter, |edit| {
+                    edit.hint_text("Filter, such as mono or arabic")
+                        .desired_width(f32::INFINITY)
+                });
                 if ui
                     .selectable_label(self.settings.font_face.is_empty(), "Built-in (Hack)")
                     .clicked()
@@ -184,7 +194,13 @@ impl HeditApp {
                             } else {
                                 format!("{}  ·  {detail}", family.name)
                             };
-                            if ui.selectable_label(selected, label).clicked() {
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    font_label(ui, &label, ui.available_width()),
+                                )
+                                .clicked()
+                            {
                                 chosen = Some(family.name.clone());
                             }
                         }

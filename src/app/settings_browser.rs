@@ -913,21 +913,23 @@ impl HeditApp {
                                 .get(spec.key)
                                 .cloned()
                                 .unwrap_or(initial);
+                            let id = egui::Id::unique(("setting-value", spec.key));
                             let response = if matches!(kind, Kind::List) {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut text)
-                                        .id(egui::Id::unique(("setting-value", spec.key)))
-                                        .desired_rows(3)
-                                        .desired_width(f32::INFINITY)
-                                        .char_limit(65536),
+                                bidi_view::multiline(
+                                    ui,
+                                    &mut text,
+                                    id,
+                                    egui::TextStyle::Body,
+                                    |edit| {
+                                        edit.desired_rows(3)
+                                            .desired_width(f32::INFINITY)
+                                            .char_limit(65536)
+                                    },
                                 )
                             } else {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut text)
-                                        .id(egui::Id::unique(("setting-value", spec.key)))
-                                        .desired_width(f32::INFINITY)
-                                        .char_limit(4096),
-                                )
+                                bidi_view::prose_field(ui, &mut text, |edit| {
+                                    edit.id(id).desired_width(f32::INFINITY).char_limit(4096)
+                                })
                             };
                             if response.has_focus() {
                                 retain_draft = Some(text.clone());
@@ -1174,6 +1176,36 @@ mod tests {
             "invalid drafts remain discoverable"
         );
     }
+    #[test]
+    fn arabic_words_render_right_to_left_and_keep_logical_setting_values() {
+        let (_dir, ctx, mut app) = app();
+        app.open_preferences(PreferencesPage::Editor);
+        app.settings_browser.query = "added_words".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        let first = "\u{0627}\u{064e}\u{0645}";
+        let second = "\u{0628}\u{0651}\u{064e}\u{0645}";
+        let text = format!("{first}\n{second}");
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("setting-value", "added_words"))));
+        frame(&ctx, &mut app, vec![egui::Event::Paste(text.clone())]);
+        let output = frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.settings.added_words, [first, second]);
+        let galley = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(glyphs) if glyphs.galley.text() == text => Some(&glyphs.galley),
+                _ => None,
+            })
+            .expect("the list of words is painted");
+        assert_eq!(galley.rows.len(), 2);
+        for row in &galley.rows {
+            assert!(row.glyphs[0].pos.x > row.glyphs.last().unwrap().pos.x);
+            assert_eq!(row.glyphs[1].advance_width, 0.0);
+        }
+    }
+
     #[test]
     fn list_and_column_editors_preserve_separators_while_typing() {
         let (_dir, ctx, mut app) = app();

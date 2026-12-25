@@ -5,7 +5,7 @@
 //! contextual form from the Unicode presentation forms, so fonts without
 //! OpenType shaping still connect letters, and reordering follows the Unicode
 //! Bidirectional Algorithm with each line as its own paragraph.
-use unicode_bidi::{Level, ParagraphBidiInfo};
+use unicode_bidi::{bidi_class, BidiClass, Level, ParagraphBidiInfo};
 
 /// Whether `c` belongs to a right-to-left script (Hebrew, Arabic, Syriac,
 /// Thaana, N'Ko, and their presentation forms and extensions).
@@ -282,18 +282,37 @@ pub fn display(text: &str) -> std::borrow::Cow<'_, str> {
             let shaped = shape(&chars);
             let bidi = Line::with_base(line, Some(false));
             let rtl = bidi.row_rtl(0, chars.len());
-            bidi.visual(0, chars.len())
-                .into_iter()
-                .filter(|&i| !shaped[i].hidden)
-                .map(|i| {
-                    let glyph = shaped[i].glyph;
-                    if rtl[i] {
-                        mirror(glyph).unwrap_or(glyph)
-                    } else {
-                        glyph
+            let is_mark = |c| bidi_class(c) == BidiClass::NSM;
+            let first_base = chars
+                .iter()
+                .position(|&c| !is_mark(c))
+                .unwrap_or(chars.len());
+            let mut display = String::with_capacity(line.len());
+            for i in bidi.visual(0, chars.len()) {
+                if shaped[i].hidden || (i >= first_base && is_mark(chars[i])) {
+                    continue;
+                }
+                let glyph = shaped[i].glyph;
+                display.push(if rtl[i] {
+                    mirror(glyph).unwrap_or(glyph)
+                } else {
+                    glyph
+                });
+                // L3: keep combining marks after their base for the LTR shaper.
+                // An alef folded into lam-alef shares the ligature's marks.
+                if i >= first_base {
+                    for j in i + 1..chars.len() {
+                        if shaped[j].hidden {
+                            continue;
+                        }
+                        if !is_mark(chars[j]) {
+                            break;
+                        }
+                        display.push(shaped[j].glyph);
                     }
-                })
-                .collect()
+                }
+            }
+            display
         })
         .collect();
     lines.join("\n").into()
@@ -346,6 +365,19 @@ mod tests {
         // بيت.txt: the word reads right to left, joined, before the extension.
         assert_eq!(display("بيت.txt"), "\u{FE96}\u{FEF4}\u{FE91}.txt");
         assert_eq!(display("(لا)"), "(\u{FEFB})");
+    }
+
+    #[test]
+    fn labels_keep_marks_after_their_own_letter_in_visual_order() {
+        let text = "\u{0628}\u{0651}\u{064e}\u{062a}\u{064f}.txt";
+        assert_eq!(
+            display(text),
+            "\u{FE96}\u{064f}\u{FE91}\u{0651}\u{064e}.txt"
+        );
+        assert_eq!(
+            display("\u{0644}\u{064e}\u{0627}\u{0652}"),
+            "\u{FEFB}\u{064e}\u{0652}"
+        );
     }
 
     #[test]

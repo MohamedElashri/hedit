@@ -987,6 +987,14 @@ fn review_controls_remain_visible_across_themes_fonts_gutters_and_window_sizes()
         },
     );
     finish_git(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(!visible(&output, "Stage selected (0)"));
+    assert!(!visible(&output, "Hide unchanged lines"));
+    click_label(&ctx, &mut app, "Diff options");
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(visible(&output, "Hide unchanged lines"));
+    assert!(visible(&output, "Accessible Diff Viewer"));
+    egui::Popup::close_all(&ctx);
     let index = app
         .source_control
         .diff
@@ -1538,6 +1546,22 @@ fn line_selection_clears_after_a_changed_diff_and_unsaved_text_blocks_staging() 
     assert!(app.active().page.text.contains("keep unsaved"));
 }
 
+fn discard_icon_bounds(output: &egui::FullOutput) -> impl Iterator<Item = egui::Rect> + '_ {
+    output.shapes.iter().filter_map(|shape| {
+        let egui::Shape::Vec(parts) = &shape.shape else {
+            return None;
+        };
+        if !matches!(
+            parts.as_slice(),
+            [egui::Shape::CubicBezier(_), egui::Shape::Path(_)]
+        ) {
+            return None;
+        }
+        let rect = shape.shape.visual_bounding_rect();
+        shape.clip_rect.contains_rect(rect).then_some(rect)
+    })
+}
+
 #[test]
 fn change_status_marks_distinguish_staged_and_working_rows_in_both_layouts() {
     let (_directory, ctx, mut app, git) = fixture();
@@ -1566,6 +1590,8 @@ fn change_status_marks_distinguish_staged_and_working_rows_in_both_layouts() {
                 text_rect(&shape.shape, label).filter(|rect| shape.clip_rect.contains_rect(*rect))
             })
         };
+        let discard_buttons: Vec<_> = discard_icon_bounds(&output).collect();
+        assert_eq!(discard_buttons.len(), 3);
         for (file, status) in [
             ("new.rs", "A"),
             ("new.rs", "M"),
@@ -1580,9 +1606,14 @@ fn change_status_marks_distinguish_staged_and_working_rows_in_both_layouts() {
                             && action.right() < badge.left()
                             && (name.center().y - action.center().y).abs() < 3.0
                             && (name.center().y - badge.center().y).abs() < 3.0
+                            && discard_buttons.iter().any(|discard| {
+                                name.right() < discard.left()
+                                    && discard.right() < action.left()
+                                    && (name.center().y - discard.center().y).abs() < 3.0
+                            }) == matches!(status, "M" | "D")
                     })
                 })),
-                "Missing stage action between {file} and {status} (tree view: {tree_view})"
+                "Wrong file actions between {file} and {status} (tree view: {tree_view})"
             );
         }
         let marks: Vec<_> = ["A", "M", "D", "U"]
@@ -1595,6 +1626,73 @@ fn change_status_marks_distinguish_staged_and_working_rows_in_both_layouts() {
             .iter()
             .all(|rect| (rect.center().x - column).abs() < 1.0));
     }
+}
+
+#[test]
+fn inline_discard_reviews_the_clicked_notebook_and_restores_only_its_worktree() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let name = "review.ipynb";
+    let notebook = root.join(name);
+    let staged = "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":[]}\n";
+    let working = staged.replace("\"metadata\":{}", "\"metadata\":{\"title\":\"Draft\"}");
+    std::fs::write(&notebook, staged).unwrap();
+    git.execute(&root, &Operation::Stage(vec![name.into()]))
+        .unwrap();
+    std::fs::write(&notebook, &working).unwrap();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+
+    for confirm in [false, true] {
+        let size = egui::vec2(1280.0, 800.0);
+        let output = frame_size(&ctx, &mut app, vec![], size);
+        let names: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| text_rect(&shape.shape, name))
+            .filter(|rect| sidebar_bounds(&ctx).contains(rect.center()))
+            .collect();
+        let discard = discard_icon_bounds(&output)
+            .find(|discard| {
+                names.iter().any(|name| {
+                    name.right() < discard.left()
+                        && (name.center().y - discard.center().y).abs() < 3.0
+                })
+            })
+            .expect("visible Discard Changes action for the notebook's working row");
+        click_at(&ctx, &mut app, discard.center(), size);
+        finish_git(&ctx, &mut app);
+
+        assert!(matches!(
+            app.source_control.prompt.as_ref(),
+            Some(Prompt::Confirm {
+                operation: Operation::Discard { selection, expected, .. }, ..
+            }) if selection.path == Path::new(name)
+                && selection.kind == DiffKind::Working
+                && expected.contains("Draft")
+        ));
+        assert_eq!(std::fs::read_to_string(&notebook).unwrap(), working);
+        click_label(
+            &ctx,
+            &mut app,
+            if confirm { "Discard changes" } else { "Cancel" },
+        );
+        finish_git(&ctx, &mut app);
+        assert_eq!(
+            std::fs::read_to_string(&notebook).unwrap(),
+            if confirm { staged } else { &working },
+        );
+    }
+
+    assert_eq!(
+        git.command(&root, &["show", ":review.ipynb"]).unwrap(),
+        staged
+    );
+    let backups = app.workspace.store.directory().join("git-backups");
+    let mut backups = std::fs::read_dir(backups).unwrap();
+    let backup = backups.next().unwrap().unwrap().path();
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), working);
+    assert!(backups.next().is_none());
 }
 
 #[test]
@@ -1719,7 +1817,7 @@ fn large_changed_file_trees_only_paint_visible_rows_and_filter_hidden_files() {
 }
 
 #[test]
-fn changes_groups_share_the_sidebar_scroll_and_keep_navigation_visible() {
+fn changes_groups_scroll_below_the_commit_controls_and_above_the_graph() {
     let (_directory, ctx, mut app, _git) = fixture();
     app.source_control.tree_view = true;
     let mut snapshot = (**app.source_control.snapshot.as_ref().unwrap()).clone();
@@ -1735,6 +1833,17 @@ fn changes_groups_share_the_sidebar_scroll_and_keep_navigation_visible() {
     let initial = frame_size(&ctx, &mut app, vec![], size);
     assert!(visible(&initial, "Staged Changes"));
     assert!(!visible(&initial, "main.rs"));
+    let commit_bounds = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let rect = text_rect(&shape.shape, "Commit")?;
+                shape.clip_rect.contains_rect(rect).then_some(rect)
+            })
+            .expect("visible Commit button")
+    };
+    let initial_commit = commit_bounds(&initial);
     let pos = initial
         .shapes
         .iter()
@@ -1767,6 +1876,7 @@ fn changes_groups_share_the_sidebar_scroll_and_keep_navigation_visible() {
     assert!(visible(&scrolled, "main.rs"));
     assert!(visible(&scrolled, "Source Control"));
     assert!(visible(&scrolled, "Source Control Graph"));
+    assert_eq!(commit_bounds(&scrolled), initial_commit);
 }
 
 #[test]
@@ -3556,6 +3666,96 @@ fn tag_remote_and_clone_forms_work_by_keyboard_and_preserve_repository_drafts() 
     assert_eq!(
         app.source_control.draft,
         "Keep the original repository draft"
+    );
+}
+
+#[test]
+fn graph_shapes_arabic_subjects_and_expands_files_in_place() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let subject = "Fix \u{0628}\u{064e}\u{0645}\u{0651}\u{064e} API";
+    let body = "\u{0634}\u{064e}\u{0631}\u{0652}\u{062d} \u{0627}\u{0644}\u{062a}\u{063a}\u{064a}\u{064a}\u{0631}";
+    let path = PathBuf::from("reviewed.txt");
+    std::fs::write(root.join(&path), "A committed file\n").unwrap();
+    git.execute(&root, &Operation::Stage(vec![path.clone()]))
+        .unwrap();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+    let message = format!("{subject}\n\n{body}");
+    click_label(&ctx, &mut app, "Message");
+    frame(&ctx, &mut app, vec![egui::Event::Paste(message.clone())]);
+    assert_eq!(app.source_control.draft, message);
+    click_label(&ctx, &mut app, "Commit");
+    finish_git(&ctx, &mut app);
+    let oid = git.resolve_commit(&root, "HEAD").unwrap();
+    assert_eq!(git.commit_message(&root, &oid).unwrap().trim_end(), message);
+
+    let output = frame(&ctx, &mut app, vec![]);
+    let galley = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == subject => Some(&text.galley),
+            _ => None,
+        })
+        .expect("original subject is visible in the graph");
+    let glyphs = &galley.rows[0].glyphs;
+    assert!(
+        glyphs[4].pos.x > glyphs[6].pos.x,
+        "Arabic letters read right to left within the subject"
+    );
+    assert_eq!(
+        glyphs[5].advance_width, 0.0,
+        "Fatha does not occupy a letter's width"
+    );
+    assert!(glyphs.iter().map(|glyph| glyph.chr).eq(subject.chars()));
+
+    click_label(&ctx, &mut app, subject);
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.view, View::Changes);
+    assert_eq!(app.source_control.commit.as_deref(), Some(oid.as_str()));
+    assert!(visible(&frame(&ctx, &mut app, vec![]), "reviewed.txt"));
+
+    click_label(&ctx, &mut app, "reviewed.txt");
+    finish_git(&ctx, &mut app);
+    let selection = app.source_control.selection.as_ref().unwrap();
+    assert_eq!(selection.path, path);
+    assert_eq!(selection.kind, DiffKind::Commit(oid.clone()));
+    assert!(app
+        .source_control
+        .diff
+        .as_ref()
+        .unwrap()
+        .patch
+        .contains("A committed file"));
+
+    app.git_inspect_commit(&ctx, oid.clone());
+    finish_git(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    let galley = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().contains(body) => Some(&text.galley),
+            _ => None,
+        })
+        .expect("commit details show the original message body");
+    let body_row = galley
+        .rows
+        .iter()
+        .find(|row| {
+            row.glyphs
+                .first()
+                .is_some_and(|glyph| glyph.chr == '\u{0634}')
+        })
+        .unwrap();
+    assert!(
+        body_row.glyphs[0].pos.x > body_row.glyphs[2].pos.x,
+        "the Arabic body reads right to left"
+    );
+    assert_eq!(
+        app.source_control.body.trim_end(),
+        format!("{subject}\n\n{body}")
     );
 }
 

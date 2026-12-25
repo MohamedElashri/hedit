@@ -4,6 +4,7 @@ const HISTORY_LIMIT: usize = 20;
 
 #[derive(Default)]
 pub(super) struct CommitInput {
+    pub(super) sidebar_field: bidi_view::MultilineField,
     recent: BTreeMap<PathBuf, VecDeque<String>>,
     loaded: Option<RecentMessages>,
     recall: Option<Recall>,
@@ -61,6 +62,7 @@ struct Editor {
     after: Option<Operation>,
     focus: bool,
     submit: bool,
+    field: bidi_view::MultilineField,
 }
 
 impl CommitInput {
@@ -218,6 +220,7 @@ impl HeditApp {
             after,
             focus: true,
             submit: false,
+            field: bidi_view::MultilineField::default(),
         });
         ctx.request_repaint();
     }
@@ -273,13 +276,16 @@ impl HeditApp {
             .id_salt(("git-full-commit-scroll", &editor.root))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut state.draft)
-                        .id(egui::Id::unique(("git-full-commit-message", &editor.root)))
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text("Enter a commit message")
-                        .desired_width(f32::INFINITY)
-                        .min_size(egui::vec2(0.0, height)),
+                editor.field.show(
+                    ui,
+                    &mut state.draft,
+                    egui::Id::unique(("git-full-commit-message", &editor.root)),
+                    egui::TextStyle::Monospace,
+                    |edit| {
+                        edit.hint_text("Enter a commit message")
+                            .desired_width(f32::INFINITY)
+                            .min_size(egui::vec2(0.0, height))
+                    },
                 )
             })
             .inner;

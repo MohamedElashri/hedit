@@ -414,12 +414,11 @@ impl HeditApp {
         let shown = egui::Modal::new(egui::Id::unique("ssh-connect-picker")).show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 460.0));
             ui.heading("Connect via SSH");
-            let input = ui.add(
-                egui::TextEdit::singleline(&mut picker.query)
-                    .id(input_id)
+            let input = crate::app::bidi_view::field(ui, &mut picker.query, |edit| {
+                edit.id(input_id)
                     .hint_text("Hostname, SSH alias, user@host, or workspace path")
-                    .desired_width(f32::INFINITY),
-            );
+                    .desired_width(f32::INFINITY)
+            });
             if picker.focus {
                 input.request_focus();
                 picker.focus = false;
@@ -830,11 +829,10 @@ impl HeditApp {
             });
             options.on_hover_text("SSH host options");
         });
-        let filter = ui.add(
-            egui::TextEdit::singleline(&mut self.remote_ui.query)
-                .hint_text("Filter hosts and folders")
-                .desired_width(f32::INFINITY),
-        );
+        let filter = crate::app::bidi_view::prose_field(ui, &mut self.remote_ui.query, |edit| {
+            edit.hint_text("Filter hosts and folders")
+                .desired_width(f32::INFINITY)
+        });
         workbench_navigation::focus_sidebar_control(workbench_navigation::Sidebar::Remote, &filter);
         if self.remote_ui.loading.is_some() {
             ui.horizontal(|ui| {
@@ -2422,6 +2420,39 @@ mod tests {
         assert!(remote_text(&output, "cluster").is_none());
         app.remote_ui.query.clear();
         assert!(remote_text(&render(&mut app), "/work/reader").is_none());
+    }
+
+    #[test]
+    fn remote_explorer_filters_and_draws_arabic_workspace_names() {
+        let (_dir, ctx, mut app) = app();
+        settings_store::set_editor_font(&ctx, None);
+        let size = egui::vec2(880.0, 650.0);
+        let name = "\u{0628}\u{062a}";
+        let mut profile = ConnectChoice::Host("devbox").config(None);
+        profile.root = format!("/work/{name}");
+        let root = profile.root.clone();
+        app.remote_ui
+            .catalog
+            .as_mut()
+            .unwrap()
+            .remember(profile)
+            .unwrap();
+        app.show_remote_explorer(&ctx);
+        click_remote_control(&ctx, &mut app, size, "Filter hosts and folders");
+        frame(&ctx, &mut app, size, vec![egui::Event::Paste(name.into())]);
+        assert_eq!(app.remote_ui.query, name);
+        let output = frame(&ctx, &mut app, size, vec![]);
+        assert!(remote_text(&output, "cluster").is_none());
+        let workspace = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == root => Some(&text.galley),
+                _ => None,
+            })
+            .expect("rendered matching workspace");
+        let glyphs = &workspace.rows[0].glyphs;
+        assert!(glyphs[6].pos.x > glyphs[7].pos.x);
     }
 
     #[test]

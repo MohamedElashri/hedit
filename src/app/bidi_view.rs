@@ -80,7 +80,36 @@ pub(super) fn apply(
     galley: Arc<Galley>,
     base: Base,
 ) -> (Arc<Galley>, BidiRows) {
-    if galley.elided || !bidi::has_rtl(galley.text()) {
+    if galley.elided {
+        return (galley, BidiRows::default());
+    }
+    reorder_galley(fonts, galley, base)
+}
+
+/// Layout read-only prose with the same bidi ordering as the editor. Clipped
+/// labels can reorder just their visible glyphs because they have no caret.
+pub(super) fn prose_galley(
+    ui: &egui::Ui,
+    text: egui::RichText,
+    wrap: egui::TextWrapMode,
+    width: f32,
+) -> Arc<Galley> {
+    let rtl = bidi::has_rtl(text.text());
+    let galley =
+        egui::WidgetText::from(text).into_galley(ui, Some(wrap), width, egui::TextStyle::Body);
+    if rtl {
+        ui.fonts_mut(|fonts| reorder_galley(fonts, galley, Base::Auto).0)
+    } else {
+        galley
+    }
+}
+
+pub(super) fn reorder_galley(
+    fonts: &mut FontsView<'_>,
+    galley: Arc<Galley>,
+    base: Base,
+) -> (Arc<Galley>, BidiRows) {
+    if !bidi::has_rtl(galley.text()) {
         return (galley, BidiRows::default());
     }
     let mut galley = (*galley).clone();
@@ -141,17 +170,37 @@ pub(super) fn apply(
             start += count;
         }
     }
+    update_bounds(&mut galley);
+    galley.invalidate_cursor_index();
+    (Arc::new(galley), BidiRows { rows: dirs })
+}
+
+fn update_bounds(galley: &mut Galley) {
     galley.mesh_bounds = galley.rows.iter().fold(egui::Rect::NOTHING, |bounds, row| {
         bounds.union(row.visuals.mesh_bounds.translate(row.pos.to_vec2()))
     });
-    let right = galley
+    galley.rect.max.x = galley
         .rows
         .iter()
         .map(|row| row.rect().max.x)
         .fold(galley.rect.max.x, f32::max);
-    galley.rect.max.x = right;
+}
+
+/// Place RTL paragraphs against the right edge of the editor's text area.
+/// Each row keeps its own width and logical glyph positions.
+pub(super) fn align_prose(galley: &mut Arc<Galley>, bidi: &BidiRows, right_edge: f32) {
+    if right_edge <= 0.0 || !bidi.rows.iter().flatten().any(|row| row.base_rtl) {
+        return;
+    }
+    let galley = Arc::make_mut(galley);
+    let ppp = galley.pixels_per_point;
+    for (row, dirs) in galley.rows.iter_mut().zip(&bidi.rows) {
+        if dirs.as_ref().is_some_and(|dirs| dirs.base_rtl) {
+            row.pos.x = ((right_edge - row.size.x).max(0.0) * ppp).floor() / ppp;
+        }
+    }
+    update_bounds(galley);
     galley.invalidate_cursor_index();
-    (Arc::new(galley), BidiRows { rows: dirs })
 }
 
 /// Swap glyphs for their joined forms, and mirror brackets in right-to-left
@@ -327,12 +376,16 @@ fn row_start(galley: &Galley, row: usize) -> usize {
 
 /// The caret before character `index`, relative to the galley.
 pub(super) fn caret_rect(galley: &Galley, bidi: &BidiRows, index: usize) -> egui::Rect {
-    let (row, column) = locate(galley, index);
-    let Some(dirs) = bidi.row(row) else {
-        return galley.pos_from_cursor(egui::text::CCursor::new(index));
+    cursor_rect(galley, bidi, egui::text::CCursor::new(index))
+}
+
+fn cursor_rect(galley: &Galley, bidi: &BidiRows, cursor: egui::text::CCursor) -> egui::Rect {
+    let cursor = galley.layout_from_cursor(cursor);
+    let Some(dirs) = bidi.row(cursor.row) else {
+        return galley.pos_from_layout_cursor(&cursor);
     };
-    let r = &galley.rows[row];
-    let x = caret_x(r, Some(dirs), column);
+    let r = &galley.rows[cursor.row];
+    let x = caret_x(r, Some(dirs), cursor.column.0);
     egui::Rect::from_min_max(egui::pos2(x, r.min_y()), egui::pos2(x, r.max_y()))
 }
 
@@ -438,6 +491,10 @@ fn row_at(galley: &Galley, y: f32) -> usize {
 /// The character index of the caret nearest `pos`, relative to the galley, or
 /// `None` when that row needs no special handling.
 pub(super) fn hit(galley: &Galley, bidi: &BidiRows, pos: egui::Vec2) -> Option<usize> {
+    hit_cursor(galley, bidi, pos).map(|cursor| cursor.index.0)
+}
+
+fn hit_cursor(galley: &Galley, bidi: &BidiRows, pos: egui::Vec2) -> Option<egui::text::CCursor> {
     let row = row_at(galley, pos.y);
     let dirs = bidi.row(row)?;
     let r = &galley.rows[row];
@@ -445,7 +502,12 @@ pub(super) fn hit(galley: &Galley, bidi: &BidiRows, pos: egui::Vec2) -> Option<u
         .into_iter()
         .min_by(|a, b| (a.1 - pos.x).abs().total_cmp(&(b.1 - pos.x).abs()))
         .map_or(0, |(c, _)| c);
-    Some(row_start(galley, row) + column)
+    Some(
+        galley.cursor_from_layout(egui::epaint::text::cursor::LayoutCursor {
+            row,
+            column: CharIndex(column),
+        }),
+    )
 }
 
 /// Collapse a selection without taking an extra arrow step. Within one visual
@@ -576,17 +638,16 @@ pub(super) fn interact(
         response.interact_pointer_pos(),
         output.cursor_range,
     ) {
-        if let Some(index) = hit(&galley, bidi, at - origin) {
+        if let Some(cursor) = hit_cursor(&galley, bidi, at - origin) {
             let (pressed, shift) = ctx.input(|i| (i.pointer.primary_pressed(), i.modifiers.shift));
             let anchor = if pressed && !shift {
-                index
+                cursor
             } else {
-                range.secondary.index.0
+                range.secondary
             };
-            let cursor = |i| egui::text::CCursor::new(i);
             let range = egui::text::CCursorRange {
-                primary: cursor(index),
-                secondary: cursor(anchor),
+                primary: cursor,
+                secondary: anchor,
                 h_pos: None,
             };
             output.cursor_range = Some(range);
@@ -626,11 +687,15 @@ pub(super) fn interact(
             return;
         }
     }
-    let caret = caret_rect(&galley, bidi, head).translate(origin.to_vec2());
+    let caret = cursor_rect(&galley, bidi, range.primary).translate(origin.to_vec2());
     ui.painter()
         .vline(caret.left(), caret.y_range(), look.caret);
-    let (row, column) = locate(&galley, head);
-    if let Some(x) = split_caret_x(&galley.rows[row], bidi.row(row), column) {
+    let cursor = galley.layout_from_cursor(range.primary);
+    if let Some(x) = split_caret_x(
+        &galley.rows[cursor.row],
+        bidi.row(cursor.row),
+        cursor.column.0,
+    ) {
         let x = origin.x + x;
         let half = egui::Rangef::new(caret.center().y, caret.bottom());
         ui.painter().vline(
@@ -649,19 +714,285 @@ pub(super) fn field(
     text: &mut String,
     build: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
 ) -> egui::Response {
-    let rtl = bidi::has_rtl(text);
-    let latest = std::cell::RefCell::new(BidiRows::default());
-    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-        let font = egui::TextStyle::Body.resolve(ui.style());
+    singleline(ui, text, Base::Ltr, build)
+}
+
+pub(super) fn prose_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    build: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
+) -> egui::Response {
+    singleline(ui, text, Base::Auto, build)
+}
+
+fn singleline(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    base: Base,
+    build: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
+) -> egui::Response {
+    let key = ui.next_auto_id().with("singleline-bidi");
+    let previous = ui.data_mut(|data| {
+        data.remove_temp::<Option<(egui::Id, FieldLayout)>>(key)
+            .flatten()
+    });
+    if let Some((id, (galley, dirs))) = previous {
+        if galley.text() == text && ui.is_enabled() && ui.memory(|memory| memory.has_focus(id)) {
+            move_field_cursor(ui.ctx(), id, &galley, &dirs);
+        }
+    }
+    let rtl = bidi::has_rtl(text) || rtl_input(ui);
+    let (response, layout) = edit_field(ui, text, egui::TextStyle::Body, base, rtl, true, |text| {
+        build(egui::TextEdit::singleline(text))
+    });
+    if let Some(layout) = layout {
+        ui.data_mut(|data| data.insert_temp(key, Some((response.id, layout))));
+    }
+    response
+}
+
+fn rtl_input(ui: &egui::Ui) -> bool {
+    ui.input(|input| {
+        input.events.iter().any(|event| match event {
+            egui::Event::Text(text)
+            | egui::Event::Paste(text)
+            | egui::Event::Ime(egui::ImeEvent::Preedit { text, .. })
+            | egui::Event::Ime(egui::ImeEvent::Commit(text)) => bidi::has_rtl(text),
+            _ => false,
+        })
+    })
+}
+
+pub(super) fn multiline(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    id: egui::Id,
+    style: egui::TextStyle,
+    build: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
+) -> egui::Response {
+    multiline_with_base(ui, text, id, style, Base::Auto, build)
+}
+
+pub(super) fn code_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    id: egui::Id,
+    build: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
+) -> egui::Response {
+    multiline_with_base(
+        ui,
+        text,
+        id,
+        egui::TextStyle::Monospace,
+        Base::Ltr,
+        |edit| build(edit.code_editor()),
+    )
+}
+
+fn multiline_with_base(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    id: egui::Id,
+    style: egui::TextStyle,
+    base: Base,
+    build: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
+) -> egui::Response {
+    let key = id.with("bidi-layout");
+    let mut field = ui
+        .data_mut(|data| data.remove_temp::<MultilineField>(key))
+        .unwrap_or_default();
+    let response = field.show_with_base(ui, text, id, style, base, build);
+    if field.layout.is_some() {
+        ui.data_mut(|data| data.insert_temp(key, field));
+    }
+    response
+}
+
+/// A wrapped prose input with logical text and visual movement in RTL rows.
+/// The previous layout is needed only for plain Left and Right keys.
+#[derive(Clone, Default)]
+pub(super) struct MultilineField {
+    layout: Option<FieldLayout>,
+}
+
+pub(super) type FieldLayout = (Arc<Galley>, BidiRows);
+
+impl MultilineField {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &mut String,
+        id: egui::Id,
+        style: egui::TextStyle,
+        build: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
+    ) -> egui::Response {
+        self.show_with_base(ui, text, id, style, Base::Auto, build)
+    }
+
+    fn show_with_base(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &mut String,
+        id: egui::Id,
+        style: egui::TextStyle,
+        base: Base,
+        build: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
+    ) -> egui::Response {
+        let focused = ui.is_enabled() && ui.memory(|memory| memory.has_focus(id));
+        let rtl = bidi::has_rtl(text) || focused && rtl_input(ui);
+        if !rtl {
+            self.layout = None;
+            return ui.add(build(egui::TextEdit::multiline(text).id(id).font(style)));
+        }
+        if focused {
+            if let Some((galley, bidi)) = self
+                .layout
+                .as_ref()
+                .filter(|(g, _)| g.text() == text.as_str())
+            {
+                move_field_cursor(ui.ctx(), id, galley, bidi);
+            }
+        }
+        let (response, layout) = edit_field(ui, text, style.clone(), base, rtl, false, |text| {
+            build(egui::TextEdit::multiline(text).id(id).font(style))
+        });
+        self.layout = layout;
+        response
+    }
+}
+
+fn move_field_cursor(ctx: &egui::Context, id: egui::Id, galley: &Galley, bidi: &BidiRows) {
+    let step = ctx.input(|input| {
+        input.events.iter().find_map(|event| match event {
+            egui::Event::Key {
+                key: key @ (egui::Key::ArrowLeft | egui::Key::ArrowRight),
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.ctrl && !modifiers.alt && !modifiers.command => {
+                Some((*key, *modifiers))
+            }
+            _ => None,
+        })
+    });
+    let Some((key, modifiers)) = step else { return };
+    let Some(mut state) = egui::TextEdit::load_state(ctx, id) else {
+        return;
+    };
+    let Some(mut range) = state.cursor.char_range() else {
+        return;
+    };
+    let right = key == egui::Key::ArrowRight;
+    let head = range.primary.index.0;
+    let next = if !modifiers.shift && !range.is_empty() {
+        Some(visual_selection_edge(
+            galley,
+            bidi,
+            range.secondary.index.0,
+            head,
+            right,
+        ))
+    } else {
+        visual_step(galley, bidi, head, right)
+    };
+    if let Some(next) = next {
+        ctx.input_mut(|input| input.consume_key(modifiers, key));
+        range.primary = egui::text::CCursor::new(next);
+        range.h_pos = None;
+        if !modifiers.shift {
+            range.secondary = range.primary;
+        }
+        state.cursor.set_char_range(Some(range));
+        state.store(ctx, id);
+    }
+}
+
+fn edit_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    style: egui::TextStyle,
+    base: Base,
+    rtl: bool,
+    singleline: bool,
+    build: impl FnOnce(&mut dyn egui::TextBuffer) -> egui::TextEdit<'_>,
+) -> (egui::Response, Option<FieldLayout>) {
+    let (output, layout) = show_field(ui, text, build, rtl, |ui, text, wrap_width| {
+        let font = style.resolve(ui.style());
         let color = ui
             .visuals()
             .override_text_color
             .unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
-        let job = egui::text::LayoutJob::simple(text.as_str().to_owned(), font, color, wrap_width);
-        let (galley, bidi) = ui.fonts_mut(|fonts| {
+        let content = text.as_str().to_owned();
+        let mut job = if singleline {
+            egui::text::LayoutJob::simple_singleline(content, font, color)
+        } else {
+            egui::text::LayoutJob::simple(content, font, color, wrap_width)
+        };
+        if base == Base::Auto {
+            job.keep_trailing_whitespace = true;
+        }
+        ui.fonts_mut(|fonts| {
             let galley = fonts.layout_job(job);
-            apply(fonts, galley, Base::Ltr)
-        });
+            apply(fonts, galley, base)
+        })
+    });
+    (output.response.response, layout)
+}
+
+/// Use an existing editor's syntax layouter without giving up bidi caret placement.
+pub(super) fn multiline_with_layout(
+    ui: &mut egui::Ui,
+    text: &mut dyn egui::TextBuffer,
+    id: egui::Id,
+    base: Base,
+    previous: &mut Option<FieldLayout>,
+    mut layouter: impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> Arc<Galley>,
+    build: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
+) -> egui::text_edit::TextEditOutput {
+    let focused = ui.is_enabled() && ui.memory(|memory| memory.has_focus(id));
+    if focused {
+        if let Some((galley, bidi)) = previous
+            .as_ref()
+            .filter(|(galley, _)| galley.text() == text.as_str())
+        {
+            move_field_cursor(ui.ctx(), id, galley, bidi);
+        }
+    }
+    let rtl = bidi::has_rtl(text.as_str()) || focused && rtl_input(ui);
+    if !rtl {
+        *previous = None;
+        return build(egui::TextEdit::multiline(text).id(id))
+            .layouter(&mut layouter)
+            .show(ui);
+    }
+    let (output, layout) = show_field(
+        ui,
+        text,
+        |text| build(egui::TextEdit::multiline(text).id(id)),
+        rtl,
+        |ui, text, width| {
+            let galley = layouter(ui, text, width);
+            ui.fonts_mut(|fonts| apply(fonts, galley, base))
+        },
+    );
+    *previous = if output.response.has_focus() {
+        layout
+    } else {
+        None
+    };
+    output
+}
+
+fn show_field(
+    ui: &mut egui::Ui,
+    text: &mut dyn egui::TextBuffer,
+    build: impl FnOnce(&mut dyn egui::TextBuffer) -> egui::TextEdit<'_>,
+    rtl: bool,
+    mut layout: impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> FieldLayout,
+) -> (egui::text_edit::TextEditOutput, Option<FieldLayout>) {
+    let latest = std::cell::RefCell::new(BidiRows::default());
+    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
+        let (galley, bidi) = layout(ui, text, width);
         *latest.borrow_mut() = bidi;
         galley
     };
@@ -675,15 +1006,20 @@ pub(super) fn field(
             ui.visuals_mut().text_cursor.stroke.color = egui::Color32::TRANSPARENT;
         }
         let background = ui.painter().add(egui::Shape::Noop);
-        let mut output = build(egui::TextEdit::singleline(text).paint_selection(!rtl))
+        let mut output = build(text)
+            .paint_selection(!rtl)
             .layouter(&mut layouter)
             .show(ui);
         let bidi = latest.take();
-        if rtl && bidi.any() {
+        if rtl && !output.galley.rows.is_empty() {
             let rows = 0..output.galley.rows.len();
             interact(ui, &mut output, &bidi, background, rows, look);
+            output.state.clone().store(ui.ctx(), output.response.id);
+            #[cfg(target_os = "macos")]
+            accessibility(ui.ctx(), output.response.id, &output.galley, &bidi);
         }
-        output.response.response
+        let layout = bidi.any().then(|| (Arc::clone(&output.galley), bidi));
+        (output, layout)
     })
     .inner
 }
@@ -692,6 +1028,104 @@ pub(super) fn field(
 mod tests {
     use super::*;
     use hedit::syntax::{self, Language};
+
+    #[test]
+    fn singleline_arrows_follow_visual_order_after_an_arabic_paste() {
+        let ctx = egui::Context::default();
+        super::super::settings_store::set_editor_font(&ctx, None);
+        let id = egui::Id::unique("arabic-singleline");
+        let mut text = String::new();
+        let mut frame = |events| {
+            super::super::tests::run_pass(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        prose_field(ui, &mut text, |edit| edit.id(id));
+                    });
+                },
+            )
+        };
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        frame(vec![]);
+        let arabic = "\u{0628}\u{062a}\u{0645}";
+        frame(vec![egui::Event::Paste(arabic.into())]);
+        frame(vec![super::super::tests::key(
+            egui::Key::ArrowRight,
+            egui::Modifiers::NONE,
+        )]);
+        let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        assert_eq!(state.cursor.char_range().unwrap().primary.index.0, 2);
+        assert_eq!(text, arabic);
+    }
+
+    #[test]
+    fn wrapped_multiline_input_keeps_arabic_edits_in_logical_order() {
+        let ctx = egui::Context::default();
+        super::super::settings_store::initialize_fallback_fonts();
+        super::super::settings_store::set_editor_font(&ctx, None);
+        let id = egui::Id::unique("wrapped-arabic-input");
+        let mut field = MultilineField::default();
+        let mut text = String::new();
+        let frame = |field: &mut MultilineField, text: &mut String, events| {
+            let input = egui::RawInput {
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let _ = crate::app::tests::run_pass(&ctx, input, |ctx| {
+                egui::CentralPanel::default().show_in_context(ctx, |ui| {
+                    ui.memory_mut(|memory| memory.request_focus(id));
+                    field.show(ui, text, id, egui::TextStyle::Monospace, |edit| {
+                        edit.desired_width(80.0)
+                    });
+                });
+            });
+        };
+        frame(&mut field, &mut text, vec![]);
+        let arabic = "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}";
+        let message = format!("{arabic} with a long English phrase\n\nBody with {arabic}");
+        frame(
+            &mut field,
+            &mut text,
+            vec![egui::Event::Paste(message.clone())],
+        );
+        let (galley, bidi) = field.layout.as_ref().expect("Arabic is laid out visually");
+        assert_eq!(text, message);
+        assert_eq!(galley.text(), message);
+        assert!(galley.rows.len() > message.lines().count());
+        assert!(bidi.row(0).unwrap().base_rtl);
+        assert!(caret_rect(galley, bidi, 0).left() > caret_rect(galley, bidi, 1).left());
+
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::default()));
+        state.store(&ctx, id);
+        frame(
+            &mut field,
+            &mut text,
+            vec![crate::app::tests::key(
+                egui::Key::ArrowLeft,
+                egui::Modifiers::NONE,
+            )],
+        );
+        let cursor = egui::TextEdit::load_state(&ctx, id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap()
+            .primary;
+        assert!(cursor.index.0 > 0 && cursor.index.0 < arabic.chars().count());
+        let mut expected = message;
+        let byte = expected.char_indices().nth(cursor.index.0).unwrap().0;
+        expected.insert(byte, 'X');
+        frame(&mut field, &mut text, vec![egui::Event::Text("X".into())]);
+        assert_eq!(text, expected);
+    }
 
     /// Lay out `text` in the editor's monospace font with system fallbacks.
     fn laid_out(text: &str) -> (egui::Context, Arc<Galley>, BidiRows) {
@@ -728,6 +1162,33 @@ mod tests {
         assert!(!bidi.any());
         let caret = caret_rect(&galley, &bidi, 3);
         assert_eq!(caret.left(), galley.rows[0].x_offset(CharIndex(3)));
+    }
+
+    #[test]
+    fn arabic_tashkeel_stays_attached_without_duplicating_letters() {
+        // Alef does not expand during shaping, while beh expands into a dot and a body.
+        // Exercise both with single marks, stacked marks, and Latin text around the run.
+        let text = "left \u{0627}\u{064e} \u{0628}\u{0651}\u{064e} \u{0645}\u{064f} right";
+        let unmarked = "left \u{0627} \u{0628} \u{0645} right";
+        let (_, galley, bidi) = laid_out(text);
+        let (_, unmarked_galley, _) = laid_out(unmarked);
+        let row = &galley.rows[0];
+        let dirs = bidi.row(0);
+        assert_eq!(galley.text(), text);
+        assert!(row.glyphs.iter().map(|glyph| glyph.chr).eq(text.chars()));
+        assert!((row.size.x - unmarked_galley.rows[0].size.x).abs() < 0.01);
+
+        for (base, mark) in [(5, 6), (8, 9), (8, 10), (12, 13)] {
+            let letter = &row.glyphs[base];
+            let tashkeel = &row.glyphs[mark];
+            assert!(letter.advance_width > 0.0);
+            assert_eq!(tashkeel.advance_width, 0.0);
+            assert_ne!(tashkeel.uv_rect, letter.uv_rect);
+            assert!(!tashkeel.uv_rect.is_nothing());
+            assert_eq!(tashkeel.pos.x, letter.pos.x);
+            assert_eq!(caret_x(row, dirs, mark), caret_x(row, dirs, mark + 1));
+        }
+        assert!(row.glyphs[10].uv_rect.offset.y < row.glyphs[9].uv_rect.offset.y);
     }
 
     #[test]

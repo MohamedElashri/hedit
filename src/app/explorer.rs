@@ -175,15 +175,19 @@ impl HeditApp {
         let mut cancel = false;
         ui.horizontal(|ui| {
             ui.add_space((depth.min(2) * 12) as f32);
-            let invalid = draft.error.is_some();
-            let mut input = egui::TextEdit::singleline(&mut draft.name)
-                .id(egui::Id::unique(ENTRY_NAME_ID))
-                .hint_text("Name")
-                .desired_width((ui.available_width() - 98.0).max(48.0));
-            if invalid {
-                input = input.text_color(self.theme.error.color());
-            }
-            let name = ui.add_enabled(!draft.pending, input);
+            let width = (ui.available_width() - 98.0).max(48.0);
+            let name = ui
+                .add_enabled_ui(!draft.pending, |ui| {
+                    if draft.error.is_some() {
+                        ui.visuals_mut().override_text_color = Some(self.theme.error.color());
+                    }
+                    super::bidi_view::field(ui, &mut draft.name, |edit| {
+                        edit.id(egui::Id::unique(ENTRY_NAME_ID))
+                            .hint_text("Name")
+                            .desired_width(width)
+                    })
+                })
+                .inner;
             if name.changed() {
                 draft.error = None;
             }

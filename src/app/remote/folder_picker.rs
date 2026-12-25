@@ -204,13 +204,16 @@ impl FolderPicker {
                 });
             }
             ui.horizontal(|ui| {
-                let input = ui.add_enabled(
-                    ready,
-                    egui::TextEdit::singleline(&mut self.path)
-                        .id(input_id)
-                        .hint_text("Path relative to the SSH workspace")
-                        .desired_width((ui.available_width() - 100.0).max(0.0)),
-                );
+                let width = (ui.available_width() - 100.0).max(0.0);
+                let input = ui
+                    .add_enabled_ui(ready, |ui| {
+                        crate::app::bidi_view::field(ui, &mut self.path, |edit| {
+                            edit.id(input_id)
+                                .hint_text("Path relative to the SSH workspace")
+                                .desired_width(width)
+                        })
+                    })
+                    .inner;
                 if self.focus && ready {
                     if !input.has_focus() {
                         input.request_focus();
@@ -260,7 +263,7 @@ impl FolderPicker {
                             if ui
                                 .add_enabled(
                                     ready,
-                                    egui::Button::new(&entry.name)
+                                    egui::Button::new(hedit::bidi::display(&entry.name))
                                         .selected(self.selected == Some(row))
                                         .min_size(egui::vec2(ui.available_width(), 26.0))
                                         .truncate(),
