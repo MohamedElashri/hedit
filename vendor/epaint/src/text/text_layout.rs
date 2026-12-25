@@ -14,7 +14,9 @@ use crate::{
         face_store::FontFaceKey,
         fonts::FontsImpl,
         styled_metrics::StyledMetrics,
-        unicode::{is_breaking_space, is_cjk, is_cjk_break_allowed, is_combining_mark},
+        unicode::{
+            is_arabic_mark, is_breaking_space, is_cjk, is_cjk_break_allowed, is_combining_mark,
+        },
     },
 };
 
@@ -309,44 +311,69 @@ fn layout_shaped_run(
             ctx.is_first_glyph_in_section = false;
             cluster_chars = run_text[cluster_start_byte..].chars();
 
-            if infos.get(i + 1).is_some_and(|next| next.cluster == cluster) {
-                let glyph_count = infos[i..]
+            let glyph_end = i
+                + 1
+                + infos[i + 1..]
                     .iter()
                     .take_while(|next| next.cluster == cluster)
                     .count();
-                let end_byte = infos
-                    .get(i + glyph_count)
-                    .map_or(run_text.len(), |next| next.cluster as usize);
-                let source = &run_text[cluster_start_byte..end_byte];
-                let char_count = source.chars().count();
-                if glyph_count > char_count {
-                    // OpenType may expand a character into several glyphs.
-                    // Editor rows index source characters, so fall back to this
-                    // cluster's original glyphs to preserve its caret positions.
-                    for chr in source.chars() {
-                        let (face, info) = fonts.glyph_info(ctx.family, chr, face_metrics);
-                        let advance = info.advance_width_unscaled.0 * px_scale;
-                        let OutlineGlyph { allocation, x_px } = allocate_glyph_info(
-                            fonts,
-                            face,
-                            face_metrics,
-                            info,
-                            paragraph.cursor_x_px,
-                            chr,
-                        );
-                        paragraph.glyphs.push(ctx.glyph(
-                            chr,
-                            x_px,
-                            advance,
-                            face_metrics,
-                            allocation,
-                        ));
-                        paragraph.cursor_x_px += advance;
+            let end_byte = infos
+                .get(glyph_end)
+                .map_or(run_text.len(), |next| next.cluster as usize);
+            let source = &run_text[cluster_start_byte..end_byte];
+            let has_arabic_marks = !source.is_ascii() && source.chars().any(is_arabic_mark);
+            if has_arabic_marks || glyph_end > i + 1 && glyph_end - i > source.chars().count() {
+                // OpenType can expand characters or put Arabic marks before their base glyph.
+                // Emit source characters in order so the editor can substitute and move letters
+                // without replacing a mark's glyph or giving the mark a letter's advance.
+                let origin = paragraph.cursor_x_px;
+                let mut mark_offsets = ahash::HashMap::default();
+                if has_arabic_marks {
+                    let mut pen_x = 0.0;
+                    let positions = &glyph_buffer.glyph_positions()[i..glyph_end];
+                    for (info, pos) in iter::zip(&infos[i..glyph_end], positions) {
+                        if pos.x_advance == 0 {
+                            mark_offsets.insert(
+                                info.glyph_id,
+                                vec2(pen_x + pos.x_offset as f32, -pos.y_offset as f32),
+                            );
+                        }
+                        pen_x += pos.x_advance as f32;
                     }
-                    cluster_glyph_count = char_count;
-                    next_glyph = i + glyph_count;
-                    continue;
                 }
+                for chr in source.chars() {
+                    let (face, mut info) = fonts.glyph_info(ctx.family, chr, face_metrics);
+                    let mut advance = info.advance_width_unscaled.0 * px_scale;
+                    let mut x = paragraph.cursor_x_px;
+                    let mut offset = None;
+                    if has_arabic_marks && is_arabic_mark(chr) {
+                        advance = 0.0;
+                        x = origin;
+                        if info.id == Some(skrifa::GlyphId::NOTDEF) {
+                            info = GlyphInfo::INVISIBLE;
+                        }
+                        if face == run.font_key {
+                            offset = info
+                                .id
+                                .and_then(|id| mark_offsets.get(&id.to_u32()))
+                                .copied();
+                        }
+                    }
+                    let OutlineGlyph {
+                        mut allocation,
+                        x_px,
+                    } = allocate_glyph_info(fonts, face, face_metrics, info, x, chr);
+                    if let Some(offset) = offset {
+                        allocation.uv_rect.offset += offset * (px_scale / ctx.pixels_per_point);
+                    }
+                    paragraph
+                        .glyphs
+                        .push(ctx.glyph(chr, x_px, advance, face_metrics, allocation));
+                    paragraph.cursor_x_px += advance;
+                    cluster_glyph_count += 1;
+                }
+                next_glyph = glyph_end;
+                continue;
             }
         }
 
