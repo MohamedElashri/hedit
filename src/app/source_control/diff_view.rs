@@ -317,12 +317,6 @@ impl State {
         if diff.hunks.is_empty() {
             return;
         }
-        if ui
-            .toggle_value(&mut self.hide_context, "Hide unchanged lines")
-            .changed()
-        {
-            self.reveal = Some(self.hunk_lines(diff).start);
-        }
         for (forward, label, keys) in [
             (false, "Previous hunk", Modifiers::ALT | Modifiers::SHIFT),
             (true, "Next hunk", Modifiers::ALT),
@@ -334,14 +328,24 @@ impl State {
                 self.navigate_hunk(diff, forward, self.accessible_line.is_some());
             }
         }
-        if self.accessible_line.is_none()
-            && ui
-                .small_button("Accessible Diff Viewer")
-                .on_hover_text("F7")
-                .clicked()
-        {
-            self.open_accessible_viewer(diff);
-        }
+        ui.menu_button("Diff options", |ui| {
+            if ui
+                .checkbox(&mut self.hide_context, "Hide unchanged lines")
+                .changed()
+            {
+                self.reveal = Some(self.hunk_lines(diff).start);
+                ui.close();
+            }
+            if self.accessible_line.is_none()
+                && ui
+                    .button("Accessible Diff Viewer")
+                    .on_hover_text("F7")
+                    .clicked()
+            {
+                self.open_accessible_viewer(diff);
+                ui.close();
+            }
+        });
     }
 
     pub(super) fn navigate_hunk(&mut self, diff: &Diff, forward: bool, accessible: bool) {
@@ -765,12 +769,12 @@ impl HeditApp {
         diff: &Diff,
         pending: bool,
     ) {
-        if !diff.supports_partial() {
+        let count = self.source_control.selected_lines.len();
+        if count == 0 || !diff.supports_partial() {
             return;
         }
-        let count = self.source_control.selected_lines.len();
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!pending && count > 0, |ui| {
+            ui.add_enabled_ui(!pending, |ui| {
                 let action = if selection.kind == DiffKind::Staged {
                     "Unstage selected"
                 } else {
@@ -781,21 +785,15 @@ impl HeditApp {
                     self.git_apply_lines(ctx, selection, diff, lines);
                 }
                 if selection.kind == DiffKind::Working
-                    && count > 0
                     && ui.small_button("Discard selected...").clicked()
                 {
                     let lines = self.source_control.selected_lines.iter().copied().collect();
                     self.git_confirm_discard_lines(selection, diff, lines);
                 }
             });
-            if count > 0 && ui.small_button("Clear selection").clicked() {
+            if ui.small_button("Clear selection").clicked() {
                 self.source_control.clear_line_selection();
             }
-            ui.label(
-                RichText::new("Click changed lines to select · Shift-click for a range")
-                    .small()
-                    .color(self.theme.muted.color()),
-            );
         });
     }
 

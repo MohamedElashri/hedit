@@ -41,6 +41,7 @@ struct CellLayout {
     editor: Option<egui::Id>,
     visible: bool,
     cache: editor_layout::LayoutCache,
+    bidi: Option<bidi_view::FieldLayout>,
 }
 
 struct Draft {
@@ -808,7 +809,7 @@ impl HeditApp {
             let mut hide = false;
             ui.horizontal(|ui| {
                 let response =
-                    ui.add(egui::TextEdit::singleline(query).hint_text("Find cell source"));
+                    bidi_view::prose_field(ui, query, |edit| edit.hint_text("Find cell source"));
                 if std::mem::take(focus) {
                     self.focus_editor = false;
                     response.request_focus();
@@ -999,14 +1000,21 @@ impl HeditApp {
             _ => syntax::Language::PlainText,
         };
         let cached = &mut self.notebooks.layouts[pane];
+        if cached.editor != Some(editor) {
+            *cached = CellLayout {
+                editor: Some(editor),
+                ..Default::default()
+            };
+        }
+        cached.visible = true;
         let mut layout = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width| {
             let text = text.as_str();
             if text.len() <= 32 * 1024 {
                 let job = syntax::highlight_language(text, size, width, language, &theme);
                 return ui.fonts_mut(|fonts| fonts.layout_job(job));
             }
-            // TextEdit uses logical cursor positions. The source editor's
-            // shaped RTL layouts require its own cursor mapping.
+            // The input applies bidi after layout. Keep this galley in logical
+            // order so it is only reordered once.
             if !text.is_ascii() && hedit::bidi::has_rtl(text) {
                 let job = egui::text::LayoutJob::simple(
                     text.to_owned(),
@@ -1016,13 +1024,6 @@ impl HeditApp {
                 );
                 return ui.fonts_mut(|fonts| fonts.layout_job(job));
             }
-            if cached.editor != Some(editor) {
-                *cached = CellLayout {
-                    editor: Some(editor),
-                    ..Default::default()
-                };
-            }
-            cached.visible = true;
             cached.cache.layout(
                 ui,
                 text,
@@ -1046,15 +1047,21 @@ impl HeditApp {
             .max_height((ui.available_height() * 0.62).max(100.0))
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                let mut output = egui::TextEdit::multiline(text)
-                    .id(editor)
-                    .font(FontId::monospace(size))
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(5)
-                    .code_editor()
-                    .layouter(&mut layout)
-                    .interactive(editable)
-                    .show(ui);
+                let mut output = bidi_view::multiline_with_layout(
+                    ui,
+                    text,
+                    editor,
+                    bidi_view::Base::for_language(language),
+                    &mut cached.bidi,
+                    &mut layout,
+                    |edit| {
+                        edit.code_editor()
+                            .font(FontId::monospace(size))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(5)
+                            .interactive(editable)
+                    },
+                );
                 // The document owns history. A hidden cell's widget should
                 // retain its cursor without retaining copies of its source.
                 output.state.clear_undoer();
@@ -1414,6 +1421,43 @@ mod tests {
         assert!(app.notebooks.draft_failed());
         assert_eq!(app.notebooks.draft.as_ref().unwrap().text, "after\n");
         assert!(!app.closing);
+    }
+
+    #[test]
+    fn notebook_cells_shape_arabic_and_save_in_logical_order() {
+        use super::super::tests::{frame, key};
+        let (_session, ctx, mut app, path, _) = open_text(INITIAL);
+        settings_store::set_editor_font(&ctx, None);
+        frame(&ctx, &mut app, vec![]);
+        let (_, editor) = app.notebooks.editors[0].unwrap();
+        ctx.memory_mut(|memory| memory.request_focus(editor));
+        let arabic = "\u{0628}\u{064e}\u{062a}";
+        let output = frame(&ctx, &mut app, vec![egui::Event::Paste(arabic.into())]);
+        let draft = app.notebooks.draft.as_ref().unwrap().text.clone();
+        let galley = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == draft => Some(&text.galley),
+                _ => None,
+            })
+            .expect("rendered notebook cell");
+        let row = galley
+            .rows
+            .iter()
+            .find(|row| row.text().contains(arabic))
+            .unwrap();
+        let start = row
+            .glyphs
+            .iter()
+            .position(|glyph| glyph.chr == '\u{0628}')
+            .unwrap();
+        assert_eq!(row.glyphs[start].pos.x, row.glyphs[start + 1].pos.x);
+        assert!(row.glyphs[start].pos.x > row.glyphs[start + 2].pos.x);
+        frame(&ctx, &mut app, vec![key(Key::S, Modifiers::COMMAND)]);
+        finish(&mut app, &ctx);
+        let notebook = Notebook::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(notebook.cells[0].source, draft);
     }
 
     #[test]

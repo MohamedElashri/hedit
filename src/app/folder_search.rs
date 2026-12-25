@@ -38,12 +38,23 @@ fn field(
             [4.5 * m.font, m.control],
             egui::Label::new(label).halign(egui::Align::LEFT),
         );
-        ui.add_sized(
-            [ui.available_width(), m.control],
-            egui::TextEdit::singleline(text)
-                .id(egui::Id::unique(id))
-                .hint_text(hint),
-        )
+        sized_field(ui, [ui.available_width(), m.control], id, text, hint)
+    })
+    .inner
+}
+
+fn sized_field(
+    ui: &mut egui::Ui,
+    size: [f32; 2],
+    id: &str,
+    text: &mut String,
+    hint: &str,
+) -> egui::Response {
+    let layout = egui::Layout::centered_and_justified(ui.layout().main_dir());
+    ui.allocate_ui_with_layout(egui::Vec2::from(size), layout, |ui| {
+        bidi_view::field(ui, text, |edit| {
+            edit.id(egui::Id::unique(id)).hint_text(hint)
+        })
     })
     .inner
 }
@@ -113,21 +124,20 @@ fn file_row(
         right -= metrics.gap;
     }
     let width = (right - left).max(0.0);
-    let mut galley = egui::WidgetText::from(RichText::new(label).size(metrics.small)).into_galley(
+    let mut galley = bidi_view::prose_galley(
         ui,
-        Some(egui::TextWrapMode::Truncate),
+        RichText::new(label).size(metrics.small),
+        egui::TextWrapMode::Truncate,
         width,
-        egui::TextStyle::Body,
     );
     if galley.elided {
         if let Some((_, name)) = label.rsplit_once(['/', '\\']) {
-            galley = egui::WidgetText::from(RichText::new(format!("…/{name}")).size(metrics.small))
-                .into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Truncate),
-                    width,
-                    egui::TextStyle::Body,
-                );
+            galley = bidi_view::prose_galley(
+                ui,
+                RichText::new(format!("…/{name}")).size(metrics.small),
+                egui::TextWrapMode::Truncate,
+                width,
+            );
         }
     }
     let position = egui::pos2(left, rect.center().y - galley.size().y / 2.0);
@@ -327,30 +337,27 @@ impl HeditApp {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 self.folder_search_scope(ui);
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.quality.folder_query)
-                        .id(egui::Id::unique(FIELDS[0]))
+                let response = bidi_view::field(ui, &mut self.quality.folder_query, |edit| {
+                    edit.id(egui::Id::unique(FIELDS[0]))
                         .hint_text("Search folders")
-                        .desired_width(f32::INFINITY),
-                );
+                        .desired_width(f32::INFINITY)
+                });
                 if std::mem::take(&mut self.quality.folder_focus) {
                     response.request_focus();
                 }
                 ui.checkbox(&mut self.quality.folder_replace, "Replace");
                 if self.quality.folder_replace {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.quality.folder_replacement)
-                            .id(egui::Id::unique(FIELDS[1]))
+                    bidi_view::field(ui, &mut self.quality.folder_replacement, |edit| {
+                        edit.id(egui::Id::unique(FIELDS[1]))
                             .hint_text("Replacement text")
-                            .desired_width(f32::INFINITY),
-                    );
+                            .desired_width(f32::INFINITY)
+                    });
                 }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.quality.filter)
-                        .id(egui::Id::unique(FIELDS[2]))
+                bidi_view::field(ui, &mut self.quality.filter, |edit| {
+                    edit.id(egui::Id::unique(FIELDS[2]))
                         .hint_text("Files, e.g. *.rs, *.cu")
-                        .desired_width(f32::INFINITY),
-                );
+                        .desired_width(f32::INFINITY)
+                });
                 if !compact {
                     ui.horizontal_wrapped(|ui| match_options(ui, &mut self.quality.folder_options));
                 }
@@ -559,9 +566,8 @@ impl HeditApp {
                 self.folder_search_scope(ui);
                 ui.horizontal(|ui| {
                     ui.add_sized([48.0, 26.0], egui::Label::new("Find").halign(egui::Align::LEFT));
-                    let response = ui.add_sized([(ui.available_width() - 106.0).max(120.0), 26.0],
-                        egui::TextEdit::singleline(&mut self.quality.folder_query).id(egui::Id::unique(FIELDS[0]))
-                            .hint_text("Search text or regular expression"));
+                    let response = sized_field(ui, [(ui.available_width() - 106.0).max(120.0), 26.0],
+                        FIELDS[0], &mut self.quality.folder_query, "Search text or regular expression");
                     if self.quality.folder_focus {
                         response.request_focus();
                         self.quality.folder_focus = false;
@@ -874,24 +880,30 @@ impl HeditApp {
                                     )
                                 },
                             );
-                        let mut job = highlighted(&context, match_regex, &self.theme, color);
-                        for section in &mut job.sections {
-                            section.format.font_id.size = metrics.small;
-                        }
-                        job.wrap.max_width = (text_rect.width() - 6.0).max(0.0);
-                        job.wrap.max_rows = 1;
-                        job.wrap.break_anywhere = true;
-                        let galley = ui.painter().layout_job(job);
-                        ui.painter()
-                            .with_clip_rect(text_rect.intersect(ui.clip_rect()))
-                            .galley(
-                                egui::pos2(
-                                    text_rect.left(),
-                                    text_rect.center().y - galley.size().y * 0.5,
-                                ),
-                                galley,
-                                color,
+                        let (galley, highlights) = result_text(
+                            ui,
+                            &context,
+                            match_regex,
+                            FontId::monospace(metrics.small),
+                            color,
+                            self.theme.accent.color().gamma_multiply(0.22),
+                            (text_rect.width() - 6.0).max(0.0),
+                        );
+                        let origin = egui::pos2(
+                            text_rect.left(),
+                            text_rect.center().y - galley.size().y * 0.5,
+                        );
+                        let painter = ui
+                            .painter()
+                            .with_clip_rect(text_rect.intersect(ui.clip_rect()));
+                        for rect in highlights {
+                            painter.rect_filled(
+                                rect.translate(origin.to_vec2()),
+                                0.0,
+                                self.theme.accent.color().gamma_multiply(0.22),
                             );
+                        }
+                        painter.galley(origin, galley, color);
                         if response.clicked() {
                             clicked = Some((file.path.clone(), line.line, line.column));
                         }
@@ -1043,36 +1055,70 @@ impl HeditApp {
     }
 }
 
-fn highlighted(
+fn result_text(
+    ui: &egui::Ui,
     text: &str,
     regex: Option<&regex::Regex>,
-    theme: &Theme,
+    font: FontId,
     color: egui::Color32,
-) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
+    highlight: egui::Color32,
+    width: f32,
+) -> (Arc<egui::Galley>, Vec<egui::Rect>) {
+    let rtl = hedit::bidi::has_rtl(text);
+    let mut job = egui::text::LayoutJob {
+        break_on_newline: false,
+        ..Default::default()
+    };
     let normal = egui::TextFormat {
-        font_id: FontId::monospace(12.0),
+        font_id: font,
         color,
         ..Default::default()
     };
-    let display = hedit::bidi::display(text);
     let mut start = 0;
-    if let Some(regex) = regex {
-        for found in regex.find_iter(&display) {
-            job.append(&display[start..found.start()], 0.0, normal.clone());
+    if let Some(regex) = regex.filter(|_| !rtl) {
+        for found in regex.find_iter(text) {
+            job.append(&text[start..found.start()], 0.0, normal.clone());
             job.append(
                 found.as_str(),
                 0.0,
                 egui::TextFormat {
-                    background: theme.accent.color().gamma_multiply(0.22),
+                    background: highlight,
                     ..normal.clone()
                 },
             );
             start = found.end();
         }
     }
-    job.append(&display[start..], 0.0, normal);
-    job
+    job.append(&text[start..], 0.0, normal);
+    job.wrap.max_width = width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let (galley, bidi) = ui.fonts_mut(|fonts| {
+        let galley = fonts.layout_job(job);
+        bidi_view::reorder_galley(fonts, galley, bidi_view::Base::Auto)
+    });
+    let mut highlights = Vec::new();
+    if let (Some(regex), Some(row)) = (regex.filter(|_| rtl), galley.rows.first()) {
+        let visible_bytes = row.glyphs.iter().map(|glyph| glyph.chr.len_utf8()).sum();
+        let mut bytes = 0;
+        let mut chars = 0;
+        for found in regex
+            .find_iter(text)
+            .take_while(|found| found.start() < visible_bytes)
+        {
+            chars += text[bytes..found.start()].chars().count();
+            let end = chars + found.as_str().chars().count();
+            for (left, right) in bidi_view::spans(row, bidi.row(0), chars, end) {
+                highlights.push(egui::Rect::from_min_max(
+                    egui::pos2(left, row.min_y()),
+                    egui::pos2(right, row.max_y()),
+                ));
+            }
+            bytes = found.end();
+            chars = end;
+        }
+    }
+    (galley, highlights)
 }
 
 fn diff_job(diff: &str, theme: &Theme) -> egui::text::LayoutJob {
@@ -1104,6 +1150,33 @@ fn diff_job(diff: &str, theme: &Theme) -> egui::text::LayoutJob {
 mod tests {
     use super::*;
     use crate::app::tests::{run_pass, text_rect};
+
+    #[test]
+    fn search_results_highlight_logical_arabic_matches_at_their_visual_position() {
+        let ctx = egui::Context::default();
+        settings_store::set_editor_font(&ctx, None);
+        let text = "left \u{0628}\u{064e}\u{062a} right";
+        let regex = regex::Regex::new("\u{0628}\u{064e}").unwrap();
+        run_pass(&ctx, egui::RawInput::default(), |ctx| {
+            ctx.root_ui(|ui| {
+                let (galley, highlights) = result_text(
+                    ui,
+                    text,
+                    Some(&regex),
+                    FontId::monospace(14.0),
+                    egui::Color32::WHITE,
+                    egui::Color32::YELLOW,
+                    800.0,
+                );
+                let row = &galley.rows[0];
+                assert_eq!(galley.text(), text);
+                assert!(row.glyphs[5].pos.x > row.glyphs[7].pos.x);
+                assert_eq!(highlights.len(), 1);
+                assert_eq!(highlights[0].left(), row.pos.x + row.glyphs[5].pos.x);
+                assert!((highlights[0].width() - row.glyphs[5].advance_width).abs() < 0.01);
+            })
+        });
+    }
 
     #[test]
     fn a_focused_search_row_shows_the_full_path_without_a_pointer() {

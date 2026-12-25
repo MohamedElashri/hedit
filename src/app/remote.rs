@@ -394,12 +394,11 @@ impl HeditApp {
         let shown = egui::Modal::new(egui::Id::unique("ssh-connect-picker")).show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 460.0));
             ui.heading("Connect via SSH");
-            let input = ui.add(
-                egui::TextEdit::singleline(&mut picker.query)
-                    .id(input_id)
+            let input = crate::app::bidi_view::field(ui, &mut picker.query, |edit| {
+                edit.id(input_id)
                     .hint_text("Hostname, SSH alias, user@host, or workspace path")
-                    .desired_width(f32::INFINITY),
-            );
+                    .desired_width(f32::INFINITY)
+            });
             if picker.focus {
                 input.request_focus();
                 picker.focus = false;
@@ -878,11 +877,10 @@ impl HeditApp {
             }
         }
         ui.separator();
-        ui.add(
-            egui::TextEdit::singleline(&mut self.remote_ui.query)
-                .hint_text("Filter hosts and workspaces")
-                .desired_width(f32::INFINITY),
-        );
+        crate::app::bidi_view::prose_field(ui, &mut self.remote_ui.query, |edit| {
+            edit.hint_text("Filter hosts and workspaces")
+                .desired_width(f32::INFINITY)
+        });
         if !self.remote_ui.hosts.warnings.is_empty() {
             egui::CollapsingHeader::new("SSH configuration warnings")
                 .default_open(true)

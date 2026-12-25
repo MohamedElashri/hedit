@@ -274,11 +274,10 @@ impl HeditApp {
                 let changed = egui::ScrollArea::both()
                     .max_height(230.0)
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut draft.text)
-                                .code_editor()
-                                .desired_width(f32::INFINITY),
-                        )
+                        let id = ui.make_persistent_id("conflict-result");
+                        bidi_view::code_field(ui, &mut draft.text, id, |edit| {
+                            edit.desired_width(f32::INFINITY)
+                        })
                         .changed()
                     })
                     .inner;

@@ -78,6 +78,7 @@ pub(super) fn code_job(
 pub(super) struct LayoutCache {
     inlays: Option<Arc<Display>>,
     pub(super) custom: Option<Arc<syntax::declarative::Definition>>,
+    pub(super) rtl_right_edge: f32,
     semantic: Option<Arc<semantic::Colors>>,
     entry: Option<Arc<Entry>>,
     shared: Option<Arc<Entry>>,
@@ -100,6 +101,7 @@ struct Entry {
     language: Language,
     font: Font,
     wrap_width: f32,
+    rtl_right_edge: f32,
     pixels_per_point: f32,
     atlas: Weak<()>,
     theme: Theme,
@@ -250,6 +252,15 @@ impl LayoutCache {
         wrap_width: f32,
         theme: &Theme,
     ) -> Arc<Galley> {
+        use super::bidi_view::{align_prose, Base};
+        let base = Base::for_language(language);
+        let rtl_right_edge = if base == Base::Auto {
+            self.rtl_right_edge
+        } else {
+            0.0
+        };
+        let same_alignment =
+            |entry: &Entry| entry.rtl_right_edge == rtl_right_edge || !entry.bidi.any();
         let custom_matches = |entry: &Entry| match (&entry.custom, &self.custom) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
@@ -280,6 +291,7 @@ impl LayoutCache {
             entry.language == language
                 && entry.font == font
                 && entry.wrap_width == wrap_width
+                && same_alignment(entry)
                 && entry.pixels_per_point == ui.ctx().pixels_per_point()
                 && entry.atlas.ptr_eq(&atlas)
                 && entry.theme == *theme
@@ -311,6 +323,7 @@ impl LayoutCache {
             if entry.language == language
                 && entry.font == font
                 && entry.wrap_width == wrap_width
+                && same_alignment(entry)
                 && entry.pixels_per_point == pixels_per_point
                 && entry.atlas.ptr_eq(&atlas)
                 && entry.theme == *theme
@@ -348,8 +361,7 @@ impl LayoutCache {
                 && entry.atlas.ptr_eq(&atlas)
                 && entry.theme == *theme
         });
-        let (galley, bidi, blocks) = ui.fonts_mut(|fonts| {
-            let base = super::bidi_view::Base::for_language(language);
+        let (mut galley, bidi, blocks) = ui.fonts_mut(|fonts| {
             if text.len() >= 16 * 1024 {
                 let old = compatible.and_then(|entry| {
                     entry
@@ -365,6 +377,7 @@ impl LayoutCache {
                 (galley, bidi, None)
             }
         });
+        align_prose(&mut galley, &bidi, rtl_right_edge);
         self.entry = Some(Arc::new(Entry {
             inlays,
             custom: self.custom.clone(),
@@ -372,6 +385,7 @@ impl LayoutCache {
             language,
             font,
             wrap_width,
+            rtl_right_edge,
             pixels_per_point,
             atlas,
             theme: theme.clone(),

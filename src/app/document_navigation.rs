@@ -97,10 +97,13 @@ impl HeditApp {
                 .take(160)
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect();
-            ui.add(
-                egui::Label::new(RichText::new(format!("Unsaved · {name}")).small().weak())
-                    .truncate(),
+            let galley = super::bidi_view::prose_galley(
+                ui,
+                RichText::new(format!("Unsaved · {name}")).small().weak(),
+                egui::TextWrapMode::Truncate,
+                ui.available_width(),
             );
+            ui.add(egui::Label::new(galley));
             return;
         };
         if let Some(remote) = &self.workspace.remote {
@@ -110,7 +113,11 @@ impl HeditApp {
                 .unwrap_or_else(|_| b.view.name.clone());
             let label = format!("{} · {relative}", remote.config.target.host);
             if ui
-                .add(egui::Button::new(label).frame(false).truncate())
+                .add(
+                    egui::Button::new(hedit::bidi::display(&label))
+                        .frame(false)
+                        .truncate(),
+                )
                 .on_hover_text("Reveal this file in Files")
                 .clicked()
             {
@@ -184,7 +191,7 @@ impl HeditApp {
                 if self.active().page.info.paged || self.active().page.text.len()>OUTLINE_LIMIT {
                     ui.weak("Outline is available for files up to 2 MiB. Use Go to symbol for larger files.");return;
                 }
-                let query=ui.add(egui::TextEdit::singleline(&mut self.document_navigation.query).id(egui::Id::unique("outline-filter")).hint_text("Filter symbols…").char_limit(128));
+                let query=super::bidi_view::field(ui, &mut self.document_navigation.query, |edit| edit.id(egui::Id::unique("outline-filter")).hint_text("Filter symbols…").char_limit(128));
                 if std::mem::take(&mut self.document_navigation.focus_query) { query.request_focus(); }
                 if query.has_focus() { self.focus_editor=false; }
                 let target=goto_anything::Target::Symbol(self.document_navigation.query.clone());
@@ -199,7 +206,7 @@ impl HeditApp {
                     .show_rows(ui,hedit::ui_style::Metrics::for_ui(ui).row,rows.len(),|ui,range| {
                         for (name,line) in &rows[range] {
                             let visible:String=name.chars().take(160).collect();
-                            if ui.add(egui::Label::new(format!("{visible} · {line}")).truncate().sense(egui::Sense::click())).on_hover_text(name).clicked() { jump=Some(*line); }
+                            if ui.add(egui::Label::new(format!("{} · {line}", hedit::bidi::display(&visible))).truncate().sense(egui::Sense::click())).on_hover_text(name).clicked() { jump=Some(*line); }
                         }
                     });
             });

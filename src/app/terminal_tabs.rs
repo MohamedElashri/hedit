@@ -358,11 +358,9 @@ fn tab_menu(ui: &mut egui::Ui, tab: &mut TerminalTab, index: usize, actions: &mu
     ui.weak(&tab.session.status);
     ui.separator();
     ui.label("Tab name");
-    let rename = ui.add(
-        egui::TextEdit::singleline(&mut tab.name)
-            .hint_text("Use shell title")
-            .char_limit(60),
-    );
+    let rename = crate::app::bidi_view::prose_field(ui, &mut tab.name, |edit| {
+        edit.hint_text("Use shell title").char_limit(60)
+    });
     if rename.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
         actions.focus = true;
         ui.close();

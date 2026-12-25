@@ -79,13 +79,16 @@ impl WorkspacePicker {
             ui.label(&self.profile.target.host);
             let mut action = None;
             ui.horizontal(|ui| {
-                let input = ui.add_enabled(
-                    ready,
-                    egui::TextEdit::singleline(&mut self.input)
-                        .id(input_id)
-                        .hint_text("Absolute path or blank for remote home")
-                        .desired_width((ui.available_width() - 85.0).max(0.0)),
-                );
+                let width = (ui.available_width() - 85.0).max(0.0);
+                let input = ui
+                    .add_enabled_ui(ready, |ui| {
+                        crate::app::bidi_view::field(ui, &mut self.input, |edit| {
+                            edit.id(input_id)
+                                .hint_text("Absolute path or blank for remote home")
+                                .desired_width(width)
+                        })
+                    })
+                    .inner;
                 if ready && self.focus {
                     input.request_focus();
                     self.focus = ui.is_sizing_pass();

@@ -320,12 +320,15 @@ impl HeditApp {
                                 );
                             }
                         });
-                    let search = ui.add(
-                        egui::TextEdit::singleline(&mut self.notifications.query)
-                            .id_salt("notification-search")
-                            .hint_text("Filter notifications")
-                            .char_limit(256)
-                            .desired_width(176.0),
+                    let search = crate::app::bidi_view::prose_field(
+                        ui,
+                        &mut self.notifications.query,
+                        |edit| {
+                            edit.id_salt("notification-search")
+                                .hint_text("Filter notifications")
+                                .char_limit(256)
+                                .desired_width(176.0)
+                        },
                     );
                     if std::mem::take(&mut self.notifications.focus_requested) {
                         search.request_focus();

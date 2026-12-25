@@ -381,9 +381,9 @@ impl HeditApp {
                     egui::CollapsingHeader::new("History scope").id_salt("git-history-scope").show(ui, |ui| {
                         let state = &mut self.source_control.inspection;
                         ui.label("Branch or revision · empty means all branches");
-                        ui.add(egui::TextEdit::singleline(&mut state.history_reference).hint_text("All branches").desired_width(f32::INFINITY));
+                        bidi_view::field(ui, &mut state.history_reference, |edit| edit.hint_text("All branches").desired_width(f32::INFINITY));
                         ui.label("Repository-relative file or folder");
-                        ui.add(egui::TextEdit::singleline(&mut state.history_path).hint_text("All files").desired_width(f32::INFINITY));
+                        bidi_view::field(ui, &mut state.history_path, |edit| edit.hint_text("All files").desired_width(f32::INFINITY));
                         let (mut apply, mut reset, mut active) = (false, false, false);
                         ui.horizontal_wrapped(|ui| {
                             apply = ui.small_button("Apply scope").clicked();
@@ -419,7 +419,7 @@ impl HeditApp {
                 View::Blame => {
                     let state = &mut self.source_control.inspection;
                     ui.label("Repository-relative file");
-                    ui.add(egui::TextEdit::singleline(&mut state.blame_path).hint_text("src/main.rs").desired_width(f32::INFINITY));
+                    bidi_view::field(ui, &mut state.blame_path, |edit| edit.hint_text("src/main.rs").desired_width(f32::INFINITY));
                     revision_input(ui, "Revision", &mut state.blame_reference, snapshot);
                     let (mut apply, mut active) = (false, false);
                     ui.horizontal_wrapped(|ui| {
@@ -898,10 +898,7 @@ fn revision_input(ui: &mut egui::Ui, label: &str, value: &mut String, snapshot: 
     ui.label(label);
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 38.0).max(60.0);
-        let input = ui.add_sized(
-            [width, ui.spacing().interact_size.y],
-            egui::TextEdit::singleline(value),
-        );
+        let input = bidi_view::field(ui, value, |edit| edit.desired_width(width));
         entered = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         ui.push_id(label, |ui| {
             let picker = ui.menu_button("…", |ui| {

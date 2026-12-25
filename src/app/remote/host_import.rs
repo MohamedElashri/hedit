@@ -31,11 +31,10 @@ impl ImportHosts {
         let shown = egui::Modal::new(egui::Id::unique("ssh-host-import")).show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 420.0));
             ui.heading("Import SSH hosts");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Filter SSH aliases")
-                    .desired_width(f32::INFINITY),
-            );
+            crate::app::bidi_view::field(ui, &mut self.query, |edit| {
+                edit.hint_text("Filter SSH aliases")
+                    .desired_width(f32::INFINITY)
+            });
             let mut hosts: BTreeMap<String, Option<&str>> = self
                 .selected
                 .iter()

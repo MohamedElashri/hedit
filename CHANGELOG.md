@@ -2,8 +2,23 @@
 
 ## [Unreleased]
 
+### Added
+
+- Expand commits in the Source Control Graph and open individual file diffs without leaving the changes list.
+- Render Arabic and mixed-direction text in Git commit messages and history.
+- Show a Discard Changes button next to Stage Changes on tracked working files in Source Control.
+
+### Changed
+
+- Keep the commit controls visible while scrolling changes and group repository actions in the Source Control toolbar.
+- Put file navigation in the diff header, group secondary display controls under Diff options, and show line actions when lines are selected.
+- Use compact graph rows with reference badges and commit details on hover.
+
 ### Fixed
 
+- Right-align Arabic-first prose in the editor and keep tashkeel attached in file names and other compact labels.
+- Support Arabic in notebook cells, file renaming, Git filters and tags, settings JSON, and terminal tab names. Highlight Arabic workspace search matches in reading order.
+- Render Arabic in Settings search, preference values, font previews, and workspace search fields.
 - Draw Arabic vowel and pronunciation marks on their letters without duplicating the letters or adding space.
 
 ## [0.8.6] - 2026-12-25

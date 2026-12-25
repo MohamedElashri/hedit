@@ -1293,13 +1293,14 @@ mod surface {
                         o.mutable_text_under_cursor = response.hovered();
                     });
                     if !tab.preedit.is_empty() {
-                        let galley = ui.fonts_mut(|f| {
-                            f.layout_no_wrap(
-                                hedit::bidi::display(&tab.preedit).into_owned(),
-                                font.clone(),
-                                theme.text.color(),
-                            )
-                        });
+                        let galley = bidi_view::prose_galley(
+                            ui,
+                            RichText::new(&tab.preedit)
+                                .font(font.clone())
+                                .color(theme.text.color()),
+                            egui::TextWrapMode::Extend,
+                            f32::INFINITY,
+                        );
                         let origin = egui::pos2(
                             pos.x.min(rect.right() - galley.size().x).max(rect.left()),
                             pos.y,

@@ -2903,6 +2903,18 @@ impl HeditApp {
         } else {
             30
         };
+        let map_area = ui.available_rect_before_wrap();
+        let mut editor_area = map_area;
+        if self.settings.show_minimap && !self.distraction_free && map_area.width() > 300.0 {
+            editor_area.max.x -= 76.0;
+        }
+        let gutter = typography.gutter_width(source_index.lines(), self.settings.line_numbers);
+        let text_width = (editor_area.width() - gutter - 2.0).max(0.0);
+        layout_cache.rtl_right_edge = if wrap {
+            text_width.min(wrap_limit)
+        } else {
+            text_width
+        };
         // Row directions of the latest layout, for drawing right-to-left text.
         let latest_bidi = std::cell::RefCell::new(Arc::default());
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -2967,7 +2979,6 @@ impl HeditApp {
         }
         let mut markdown_layout = None;
         let restore = buffer.restore_cursor;
-        let gutter = typography.gutter_width(source_index.lines(), self.settings.line_numbers);
         let gutter_color = self.theme.muted.color();
         let gutter_background = self.theme.background.color();
         let gutter_text = self.theme.text.color();
@@ -2979,11 +2990,6 @@ impl HeditApp {
             )
             .0
             + 1;
-        let map_area = ui.available_rect_before_wrap();
-        let mut editor_area = map_area;
-        if self.settings.show_minimap && !self.distraction_free && map_area.width() > 300.0 {
-            editor_area.max.x -= 76.0;
-        }
         // Fold arrows: open blocks while the pointer is over the gutter, and
         // folded blocks always.
         let gutter_hovered = ctx
@@ -4303,12 +4309,12 @@ impl HeditApp {
                     ui.label(
                         "Choose a tab name for this unsaved file. This does not save it to disk.",
                     );
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut self.unsaved_file_name)
-                            .char_limit(80)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Investigation notes"),
-                    );
+                    let response =
+                        bidi_view::prose_field(ui, &mut self.unsaved_file_name, |edit| {
+                            edit.char_limit(80)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Investigation notes")
+                        });
                     if self.unsaved_file_name_focus {
                         response.request_focus();
                         self.unsaved_file_name_focus = false;
@@ -4364,11 +4370,9 @@ impl HeditApp {
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label("Closed files keep their text, names, and bookmarks.");
-                    let filter = ui.add(
-                        egui::TextEdit::singleline(&mut self.shelf_query)
+                    let filter = bidi_view::prose_field(ui, &mut self.shelf_query, |edit| { edit
                             .desired_width(f32::INFINITY)
-                            .hint_text("Filter closed files…"),
-                    );
+                            .hint_text("Filter closed files…") });
                     // Type to filter as soon as the window appears.
                     if !ctx.memory(|m| m.areas().visible_last_frame(&ui.layer_id())) {
                         filter.request_focus();

@@ -194,11 +194,10 @@ impl HeditApp {
         ui.weak("Personal bindings take priority. Reset restores the selected preset. Other commands keep Hedit bindings.");
         ui.weak("Click a shortcut, then press the new keys. Esc cancels. Unbinding removes a shortcut entirely.");
         ui.add_space(4.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut self.key_filter)
-                .hint_text("Filter commands or shortcuts…")
-                .desired_width(240.0),
-        );
+        bidi_view::prose_field(ui, &mut self.key_filter, |edit| {
+            edit.hint_text("Filter commands or shortcuts…")
+                .desired_width(240.0)
+        });
         let filter = self.key_filter.to_lowercase();
         let mut shortcuts: Vec<(BindingCommand, String, String)> = Command::ALL
             .iter()
@@ -506,10 +505,10 @@ impl HeditApp {
                 .default_open(index + 1 == count && snippet.trigger == "new")
                 .show(ui, |ui| {
                     row(ui, "Trigger", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut snippet.trigger).char_limit(256));
+                        bidi_view::field(ui, &mut snippet.trigger, |edit| edit.char_limit(256));
                     });
                     row(ui, "Description", |ui| {
-                        ui.text_edit_singleline(&mut snippet.description);
+                        bidi_view::prose_field(ui, &mut snippet.description, |edit| edit);
                     });
                     row(ui, "Syntax", |ui| {
                         let selected = snippet.language.as_deref().map_or("Any", |id| {
@@ -532,11 +531,17 @@ impl HeditApp {
                                 }
                             });
                     });
-                    ui.add(
-                        egui::TextEdit::multiline(&mut snippet.body)
-                            .code_editor()
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY),
+                    let id = ui.make_persistent_id(("snippet-body", index));
+                    bidi_view::multiline(
+                        ui,
+                        &mut snippet.body,
+                        id,
+                        egui::TextStyle::Monospace,
+                        |edit| {
+                            edit.code_editor()
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY)
+                        },
                     );
                     if ui.small_button("Remove snippet").clicked() {
                         remove = Some(index);

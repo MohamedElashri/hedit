@@ -280,12 +280,12 @@ impl HeditApp {
             .collapsible(false)
             .default_width(620.0)
             .show(ctx, |ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.quality.symbol_query)
-                        .id(egui::Id::unique(SYMBOLS_FIELD))
-                        .return_key(None)
-                        .hint_text("Filter symbols"),
-                );
+                let response =
+                    crate::app::bidi_view::field(ui, &mut self.quality.symbol_query, |edit| {
+                        edit.id(egui::Id::unique(SYMBOLS_FIELD))
+                            .return_key(None)
+                            .hint_text("Filter symbols")
+                    });
                 if self.quality.symbol_focus {
                     response.request_focus();
                     self.quality.symbol_focus = false;
@@ -475,7 +475,7 @@ impl HeditApp {
             ui.label("Snippets support ${SELECTION}, fields ($1, ${1:text}) visited with Tab, and $0 for the final cursor. Type a trigger then Tab, or use Tools → Insert snippet.");
             ui.collapsing("Command identifiers",|ui|{egui::ScrollArea::vertical().max_height(120.0).show(ui,|ui|{for command in Command::ALL{ui.label(format!("{} — {}",serde_json::to_value(command).unwrap().as_str().unwrap(),command.label()));}});});
             ui.label("Formatting defaults are under Settings → Formatting.");
-            egui::ScrollArea::vertical().max_height((ctx.viewport_rect().height()-260.0).clamp(100.0,380.0)).show(ui,|ui|{ui.add(egui::TextEdit::multiline(&mut self.quality.settings_json).code_editor().desired_rows(18).desired_width(f32::INFINITY));});
+            egui::ScrollArea::vertical().max_height((ctx.viewport_rect().height()-260.0).clamp(100.0,380.0)).show(ui,|ui|{super::bidi_view::code_field(ui, &mut self.quality.settings_json, egui::Id::unique("advanced-settings-json"), |edit| edit.desired_rows(18).desired_width(f32::INFINITY));});
             save=ui.add_enabled(!self.jobs.is_running(),egui::Button::new("Save settings")).clicked();
         });
         self.quality.settings_open = open;
@@ -580,9 +580,10 @@ impl HeditApp {
             .vscroll(true)
             .default_width(480.0)
             .show(ctx, |ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.quality.snippet_query)
-                        .id(egui::Id::unique(SNIPPETS_FIELD)),
+                let response = crate::app::bidi_view::prose_field(
+                    ui,
+                    &mut self.quality.snippet_query,
+                    |edit| edit.id(egui::Id::unique(SNIPPETS_FIELD)),
                 );
                 if self.quality.snippet_focus {
                     response.request_focus();
