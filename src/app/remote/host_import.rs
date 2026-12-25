@@ -30,7 +30,7 @@ impl ImportHosts {
     ) -> (bool, Option<HostImports>) {
         let shown = egui::Modal::new(egui::Id::unique("ssh-host-import")).show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 420.0));
-            ui.heading("Import SSH hosts");
+            ui.heading("Visible SSH hosts");
             crate::app::bidi_view::field(ui, &mut self.query, |edit| {
                 edit.hint_text("Filter SSH aliases")
                     .desired_width(f32::INFINITY)
@@ -77,11 +77,11 @@ impl ImportHosts {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 let selected = ui
-                    .add_enabled(ready, egui::Button::new("Import selected"))
+                    .add_enabled(ready, egui::Button::new("Show selected"))
                     .clicked();
                 let all = ui
-                    .add_enabled(ready, egui::Button::new("Sync all hosts"))
-                    .on_hover_text("Also import aliases added to SSH config later.")
+                    .add_enabled(ready, egui::Button::new("Show all hosts"))
+                    .on_hover_text("Include SSH aliases added to your configuration later.")
                     .clicked();
                 let cancel = ui.button("Cancel").clicked();
                 let imports = if selected {
