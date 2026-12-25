@@ -98,3 +98,9 @@ pub(super) fn is_combining_mark(c: char) -> bool {
             | GeneralCategory::EnclosingMark
     )
 }
+
+/// Combining marks in the Arabic script blocks, including the Quranic marks.
+pub(super) fn is_arabic_mark(c: char) -> bool {
+    matches!(c as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0x0870..=0x08FF | 0x10EC0..=0x10EFF)
+        && is_combining_mark(c)
+}

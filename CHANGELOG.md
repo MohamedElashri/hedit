@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Draw Arabic vowel and pronunciation marks on their letters without duplicating the letters or adding space.
+
 ## [0.8.6] - 2026-12-25
 
 ### Added

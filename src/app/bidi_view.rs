@@ -731,6 +731,33 @@ mod tests {
     }
 
     #[test]
+    fn arabic_tashkeel_stays_attached_without_duplicating_letters() {
+        // Alef does not expand during shaping, while beh expands into a dot and a body.
+        // Exercise both with single marks, stacked marks, and Latin text around the run.
+        let text = "left \u{0627}\u{064e} \u{0628}\u{0651}\u{064e} \u{0645}\u{064f} right";
+        let unmarked = "left \u{0627} \u{0628} \u{0645} right";
+        let (_, galley, bidi) = laid_out(text);
+        let (_, unmarked_galley, _) = laid_out(unmarked);
+        let row = &galley.rows[0];
+        let dirs = bidi.row(0);
+        assert_eq!(galley.text(), text);
+        assert!(row.glyphs.iter().map(|glyph| glyph.chr).eq(text.chars()));
+        assert!((row.size.x - unmarked_galley.rows[0].size.x).abs() < 0.01);
+
+        for (base, mark) in [(5, 6), (8, 9), (8, 10), (12, 13)] {
+            let letter = &row.glyphs[base];
+            let tashkeel = &row.glyphs[mark];
+            assert!(letter.advance_width > 0.0);
+            assert_eq!(tashkeel.advance_width, 0.0);
+            assert_ne!(tashkeel.uv_rect, letter.uv_rect);
+            assert!(!tashkeel.uv_rect.is_nothing());
+            assert_eq!(tashkeel.pos.x, letter.pos.x);
+            assert_eq!(caret_x(row, dirs, mark), caret_x(row, dirs, mark + 1));
+        }
+        assert!(row.glyphs[10].uv_rect.offset.y < row.glyphs[9].uv_rect.offset.y);
+    }
+
+    #[test]
     fn arabic_runs_read_right_to_left_with_carets_on_the_glyph_edges() {
         let (_, galley, bidi) = laid_out("ab سلام cd");
         assert!(bidi.any());
