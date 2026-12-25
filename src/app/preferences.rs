@@ -157,13 +157,13 @@ impl HeditApp {
                     .min(ui.available_width() * 0.38);
                     ui.horizontal(|ui| {
                         let width = (ui.available_width() - header_controls).max(80.0);
-                        let search = ui.add(
-                            egui::TextEdit::singleline(&mut self.settings_browser.query)
-                                .id(egui::Id::unique("settings-search"))
-                                .hint_text("Search settings by name or key…")
-                                .desired_width(width)
-                                .char_limit(256),
-                        );
+                        let search =
+                            bidi_view::prose_field(ui, &mut self.settings_browser.query, |edit| {
+                                edit.id(egui::Id::unique("settings-search"))
+                                    .hint_text("Search settings by name or key…")
+                                    .desired_width(width)
+                                    .char_limit(256)
+                            });
                         if std::mem::take(&mut self.settings_browser.focus_search) {
                             search.request_focus();
                         }
@@ -433,11 +433,15 @@ impl HeditApp {
                     ui.weak("Loading editor font…");
                 }
                 self.font_setting(ui);
-                ui.label(
+                let preview = bidi_view::prose_galley(
+                    ui,
                     RichText::new(font_picker::SAMPLE)
                         .font(FontId::monospace(self.settings.font_size))
                         .color(self.theme.text.color()),
+                    egui::TextWrapMode::Wrap,
+                    ui.available_width(),
                 );
+                ui.add(egui::Label::new(preview));
             });
         ui.add_space(8.0);
         self.settings_catalog(ui, Some(PreferencesPage::Editor));

@@ -133,11 +133,9 @@ impl HeditApp {
                 .open(&mut open)
                 .show(ctx, |ui| {
                     ui.label("New symbol name");
-                    let input = ui.add(
-                        egui::TextEdit::singleline(&mut draft.name)
-                            .id_salt("rename-symbol-name")
-                            .char_limit(256),
-                    );
+                    let input = crate::app::bidi_view::field(ui, &mut draft.name, |edit| {
+                        edit.id_salt("rename-symbol-name").char_limit(256)
+                    });
                     if draft.focus {
                         input.request_focus();
                         draft.focus = false;

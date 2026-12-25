@@ -1313,11 +1313,10 @@ impl HeditApp {
         }
         ui.weak("Install servers privately for hedit, or configure an existing executable. Installs require curl. External executables remain on disk when removed.");
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.languages.filter)
-                    .hint_text("Filter servers or languages")
-                    .desired_width(220.0),
-            );
+            crate::app::bidi_view::prose_field(ui, &mut self.languages.filter, |edit| {
+                edit.hint_text("Filter servers or languages")
+                    .desired_width(220.0)
+            });
             if ui
                 .add_enabled(!self.languages.managing(), egui::Button::new("Refresh"))
                 .clicked()

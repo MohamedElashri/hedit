@@ -567,12 +567,11 @@ impl HeditApp {
                 if gui {
                     changed = self.quality.project_editor.gui(ui);
                 } else {
-                    let response = ui.add(
-                        egui::TextEdit::multiline(&mut self.quality.settings_json)
-                            .id(egui::Id::unique("project-settings-json"))
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(14),
+                    let response = super::bidi_view::code_field(
+                        ui,
+                        &mut self.quality.settings_json,
+                        egui::Id::unique("project-settings-json"),
+                        |edit| edit.desired_width(f32::INFINITY).desired_rows(14),
                     );
                     if response.changed() {
                         self.quality.project_editor.dirty = true;

@@ -822,6 +822,11 @@ impl SourceControl {
             }
         }
     }
+    fn show_raw_notebook(&mut self, ctx: &egui::Context, selection: Selection) {
+        self.raw_notebook = Some(selection);
+        self.notebook_review.invalidate();
+        self.request(ctx, None);
+    }
     fn log(&mut self, message: String) {
         if self.output.len() == 40 {
             self.output.pop_front();
@@ -1709,11 +1714,12 @@ impl HeditApp {
                 };
                 if self.source_control.view == View::Changes {
                     self.git_graph_pane(ui, ctx, &snapshot);
-                    self.git_changes_header(ui, ctx, &snapshot, pending);
                     if self.source_control.ux.changes_collapsed {
                         self.git_sidebar_feedback(ui, ctx);
                         return;
                     }
+                    self.git_commit_box(ui, ctx, &snapshot);
+                    ui.separator();
                 } else {
                     ui.horizontal(|ui| {
                         if ui.small_button("‹ Changes").clicked() {
@@ -1741,9 +1747,6 @@ impl HeditApp {
                 scroll.show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     self.git_inspection_controls(ui, ctx, &snapshot);
-                    if self.source_control.view == View::Changes {
-                        self.git_commit_box(ui, ctx, &snapshot);
-                    }
                     self.git_sidebar_feedback(ui, ctx);
                     if self.source_control.view != View::Changes
                         || self.source_control.ux.show_filter
@@ -1789,7 +1792,7 @@ impl HeditApp {
         let panel = egui::Panel::bottom("source-control-graph").resizable(expanded);
         let panel = if expanded {
             panel
-                .default_size(126.0)
+                .default_size(180.0)
                 .min_size(100.0)
                 .max_size((ui.available_height() * 0.40).max(100.0))
         } else {
@@ -1875,10 +1878,12 @@ impl HeditApp {
                                         ui.separator();
                                         ui.strong(title);
                                         for commit in commits.iter().take(6) {
-                                            if ui
-                                                .add(egui::Button::new(&commit.subject).truncate())
-                                                .clicked()
-                                            {
+                                            let subject = git_commit_galley(
+                                                ui,
+                                                RichText::new(&commit.subject),
+                                                egui::TextWrapMode::Wrap,
+                                            );
+                                            if ui.add(egui::Button::new(subject).wrap()).clicked() {
                                                 self.git_inspect_commit(ctx, commit.oid.clone());
                                                 ui.close();
                                             }
@@ -1902,9 +1907,9 @@ impl HeditApp {
                     .show(ui, |ui| {
                         let scoped = graph.as_ref().and_then(|graph| graph.commits.as_ref());
                         if self.source_control.graph_reference.is_none() {
-                            self.git_history(ui, ctx, snapshot);
+                            self.git_graph_commits(ui, ctx, snapshot);
                         } else if let Some(scoped) = scoped {
-                            self.git_history(ui, ctx, scoped);
+                            self.git_graph_commits(ui, ctx, scoped);
                         } else {
                             ui.label(if self.source_control.pending {
                                 "Loading branch history..."
@@ -2116,19 +2121,23 @@ impl HeditApp {
             _ => ("M", "Modified"),
         };
         let color = status_color(code, &self.theme);
+        let show_discard = kind == DiffKind::Working;
+        let discard_label = "Discard Changes...";
         ui.push_id((&file.path, format!("{kind:?}")), |ui| {
             ux::scm_row(ui, |ui| {
                 let spacing = ux::SCM_ACTION_GAP;
                 ui.spacing_mut().item_spacing.x = spacing;
                 let metrics = hedit::ui_style::Metrics::for_ui(ui);
                 let row_height = ux::scm_row_height(ui);
-                let show_open = ui.available_width() >= metrics.font * 21.0;
+                let action_slot = ux::SCM_INLINE_ACTION_SIZE + spacing;
+                let discard_width = if show_discard { action_slot } else { 0.0 };
+                let show_open = ui.available_width() >= metrics.font * 21.0 + discard_width;
                 let action_width = if kind.read_only() {
                     0.0
                 } else if show_open {
-                    (ux::SCM_INLINE_ACTION_SIZE + spacing) * 2.0
+                    action_slot * 2.0 + discard_width
                 } else {
-                    ux::SCM_INLINE_ACTION_SIZE + spacing
+                    action_slot + discard_width
                 };
                 let status_width = ux::scm_status_width(ui);
                 let reserved = action_width + status_width + spacing + ux::SCM_TRAILING_INSET;
@@ -2321,9 +2330,9 @@ impl HeditApp {
                         self.git_line_history(ctx, file.path.clone());
                         ui.close();
                     }
-                    if kind == DiffKind::Working
+                    if show_discard
                         && ui
-                            .add_enabled(enabled, egui::Button::new("Discard Changes..."))
+                            .add_enabled(enabled, egui::Button::new(discard_label))
                             .on_disabled_hover_text("Wait for the current Git action")
                             .clicked()
                     {
@@ -2331,17 +2340,20 @@ impl HeditApp {
                         ui.close();
                     }
                 });
-                if discard {
-                    self.git_request_discard(ctx, file.selection(kind.clone()));
-                }
                 if !kind.read_only() {
                     if show_open && ux::git_open_file_button(ui).clicked() {
                         self.git_open_file(ctx, &file.path);
+                    }
+                    if show_discard {
+                        discard |= ux::git_discard_button(ui, discard_label, enabled).clicked();
                     }
                     let glyph = if staged { "−" } else { "+" };
                     stage |= ux::git_icon_button(ui, glyph, action, can_stage).clicked();
                 }
                 ui.allocate_space(egui::vec2(status_width, row_height));
+                if discard {
+                    self.git_request_discard(ctx, file.selection(kind.clone()));
+                }
                 if stage {
                     let paths = if draggable {
                         let selection = file.selection(kind.clone());
@@ -2400,9 +2412,13 @@ impl HeditApp {
     }
 
     fn git_request_discard(&mut self, ctx: &egui::Context, selection: Selection) {
-        self.source_control.select(ctx, selection.clone());
-        if self.source_control.pending {
-            self.source_control.discard_review = Some(selection);
+        let state = &mut self.source_control;
+        state.select(ctx, selection.clone());
+        if notebooks::is_candidate(&selection) && state.raw_notebook.as_ref() != Some(&selection) {
+            state.show_raw_notebook(ctx, selection.clone());
+        }
+        if state.pending {
+            state.discard_review = Some(selection);
         } else {
             self.git_confirm_discard(&selection);
         }
@@ -2429,6 +2445,190 @@ impl HeditApp {
             },
         );
     }
+
+    fn git_graph_commits(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Snapshot) {
+        use hedit::icons::Icon;
+
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let row_height = ux::scm_row_height(ui);
+        for (commit, lanes) in snapshot.commits.iter().zip(&snapshot.graph) {
+            ui.push_id(&commit.oid, |ui| {
+                let selected = self.source_control.commit.as_ref() == Some(&commit.oid);
+                let (row, response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), row_height),
+                    egui::Sense::click(),
+                );
+                if !selected && !ui.is_rect_visible(row) {
+                    return;
+                }
+                let (fill, text) = if selected {
+                    (
+                        self.theme.selection.color(),
+                        self.theme.selection_text.color(),
+                    )
+                } else if response.hovered() || response.has_focus() {
+                    (self.theme.hover().color(), self.theme.text.color())
+                } else {
+                    (egui::Color32::TRANSPARENT, self.theme.text.color())
+                };
+                ui.painter().rect_filled(row, 3.0, fill);
+                let lanes_width = (lanes.width as f32 * 12.0 + 8.0).min(68.0);
+                let graph = egui::Rect::from_min_size(
+                    egui::pos2(row.left(), row.center().y - 8.0),
+                    egui::vec2(lanes_width, 16.0),
+                );
+                let disclosure = egui::Rect::from_center_size(
+                    egui::pos2(graph.right() + 6.0, row.center().y),
+                    egui::Vec2::splat(12.0),
+                );
+                let icon = if selected {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                };
+                icon.paint(ui, disclosure, text);
+
+                let subject = egui::Rect::from_min_max(
+                    egui::pos2(disclosure.right() + 3.0, row.top()),
+                    egui::pos2(row.right() - 3.0, row.bottom()),
+                );
+                let mut subject_end = subject.right();
+                if let Some(reference) = commit
+                    .refs
+                    .split(", ")
+                    .next()
+                    .filter(|part| !part.is_empty())
+                {
+                    let reference = reference.strip_prefix("HEAD -> ").unwrap_or(reference);
+                    let galley = git_commit_galley(
+                        ui,
+                        RichText::new(reference).small(),
+                        egui::TextWrapMode::Extend,
+                    );
+                    let width = (galley.size().x + 10.0).min(subject.width() * 0.36);
+                    if width > 16.0 {
+                        let badge = egui::Rect::from_min_size(
+                            egui::pos2(subject.right() - width, row.center().y - 8.0),
+                            egui::vec2(width, 16.0),
+                        );
+                        ui.painter()
+                            .rect_filled(badge, 4.0, self.theme.elevated.color());
+                        paint_git_graph_text(
+                            ui,
+                            badge.shrink2(egui::vec2(4.0, 0.0)),
+                            galley,
+                            self.theme.text.color(),
+                        );
+                        subject_end = badge.left() - 5.0;
+                    }
+                }
+                let galley = git_commit_galley(
+                    ui,
+                    RichText::new(&commit.subject),
+                    egui::TextWrapMode::Extend,
+                );
+                paint_git_graph_text(
+                    ui,
+                    egui::Rect::from_min_max(
+                        subject.min,
+                        egui::pos2(subject_end, subject.bottom()),
+                    ),
+                    galley,
+                    text,
+                );
+
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::ListItem,
+                        ui.is_enabled(),
+                        selected,
+                        &commit.subject,
+                    )
+                });
+                controls::focus_outline(ui, &response);
+                let response = response.on_hover_ui(|ui| {
+                    ui.add(egui::Label::new(git_commit_galley(
+                        ui,
+                        RichText::new(&commit.subject).strong(),
+                        egui::TextWrapMode::Wrap,
+                    )));
+                    ui.add(egui::Label::new(git_commit_galley(
+                        ui,
+                        RichText::new(&commit.author),
+                        egui::TextWrapMode::Wrap,
+                    )));
+                    ui.weak(&commit.date);
+                    if !commit.refs.is_empty() {
+                        ui.add(egui::Label::new(git_commit_galley(
+                            ui,
+                            RichText::new(&commit.refs).small(),
+                            egui::TextWrapMode::Wrap,
+                        )));
+                    }
+                });
+                let mut open = response.double_clicked();
+                response.context_menu(|ui| {
+                    if ui.button("Open Commit Details").clicked() {
+                        open = true;
+                        ui.close();
+                    }
+                    if ui.button("Copy Commit ID").clicked() {
+                        ctx.copy_text(commit.oid.clone());
+                        ui.close();
+                    }
+                    if ui.button("Copy Commit Subject").clicked() {
+                        ctx.copy_text(commit.subject.clone());
+                        ui.close();
+                    }
+                });
+                if open {
+                    self.git_inspect_commit(ctx, commit.oid.clone());
+                } else if response.clicked() {
+                    let state = &mut self.source_control;
+                    state.commit = (!selected).then(|| commit.oid.clone());
+                    state.files.clear();
+                    state.body.clear();
+                    if state.commit.is_some() {
+                        state.request(ctx, None);
+                    }
+                }
+
+                if selected && !response.clicked() && !open {
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(disclosure.right() - row.left());
+                        ui.vertical(|ui| {
+                            let files = self.source_control.files.clone();
+                            if files.is_empty() {
+                                ui.weak(if self.source_control.pending {
+                                    "Loading files..."
+                                } else {
+                                    "No changed files"
+                                });
+                            } else {
+                                self.git_file_tree(
+                                    ui,
+                                    ctx,
+                                    "commit-files",
+                                    &files,
+                                    DiffKind::Commit(commit.oid.clone()),
+                                );
+                            }
+                        });
+                    });
+                }
+                paint_graph(
+                    ui,
+                    lanes,
+                    graph,
+                    row,
+                    ui.next_widget_position().y,
+                    &self.theme,
+                );
+            });
+        }
+        self.git_history_footer(ui, ctx, snapshot);
+    }
+
     fn git_history(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Snapshot) {
         let filter = if self.source_control.view == View::History {
             self.source_control.filter.clone()
@@ -2467,24 +2667,26 @@ impl HeditApp {
                                 egui::Sense::hover(),
                             );
                             ui.vertical(|ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&commit.subject).strong())
-                                        .wrap(),
-                                );
-                                ui.label(
+                                ui.add(egui::Label::new(git_commit_galley(
+                                    ui,
+                                    RichText::new(&commit.subject).strong(),
+                                    egui::TextWrapMode::Wrap,
+                                )));
+                                ui.add(egui::Label::new(git_commit_galley(
+                                    ui,
                                     RichText::new(format!("{} · {}", commit.author, commit.date))
                                         .small()
                                         .color(self.theme.muted.color()),
-                                );
+                                    egui::TextWrapMode::Wrap,
+                                )));
                                 if !commit.refs.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&commit.refs)
-                                                .small()
-                                                .color(self.theme.accent.color()),
-                                        )
-                                        .wrap(),
-                                    );
+                                    ui.add(egui::Label::new(git_commit_galley(
+                                        ui,
+                                        RichText::new(&commit.refs)
+                                            .small()
+                                            .color(self.theme.accent.color()),
+                                        egui::TextWrapMode::Wrap,
+                                    )));
                                 }
                             });
                             rect
@@ -2499,6 +2701,7 @@ impl HeditApp {
                         snapshot.graph.get(index).unwrap(),
                         graph_rect,
                         row_rect,
+                        row_rect.bottom(),
                         &self.theme,
                     );
                 }
@@ -2534,6 +2737,10 @@ impl HeditApp {
                 }
             });
         }
+        self.git_history_footer(ui, ctx, snapshot);
+    }
+
+    fn git_history_footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Snapshot) {
         if snapshot.commits.len() >= self.source_control.limit
             && self.source_control.limit < 2000
             && ui.button("Load more commits").clicked()
@@ -2701,22 +2908,32 @@ impl HeditApp {
             return;
         }
         let theme = self.theme.clone();
-        ui.horizontal(|ui| {
-            ui.heading(inspect::view_name(self.source_control.view));
+        let reviewing_changes =
+            self.source_control.view == View::Changes && self.source_control.selection.is_some();
+        if reviewing_changes {
             self.git_activity(ui);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.toggle_value(&mut self.source_control.output_open, "Git output");
+        } else {
+            ui.horizontal(|ui| {
+                ui.heading(inspect::view_name(self.source_control.view));
+                self.git_activity(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.toggle_value(&mut self.source_control.output_open, "Git output");
+                });
             });
-        });
+        }
         self.git_feedback(ui, ctx);
-        ui.separator();
+        if !reviewing_changes {
+            ui.separator();
+        }
         if self.source_control.trust_required().is_some() {
             if !self.git_sidebar_visible() {
                 self.git_trust_prompt(ui, ctx);
             }
             return;
         }
-        self.git_review_navigation(ui, ctx);
+        if !reviewing_changes {
+            self.git_review_navigation(ui, ctx);
+        }
         if self.source_control.view == View::History {
             if let Some(oid) = self.source_control.commit.clone() {
                 ui.horizontal_wrapped(|ui| {
@@ -2765,11 +2982,12 @@ impl HeditApp {
                     .id_salt("git-commit-body")
                     .max_height(100.0)
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(&self.source_control.body)
-                                .wrap()
-                                .selectable(true),
+                        let message = git_commit_galley(
+                            ui,
+                            RichText::new(&self.source_control.body),
+                            egui::TextWrapMode::Wrap,
                         );
+                        ui.add(egui::Label::new(message).selectable(true));
                     });
                 ui.separator();
                 if self.git_commit_patches(ui, ctx, &oid) {
@@ -2870,11 +3088,9 @@ impl HeditApp {
     }
     fn git_commit_files(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, oid: &str) {
         self.git_tree_controls(ui);
-        ui.add(
-            egui::TextEdit::singleline(&mut self.source_control.commit_file_filter)
-                .hint_text("Filter files…")
-                .desired_width(f32::INFINITY),
-        );
+        bidi_view::prose_field(ui, &mut self.source_control.commit_file_filter, |edit| {
+            edit.hint_text("Filter files…").desired_width(f32::INFINITY)
+        });
         ui.add_enabled_ui(self.source_control.ux.activity.is_none(), |ui| {
             self.git_file_tree(
                 ui,
@@ -2949,6 +3165,9 @@ impl HeditApp {
                     .color(theme.muted.color()),
                 );
             }
+            if self.source_control.view == View::Changes {
+                self.git_review_navigation(ui, ctx);
+            }
             if ui.small_button("Open file").clicked() {
                 self.git_open_file(ctx, &selection.path);
             }
@@ -2965,10 +3184,12 @@ impl HeditApp {
                     self.source_control.raw_notebook = None;
                 }
                 if ui.selectable_label(raw, "Raw diff").clicked() && !raw {
-                    self.source_control.raw_notebook = Some(selection.clone());
-                    self.source_control.notebook_review.invalidate();
-                    self.source_control.request(ctx, None);
+                    self.source_control
+                        .show_raw_notebook(ctx, selection.clone());
                 }
+            }
+            if self.source_control.view == View::Changes {
+                ui.toggle_value(&mut self.source_control.output_open, "Git output");
             }
         });
         if let Some(kind) = next {
@@ -3019,8 +3240,6 @@ impl HeditApp {
             ui.label(
                 RichText::new(format!("−{}", diff.deletions)).color(status_color('D', &theme)),
             );
-            self.source_control.diff_view.layout_controls(ui);
-            self.source_control.diff_view.navigation_controls(ui, &diff);
             ui.add_enabled_ui(!pending, |ui| {
                 if !selection.kind.read_only() {
                     let staged = selection.kind == DiffKind::Staged;
@@ -3057,6 +3276,8 @@ impl HeditApp {
             if ui.small_button("Copy diff").clicked() {
                 ui.ctx().copy_text(diff.patch.clone());
             }
+            self.source_control.diff_view.layout_controls(ui);
+            self.source_control.diff_view.navigation_controls(ui, &diff);
         });
         self.git_line_actions(ui, ctx, &selection, &diff, pending);
         ui.separator();
@@ -3319,13 +3540,13 @@ impl HeditApp {
                     let entered = git_prompt_input(ui, ctx, name, "git-prompt-name", "Name", first);
                     let tag = matches!(action, inspect::NamedAction::Tag(_));
                     if tag {
-                        let field = ui.add(
-                            egui::TextEdit::multiline(message)
-                                .id_salt("git-tag-message")
-                                .hint_text("Tag message")
-                                .desired_rows(3)
-                                .desired_width(f32::INFINITY),
-                        );
+                        let id = ui.make_persistent_id("git-tag-message");
+                        let field =
+                            bidi_view::multiline(ui, message, id, egui::TextStyle::Body, |edit| {
+                                edit.hint_text("Tag message")
+                                    .desired_rows(3)
+                                    .desired_width(f32::INFINITY)
+                            });
                         if entered {
                             field.request_focus();
                         }
@@ -3730,23 +3951,23 @@ fn git_prompt_input(
     hint: &str,
     focus: bool,
 ) -> bool {
-    let mut field = egui::TextEdit::singleline(&mut *text)
-        .id_salt(id)
-        .hint_text(hint)
-        .desired_width(f32::INFINITY)
-        .show(ui);
+    let field = bidi_view::field(ui, text, |edit| {
+        edit.id_salt(id)
+            .hint_text(hint)
+            .desired_width(f32::INFINITY)
+    });
     if focus {
-        field.response.request_focus();
-        field
-            .state
+        field.request_focus();
+        let mut state = egui::TextEdit::load_state(ctx, field.id).unwrap_or_default();
+        state
             .cursor
             .set_char_range(Some(egui::text::CCursorRange::two(
                 egui::text::CCursor::new(0),
                 egui::text::CCursor::new(text.chars().count()),
             )));
-        field.state.store(ctx, field.response.id);
+        state.store(ctx, field.id);
     }
-    field.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.command)
+    field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.command)
 }
 fn repo_name(path: &Path) -> String {
     path.file_name()
@@ -3907,11 +4128,39 @@ fn branch_icon(ui: &mut egui::Ui, color: egui::Color32) {
         p.circle_filled(point, 2.5, color);
     }
 }
+fn git_commit_galley(ui: &egui::Ui, text: RichText, wrap: egui::TextWrapMode) -> Arc<egui::Galley> {
+    bidi_view::prose_galley(ui, text, wrap, ui.available_width())
+}
+
+fn paint_git_graph_text(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    galley: Arc<egui::Galley>,
+    color: egui::Color32,
+) {
+    let clip = rect.intersect(ui.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let size = galley.size();
+    let x = if size.x > rect.width() && hedit::bidi::Line::new(galley.text()).base_rtl() {
+        rect.right() - size.x
+    } else {
+        rect.left()
+    };
+    ui.painter().with_clip_rect(clip).galley(
+        egui::pos2(x, rect.center().y - size.y * 0.5),
+        galley,
+        color,
+    );
+}
+
 fn paint_graph(
     ui: &egui::Ui,
     row: &git::GraphRow,
     graph: egui::Rect,
     rect: egui::Rect,
+    next_top: f32,
     theme: &Theme,
 ) {
     let x = |lane: usize| graph.left() + (lane as f32 * 12.0 + 4.0).min(graph.width() - 3.0);
@@ -3948,6 +4197,15 @@ fn paint_graph(
             [egui::pos2(x(from), y), egui::pos2(x(to), rect.bottom())],
             stroke(from),
         );
+        if next_top > rect.bottom() {
+            p.line_segment(
+                [
+                    egui::pos2(x(to), rect.bottom()),
+                    egui::pos2(x(to), next_top),
+                ],
+                stroke(from),
+            );
+        }
     }
     p.circle_filled(egui::pos2(x(row.node), y), 3.5, stroke(row.node).color);
 }

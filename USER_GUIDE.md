@@ -319,9 +319,12 @@ pair. **Ctrl+M** jumps to the matching bracket.
 | Macros | **Ctrl+Alt+Q** starts or stops recording. **Ctrl+Alt+Shift+Q** replays. **Tools → Save macro… / Run saved macro…** keeps named macros. Recording follows typing and keys. |
 | Spell check | **F6** checks English prose and code comments or strings. Right-click for suggestions, dictionary additions, or Ignore. **Ctrl+F6** jumps to the next misspelling. Code-like words are skipped. |
 
-Arabic and Hebrew use joined letters and visual caret movement. File order
-stays logical. Prose follows its first letter and code stays left-to-right.
-Install script fonts if glyphs are missing.
+The editor draws Arabic letters and their marks together and moves the caret
+in visual order through Arabic and Hebrew. Saved and copied text keeps its
+logical order. In plain text, Markdown source, and LaTeX, each line follows
+its first strong character. Arabic-first lines align to the right when they
+fit the text area. Code stays left-to-right with Arabic words in reading order.
+Terminal RTL shaping is a separate setting for terminal output.
 
 ## Finding and navigating
 
@@ -684,14 +687,14 @@ Mini Diff can read the stored HEAD version before trust is granted.
 | --- | --- |
 | Review | **Staged Changes** shows what will be committed. **Changes** shows edits outside the index. Conflicts appear under **Merge Changes**. File rows show short status marks such as **M** for modified and **U** for untracked. Hover over the row to read the full status. |
 | Stage | Use the plus and minus buttons to stage or unstage a file, folder, or group. Ctrl-click (Cmd-click on macOS) to select several files or Shift-click for a range. Drag the selection between **Changes** and **Staged Changes**, or run **Git: Stage selected files** or **Git: Unstage selected files**. In the diff, use the hunk buttons or right-click to stage or unstage selected lines. Bulk actions apply to matching files when the list is filtered. |
-| Diff | Choose **Automatic**, **Inline**, or **Side by Side**. Use **Previous hunk** and **Next hunk**, toggle **Hide unchanged lines**, or press **F7** for the Accessible Diff Viewer. Choose **Edit beside diff** to edit the working file in a neighboring editor group. |
-| Commit | Enter a message and click **Commit** or press **Ctrl+Enter** (**Cmd+Enter** on macOS). An empty message opens the full commit editor. Use Up and Down in the sidebar message field to recall messages and return to your draft. If nothing is staged, Hedit asks you to review the matching files before staging them. After resolving conflicts, click **Continue**. |
+| Diff | Choose **Automatic**, **Inline**, or **Side by Side**. Use **Previous hunk** and **Next hunk** to navigate the diff. Open **Diff options** to hide unchanged lines or open the Accessible Diff Viewer (**F7**). Click changed lines to show their actions, or Shift-click for a range. Choose **Edit beside diff** to edit the working file in a neighboring editor group. |
+| Commit | The commit controls stay visible while the change list scrolls. Enter a message and click **Commit** or press **Ctrl+Enter** (**Cmd+Enter** on macOS). An empty message opens the full commit editor. Use Up and Down in the sidebar message field to recall messages and return to your draft. If nothing is staged, Hedit asks you to review the matching files before staging them. After resolving conflicts, click **Continue**. |
 | Commit options | Use the arrow beside **Commit** to amend, commit and push, or commit and sync. A rejected commit keeps the message and staging. |
 | Branches | Select the branch name in the status bar to switch or create a branch. Use **More Actions > Branch** to create a branch from another reference or manage branches. Remove linked worktrees from **Worktrees**. Worktree management is available locally with Git 2.36 or later. |
 | Remotes | Use the status bar to publish or sync. Sync pulls with fast-forward only, then pushes. **More Actions** includes Fetch, Fetch (Prune), Pull from, Pull (Rebase), Push, and Add Remote. Use the graph to see incoming and outgoing commits. Open **Reconcile with upstream** to review divergent branches and choose merge or rebase. |
-| History | Select a commit in **Source Control Graph** and choose **View all changed files** to inspect several diffs together. Expand **Timeline** in Explorer for the active file's Git commits and local saved versions. Click an editor gutter change marker to preview a hunk. Right-click in the editor and select **Show Inline Git Blame** to see commit attribution on the current line. |
+| History | Select a commit in **Source Control Graph** to expand its changed files, then select a file to open its diff. Double-click the commit or choose **Open Commit Details** from its context menu for the full message and multi-file review. Hover over the commit to see its author, date, and references. Expand **Timeline** in Explorer for the active file's Git commits and local saved versions. Click an editor gutter change marker to preview a hunk. Right-click in the editor and select **Show Inline Git Blame** to see commit attribution on the current line. |
 | Stashes | **More Actions > Stash** can save tracked changes, include untracked files, or save only staged changes (Git 2.35 or later). Preview a stash before applying, popping, or dropping it. **Apply** keeps the stash. **Pop** removes it after a successful apply. |
-| Discard and undo | Right-click a tracked working file or select changed lines in its diff to discard changes. Hedit backs up the file before applying a confirmed discard. **Undo Last Commit** leaves the changes staged, including when undoing the first commit on a branch. |
+| Discard and undo | Click **Discard Changes** next to **Stage Changes** on a tracked working file, or select changed lines in its diff to discard only those lines. Hedit backs up the file before applying a confirmed discard. **Undo Last Commit** leaves the changes staged, including when undoing the first commit on a branch. |
 | Repositories | Use **More Actions** to open or clone a repository. Expand **Repositories** to see changes from open repositories and select a file to switch to its diff. Removing the last attached folder for a repository closes its repository view. Open files and commit drafts are kept. |
 
 <!-- docs-screenshot docs/images/git.png | Source Control with a syntax-colored file diff -->

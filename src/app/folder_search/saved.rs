@@ -111,11 +111,9 @@ impl HeditApp {
                     }
                 }
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut saved.name)
-                    .hint_text("Search name")
-                    .desired_width(160.0),
-            );
+            bidi_view::prose_field(ui, &mut saved.name, |edit| {
+                edit.hint_text("Search name").desired_width(160.0)
+            });
             let name = saved.name.trim();
             let existing = saved.entries.iter().position(|item| item.name == name);
             let ready = !name.is_empty()

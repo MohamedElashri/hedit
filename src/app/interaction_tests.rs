@@ -292,10 +292,10 @@ fn coalesced_rtl_drag_maps_expanded_tabs_back_to_source_characters() {
     assert!(first.pos.x > last.pos.x);
     let start = origin
         + egui::vec2(
-            first.pos.x + first.advance_width - 1.0,
+            row.pos.x + first.pos.x + first.advance_width - 1.0,
             row.rect().center().y,
         );
-    let end = origin + egui::vec2(last.pos.x + 1.0, row.rect().center().y);
+    let end = origin + egui::vec2(row.pos.x + last.pos.x + 1.0, row.rect().center().y);
     frame(&ctx, &mut app, drag(start, end, Modifiers::NONE));
     assert_eq!((app.active().view.anchor, app.active().view.head), (1, 5));
     frame(&ctx, &mut app, vec![]);

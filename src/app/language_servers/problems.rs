@@ -435,13 +435,12 @@ impl HeditApp {
         let _ = self.filtered_problems();
         let state = &mut self.languages.problems_ui;
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.filter.text)
-                    .id_salt("problems-filter")
+            bidi_view::prose_field(ui, &mut state.filter.text, |edit| {
+                edit.id_salt("problems-filter")
                     .hint_text("Filter message, file or source")
                     .desired_width(200.0)
-                    .char_limit(256),
-            );
+                    .char_limit(256)
+            });
             egui::ComboBox::from_id_salt("problem-severity")
                 .selected_text(if state.filter.severity == 0 {
                     "All severities"
