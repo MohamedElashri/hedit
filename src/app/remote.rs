@@ -1,5 +1,6 @@
 //! Connect to SSH hosts and workspaces, and control the active remote session.
 use super::*;
+use hedit::icons::{self, Icon};
 use hedit::remote::{
     diagnostics::{Event as Diagnostic, Failure as DiagnosticFailure, Log, SetupPhase},
     explorer::Catalog,
@@ -54,6 +55,7 @@ pub(super) struct RemoteUi {
     load_started: bool,
     query: String,
     catalog: Option<Catalog>,
+    catalog_error: Option<String>,
     hosts: ssh_config::Hosts,
     loading: Option<mpsc::Receiver<Result<DiscoveredHosts, String>>>,
     _host_watch: Option<HostWatch>,
@@ -92,7 +94,7 @@ enum CatalogLoad {
 }
 
 struct DiscoveredHosts {
-    catalog: Catalog,
+    catalog: Result<Catalog, String>,
     hosts: ssh_config::Hosts,
     watch: Option<HostWatch>,
     mode: CatalogLoad,
@@ -191,6 +193,7 @@ pub(super) enum Picker {
 impl RemoteUi {
     pub(super) fn overlay_open(&self) -> bool {
         self.dialog
+            || self.config_dialog
             || self.picker.is_some()
             || self.task_review.is_some()
             || self.connect_picker.is_some()
@@ -203,6 +206,7 @@ impl RemoteUi {
 
     pub(super) fn close_overlay(&mut self) {
         self.dialog = false;
+        self.config_dialog = false;
         self.picker = None;
         self.task_review = None;
         self.connect_picker = None;
@@ -216,6 +220,10 @@ impl RemoteUi {
             && self.saving.is_none()
             && self.connecting.is_none()
             && self.pending.is_none()
+    }
+
+    fn can_save_catalog(&self) -> bool {
+        self.catalog.is_some() && self.catalog_error.is_none()
     }
 
     fn ssh_config(&self) -> Option<PathBuf> {
@@ -258,6 +266,18 @@ impl RemoteUi {
             }));
         }
         choices
+    }
+
+    fn saved_workspace(&self, config: &RemoteConfig) -> Option<&RemoteConfig> {
+        let requested = &config.target;
+        self.catalog.as_ref()?.workspaces.iter().find(|saved| {
+            let target = &saved.target;
+            target.host.eq_ignore_ascii_case(&requested.host)
+                && target.user == requested.user
+                && target.port == requested.port
+                && target.config == requested.config
+                && saved.root == config.root
+        })
     }
 
     fn updated_catalog(
@@ -518,35 +538,43 @@ impl HeditApp {
             return;
         }
         let previous = self.remote_ui.catalog.clone().unwrap_or_default();
+        let scan_only = mode == CatalogLoad::SyncHosts && self.remote_ui.catalog_error.is_none();
         let host_changes = self.remote_ui.host_changes.clone();
         let repaint = ctx.clone();
         self.remote_ui.loading = Some(remote_worker(ctx, move || {
-            let mut catalog = if mode == CatalogLoad::SyncHosts {
-                previous
+            let mut catalog = if scan_only {
+                Ok(previous.clone())
             } else if let Some(path) = &path {
-                Catalog::load(path)?
+                Catalog::load(path)
             } else {
-                previous
+                Ok(previous.clone())
             };
             if mode == CatalogLoad::ApplyConfig {
+                let catalog = catalog.as_mut().map_err(|error| error.clone())?;
                 let original = catalog.clone();
-                catalog.config = (!selected.is_empty()).then(|| selected.into());
-                if catalog != original {
+                let config = (!selected.is_empty()).then(|| PathBuf::from(selected));
+                if let Some(config) = &config {
+                    hedit_core::file_io::open_regular(config)
+                        .map_err(|error| format!("Cannot read the selected SSH config: {error}"))?;
+                }
+                catalog.config = config;
+                if *catalog != original {
                     if let Some(path) = &path {
                         catalog.save(path, &original)?;
                     }
                 }
             }
+            // A damaged saved-workspaces file must not hide valid SSH aliases.
+            let config = catalog.as_ref().unwrap_or(&previous).config.as_deref();
             let home = directories::BaseDirs::new()
                 .map(|d| d.home_dir().to_owned())
                 .ok_or("Cannot find your home directory.")?;
             let mut watch = HostWatch::new(repaint, host_changes);
-            let mut hosts =
-                ssh_config::discover_with(catalog.config.as_deref(), &home, |path, scope| {
-                    if let Some(watch) = &mut watch {
-                        watch.observe(path, scope);
-                    }
-                });
+            let mut hosts = ssh_config::discover_with(config, &home, |path, scope| {
+                if let Some(watch) = &mut watch {
+                    watch.observe(path, scope);
+                }
+            });
             if watch.as_ref().is_none_or(HostWatch::incomplete) {
                 hosts.warnings.push(
                     "Automatic SSH updates could not watch every config path. Use Refresh to check for changes."
@@ -578,7 +606,7 @@ impl HeditApp {
         }
     }
     fn save_remote_catalog(&mut self, ctx: &egui::Context, catalog: Catalog) {
-        if self.remote_ui.saving.is_some() {
+        if self.remote_ui.saving.is_some() || self.remote_ui.catalog_error.is_some() {
             return;
         }
         let Some(path) = self
@@ -716,6 +744,7 @@ impl HeditApp {
         if let Err(error) = result {
             if opening.cancel.load(Ordering::Relaxed) {
                 self.notice = "SSH connection cancelled.".into();
+                self.remote_ui.retry = None;
                 self.remote_ui
                     .diagnostics
                     .record(Diagnostic::SetupCancelled);
@@ -739,78 +768,190 @@ impl HeditApp {
         }
     }
     pub(super) fn remote_explorer(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .id_salt("remote-explorer-panel")
-            .show(ui, |ui| self.remote_explorer_contents(ui));
-    }
-    fn remote_explorer_contents(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
         let ready = self.remote_ui.ready();
-        let header = ui.strong("SSH REMOTES");
-        header.context_menu(|ui| {
-            if ui.button("SSH configuration…").clicked() {
-                self.remote_ui.config_dialog = true;
-                ui.close();
-            }
-            if ui
-                .add_enabled(ready, egui::Button::new("Refresh hosts"))
-                .clicked()
-            {
-                self.load_remote_catalog(ui.ctx(), CatalogLoad::Read);
-                ui.close();
-            }
-        });
+        let local = self.workspace.remote.is_none();
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let m = hedit::ui_style::Metrics::for_ui(ui);
+            let width = (ui.available_width() - 3.0 * (m.control + 2.0)).max(0.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, m.control),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(width);
+                    ui.add(egui::Label::new(RichText::new("SSH Hosts").strong()).truncate());
+                },
+            );
             if ui
-                .add_enabled(
-                    ready && self.workspace.remote.is_none(),
-                    egui::Button::new("+ Connect…"),
-                )
+                .add_enabled_ui(ready && local, |ui| {
+                    icons::button(ui, Icon::Add, "Connect via SSH")
+                })
+                .inner
                 .clicked()
             {
                 self.show_ssh_picker(ui.ctx());
             }
             if ui
-                .add_enabled(ready, egui::Button::new("Refresh"))
+                .add_enabled_ui(ready, |ui| {
+                    icons::button(ui, Icon::Refresh, "Refresh SSH hosts")
+                })
+                .inner
                 .clicked()
             {
                 self.load_remote_catalog(ui.ctx(), CatalogLoad::Read);
             }
-        });
-        if ui
-            .add_enabled(
-                ready && self.remote_ui.catalog.is_some(),
-                egui::Button::new("Import SSH hosts…"),
+            let more = Icon::More.texture(ui.ctx(), m.icon);
+            let (options, _) = egui::menu::MenuButton::from_button(
+                egui::Button::image((more.id(), egui::Vec2::splat(m.icon)))
+                    .frame(false)
+                    .min_size(egui::Vec2::splat(m.control)),
             )
-            .clicked()
-        {
-            self.close_transient(ui.ctx());
-            if let Some(catalog) = &self.remote_ui.catalog {
-                self.remote_ui.import_hosts = Some(ImportHosts::new(
-                    &catalog.imports,
-                    &self.remote_ui.hosts.aliases,
-                ));
-            }
-            self.focus_editor = false;
-            ui.ctx().request_repaint();
-        }
-        ui.weak("Right-click a host or workspace for options");
+            .ui(ui, |ui| {
+                if ui.button("SSH configuration…").clicked() {
+                    self.remote_ui.config_dialog = true;
+                    ui.close();
+                }
+                let can_manage = ready && self.remote_ui.can_save_catalog();
+                if ui
+                    .add_enabled(can_manage, egui::Button::new("Manage visible hosts..."))
+                    .clicked()
+                {
+                    self.manage_visible_ssh_hosts(ui.ctx());
+                    ui.close();
+                }
+                if ui.button("Show SSH Output").clicked() {
+                    self.show_ssh_output();
+                    ui.close();
+                }
+            });
+            options.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, "SSH host options")
+            });
+            options.on_hover_text("SSH host options");
+        });
+        let filter = ui.add(
+            egui::TextEdit::singleline(&mut self.remote_ui.query)
+                .hint_text("Filter hosts and folders")
+                .desired_width(f32::INFINITY),
+        );
+        workbench_navigation::focus_sidebar_control(workbench_navigation::Sidebar::Remote, &filter);
         if self.remote_ui.loading.is_some() {
-            ui.spinner();
-            ui.label("Reading SSH configuration…");
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading SSH configuration…");
+            });
         }
         if self.remote_ui.pending.is_some() && self.remote_ui.opening_profile.is_none() {
-            ui.spinner();
-            ui.label("Updating SSH session…");
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Updating SSH session…");
+            });
         }
         if self.remote_ui.saving.is_some() {
-            ui.label("Saving SSH settings…");
+            ui.weak("Saving SSH settings…");
         }
-        let output = ui.button("Show SSH Output");
-        workbench_navigation::focus_sidebar_control(workbench_navigation::Sidebar::Remote, &output);
-        if output.clicked() {
-            self.show_ssh_output();
+        if let Some(error) = &self.remote_ui.catalog_error {
+            egui::CollapsingHeader::new("Saved SSH settings unavailable").show(ui, |ui| {
+                notifications::Kind::Warning.inline(ui, &self.theme, error);
+            });
         }
+        if let Some(catalog) = &self.remote_ui.catalog {
+            if self.remote_ui.catalog_error.is_none() {
+                let hidden = self
+                    .remote_ui
+                    .hosts
+                    .aliases
+                    .iter()
+                    .filter(|alias| !catalog.imports.includes(alias))
+                    .count();
+                if hidden > 0
+                    && ui
+                        .add_enabled(
+                            ready,
+                            egui::Button::new(format!(
+                                "{hidden} hidden SSH {}",
+                                if hidden == 1 { "host" } else { "hosts" }
+                            ))
+                            .frame(false),
+                        )
+                        .on_hover_text("Manage which SSH hosts appear here")
+                        .clicked()
+                {
+                    self.manage_visible_ssh_hosts(ui.ctx());
+                }
+            }
+        }
+        if !self.remote_ui.hosts.warnings.is_empty() {
+            egui::CollapsingHeader::new("SSH configuration warnings").show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("ssh-config-warnings")
+                    .max_height(100.0)
+                    .show(ui, |ui| {
+                        for warning in &self.remote_ui.hosts.warnings {
+                            notifications::Kind::Warning.inline(ui, &self.theme, warning);
+                        }
+                    });
+            });
+        }
+        if ready && self.remote_ui.retry.is_some() {
+            if let Some(failure) = self
+                .remote_ui
+                .diagnostics
+                .entries()
+                .back()
+                .filter(|event| event.is_failure())
+            {
+                notifications::Kind::Warning.inline(ui, &self.theme, &failure.to_string());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Retry").clicked() {
+                        if let Some((config, original)) = self.remote_ui.retry.take() {
+                            self.launch_remote(ui.ctx(), config, original);
+                        }
+                    }
+                    if ui.button("SSH Output").clicked() {
+                        self.show_ssh_output();
+                    }
+                });
+            }
+        }
+        self.remote_session_controls(ui);
+        ui.separator();
+        match workspace_groups::show(ui, &self.remote_ui, ready, local) {
+            Some(workspace_groups::Action::Edit(config)) => self.remote_ui.edit(Some(&config), ""),
+            Some(workspace_groups::Action::Open(config)) => {
+                self.launch_remote(ui.ctx(), config, None)
+            }
+            Some(workspace_groups::Action::Browse(config)) => {
+                self.close_transient(ui.ctx());
+                self.remote_ui.workspace_picker = Some(WorkspacePicker::new(ui.ctx(), config));
+                self.focus_editor = false;
+                ui.ctx().request_repaint();
+            }
+            Some(workspace_groups::Action::Remove(index)) => {
+                if let Some(mut catalog) = self.remote_ui.catalog.clone() {
+                    catalog.remove(index);
+                    self.save_remote_catalog(ui.ctx(), catalog);
+                }
+            }
+            Some(workspace_groups::Action::SshConfig) => self.remote_ui.config_dialog = true,
+            None => (),
+        }
+    }
+
+    fn manage_visible_ssh_hosts(&mut self, ctx: &egui::Context) {
+        self.close_transient(ctx);
+        if let Some(catalog) = &self.remote_ui.catalog {
+            self.remote_ui.import_hosts = Some(ImportHosts::new(
+                &catalog.imports,
+                &self.remote_ui.hosts.aliases,
+            ));
+        }
+        self.focus_editor = false;
+        ctx.request_repaint();
+    }
+
+    fn remote_session_controls(&mut self, ui: &mut egui::Ui) {
         if let Some(remote) = self.workspace.remote.clone() {
             ui.separator();
             let (connected, trusted, pending, status) = remote.status();
@@ -876,47 +1017,6 @@ impl HeditApp {
                     self.remote_ui.dialog = true;
                 }
             }
-        }
-        ui.separator();
-        ui.add(
-            egui::TextEdit::singleline(&mut self.remote_ui.query)
-                .hint_text("Filter hosts and workspaces")
-                .desired_width(f32::INFINITY),
-        );
-        if !self.remote_ui.hosts.warnings.is_empty() {
-            egui::CollapsingHeader::new("SSH configuration warnings")
-                .default_open(true)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("ssh-config-warnings")
-                        .max_height(100.0)
-                        .show(ui, |ui| {
-                            for warning in &self.remote_ui.hosts.warnings {
-                                notifications::Kind::Warning.inline(ui, &self.theme, warning);
-                            }
-                        });
-                });
-        }
-        let local = self.workspace.remote.is_none();
-        match workspace_groups::show(ui, &self.remote_ui, ready, local) {
-            Some(workspace_groups::Action::Edit(config)) => self.remote_ui.edit(Some(&config), ""),
-            Some(workspace_groups::Action::Open(config)) => {
-                self.launch_remote(ui.ctx(), config, None)
-            }
-            Some(workspace_groups::Action::Browse(config)) => {
-                self.close_transient(ui.ctx());
-                self.remote_ui.workspace_picker = Some(WorkspacePicker::new(ui.ctx(), config));
-                self.focus_editor = false;
-                ui.ctx().request_repaint();
-            }
-            Some(workspace_groups::Action::Remove(index)) => {
-                if let Some(mut catalog) = self.remote_ui.catalog.clone() {
-                    catalog.remove(index);
-                    self.save_remote_catalog(ui.ctx(), catalog);
-                }
-            }
-            Some(workspace_groups::Action::SshConfig) => self.remote_ui.config_dialog = true,
-            None => (),
         }
     }
     pub(super) fn remote_new(&mut self, ctx: &egui::Context) {
@@ -999,6 +1099,7 @@ impl HeditApp {
                         .is_some_and(|t| t.cancel.load(Ordering::Relaxed));
                     if cancelled {
                         self.notice = "SSH connection cancelled.".into();
+                        self.remote_ui.retry = None;
                         self.remote_ui
                             .diagnostics
                             .record(Diagnostic::SetupCancelled);
@@ -1054,7 +1155,7 @@ impl HeditApp {
                     ui.horizontal(|ui| {
                         edit = ui.button("Open SSH config…").clicked();
                         refresh = ui
-                            .add_enabled(ready, egui::Button::new("Refresh hosts"))
+                            .add_enabled(ready, egui::Button::new("Apply and refresh"))
                             .clicked();
                     });
                 });
@@ -1082,14 +1183,20 @@ impl HeditApp {
                     watch,
                     mode,
                 }) => {
-                    if mode != CatalogLoad::SyncHosts {
-                        self.remote_ui.selected_config = catalog
-                            .config
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default();
+                    match catalog {
+                        Ok(catalog) => {
+                            self.remote_ui.catalog_error = None;
+                            if mode != CatalogLoad::SyncHosts {
+                                self.remote_ui.selected_config = catalog
+                                    .config
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                            }
+                            self.remote_ui.catalog = Some(catalog);
+                        }
+                        Err(error) => self.remote_ui.catalog_error = Some(error),
                     }
-                    self.remote_ui.catalog = Some(catalog);
                     self.remote_ui.hosts = hosts;
                     self.remote_ui._host_watch = watch;
                 }
@@ -1143,9 +1250,20 @@ impl HeditApp {
                     self.remote_ui.workspace_picker = Some(picker)
                 }
                 workspace_picker::Outcome::Closed => (),
-                workspace_picker::Outcome::Open(config) => self.launch_remote(ctx, config, None),
+                workspace_picker::Outcome::Open(config) => {
+                    let config = self
+                        .remote_ui
+                        .saved_workspace(&config)
+                        .cloned()
+                        .unwrap_or(config);
+                    self.launch_remote(ctx, config, None);
+                }
                 workspace_picker::Outcome::Configure(config) => {
-                    self.remote_ui.edit(Some(&config), "")
+                    if let Some(saved) = self.remote_ui.saved_workspace(&config).cloned() {
+                        self.launch_remote(ctx, saved, None);
+                    } else {
+                        self.remote_ui.edit(Some(&config), "");
+                    }
                 }
             }
         }
@@ -1195,7 +1313,7 @@ impl HeditApp {
                         ui.horizontal(|ui| {
                             let ready = self.remote_ui.pending.is_none() && self.remote_ui.saving.is_none() && self.remote_ui.connecting.is_none();
                             connect = ui.add_enabled(ready, egui::Button::new("Open remote window")).clicked();
-                            save = ui.add_enabled(ready && self.remote_ui.catalog.is_some(), egui::Button::new("Save workspace")).clicked();
+                            save = ui.add_enabled(ready && self.remote_ui.can_save_catalog(), egui::Button::new("Save workspace")).clicked();
                         });
                     }
                 });
@@ -2189,67 +2307,38 @@ mod tests {
             frame(&ctx, &mut app, size, vec![]);
         }
         let output = frame(&ctx, &mut app, size, vec![]);
-        assert!(output.shapes.iter().any(
-            |s| text_rect(&s.shape, "devbox  →").is_some_and(|r| s.clip_rect.contains_rect(r))
-        ));
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| text_rect(&s.shape, "devbox").is_some_and(|r| s.clip_rect.contains_rect(r))));
         assert!(!output
             .shapes
             .iter()
-            .any(|s| text_rect(&s.shape, "cluster  →").is_some()));
+            .any(|s| text_rect(&s.shape, "cluster").is_some()));
     }
 
     #[test]
-    fn remote_explorer_can_import_selected_hosts_or_sync_all() {
-        use crate::app::tests::text_rect;
+    fn remote_explorer_can_show_selected_hosts_or_all_hosts() {
         let (_dir, ctx, mut app) = app();
         let size = egui::vec2(880.0, 650.0);
         app.show_remote_explorer(&ctx);
-        let click = |app: &mut HeditApp, label: &str| {
-            frame(&ctx, app, size, vec![]);
-            let output = frame(&ctx, app, size, vec![]);
-            let position = output
-                .shapes
-                .iter()
-                .find_map(|shape| text_rect(&shape.shape, label))
-                .unwrap_or_else(|| panic!("missing control {label}"))
-                .center();
-            for pressed in [true, false] {
-                frame(
-                    &ctx,
-                    app,
-                    size,
-                    vec![
-                        egui::Event::PointerMoved(position),
-                        egui::Event::PointerButton {
-                            pos: position,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: Modifiers::NONE,
-                        },
-                    ],
-                );
-            }
-        };
-        click(&mut app, "Import SSH hosts…");
+        let click = |app: &mut HeditApp, label| click_remote_control(&ctx, app, size, label);
+        let options = "SSH host options";
+        click(&mut app, options);
+        click(&mut app, "Manage visible hosts...");
         click(&mut app, "Clear selection");
         click(&mut app, "devbox");
-        click(&mut app, "Import selected");
+        click(&mut app, "Show selected");
         let imports = &app.remote_ui.catalog.as_ref().unwrap().imports;
         assert!(imports.includes("devbox"));
         assert!(!imports.includes("cluster"));
         let output = frame(&ctx, &mut app, size, vec![]);
-        assert!(output
-            .shapes
-            .iter()
-            .any(|shape| text_rect(&shape.shape, "devbox  →").is_some()));
-        assert!(!output
-            .shapes
-            .iter()
-            .any(|shape| text_rect(&shape.shape, "cluster  →").is_some()));
+        assert!(remote_text(&output, "devbox").is_some());
+        assert!(remote_text(&output, "cluster").is_none());
         assert!(!app.remote_ui.connect_choices("cluster").is_empty());
 
-        click(&mut app, "Import SSH hosts…");
-        click(&mut app, "Sync all hosts");
+        click(&mut app, "1 hidden SSH host");
+        click(&mut app, "Show all hosts");
         assert!(app
             .remote_ui
             .catalog
@@ -2257,6 +2346,196 @@ mod tests {
             .unwrap()
             .imports
             .includes("future"));
+    }
+
+    fn remote_text(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
+        output.shapes.iter().rev().find_map(|shape| {
+            crate::app::tests::text_rect(&shape.shape, label)
+                .filter(|rect| shape.clip_rect.contains(rect.center()))
+        })
+    }
+
+    fn click_remote_control(
+        ctx: &egui::Context,
+        app: &mut HeditApp,
+        size: egui::Vec2,
+        label: &str,
+    ) {
+        frame(ctx, app, size, vec![]);
+        let output = frame(ctx, app, size, vec![]);
+        let position = if label == "SSH host options" {
+            output.shapes.iter().find_map(|shape| {
+                Icon::More
+                    .matches_texture(ctx, shape.shape.texture_id())
+                    .then(|| shape.shape.visual_bounding_rect())
+            })
+        } else {
+            remote_text(&output, label)
+        }
+        .unwrap_or_else(|| panic!("missing control {label}"))
+        .center();
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                size,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn host_rows_expand_recent_folders_without_connecting() {
+        let (_dir, ctx, mut app) = app();
+        let size = egui::vec2(880.0, 650.0);
+        let mut profile = ConnectChoice::Host("devbox").config(None);
+        profile.root = "/work/reader".into();
+        app.remote_ui
+            .catalog
+            .as_mut()
+            .unwrap()
+            .remember_opened(profile, false)
+            .unwrap();
+        app.show_remote_explorer(&ctx);
+        let render = |app: &mut HeditApp| {
+            frame(&ctx, app, size, vec![]);
+            frame(&ctx, app, size, vec![])
+        };
+        assert!(remote_text(&render(&mut app), "/work/reader").is_none());
+        click_remote_control(&ctx, &mut app, size, "devbox");
+        assert!(remote_text(&render(&mut app), "/work/reader").is_some());
+        assert!(app.remote_ui.connecting.is_none());
+        assert!(app.remote_ui.pending.is_none());
+        click_remote_control(&ctx, &mut app, size, "devbox");
+        assert!(remote_text(&render(&mut app), "/work/reader").is_none());
+        app.remote_ui.query = "reader".into();
+        let output = render(&mut app);
+        assert!(remote_text(&output, "/work/reader").is_some());
+        assert!(remote_text(&output, "cluster").is_none());
+        app.remote_ui.query.clear();
+        assert!(remote_text(&render(&mut app), "/work/reader").is_none());
+    }
+
+    #[test]
+    fn browsing_a_saved_folder_retains_the_exact_endpoints_recovery_settings() {
+        let (_dir, _ctx, mut app) = app();
+        let mut saved = ConnectChoice::Host("user@DEVBOX").config(None);
+        saved.root = "/work/reader".into();
+        saved.managed = false;
+        saved.target.helper = "/private/helper".into();
+        saved.target.state = "/private/journal".into();
+        app.remote_ui
+            .catalog
+            .as_mut()
+            .unwrap()
+            .remember(saved.clone())
+            .unwrap();
+
+        let mut chosen = ConnectChoice::Host("user@devbox").config(None);
+        chosen.root.clone_from(&saved.root);
+        assert!(app.remote_ui.saved_workspace(&chosen) == Some(&saved));
+        chosen.target.port = 2222;
+        assert!(app.remote_ui.saved_workspace(&chosen).is_none());
+        chosen.target.port = 0;
+        chosen.root = "/work/other".into();
+        assert!(app.remote_ui.saved_workspace(&chosen).is_none());
+    }
+
+    fn finish_discovery(app: &mut HeditApp, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.remote_ui.loading.is_some() {
+            app.remote_controls(ctx);
+            assert!(Instant::now() < deadline, "SSH discovery did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn ssh_discovery_still_refreshes_hosts_when_the_catalog_cannot_be_read() {
+        let (dir, ctx, mut app) = app();
+        let settings = dir.path().join("settings");
+        std::fs::create_dir(&settings).unwrap();
+        app.settings_files.dir = Some(settings.clone());
+        let config = dir.path().join("ssh-config");
+        std::fs::write(&config, "Host refreshed\n").unwrap();
+        app.remote_ui.catalog.as_mut().unwrap().config = Some(config.clone());
+        let catalog_path = settings.join("ssh-workspaces.json");
+        std::fs::write(&catalog_path, "invalid JSON").unwrap();
+        app.load_remote_catalog(&ctx, CatalogLoad::Read);
+        finish_discovery(&mut app, &ctx);
+        assert_eq!(app.remote_ui.hosts.aliases, ["refreshed"]);
+        assert_eq!(app.remote_ui.ssh_config(), Some(config));
+        assert!(app.remote_ui.catalog_error.is_some());
+        assert!(!app.remote_ui.can_save_catalog());
+        app.save_remote_catalog(&ctx, Catalog::default());
+        assert_eq!(
+            std::fs::read_to_string(catalog_path).unwrap(),
+            "invalid JSON"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_ssh_config_does_not_replace_the_active_config() {
+        let (dir, ctx, mut app) = app();
+        let config = dir.path().join("active-config");
+        std::fs::write(&config, "Host devbox\n").unwrap();
+        app.remote_ui.selected_config = config.to_string_lossy().into_owned();
+        app.load_remote_catalog(&ctx, CatalogLoad::ApplyConfig);
+        finish_discovery(&mut app, &ctx);
+        app.remote_ui.selected_config = dir
+            .path()
+            .join("missing-config")
+            .to_string_lossy()
+            .into_owned();
+        app.load_remote_catalog(&ctx, CatalogLoad::ApplyConfig);
+        finish_discovery(&mut app, &ctx);
+        assert_eq!(app.remote_ui.hosts.aliases, ["devbox"]);
+        assert_eq!(app.remote_ui.ssh_config(), Some(config));
+        assert!(app
+            .error
+            .as_deref()
+            .is_some_and(|message| message.starts_with("Cannot read the selected SSH config")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_explorer_updates_when_a_config_parent_symlink_changes() {
+        use std::os::unix::fs::symlink;
+        let (dir, ctx, mut app) = app();
+        for (folder, alias) in [("old", "first"), ("new", "second")] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+            std::fs::write(
+                dir.path().join(folder).join("config"),
+                format!("Host {alias}\n"),
+            )
+            .unwrap();
+        }
+        let active = dir.path().join("ssh");
+        let next = dir.path().join("replacement");
+        symlink("old", &active).unwrap();
+        symlink("new", &next).unwrap();
+        app.remote_ui.selected_config = active.join("config").to_string_lossy().into_owned();
+        app.load_remote_catalog(&ctx, CatalogLoad::ApplyConfig);
+        finish_discovery(&mut app, &ctx);
+        assert_eq!(app.remote_ui.hosts.aliases, ["first"]);
+        std::fs::rename(next, active).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.remote_ui.hosts.aliases != ["second"] {
+            app.remote_controls(&ctx);
+            assert!(
+                Instant::now() < deadline,
+                "the config symlink replacement was missed"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -2490,7 +2769,7 @@ mod tests {
         let row = output
             .shapes
             .iter()
-            .find_map(|s| text_rect(&s.shape, "devbox  →"))
+            .find_map(|s| text_rect(&s.shape, "devbox"))
             .unwrap();
         for pressed in [true, false] {
             frame(

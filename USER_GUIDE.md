@@ -192,24 +192,26 @@ handles files, search, recovery, and any trusted Git, build, or shell commands.
 
 ### Connect
 
-Choose **Connect via SSH…** in the Command Palette or **+ Connect…** in
-Remote Explorer. Search for a hostname, SSH alias, `user@host`, or saved path.
-Use the arrow keys and **Enter** to connect. A host opens its home directory.
-A saved workspace opens its saved folder.
+Open **Remote Explorer** to see aliases from your SSH configuration. Expand a
+host to see its saved folders, with the most recently opened folder first.
+Select a folder to reopen it in a new window. Use **Connect via SSH** from the
+toolbar or Command Palette to enter a hostname, alias, or `user@host`.
 
-<!-- docs-screenshot docs/images/ssh.png | Remote Explorer with SSH hosts and saved workspaces -->
+<!-- docs-screenshot docs/images/ssh.png | Remote Explorer with saved folders under their SSH hosts -->
 
 | In Remote Explorer | Use it to |
 | --- | --- |
-| **Import SSH hosts…** | Show all aliases with **Sync all hosts** (default), or keep a list with **Import selected**. The picker can find every discovered alias. |
-| **Reopen last workspace** | Restore tabs and the active file from the last successful host session. |
-| **Choose remote folder…** | Preview directories before opening a workspace or acquiring a writer. Each workspace has its own recovery directory. |
-| **Connection settings…** | Choose a workspace and override the user, port, trusted config, or private recovery directory. Manual helpers need absolute helper and recovery paths. |
-| **SSH configuration…** | Open or refresh SSH config. hedit reads user, system, and included config for aliases. OpenSSH resolves the options at connection time. |
+| **Open remote home in a new window** | Connect to a configured host from its row. Use a saved folder to restore that workspace's tabs and active file. |
+| **Browse folders** | Preview directories on a host and choose a workspace. Reopening a saved folder uses its saved recovery directory. |
+| **Refresh SSH hosts** | Read the active config again. hedit also checks included files for changes. |
+| **SSH configuration...** | Open the local config or apply a different absolute config path. Use the default to read user and system config. |
+| **Manage visible hosts...** | Show all aliases (the default) or select which ones appear. The Connect picker can still find every discovered alias. |
+| **Connection settings...** | Right-click a host or folder to override its user, port, trusted config, or private recovery directory. Manual helpers need absolute helper and recovery paths. |
 
-Use trusted SSH config files. Alias discovery skips wildcard and negated entries
-and reads configuration without executing `Match exec`. Saved aliases follow
-changes to SSH config. Removing an alias hides it until it returns.
+Alias discovery reads `Host` and `Include` directives without executing `Match
+exec`. Wildcard and negated host selectors are skipped. OpenSSH resolves the
+options when you connect. If aliases are missing, expand **SSH configuration
+warnings** to see problems reading config files or reaching discovery limits.
 
 Verify the host key with OpenSSH first. Automatic setup transfers the
 matching helper to a non-root account with safe directory permissions. hedit

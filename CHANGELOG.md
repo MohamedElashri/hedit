@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Show SSH hosts in a collapsible tree with saved folders, separate browse and connect actions, and a fixed search and refresh toolbar.
+
+### Fixed
+
+- Discover SSH aliases through nested includes and retargeted configuration symlinks. Report skipped aliases and keep host discovery available when saved SSH settings cannot be read.
+- Reuse the saved recovery directory when browsing to an existing SSH workspace.
+
 ## [0.8.6] - 2026-12-25
 
 ### Added

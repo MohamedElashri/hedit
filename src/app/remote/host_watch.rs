@@ -94,6 +94,17 @@ impl HostWatch {
                 }
             }
         }
+        self.watch_entry(path);
+        // Watching the resolved directory alone misses replacement of a
+        // symlink in the original path, such as a dotfiles-managed .ssh.
+        for ancestor in path.ancestors().skip(1) {
+            if fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_symlink()) {
+                self.watch_entry(ancestor);
+            }
+        }
+    }
+
+    fn watch_entry(&mut self, path: &Path) {
         // Watch the containing directory so replacing a config atomically
         // keeps working. For a missing path, watch its first missing component.
         for ancestor in path.ancestors().skip(1) {
@@ -120,12 +131,18 @@ impl HostWatch {
     }
 
     fn watch(&mut self, directory: PathBuf) {
-        if self.directories.insert(directory.clone()) {
-            self.paths.lock().unwrap().entries.insert(directory.clone());
-            self.incomplete |= self
-                .watcher
-                .watch(&directory, notify::RecursiveMode::NonRecursive)
-                .is_err();
+        if self.directories.contains(&directory) {
+            return;
         }
+        if self.directories.len() >= MAX_PATHS {
+            self.incomplete = true;
+            return;
+        }
+        self.directories.insert(directory.clone());
+        self.paths.lock().unwrap().entries.insert(directory.clone());
+        self.incomplete |= self
+            .watcher
+            .watch(&directory, notify::RecursiveMode::NonRecursive)
+            .is_err();
     }
 }

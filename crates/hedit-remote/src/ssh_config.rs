@@ -1,7 +1,7 @@
 //! Bounded, read-only host discovery. OpenSSH remains responsible for resolving
 //! Host/Match options at connection time. Discovery never executes Match exec.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -30,47 +30,83 @@ pub fn discover_with(
     home: &Path,
     observe: impl FnMut(&Path, WatchScope),
 ) -> Hosts {
-    let mut scan = Scan {
-        home,
-        observe,
-        files: 0,
-        bytes: 0,
-        seen: BTreeSet::new(),
-        aliases: BTreeSet::new(),
-        warnings: vec![],
-    };
+    let mut scan = Scan::new(home, observe);
+    let user_directory = home.join(".ssh");
+    let user = IncludeScope::User(&user_directory);
     if let Some(path) = config {
-        scan.file(path, 0, false);
+        scan.file(path, 0, false, user);
     } else {
-        scan.file(&home.join(".ssh/config"), 0, true);
+        scan.file(&user_directory.join("config"), 0, true, user);
         #[cfg(unix)]
-        scan.file(Path::new("/etc/ssh/ssh_config"), 0, true);
+        {
+            let system = Path::new("/etc/ssh");
+            scan.file(
+                &system.join("ssh_config"),
+                0,
+                true,
+                IncludeScope::System(system),
+            );
+        }
         #[cfg(windows)]
         if let Some(program_data) = std::env::var_os("PROGRAMDATA") {
-            scan.file(&PathBuf::from(program_data).join("ssh/ssh_config"), 0, true);
+            let system = PathBuf::from(program_data).join("ssh");
+            scan.file(
+                &system.join("ssh_config"),
+                0,
+                true,
+                IncludeScope::System(&system),
+            );
         }
     }
-    Hosts {
-        aliases: scan.aliases.into_iter().collect(),
-        warnings: scan.warnings,
-    }
+    scan.finish()
 }
+
+#[derive(Clone, Copy)]
+enum IncludeScope<'a> {
+    User(&'a Path),
+    System(&'a Path),
+}
+
 struct Scan<'a, F> {
     home: &'a Path,
     observe: F,
     files: usize,
     bytes: usize,
-    seen: BTreeSet<PathBuf>,
-    aliases: BTreeSet<String>,
+    seen: BTreeSet<(PathBuf, bool)>,
+    aliases: BTreeMap<String, String>,
     warnings: Vec<String>,
+    limited: bool,
 }
-impl<F: FnMut(&Path, WatchScope)> Scan<'_, F> {
-    fn file(&mut self, path: &Path, depth: usize, optional: bool) {
+impl<'a, F: FnMut(&Path, WatchScope)> Scan<'a, F> {
+    fn new(home: &'a Path, observe: F) -> Self {
+        Self {
+            home,
+            observe,
+            files: 0,
+            bytes: 0,
+            seen: BTreeSet::new(),
+            aliases: BTreeMap::new(),
+            warnings: vec![],
+            limited: false,
+        }
+    }
+
+    fn finish(mut self) -> Hosts {
+        if self.limited {
+            self.warnings
+                .push("SSH config discovery limit reached. Some aliases may be missing.".into());
+        }
+        let mut aliases: Vec<_> = self.aliases.into_values().collect();
+        aliases.sort_unstable();
+        Hosts {
+            aliases,
+            warnings: self.warnings,
+        }
+    }
+
+    fn file(&mut self, path: &Path, depth: usize, optional: bool, scope: IncludeScope<'_>) {
         if self.files >= 128 || depth > 8 || self.bytes >= 1024 * 1024 {
-            if self.warnings.is_empty() {
-                self.warnings
-                    .push("SSH config discovery limit reached.".into());
-            }
+            self.limited = true;
             return;
         }
         (self.observe)(path, WatchScope::Entry);
@@ -87,7 +123,10 @@ impl<F: FnMut(&Path, WatchScope)> Scan<'_, F> {
                 return;
             }
         };
-        if !self.seen.insert(path.clone()) {
+        if !self
+            .seen
+            .insert((path.clone(), matches!(scope, IncludeScope::User(_))))
+        {
             return;
         }
         self.files += 1;
@@ -112,6 +151,16 @@ impl<F: FnMut(&Path, WatchScope)> Scan<'_, F> {
                 return;
             }
         };
+        let text = if let Some(text) = text.strip_prefix('\u{feff}') {
+            self.warnings.push(format!(
+                "{}: Save as UTF-8 without a byte order mark so OpenSSH can read this config.",
+                path.display()
+            ));
+            text
+        } else {
+            &text
+        };
+        let mut warned_system_tilde = false;
         for line in text.lines() {
             let fields = tokens(line);
             let Some(key) = fields.first() else {
@@ -120,26 +169,37 @@ impl<F: FnMut(&Path, WatchScope)> Scan<'_, F> {
             if key.eq_ignore_ascii_case("host") {
                 for alias in &fields[1..] {
                     // Pattern and negated entries are selectors, not destinations.
-                    if self.aliases.len() < 512 && valid_alias(alias) {
-                        self.aliases.insert(alias.clone());
+                    if valid_alias(alias) {
+                        let key = alias.to_ascii_lowercase();
+                        if self.aliases.len() == 512 && !self.aliases.contains_key(&key) {
+                            self.limited = true;
+                        } else {
+                            self.aliases.entry(key).or_insert_with(|| alias.clone());
+                        }
                     }
                 }
             } else if key.eq_ignore_ascii_case("include") {
                 for pattern in &fields[1..] {
-                    let expanded = if let Some(tail) = pattern.strip_prefix("~/") {
-                        self.home.join(tail)
-                    } else {
-                        let p = PathBuf::from(pattern);
-                        if p.is_absolute() {
-                            p
-                        } else if path.starts_with("/etc/ssh") {
-                            Path::new("/etc/ssh").join(p)
-                        } else {
-                            self.home.join(".ssh").join(p)
+                    // OpenSSH keeps the top-level configuration's scope when
+                    // resolving includes, even across absolute paths and symlinks.
+                    let expanded = match scope {
+                        IncludeScope::User(base) => pattern
+                            .strip_prefix("~/")
+                            .map_or_else(|| base.join(pattern), |tail| self.home.join(tail)),
+                        IncludeScope::System(_) if pattern.starts_with('~') => {
+                            if !warned_system_tilde {
+                                self.warnings.push(format!(
+                                    "{}: Use an absolute or system-relative SSH Include path.",
+                                    path.display()
+                                ));
+                                warned_system_tilde = true;
+                            }
+                            continue;
                         }
+                        IncludeScope::System(base) => base.join(pattern),
                     };
                     for included in expand(&expanded, &mut self.observe) {
-                        self.file(&included, depth + 1, true);
+                        self.file(&included, depth + 1, true, scope);
                     }
                 }
             }
@@ -274,6 +334,64 @@ mod tests {
         assert!(hosts.warnings.is_empty(), "{:?}", hosts.warnings);
         assert!(!dir.path().join("should-never-run").exists());
     }
+
+    #[test]
+    fn nested_includes_keep_the_top_level_config_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let user = home.join(".ssh");
+        let system = directory.path().join("system");
+        let external = directory.path().join("shared-config");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&system).unwrap();
+        std::fs::write(&external, "Include nested.conf\n").unwrap();
+        let external_path = external.to_string_lossy().replace('\\', "/");
+        let config = format!("Include \"{external_path}\"\n");
+        std::fs::write(user.join("config"), &config).unwrap();
+        std::fs::write(system.join("ssh_config"), &config).unwrap();
+        std::fs::write(user.join("nested.conf"), "Host user-nested\n").unwrap();
+        std::fs::write(system.join("nested.conf"), "Host system-nested\n").unwrap();
+
+        let mut scan = Scan::new(&home, |_, _| {});
+        scan.file(&user.join("config"), 0, false, IncludeScope::User(&user));
+        scan.file(
+            &system.join("ssh_config"),
+            0,
+            false,
+            IncludeScope::System(&system),
+        );
+        let hosts = scan.finish();
+        assert_eq!(hosts.aliases, ["system-nested", "user-nested"]);
+        assert!(hosts.warnings.is_empty(), "{:?}", hosts.warnings);
+
+        // Selecting another file with ssh -F still uses per-user resolution.
+        let selected = discover(Some(&system.join("ssh_config")), &home);
+        assert_eq!(selected.aliases, ["user-nested"]);
+    }
+
+    #[test]
+    fn reports_an_encoding_problem_and_deduplicates_aliases_by_case() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config");
+        std::fs::write(&config, "\u{feff}Host DevBox\nHost devbox OTHER\n").unwrap();
+        let hosts = discover(Some(&config), directory.path());
+        assert_eq!(hosts.aliases, ["DevBox", "OTHER"]);
+        assert!(hosts.warnings[0].contains("without a byte order mark"));
+    }
+
+    #[test]
+    fn reports_when_the_alias_budget_omits_hosts() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config");
+        let text: String = (0..513)
+            .map(|index| format!("Host box-{index}\n"))
+            .collect();
+        std::fs::write(&config, text).unwrap();
+        let hosts = discover(Some(&config), directory.path());
+        assert_eq!(hosts.aliases.len(), 512);
+        assert!(hosts.warnings[0].contains("discovery limit reached"));
+    }
+
     #[test]
     fn selected_missing_or_oversized_config_reports_a_problem() {
         let dir = tempfile::tempdir().unwrap();
