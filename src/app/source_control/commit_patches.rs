@@ -85,12 +85,12 @@ impl HeditApp {
             .filter(|(commit, _)| commit == oid)
             .map(|(_, index)| *index);
         let Some(index) = current else {
-            if ui
-                .add_enabled(
-                    !state.pending && !state.files.is_empty(),
-                    egui::Button::new("View all changed files").small(),
-                )
-                .clicked()
+            if controls::compact_button_enabled(
+                ui,
+                "View all changed files",
+                !state.pending && !state.files.is_empty(),
+            )
+            .clicked()
             {
                 state.commit_patches.showing = Some((oid.to_owned(), 0));
                 state.request(ctx, None);
@@ -100,25 +100,17 @@ impl HeditApp {
         let pages = state.files.len().div_ceil(FILES_PER_PAGE);
         let mut next = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Back to file list").clicked() {
+            if controls::compact_button(ui, "Back to file list").clicked() {
                 state.commit_patches.showing = None;
             }
             if pages > 1 {
                 ui.label(format!("Page {} of {pages}", index + 1));
-                if ui
-                    .add_enabled(
-                        index > 0 && !state.pending,
-                        egui::Button::new("Previous").small(),
-                    )
+                if controls::compact_button_enabled(ui, "Previous", index > 0 && !state.pending)
                     .clicked()
                 {
                     next = Some(index - 1);
                 }
-                if ui
-                    .add_enabled(
-                        index + 1 < pages && !state.pending,
-                        egui::Button::new("Next").small(),
-                    )
+                if controls::compact_button_enabled(ui, "Next", index + 1 < pages && !state.pending)
                     .clicked()
                 {
                     next = Some(index + 1);
@@ -154,7 +146,7 @@ impl HeditApp {
                         .id_salt(path)
                         .default_open(file_index == 0)
                         .show(ui, |ui| {
-                            if ui.small_button("Open full diff").clicked() {
+                            if controls::compact_button(ui, "Open full diff").clicked() {
                                 open = Some(path.clone());
                             }
                             match patch {

@@ -52,6 +52,9 @@ impl HeditApp {
         self.sync_review_group();
         self.apply_workbench_style(ctx);
         root.reset_style();
+        // The gaps and rounded corners between panels share one canvas.
+        root.painter()
+            .rect_filled(root.max_rect(), 0, self.theme.panel.color());
         let remote = self.workspace.remote.clone();
         let status = remote.as_deref().map(super::remote::MenuStatus::from);
         self.top_menu_bar(root, status.as_ref());
@@ -71,10 +74,11 @@ impl HeditApp {
         let mut open_menu = None;
         let mut menu_opener = None;
         egui::Panel::top("menu-bar")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(self.theme.panel.color())
-                    .inner_margin(egui::Margin::symmetric(8, 1)),
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
             )
             .show(root, |ui| {
                 self.menu_band(ui, ssh, |app, ui| {
@@ -303,6 +307,9 @@ impl HeditApp {
                             menu_opener = Some(response.id);
                         }
                     }
+                    if app.toolbar_save(ui) {
+                        action = Some(Command::Save);
+                    }
                 });
             });
         if self.open_menu != open_menu {
@@ -318,6 +325,41 @@ impl HeditApp {
         }
     }
 
+    fn toolbar_save(&self, ui: &mut egui::Ui) -> bool {
+        // Give the menus and SSH connection controls priority on narrow windows.
+        let remaining = ui.available_size_before_wrap().x;
+        if remaining < controls::ACTION_WIDTH + ui.spacing().item_spacing.x
+            || self.closing
+            || self.distraction_free
+            || self.transient_overlay_open()
+        {
+            return false;
+        }
+        let enabled = self.command_enabled(Command::Save);
+        let label = Command::Save.label();
+        let id = self.active().view.id;
+        // A release after switching documents must not save the new tab.
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt(("toolbar-save", id))
+                .max_rect(ui.available_rect_before_wrap())
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                if self.active().page.info.dirty || self.notebooks.dirty(id) {
+                    controls::primary_button(ui, &self.theme, label, enabled)
+                } else {
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = self.theme.elevated.color();
+                    ui.visuals_mut().widgets.active.bg_stroke =
+                        egui::Stroke::new(1.0, self.theme.accent.color());
+                    controls::secondary_button(ui, label, enabled)
+                }
+            },
+        )
+        .inner
+        .on_hover_text(self.shortcut_text(Command::Save))
+        .clicked()
+    }
+
     fn menu_band(
         &mut self,
         ui: &mut egui::Ui,
@@ -325,189 +367,55 @@ impl HeditApp {
         titles: impl FnOnce(&mut Self, &mut egui::Ui),
     ) {
         egui::MenuBar::new().ui(ui, |ui| {
+            let row_height = ui.spacing().interact_size.y;
+            let menus = |app: &mut Self, ui: &mut egui::Ui| {
+                // Tighten gaps before wrapping. Keep the menu hit areas and
+                // the height of the editor below them at ordinary text sizes.
+                if ui.available_width() < 40.0 * app.settings.ui_font_size {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), row_height),
+                    egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                    |ui| titles(app, ui),
+                );
+            };
             if let Some(ssh) = ssh {
                 // Reserve space for SSH status before laying out the ordinary menus.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    let row_height = ui.spacing().interact_size.y;
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), row_height),
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| self.remote_menu(ui, ssh),
                     );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), row_height),
-                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
-                        |ui| titles(self, ui),
-                    );
+                    menus(self, ui);
                 });
             } else {
-                titles(self, ui);
+                menus(self, ui);
             }
         });
     }
 
     fn tabs(&mut self, root: &mut egui::Ui) {
-        let context = root.ctx().clone();
-        let ctx = &context;
         if !self.settings.show_tab_bar || self.distraction_free || self.panes.mode != 0 {
             return;
         }
-        let mut select = None;
-        let mut close = None;
-        let mut action = None;
-        let mut reorder = None;
-        let mut promote = None;
         egui::Panel::top("tabs")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(self.theme.panel.color())
                     .inner_margin(egui::Margin {
                         left: 6,
                         right: 6,
-                        top: 2,
-                        bottom: 0,
+                        top: 0,
+                        bottom: 4,
                     }),
             )
             .show(root, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("tab-strip")
-                    .show_viewport(ui, |ui, viewport| {
-                        self.tab_strip.sync(ui, &self.workspace);
-                        let prefix = self.git_pinned_tabs_width();
-                        let visible = self
-                            .tab_strip
-                            .visible(viewport.translate(egui::vec2(-prefix, 0.0)));
-                        let total = self.tab_strip.width();
-                        let active = self.workspace.active;
-                        let origin = ui.cursor().min + egui::vec2(prefix, 0.0);
-                        let pdf_selected = self.showing_pdf();
-                        if !pdf_selected
-                            && self.tab_strip.reveal(
-                                self.active().view.id,
-                                active,
-                                viewport.width(),
-                            )
-                        {
-                            ui.scroll_to_rect(
-                                egui::Rect::from_min_max(
-                                    origin + egui::vec2(self.tab_strip.offset(active), 0.0),
-                                    origin
-                                        + egui::vec2(
-                                            self.tab_strip.offset(active + 1),
-                                            self.tab_strip.height(),
-                                        ),
-                                ),
-                                None,
-                            );
-                        }
-                        ui.set_min_size(egui::vec2(
-                            total + 28.0 + self.git_review_tabs_width(),
-                            self.tab_strip.height(),
-                        ));
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        ui.horizontal(|ui| {
-                            if prefix > 0.0 {
-                                self.git_review_tabs(ui, self.panes.focused, true);
-                            }
-                            ui.add_space(self.tab_strip.offset(visible.start));
-                            for index in visible.clone() {
-                                let buffer = &self.workspace.open[index];
-                                let id = buffer.view.id;
-                                let active = index == self.workspace.active
-                                    && !self.source_control.open
-                                    && !pdf_selected
-                                    && !self.showing_pinned_search();
-                                let shown = ui
-                                    .push_id((id, buffer.page.info.id), |ui| {
-                                        self.document_tab(
-                                            ui,
-                                            index,
-                                            active,
-                                            self.workspace.can_close(index),
-                                            false,
-                                        )
-                                    })
-                                    .inner;
-                                if shown.dragged {
-                                    self.quality.tab_drag = Some(id);
-                                }
-                                if shown.promoted {
-                                    promote = Some(id);
-                                }
-                                if shown.selected {
-                                    select = Some(index);
-                                }
-                                if shown.closed {
-                                    close = Some(index);
-                                }
-                                if let Some(command) = shown.command {
-                                    if command != Command::Shelf {
-                                        select = Some(index);
-                                    }
-                                    action = Some(command);
-                                }
-                                if let Some((id, _)) = self.take_tab_drop_at(ui, shown.rect) {
-                                    reorder = Some((id, index));
-                                }
-                                if self.tab_strip.measured(index, shown.rect.width()) {
-                                    ui.ctx().request_repaint();
-                                }
-                            }
-                            ui.add_space(total - self.tab_strip.offset(visible.end));
-                            self.pdf_tabs(ui, self.panes.focused);
-                            self.pinned_search_tab_strip(ui);
-                            if self.source_control.review_tab {
-                                self.git_review_tabs(ui, self.panes.focused, false);
-                            }
-
-                            if ui
-                                .add_enabled_ui(!self.jobs.is_running() && !self.closing, |ui| {
-                                    hedit::icons::button(ui, hedit::icons::Icon::Add, "New file")
-                                })
-                                .inner
-                                .on_hover_text(format!(
-                                    "New file · {}",
-                                    self.shortcut_text(Command::New)
-                                ))
-                                .clicked()
-                            {
-                                action = Some(Command::New);
-                            }
-                        });
-                    });
+                let group = self.panes.focused;
+                self.group_tabs(ui, group, group, self.workspace.active);
             });
-        if !self.jobs.is_running() && !self.closing {
-            if let Some(id) = promote {
-                self.quality.promote_preview(id);
-            }
-            if let Some((id, target)) = reorder {
-                let active = self.active().view.id;
-                if let Some(source) = self.workspace.open.iter().position(|b| b.view.id == id) {
-                    let buffer = self.workspace.open.remove(source);
-                    self.workspace
-                        .open
-                        .insert(target.min(self.workspace.open.len()), buffer);
-                    self.workspace.active = self
-                        .workspace
-                        .open
-                        .iter()
-                        .position(|b| b.view.id == active)
-                        .unwrap_or(0);
-                    self.changed();
-                }
-                self.quality.tab_drag = None;
-            }
-            if let Some(index) = select {
-                self.select_tab(index);
-                self.focus_editor = true;
-            }
-            if let Some(index) = close {
-                self.request_tab_close(ctx, self.workspace.open[index].view.id);
-            }
-            if let Some(command) = action {
-                self.execute(ctx, command);
-            }
-        }
     }
     fn status_bar(&mut self, root: &mut egui::Ui) {
         if !self.settings.show_status_bar || self.distraction_free {
@@ -518,18 +426,31 @@ impl HeditApp {
         let mut status_action = None;
         let notebook = self.notebook_visible();
         egui::Panel::bottom("status")
+            .resizable(false)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(self.theme.panel.color())
-                    .inner_margin(egui::Margin::symmetric(10, 0)),
+                    .fill(self.theme.elevated.color())
+                    .corner_radius(16)
+                    .outer_margin(egui::Margin::symmetric(6, 4))
+                    .inner_margin(egui::Margin::symmetric(10, 1)),
             )
             .show(root, |ui| {
                 let compact = ui.available_width() < 65.0 * metrics.font;
                 let icon_only = ui.available_width() < 46.0 * metrics.font;
+                let separate_row = !notebook && ui.available_width() < 32.0 * metrics.font;
                 ui.spacing_mut().item_spacing.x = metrics.gap;
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Keep Notifications and Status reachable instead of clipping
+                // them behind the file controls on a narrow, scaled window.
+                if separate_row {
+                    ui.horizontal_wrapped(|ui| {
+                        self.status_menus(ui, &mut status_action);
+                        self.language_menu(ui);
+                    });
+                }
+                let status_row = |ui: &mut egui::Ui| {
                     self.recovery_status(ui, icon_only);
-                    if !notebook {
+                    if !notebook && !separate_row {
                         self.language_menu(ui);
                         self.status_menus(ui, &mut status_action);
                     }
@@ -545,7 +466,7 @@ impl HeditApp {
                         self.notification_button(ui);
                         if self.jobs.is_running() {
                             ui.spinner();
-                            if ui.small_button("Cancel").clicked() {
+                            if controls::compact_button(ui, "Cancel").clicked() {
                                 self.jobs.cancel();
                             }
                         }
@@ -630,7 +551,13 @@ impl HeditApp {
                             .on_hover_text(&self.notice);
                         }
                     });
-                });
+                };
+                // A previous two-row layout must not hold the panel open after a resize.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), metrics.control),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    status_row,
+                );
             });
         if let Some(command) = status_action {
             self.execute(&ctx, command);
@@ -639,7 +566,7 @@ impl HeditApp {
 
     fn status_services(&mut self, ui: &mut egui::Ui, notebook: bool) {
         if let Some(count) = self.plugin_services.summary() {
-            if ui.small_button(format!("Extensions · {count}")).clicked() {
+            if controls::compact_button(ui, format!("Extensions · {count}")).clicked() {
                 self.plugin_services.open = true;
             }
         }
@@ -660,12 +587,20 @@ impl HeditApp {
             }
             Some(_) => ("Recovery durable on SSH host", false),
             None if self.checkpoint_error.is_some() => ("Recovery failed, retry needed", true),
-            None if self.closing => ("Finishing recovery", true),
-            None if self.checkpoint_pending => ("Checkpointing", true),
-            None if self.persisted == self.generation => ("Recovery up to date", false),
-            None => ("Recovery pending", true),
+            None if self.checkpoint_pending => ("Saving open tabs", false),
+            None if self.persisted == self.generation && !self.project_checkpoint_due => {
+                ("Open tabs saved in this session", false)
+            }
+            None => ("Session changes pending", false),
         };
-        let icon = if warning { Icon::Warning } else { Icon::Check };
+        // Normal edits should never flash a warning or suggest a file was saved.
+        let icon = if warning {
+            Icon::Warning
+        } else if self.workspace.remote.is_some() {
+            Icon::Check
+        } else {
+            Icon::Files
+        };
         let hint = format!("{label}. Open Recovery settings.");
         let response = if icon_only {
             icons::button(ui, icon, &hint)
@@ -687,7 +622,7 @@ impl HeditApp {
     }
     /// Indentation, line ending, and encoding, each clickable, like Sublime.
     fn status_menus(&self, ui: &mut egui::Ui, action: &mut Option<Command>) {
-        let muted = controls::readable_text(&self.theme, self.theme.muted, self.theme.panel);
+        let muted = controls::readable_text(&self.theme, self.theme.muted, self.theme.elevated);
         let small = |text: String| {
             egui::Button::new(
                 RichText::new(text)
@@ -787,7 +722,7 @@ impl HeditApp {
         } else {
             self.theme.muted
         };
-        let color = controls::readable_text(&self.theme, color, self.theme.panel);
+        let color = controls::readable_text(&self.theme, color, self.theme.elevated);
         let icon = hedit::icons::Icon::ChevronDown.texture(ui.ctx(), 12.0);
         let chevron = egui::Image::new((icon.id(), egui::Vec2::splat(12.0))).tint(color);
         let response = ui.add(
@@ -976,6 +911,7 @@ impl HeditApp {
         }
         let theme = self.theme.clone();
         egui::Panel::left("buffers")
+            .show_separator_line(false)
             .default_size(220.0)
             .min_size(140.0)
             .max_size(360.0)
@@ -1001,7 +937,7 @@ impl HeditApp {
                         egui::Button::new(
                             RichText::new(format!(
                                 "CLOSED FILES    {}",
-                                self.workspace.closed.len()
+                                self.workspace.closed.len() + self.workspace.recently_closed.len()
                             ))
                             .size(hedit::ui_style::Metrics::for_ui(ui).small)
                             .color(theme.muted.color()),
@@ -1048,8 +984,12 @@ impl HeditApp {
                 // few pixels can grow a narrow panel beyond the viewport.
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Find");
-                    let width = (ui.available_width() - 225.0).max(100.0);
+                    let label = ui.label("Find");
+                    let reserve = controls::action_width(ui, "Find next")
+                        + controls::action_width(ui, "Replace")
+                        + ui.spacing().interact_size.y
+                        + 4.0 * ui.spacing().item_spacing.x;
+                    let width = (ui.available_width() - reserve).max(100.0);
                     let input_id = egui::Id::unique(FIND_INPUT);
                     let step = find_field_step(ctx, input_id);
                     let response = bidi_view::field(ui, &mut self.query, |edit| {
@@ -1057,7 +997,8 @@ impl HeditApp {
                             .return_key(None)
                             .desired_width(width)
                             .hint_text("Search text or regular expression")
-                    });
+                    })
+                    .labelled_by(label.id);
                     if response.changed() {
                         self.find_as_you_type(ctx);
                     }
@@ -1065,13 +1006,13 @@ impl HeditApp {
                         response.request_focus();
                         self.find_focus = false;
                     }
-                    wrap_search_control(ui, "Find next", 0.0);
-                    let clicked = ui
-                        .add_enabled(
-                            !self.jobs.is_running() && !self.closing,
-                            egui::Button::new("Find next"),
-                        )
-                        .clicked();
+                    let clicked = controls::primary_button(
+                        ui,
+                        &self.theme,
+                        "Find next",
+                        !self.jobs.is_running() && !self.closing,
+                    )
+                    .clicked();
                     if let Some(previous) = clicked.then_some(false).or(step) {
                         self.step_find_from_panel(ctx, previous);
                     }
@@ -1101,13 +1042,12 @@ impl HeditApp {
                     if selection_changed.inner {
                         self.find_as_you_type(ctx);
                     }
-                    wrap_search_control(ui, "Previous", 0.0);
-                    if ui
-                        .add_enabled(
-                            !self.jobs.is_running() && !self.closing,
-                            egui::Button::new("Previous"),
-                        )
-                        .clicked()
+                    if controls::secondary_button(
+                        ui,
+                        "Previous",
+                        !self.jobs.is_running() && !self.closing,
+                    )
+                    .clicked()
                     {
                         self.step_find_from_panel(ctx, true);
                     }
@@ -1119,18 +1059,8 @@ impl HeditApp {
                 if self.replace_open {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("With");
-                        let buttons = ["Replace selected", "Replace all"].map(|label| {
-                            egui::WidgetText::from(label).into_galley(
-                                ui,
-                                Some(egui::TextWrapMode::Extend),
-                                f32::INFINITY,
-                                egui::TextStyle::Button,
-                            )
-                        });
-                        let button_width: f32 = buttons
-                            .iter()
-                            .map(|text| text.size().x + 2.0 * ui.spacing().button_padding.x)
-                            .sum();
+                        let button_width = controls::action_width(ui, "Replace selected")
+                            + controls::action_width(ui, "Replace all");
                         let margin = egui::Margin::symmetric(4, 2);
                         let width = (ui.available_width()
                             - button_width
@@ -1145,28 +1075,27 @@ impl HeditApp {
                                 .desired_width(width)
                                 .margin(margin)
                                 .hint_text("Replacement text")
-                        });
+                        })
+                        .accessible_name("Replace with");
                         if let Some(previous) = step {
                             self.step_find_from_panel(ctx, previous);
                         }
-                        wrap_search_control(ui, "Replace selected", 0.0);
-                        if ui
-                            .add_enabled(
-                                self.command_enabled(Command::Replace),
-                                egui::Button::new(buttons[0].clone()),
-                            )
-                            .clicked()
+                        if controls::secondary_button(
+                            ui,
+                            "Replace selected",
+                            self.command_enabled(Command::Replace),
+                        )
+                        .clicked()
                         {
                             self.replace_selection();
                             self.focus_editor = false;
                         }
-                        wrap_search_control(ui, "Replace all", 0.0);
-                        if ui
-                            .add_enabled(
-                                self.command_enabled(Command::Replace),
-                                egui::Button::new(buttons[1].clone()),
-                            )
-                            .clicked()
+                        if controls::secondary_button(
+                            ui,
+                            "Replace all",
+                            self.command_enabled(Command::Replace),
+                        )
+                        .clicked()
                         {
                             self.replace_advanced(true);
                             self.focus_editor = false;

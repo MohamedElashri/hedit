@@ -168,7 +168,7 @@ impl HeditApp {
                                 {
                                     picked = Some(preset.clone());
                                 }
-                                if ui.small_button("Remove").clicked() {
+                                if controls::compact_button(ui, "Remove").clicked() {
                                     let mut entries = saved.entries.clone();
                                     entries.remove(index);
                                     change = Some(entries);

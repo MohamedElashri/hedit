@@ -128,8 +128,9 @@ toolchain, and `--output-dir` previews outside `docs/images/`. The script builds
 the helper and terminal-enabled editor tests, starts a loopback-only SSH server
 with disposable keys, exports the gallery, and removes the SSH fixture.
 
-Images render real app frames from an Atlas sample project. Recovery actually
-drops the app, restores its session, and reopens a closed unsaved note. SSH uses
+Images render real app frames from an Atlas sample project. The recovery demo
+checkpoints an open note, drops the app, and verifies its text and title after
+restoring the session from disk. SSH uses
 host durability receipts and ephemeral documents. Keep these assertions and
 inspect all exported images, the animation, and the README layout. Keep personal
 paths and workspace content out of fixtures.
@@ -141,6 +142,181 @@ Set `HEDIT_NATIVE_TRACE_FILE` to an absolute private path in an isolated editor;
 Tracing is opt-in, bounded, asynchronous, and excludes keys, text, paths,
 clipboard, terminal output, and SSH diagnostics. GPU drawing excludes presentation
 and display latency. Keep collection/file I/O off the UI thread.
+
+### Desktop accessibility
+
+The Linux and macOS builds use eframe's AccessKit bridge. Let the desktop
+request the accessibility tree. Only headless tests call `enable_accesskit`
+directly. The editor exposes the loaded page of a large file.
+
+Run the focus and naming checks with the native tree consumer.
+
+```sh
+CARGO_BUILD_JOBS=4 cargo test --locked --no-default-features --bin hedit -- accessibility_tests:: regression_tests::
+```
+
+For a Linux desktop check, use a temporary profile, a synthetic document
+and Orca on a private D-Bus session. Open Find, then Settings and Notifications.
+Check the names of all three inputs. Escape should return to the opener.
+Edit the file, press Ctrl+W and check that the dialog names the document.
+Tab from Save to Discard to Cancel. Cancel must return to the edited text.
+Repeat with accessibility enabled after launch. Keep screen reader logs
+private because they can include document contents.
+
+For speech checks, start Orca with speech enabled before launching hedit.
+Use a private PulseAudio null sink and monitor that sink for playback.
+Check both the words Orca sends to Speech Dispatcher and non-silent audio
+on first focus. With the terminal enabled, switch between two shells.
+Expect one title per switch. The Linux terminal exposes only the selected
+tab title as readable text. Never include shell input or output.
+
+### Linux input methods
+
+The source editor paints the input method's pending text separately from
+the document. Only the commit enters the regular editing path. A cancelled
+composition must leave the selection, Undo and saved draft unchanged.
+Run the headless checks with
+
+```sh
+CARGO_BUILD_JOBS=4 cargo test --locked --no-default-features --bin hedit -- rtl_tests accessibility_tests
+```
+
+In an isolated X11 session, start IBus with XIM enabled and launch the
+editor with `XMODIFIERS=@im=ibus`. Use a file containing a literal tab
+between `alpha` and `beta`. Repeat the editing check on a file over 2 MiB.
+
+1. Select the first two characters. Press Ctrl+Shift+U, type `e9` and
+   cancel with Escape. Check the original selection and text. Repeat with
+   Enter, then Undo and Redo once each. Verify the clipboard, AT-SPI text
+   and saved bytes. The tab occupies one accessible character.
+2. With Wubi, cancel a candidate and then commit a phrase. One Undo should
+   restore the original text. Check direct commits without preedit, Arabic,
+   a combining mark and a supplementary character.
+3. Type a normal character and start composing again. Use the pointer to
+   move the caret, change tabs, open Find, save or quit in separate trials.
+   Verify only committed edits survive a restart and Undo starts fresh.
+4. Repeat cancellation, commit, Undo, focus transfer and a clipboard check
+   on native Wayland. Verify the compositor uses text-input-v3 and that
+   the window is a native Wayland client. Use temporary profiles for the
+   compositor, input method and editor.
+
+### Large-file opening
+
+Keep egui as the desktop frontend and the paged document as the source
+of truth. A widget only needs the active page. Opening a large file at
+the start must not require decoding, indexing or copying the entire file.
+Test a replacement frontend against the same engine and editing workload
+before committing to a port.
+
+The [Linux GUI comparison](docs/linux-gui-comparison.md) records the
+editing checks, measurements and limits of the Slint experiment.
+
+The editor splits large pages at paragraph boundaries. For runs of at
+least 4096 printable ASCII bytes in bundled Hack, epaint shapes the 95
+printable characters once per run and reuses their metrics. The renderer
+test compares every pair against full shaping, including fractional
+spacing and wrapping. Keep that test when updating the bundled fonts.
+Other fonts and scripts still use full shaping.
+
+Plain unwrapped ASCII blocks defer triangles for rows shorter than 512
+glyphs or at least 16,384 glyphs. Intermediate rows keep their spatial
+index. Materialize a deferred row before mutating its vertices. Keep
+deferred and ordinary layouts separate in the paragraph cache.
+
+The GUI passes a path and optional location to a bounded open worker.
+`Document::page_at_location` returns the page and its character cursor.
+Line and column are one-based, with UTF-16 columns. `Page::cursor_at`
+converts absolute document byte offsets. Keep these conversions in
+`hedit-core` so frontends can use the same paged engine. Apply widget
+edits through `Workspace::commit_page_edit` to preserve the edited page
+if a local disk source changes.
+
+`src/app/page_turn.rs` loads adjacent pages for wheel and Page Up/Down
+navigation at the edge of a focused editor. A selection or another group
+showing the same document disables automatic paging. Ignore stale results
+when the document, revision, page, cursor, scroll position, or group changes.
+For repeated line jumps, a paged document keeps 64 recent line starts
+and up to 1,024 evenly spaced checkpoints from blocks already read.
+It checks the source before and after each lookup and drops old offsets
+on a revision change. The first jump can still scan the whole prefix.
+
+Plain case-sensitive Find on a paged document uses the same block reader
+in both directions. Next stops at the requested match. Previous counts
+all matches and wraps to the last one if needed. Both check cancellation
+between blocks. Regex, whole-word, case-insensitive and selection-only
+queries still use a temporary snapshot for matches across boundaries.
+
+To time the engine separately from the desktop, run the following command
+with a file size in MiB. The example uses temporary files, verifies each
+jump and search, and times two draft snapshots. The first protects the
+original file. The second follows 256 adjacent single-character edits.
+It reports new recovery files and checks both drafts before saving and
+reopening the file. Allow three times the file size in free space.
+Snapshot timings exclude session manifest publication and the GUI.
+
+```sh
+CARGO_BUILD_JOBS=4 cargo run --locked --release -p hedit-core --example large_file -- 1024
+```
+
+To exercise Linux file cloning, set `TMPDIR` to a private directory on
+a filesystem with reflink support. Check for a successful `FICLONE` and
+`fsync` on the same recovery file in a separate traced run.
+
+```sh
+strace -y -e trace=ioctl,fsync target/release/examples/large_file 100
+```
+
+On Linux, use Xvfb, xauth, dbus-run-session, xdotool and xclip for a
+repeatable comparison. Build without the optional terminal to avoid its
+first-launch prompt. Allow space for two temporary files of the largest
+size and for each editor's private data.
+
+```sh
+CARGO_BUILD_JOBS=4 cargo build --locked --release --no-default-features --bin hedit
+python3 scripts/bench-large-open.py --editor target/release/hedit --sizes 100 1024
+```
+
+Add a second `--editor /path/to/binary` to alternate two editors that
+accept a file path and use the same selection shortcuts. Each trial uses
+a new profile and private display. The first file starts the process.
+The second must open in the same process. `--launch-only` skips the second
+file. `--verify-edit` also replaces the first line and verifies Undo.
+`edit_copy_retries` counts how often the script had to repeat the selection
+and copy shortcuts before it saw the new first line.
+
+Use `--long-lines` for 1 MiB records after the marker. To measure typing
+in hedit, use `--launch-only --trace-typing` in a separate run. It sends
+24 characters, verifies the result via the clipboard and reports the median
+and 95th percentile CPU time from each input batch to paint. Linux
+`peak_mib` and `typing_peak_mib` are process high-water marks at first copy
+and after typing respectively. Both include startup. Check the
+frame count for batching. Display latency is outside this measurement.
+If inputs share a frame, repeat with `--typing-interval-ms 450` on both
+builds. Report the two workloads separately. A batch time cannot establish
+the 95th percentile for individual keys.
+Add `--inside-record` to type into the next line instead of the short marker.
+For example, to test typing inside a line larger than one page, run
+
+```sh
+python3 scripts/bench-large-open.py --editor target/release/hedit --launch-only --trace-typing --long-lines --inside-record --sizes 100
+```
+
+Add `--atspi` to activate Linux accessibility in the private D-Bus session.
+Use a Python interpreter with PyGObject and the Atspi 2.0 bindings, plus
+`gdbus`. After timing the first copy, the script checks the focused editor
+and compares its accessible text with the full fixture up to 2 MiB or the
+first loaded page for larger files. This measures the accessibility bridge
+without running a speech synthesizer.
+
+```sh
+/usr/bin/python3 scripts/bench-large-open.py --editor target/release/hedit --atspi --launch-only --trace-typing --sizes 2 100
+```
+
+Time runs from process launch through a successful keyboard copy of a
+unique first line, including polling and clipboard overhead. Fixtures are
+freshly written plain UTF-8 logs with a warm filesystem cache. Peak RSS
+is the window process high-water mark at first copy, cumulative across
+both opens. Measure full-file search, deep jumps and saving separately.
 
 ## Code map
 
@@ -161,6 +337,35 @@ The editor re-exports engine modules; the helper does not link the GUI. Commands
 share `Command` in `src/app/commands.rs`: add labels, availability, execution, and
 input dispatch together. Register new dialogs in `opens_window` and `Overlay`
 for consistent focus/Escape. Help resolves only explicitly bundled documents.
+
+## Local session recovery
+
+`src/session.rs` checkpoints open tabs and unsaved content. Clean local files
+reopen from disk. Undo and redo live in the running document. Older closed
+drafts migrate to open tabs, and a legacy clean copy becomes a draft if its
+disk version changed or disappeared. Preserve the previous manifest and any
+unrestored recovery sources on failure. Save the split layout with the
+session and remap document IDs on restore. Single-group layouts use the
+open tab order and cursor positions directly. Read older layouts from
+GUI preferences only when a session has no layout.
+
+Restore project ownership from the same manifest as the tabs. The project
+path in window preferences only identifies which settings can be reused.
+Leave the project detached after a fallback or incomplete restore so the
+next checkpoint cannot overwrite a more complete private project snapshot.
+
+In `src/app/close.rs`, keep the live draft until the private project snapshot
+and session checkpoint have recorded an explicit discard. Local closed-file
+history holds the last 10 distinct paths. Reopen reads the existing file into
+a new document. Quitting checkpoints the open tabs. SSH workspaces use the
+host journal and their own closed documents.
+
+The piece table combines adjacent typing into runs of at most 4 KiB.
+Each edit still gets its own undo step. Checkpoints share immutable sources
+with the editor and can reuse private copies referenced by the previous
+manifest for tabs that remain open. Check the stored file identity, size
+and modification time before reusing those copies. Keep the original data
+sync and directory sync steps when changing how many files are written.
 
 ## Rules to keep
 
@@ -363,9 +568,9 @@ without replacing the PTY or touching editor undo.
 
 ### Panel focus state
 
-`workbench_panel::State` records the last visible tab, maximize flag and normal
-height for the window. Maximize uses the available native panel region, and
-restore repairs the egui panel state before normal resizing resumes. Hiding a
+`workbench_panel::State` records the last visible tab and maximize flag.
+The resizable panel and maximized panel have separate egui sizes. Both
+use the same widget IDs so filters keep focus when resizing. Hiding a
 panel releases shell input without destroying sessions. Only explicit workbench
 focus/toggle bindings cross the terminal input boundary; editor editing commands
 remain shell input. Focusing the already selected group still returns keyboard
@@ -669,5 +874,9 @@ rasterization and never depend on the selected text font.
 
 Local patches: [Markdown](vendor/egui_commonmark/PATCH.md),
 [Ghostty build](vendor/libghostty-vt-sys/PATCH.md). Text-renderer patches share row
-meshes, bound viewport submission, and index cursor/glyph lookups. Preserve their
-normal-gate parity tests, or remove patches and corresponding tests together.
+meshes, bound viewport submission, and index cursor/glyph lookups. The editor
+uses `FontsView::layout_editor_block` for incremental layout. For long, plain
+unwrapped ASCII rows it keeps all shaped glyphs, records bounds in groups
+of 128 and builds triangles at paint time for groups intersecting the clip.
+Call `Row::materialize_mesh` before changing vertices directly. Keep the
+geometry and cursor comparisons in `src/app/render_tests.rs` with these patches.

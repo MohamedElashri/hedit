@@ -126,3 +126,37 @@ fn removing_a_tab_during_a_checkpoint_does_not_break_recovery() {
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(restored.open.len(), 1);
 }
+
+#[test]
+fn failed_preflight_blocks_rename_and_removal_and_restores_the_original_state() {
+    for operation in [
+        quality::FileOperation::Rename,
+        quality::FileOperation::Delete,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let session = directory.path().join("session");
+        let path = directory.path().join("original.txt");
+        std::fs::write(&path, "original").unwrap();
+        let (workspace, _) = Workspace::restore(session.clone()).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.open(&ctx, Some(path.clone()));
+        finish_app_job(&mut app, &ctx);
+        settle(&mut app, &ctx);
+        let manifest = session.join("session.json");
+        if manifest.exists() {
+            std::fs::rename(&manifest, session.join("before-failure.json")).unwrap();
+        }
+        std::fs::create_dir(&manifest).unwrap();
+        app.begin_file_action(&ctx, path.clone(), operation);
+        app.quality.file_name = "unexpected.txt".into();
+        app.perform_file_action(&ctx);
+        assert!(app.jobs.is_running());
+        settle(&mut app, &ctx);
+        assert!(app.error.is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert!(!directory.path().join("unexpected.txt").exists());
+        assert!(!app.active().page.info.dirty);
+        assert_eq!(app.active().page.text, "original");
+    }
+}

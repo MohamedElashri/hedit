@@ -143,27 +143,25 @@ impl HeditApp {
         {
             self.prepare_project_scope(ui.ctx());
         }
-        ui.weak("Project formatting defaults and language overrides. Changes apply when you choose Save settings.");
+        if self.project_settings_contents(ui, true) {
+            self.preferences_open = false;
+            self.restore_transient_focus(ui.ctx(), overlays::Overlay::Preferences);
+        }
+    }
+
+    pub(super) fn project_scope_info(&mut self, ui: &mut egui::Ui) {
         self.effective_settings_ui(ui);
+        ui.weak("Project formatting defaults and language overrides. Changes apply when you choose Save settings.");
         if self.quality.project_path.is_none() {
             ui.horizontal_wrapped(|ui| {
                 ui.weak("This workspace session · Save a project file to keep these settings.");
-                if ui
-                    .add_enabled(
-                        !self.quality.project_editor.dirty
-                            && self.workspace.remote.is_none()
-                            && self.command_enabled(Command::SaveProject),
-                        egui::Button::new("Save project…"),
-                    )
-                    .clicked()
-                {
+                let enabled = !self.quality.project_editor.dirty
+                    && self.workspace.remote.is_none()
+                    && self.command_enabled(Command::SaveProject);
+                if controls::secondary_button(ui, "Save project…", enabled).clicked() {
                     self.execute(ui.ctx(), Command::SaveProject);
                 }
             });
-        }
-        if self.project_settings_contents(ui, true) {
-            self.preferences_open = false;
-            self.focus_editor = true;
         }
     }
     fn effective_key(&self) -> ResolutionKey {
@@ -179,7 +177,7 @@ impl HeditApp {
         }
         let mut source = None;
         egui::CollapsingHeader::new("Resolved settings for the active file").id_salt("effective-settings").default_open(false).show(ui,|ui| {
-            if ui.small_button("Refresh sources").clicked() {self.settings_scope.invalidate();}
+            if controls::compact_button(ui, "Refresh sources").clicked() {self.settings_scope.invalidate();}
             let key=self.effective_key();let path=key.formatting.path.clone();
             self.settings_scope.inspector.poll(ui.ctx(),key);
             ui.add(egui::Label::new(path.display().to_string()).truncate()).on_hover_text(path.display().to_string());
@@ -201,7 +199,7 @@ impl HeditApp {
                             ui.label(value.as_deref().unwrap_or("Keep file’s value"));
                             match resolved.sources.get(key) {
                                 Some(FormattingSource::EditorConfig {path,property,unset}) => {
-                                    let response=ui.small_button(if *unset {".editorconfig · unset"} else {".editorconfig"}).on_hover_text(format!("{property} · {}",path.display()));
+                                    let response=controls::compact_button(ui, if *unset {".editorconfig · unset"} else {".editorconfig"}).on_hover_text(format!("{property} · {}",path.display()));
                                     response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,format!("Open source for {label}")));
                                     if response.clicked() {source=Some(path.clone());}
                                 },
@@ -318,6 +316,25 @@ mod interaction_tests {
         app.quality.project_settings.formatting.indent_size = Some(2);
         (dir, ctx, app)
     }
+    #[test]
+    fn project_footer_close_restores_find_input() {
+        let (_dir, ctx, mut app) = fixture();
+        app.execute(&ctx, Command::Find);
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.find_input_focused(&ctx));
+        app.execute(&ctx, Command::ProjectSettings);
+        finish_app_job(&mut app, &ctx);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        super::super::tests::click_label(&ctx, &mut app, "Close");
+        assert!(!app.preferences_open);
+        assert!(app.find_input_focused(&ctx));
+        frame(&ctx, &mut app, vec![egui::Event::Text("query".into())]);
+        assert_eq!(app.query, "query");
+        assert!(app.active().page.text.is_empty());
+    }
+
     #[test]
     fn save_and_close_shortcuts_target_the_settings_window_and_preserve_the_document() {
         let (_dir, ctx, mut app) = fixture();

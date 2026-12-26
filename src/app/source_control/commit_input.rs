@@ -226,9 +226,12 @@ impl HeditApp {
     }
 
     pub(in crate::app) fn git_commit_editor_visible(&self) -> bool {
+        self.source_control.open && self.git_review_shows_commit_editor()
+    }
+
+    pub(super) fn git_review_shows_commit_editor(&self) -> bool {
         let state = &self.source_control;
-        state.open
-            && state.view == View::Changes
+        state.view == View::Changes
             && state
                 .commit_input
                 .editor
@@ -266,8 +269,8 @@ impl HeditApp {
         ui.horizontal(|ui| {
             ui.strong("Commit Message");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                commit = ui.add_enabled(ready, egui::Button::new("Commit")).clicked();
-                cancel = ui.button("Cancel").clicked();
+                commit = controls::primary_button(ui, &self.theme, "Commit", ready).clicked();
+                cancel = controls::secondary_button(ui, "Cancel", true).clicked();
             });
         });
         ui.separator();
@@ -289,7 +292,7 @@ impl HeditApp {
                 )
             })
             .inner;
-        if std::mem::take(&mut editor.focus) {
+        if state.open && std::mem::take(&mut editor.focus) {
             response.request_focus();
         }
         let submit = std::mem::take(&mut editor.submit);

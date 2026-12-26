@@ -191,20 +191,21 @@ impl FolderPicker {
         let enter = take(Key::Enter);
         let shown = egui::Modal::new(egui::Id::unique("ssh-folder-picker")).show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 500.0));
-            ui.heading("Open remote folder");
+            controls::dialog_heading(ui, "Open remote folder");
             let mut action = None;
             if let Some(folder) = &self.folder {
                 ui.horizontal(|ui| {
                     if let Some(parent) = &folder.parent {
-                        if ui.add_enabled(ready, egui::Button::new("Up")).clicked() {
+                        if controls::secondary_button(ui, "Up", ready).clicked() {
                             action = Some(Action::Navigate(parent.clone()));
                         }
                     }
-                    ui.label(&folder.location);
+                    ui.add(egui::Label::new(&folder.location).truncate())
+                        .on_hover_text(&folder.location);
                 });
             }
             ui.horizontal(|ui| {
-                let width = (ui.available_width() - 100.0).max(0.0);
+                let width = path_width(ui);
                 let input = ui
                     .add_enabled_ui(ready, |ui| {
                         crate::app::bidi_view::field(ui, &mut self.path, |edit| {
@@ -225,8 +226,7 @@ impl FolderPicker {
                     self.selected = None;
                     self.error = None;
                 }
-                if ui
-                    .add_enabled(ready && !self.path.is_empty(), egui::Button::new("Browse"))
+                if controls::secondary_button(ui, "Browse", ready && !self.path.is_empty())
                     .clicked()
                 {
                     action = Some(Action::BrowsePath);
@@ -248,28 +248,27 @@ impl FolderPicker {
                     } else if up {
                         self.selected = self.selected.and_then(|i| i.checked_sub(1));
                     }
-                    let mut scroll = egui::ScrollArea::vertical()
-                        .max_height(230.0_f32.min(ctx.viewport_rect().height() * 0.4));
+                    let (height, list_height) = directory_rows(ui);
+                    let mut scroll = egui::ScrollArea::vertical().max_height(list_height);
                     if up || down {
-                        let stride = 26.0 + ui.spacing().item_spacing.y;
+                        let stride = height + ui.spacing().item_spacing.y;
                         scroll =
                             scroll.vertical_scroll_offset(self.selected.map_or(0.0, |index| {
                                 (index as f32 * stride - 2.0 * stride).max(0.0)
                             }));
                     }
-                    scroll.show_rows(ui, 26.0, count, |ui, rows| {
+                    scroll.show_rows(ui, height, count, |ui, rows| {
                         for row in rows {
                             let entry = &folder.listing.entries[folder.directories[row]];
-                            if ui
-                                .add_enabled(
-                                    ready,
-                                    egui::Button::new(hedit::bidi::display(&entry.name))
-                                        .selected(self.selected == Some(row))
-                                        .min_size(egui::vec2(ui.available_width(), 26.0))
-                                        .truncate(),
-                                )
-                                .clicked()
-                            {
+                            let response = ui.add_enabled(
+                                ready,
+                                egui::Button::new(hedit::bidi::display(&entry.name))
+                                    .selected(self.selected == Some(row))
+                                    .min_size(egui::vec2(ui.available_width(), height))
+                                    .truncate(),
+                            );
+                            controls::focus_outline(ui, &response);
+                            if response.clicked() {
                                 action = Some(Action::Navigate(PathBuf::from(&entry.path)));
                             }
                         }
@@ -297,14 +296,11 @@ impl FolderPicker {
             if let Some(error) = &self.error {
                 ui.label(error);
             }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(can_add, egui::Button::new("Add Folder"))
-                    .clicked()
-                {
+            ui.horizontal_wrapped(|ui| {
+                if controls::secondary_button(ui, "Add Folder", can_add).clicked() {
                     action = Some(Action::AddFolder);
                 }
-                if ui.button("Cancel").clicked() {
+                if controls::secondary_button(ui, "Cancel", true).clicked() {
                     action = Some(Action::Close);
                 }
             });
@@ -453,6 +449,56 @@ mod tests {
         });
         picker.poll();
         assert!(matches!(click_add(&mut picker), Some(Action::AddFolder)));
+    }
+
+    #[test]
+    fn large_ssh_folder_rows_keep_browse_and_cancel_reachable() {
+        use crate::app::tests::{run_pass, text_rect};
+        let ctx = egui::Context::default();
+        hedit::ui_style::apply(&ctx, 20.0, hedit::ui_style::Density::Comfortable);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 360.0));
+        let mut folder = root_listing();
+        folder.location = "/long-directory".repeat(20);
+        for i in 0..300 {
+            folder.directories.push(folder.listing.entries.len());
+            folder.listing.entries.push(FolderEntry {
+                name: format!("folder-{i}"),
+                path: format!("hedit-ssh:test/folder-{i}"),
+                is_directory: true,
+                is_symlink: false,
+            });
+        }
+        let mut picker = FolderPicker {
+            folder: Some(folder),
+            focus: true,
+            ..Default::default()
+        };
+        let mut draw = || {
+            run_pass(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| assert!(picker.controls(ctx).is_none()),
+            )
+        };
+        for _ in 0..3 {
+            draw();
+        }
+        let out = draw();
+        let bounds = |label| {
+            out.shapes
+                .iter()
+                .find_map(|s| {
+                    text_rect(&s.shape, label)
+                        .filter(|r| screen.contains_rect(*r) && s.clip_rect.contains_rect(*r))
+                })
+                .unwrap_or_else(|| panic!("{label} is clipped"))
+        };
+        assert!(!bounds("Browse").intersects(bounds("project")));
+        assert!(bounds("folder-0").center().y - bounds("project").center().y >= 35.0);
+        assert!(!bounds("Add Folder").intersects(bounds("Cancel")));
     }
 
     #[test]

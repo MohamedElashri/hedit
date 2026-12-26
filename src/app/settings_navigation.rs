@@ -233,6 +233,55 @@ mod tests {
         }
     }
     #[test]
+    fn project_actions_stay_visible_with_a_long_name_and_expanded_sources() {
+        let (dir, ctx, mut app) = app();
+        let path = dir
+            .path()
+            .join(format!("{}.hedit-project", "project-name-".repeat(12)));
+        std::fs::write(&path, r#"{"folders":[],"settings":{}}"#).unwrap();
+        app.quality.project_path = Some(path);
+        app.settings.ui_font_size = 20.0;
+        app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        ctx.enable_accesskit();
+        app.execute(&ctx, Command::ProjectSettings);
+        super::super::tests::finish_app_job(&mut app, &ctx);
+        app.switch_project_settings_view(project_settings::View::Json);
+        app.quality.settings_json = "{".into();
+        app.quality.project_editor.dirty = true;
+        assert!(!app.switch_project_settings_view(project_settings::View::Gui));
+        for _ in 0..4 {
+            frame_size(&ctx, &mut app, vec![], SIZE);
+        }
+        let out = frame_size(&ctx, &mut app, vec![], SIZE);
+        let sources = visible(&out, "Resolved settings for the active file", SIZE);
+        click_at(&ctx, &mut app, sources.center(), SIZE);
+        for _ in 0..4 {
+            frame_size(&ctx, &mut app, vec![], SIZE);
+        }
+        let out = frame_size(&ctx, &mut app, vec![], SIZE);
+        visible(&out, "Refresh sources", SIZE);
+        let close = visible(&out, "Close", SIZE);
+        let save = visible(&out, "Save settings", SIZE);
+        assert!(close.right() < save.left() && (close.center().y - save.center().y).abs() < 1.0);
+        let tree = out.platform_output.accesskit_update.unwrap();
+        for label in ["Save settings", "Close", "Discard draft and reload"] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.role() == egui::Role::Button
+                        && node.label() == Some(label)
+                        && !node.is_disabled()),
+                "missing {label}"
+            );
+        }
+        click_at(&ctx, &mut app, close.center(), SIZE);
+        assert!(!app.preferences_open);
+        assert_eq!(app.quality.settings_json, "{");
+        assert!(app.quality.project_editor.dirty);
+    }
+
+    #[test]
     fn settings_search_renders_arabic_in_visual_order_and_keeps_the_query() {
         let (_dir, ctx, mut app) = app();
         let query = "API \u{0627}\u{064e}\u{0645}";

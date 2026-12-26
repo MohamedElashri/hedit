@@ -2,6 +2,66 @@
 
 ## [Unreleased]
 
+### Added
+
+- Offer Save As for the active modified tab alongside Retry checkpoint when local recovery fails.
+- Expose the editor, tabs and controls to Linux screen readers through AT-SPI. Screen readers can identify the active file, search fields and the document in the close prompt.
+- Report the active terminal title and selected shell tab to screen readers.
+- Scroll across large-file page boundaries with the mouse wheel or Page Up and Page Down. Manual controls remain available for selections and shared views.
+- Save the active file from the menu bar when space allows. The Save button highlights unsaved changes.
+
+### Changed
+
+- Batch screen reader updates to reduce typing delays on large documents.
+- Show keyboard focus on theme cards and report selection to screen readers.
+- Group stash modes under **Stash options** to leave room for actions on existing stashes.
+- Use consistent button sizes and keyboard focus indicators across the editor, dialogs and tool panels. Give screen readers a name for each modal dialog.
+- Start file removal and Git discard confirmations on Cancel. Mark destructive actions with a distinct outline.
+- Wrap menus and status controls in narrow windows. Keep dialog actions, search controls and build cancellation reachable with large interface text.
+- Store a separate split view position only when it differs from the document's saved position. Older layouts still open.
+- Build screen reader text runs in one pass so long lines with many words take less time to update.
+- Give Hedit Paper and Hedit Ink warmer colors and amber accents. Existing sessions pick up the new defaults while keeping customized colors.
+- Group tabs in a rounded strip, inset the sidebar and editor, and show clearer hover, press, and keyboard focus states on primary actions.
+- Quit with open tabs to restore drafts, split groups and cursor positions. Local Undo and Redo start fresh after restart. Clean files reopen from disk.
+- Choose Save, Discard or Cancel when closing the last view of a modified local file or a nonempty note. Discard removes the draft. The closed-file list keeps the last 10 distinct paths and reads current disk text.
+- Open unsaved notes from older closed-file lists as tabs. Keep loose drafts open when loading a project.
+- Save large local drafts using a copy-on-write file clone when supported on Linux, with a streaming copy as the fallback.
+- Group adjacent keystrokes in large-file recovery snapshots while keeping individual Undo steps. Redo can reuse the previous backup when its private copy is still intact.
+- Reuse positions across previously scanned sections of large files when jumping between distant lines.
+- Search large files in blocks for plain case-sensitive text. Find Next stops at the requested match and Find Previous no longer copies the whole file to temporary storage.
+- Avoid laying out an unchanged long line when typing on the line above it.
+- Reduce memory use and typing delays inside very long, unwrapped ASCII lines by drawing only the visible groups of characters.
+- Speed up editing long runs of printable ASCII in the built-in Hack font. Use less memory for offscreen rows in plain text logs.
+- Attach large draft backups without copying the entire Undo and Redo history. Reuse file metadata when restoring multiple pieces from one backup.
+
+### Fixed
+
+- Keep pending input method text out of editor saves, restored drafts and Undo. Cancelling leaves the selected text intact.
+- Report each tab character once to screen readers and keep selection offsets aligned with the document.
+- Announce the terminal title on first focus and when switching shells with Orca on Linux.
+- Keep Alt+Shift+1 from typing an exclamation mark over selected text when returning to a single pane on Linux.
+- Let Page Down after Ctrl+End reach the next page of a large file even when there is blank space below the last line.
+- Keep extension recovery actions visible below long previews and return focus to the cell after closing notebook Find.
+- Cancel a toolbar Save click if you drag off the button or switch documents before releasing it.
+- Keep the close button on an inactive terminal tab visible while it has keyboard focus.
+- Keep split tabs linked to the right documents if startup stops after reading piped text.
+- Clean up incomplete draft copies left by interrupted checkpoints after a successful session write.
+- Start the close prompt on Save and show keyboard focus as Tab moves through Discard and Cancel. Holding Enter or Space no longer activates the next prompt or types into the next tab.
+- Recognize two-key shortcuts when you release and press a modifier again between keys, including while recording shortcuts in Settings.
+- Return keyboard focus to Settings after closing Notifications, then to Find when closing Settings.
+- Keep the panel height and Problems filter focus when maximizing and restoring the bottom panel.
+- Restore the original page and selection when undoing an edit partway through a large-file page.
+- Keep the caret on the edited line through Undo and Redo when an edit takes a file over 2 MiB.
+- Copy or cut the new selection when a selection shortcut and clipboard action arrive in one frame in a plain editor.
+- Keep the active editor and its cursor in place while drawing previews, notebooks, search results and Git reviews in other groups.
+- Restore the project and its tabs together. Open older or partially recovered tabs outside the project when ownership is uncertain, preserving private drafts.
+- Align the line-number gutter with the editor's pixel grid so the first column stays visible during search and selection.
+- Keep Save and Close targeted at the visible tab or settings window when a notebook is open in the background.
+- Avoid rotating an unchanged local session before the editor window opens. Piped input is still protected if startup fails.
+- Wait for project drafts before quitting and keep the tab open if recording a discard fails.
+- Run session writes for file operations and refactors on their background workers.
+- Release the reviewed save lock after a save or folder scan so a child process cannot delay recovery on immediate reopen.
+
 ## [0.8.7] - 2026-12-25
 
 ### Added

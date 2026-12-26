@@ -27,7 +27,7 @@ pub(super) fn focus_outline(ui: &egui::Ui, response: &egui::Response) {
     if response.has_focus() && ui.is_rect_visible(response.rect) {
         ui.painter().rect_stroke(
             response.rect.shrink(1.0),
-            3.0,
+            ui.visuals().widgets.active.corner_radius,
             egui::Stroke::new(1.0, ui.visuals().widgets.active.bg_stroke.color),
             egui::StrokeKind::Inside,
         );
@@ -36,6 +36,19 @@ pub(super) fn focus_outline(ui: &egui::Ui, response: &egui::Response) {
 
 pub(super) const TIP_LABEL: &str = "Leave a tip on Ko-fi";
 pub(super) const TIP_URL: &str = "https://ko-fi.com/melashri";
+
+/// Name the modal layer itself so the reader announces it before its controls.
+pub(super) fn name_dialog(ui: &egui::Ui, title: &str) {
+    ui.ctx().accesskit_node_builder(ui.layer_id().id, |node| {
+        node.set_label(title);
+        node.set_modal();
+    });
+}
+
+pub(super) fn dialog_heading(ui: &mut egui::Ui, title: &str) {
+    name_dialog(ui, title);
+    ui.heading(title);
+}
 
 pub(super) fn command_review<T>(
     ctx: &egui::Context,
@@ -60,10 +73,10 @@ pub(super) fn command_review<T>(
     };
     egui::Modal::new(egui::Id::unique("command-review")).show(ctx, |ui| {
         ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 550.0));
-        ui.heading(visible(title, false));
         egui::ScrollArea::vertical()
             .max_height((ctx.viewport_rect().height() * 0.55).min(260.0))
             .show(ui, |ui| {
+                dialog_heading(ui, &visible(title, false));
                 if let Some(location) = location {
                     ui.label("Working directory");
                     ui.add(
@@ -79,7 +92,7 @@ pub(super) fn command_review<T>(
                         .selectable(true),
                 );
             });
-        ui.horizontal(buttons).inner
+        ui.horizontal_wrapped(buttons).inner
     })
 }
 
@@ -112,8 +125,14 @@ pub(super) fn sidebar_button(
 
 pub(super) fn sidebar_frame(theme: &Theme) -> egui::Frame {
     egui::Frame::new()
-        .fill(theme.panel.color())
-        .inner_margin(egui::Margin::symmetric(8, 8))
+        .fill(theme.elevated.color())
+        .corner_radius(14)
+        .outer_margin(egui::Margin {
+            left: 3,
+            right: 6,
+            ..Default::default()
+        })
+        .inner_margin(egui::Margin::symmetric(6, 8))
 }
 
 pub(super) fn sidebar_header(
@@ -207,7 +226,9 @@ pub(super) fn workspace_switcher(
         });
         let active = selected == Some(source);
         if response.hovered() {
-            ui.painter().rect_filled(part, 0.0, theme.hover().color());
+            let hover = ui.visuals().widgets.hovered;
+            ui.painter()
+                .rect_filled(part, hover.corner_radius, hover.weak_bg_fill);
         }
         if active {
             ui.painter().rect_filled(
@@ -219,14 +240,7 @@ pub(super) fn workspace_switcher(
                 theme.accent.color(),
             );
         }
-        if response.has_focus() {
-            ui.painter().rect_stroke(
-                part.shrink(1.0),
-                2.0,
-                egui::Stroke::new(1.0_f32, theme.accent.color()),
-                egui::StrokeKind::Inside,
-            );
-        }
+        focus_outline(ui, &response);
         let color = if !enabled {
             theme.muted.color().gamma_multiply(0.5)
         } else if active {
@@ -295,29 +309,150 @@ pub(super) fn info_header(
     });
 }
 
+pub(super) const ACTION_WIDTH: f32 = 72.0;
+
+/// Space to reserve alongside a flexible input field.
+pub(super) fn action_width(ui: &egui::Ui, label: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, ui.visuals().text_color());
+    ACTION_WIDTH.max(text.size().x.ceil() + 2.0 * ui.spacing().button_padding.x)
+}
+
+fn action_button<'a>(label: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
+    // egui supplies the height from the current workbench density.
+    egui::Button::new(label).min_size(egui::vec2(ACTION_WIDTH, 0.0))
+}
+
+// Styling uses a child UI, which cannot wrap back to its parent's left edge.
+// Start the new row before entering that scope.
+fn wrap_action(ui: &mut egui::Ui, label: &str) {
+    if ui.layout().is_horizontal() && ui.layout().main_wrap() {
+        let remaining = ui.available_size_before_wrap().x;
+        if remaining < ui.available_width() && remaining < action_width(ui, label) {
+            ui.end_row();
+        }
+    }
+}
+
+/// Inline actions should fit the row without losing keyboard focus feedback.
+pub(super) fn compact_button(
+    ui: &mut egui::Ui,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    compact_button_enabled(ui, label, true)
+}
+
+pub(super) fn compact_button_enabled(
+    ui: &mut egui::Ui,
+    label: impl Into<egui::WidgetText>,
+    enabled: bool,
+) -> egui::Response {
+    let response = ui.add_enabled(enabled, egui::Button::new(label.into()).small());
+    focus_outline(ui, &response);
+    response
+}
+
+pub(super) fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    wrap_action(ui, label);
+    // Keep the same scope as a primary action when emphasis changes, e.g.
+    // when the user undoes an edit while the toolbar Save button has focus.
+    ui.add_enabled_ui(enabled, |ui| {
+        let response = ui.add(action_button(label));
+        focus_outline(ui, &response);
+        response
+    })
+    .inner
+}
+
+pub(super) fn destructive_button(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    wrap_action(ui, label);
+    ui.add_enabled_ui(enabled, |ui| {
+        if ui.is_enabled() {
+            let widgets = &mut ui.visuals_mut().widgets;
+            widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme.error.color());
+            widgets.hovered.bg_stroke = widgets.inactive.bg_stroke;
+            widgets.hovered.weak_bg_fill = theme
+                .surface
+                .color()
+                .lerp_to_gamma(theme.error.color(), 0.12);
+        }
+        let response = ui.add(action_button(label));
+        focus_outline(ui, &response);
+        response
+    })
+    .inner
+}
+
 pub(super) fn primary_button(
     ui: &mut egui::Ui,
     theme: &Theme,
     label: &str,
     enabled: bool,
 ) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).color(if enabled {
-            theme.accent_text().color()
+    wrap_action(ui, label);
+    primary_action(ui, theme, enabled, |_, color| {
+        action_button(RichText::new(label).color(color))
+    })
+}
+
+/// Custom content, such as a split button, uses the same contrast and states.
+pub(super) fn primary_action<'a>(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    enabled: bool,
+    content: impl FnOnce(&egui::Ui, egui::Color32) -> egui::Button<'a>,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let text = if ui.is_enabled() {
+            theme.accent_text()
         } else {
-            theme.muted.color()
-        }))
-        .fill(if enabled {
-            theme.accent.color()
-        } else {
-            theme.elevated.color()
-        })
-        .min_size(egui::vec2(
-            72.0,
-            hedit::ui_style::Metrics::for_ui(ui).control,
-        )),
-    )
+            theme.muted
+        };
+        let button = content(ui, text.color());
+        if !ui.is_enabled() {
+            return ui.add(button.fill(theme.elevated.color()));
+        }
+
+        // Keep the label stable, even for custom accents near the contrast limit.
+        let accent = theme.accent.color();
+        let mut pressed = accent.lerp_to_gamma(text.color(), 0.18);
+        let background = hedit::theme::Rgb::new(pressed.r(), pressed.g(), pressed.b());
+        if Theme::contrast(text, background) < 4.5 {
+            let opposite = if text.color() == egui::Color32::WHITE {
+                egui::Color32::BLACK
+            } else {
+                egui::Color32::WHITE
+            };
+            pressed = accent.lerp_to_gamma(opposite, 0.18);
+        }
+        let widgets = &mut ui.visuals_mut().widgets;
+        for (state, fill) in [
+            (&mut widgets.inactive, accent),
+            (&mut widgets.hovered, accent.lerp_to_gamma(pressed, 0.5)),
+            (&mut widgets.active, pressed),
+        ] {
+            state.weak_bg_fill = fill;
+            state.bg_stroke = egui::Stroke::NONE;
+        }
+        let response = ui.add(button);
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect.shrink(2.0),
+                ui.visuals().widgets.active.corner_radius,
+                egui::Stroke::new(1.0, text.color()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        response
+    })
+    .inner
 }
 
 /// The close button for panels, bars and banners: an × drawn like the one in
@@ -339,7 +474,8 @@ fn close_control(ui: &mut egui::Ui, hint: &str, dirty: bool) -> egui::Response {
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact(&response);
         if response.hovered() || response.has_focus() {
-            ui.painter().rect_filled(rect, 3.0, visuals.weak_bg_fill);
+            ui.painter()
+                .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
         }
         focus_outline(ui, &response);
         let cross = egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0));
@@ -368,6 +504,31 @@ pub(super) enum Choice {
     Cancel,
 }
 
+/// A review starts on Cancel. Only an explicit confirmation or an approved
+/// shortcut from the caller may proceed.
+pub(super) fn review_buttons(
+    ui: &mut egui::Ui,
+    first: bool,
+    submit: bool,
+    confirm: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> Choice {
+    ui.horizontal_wrapped(|ui| {
+        let cancel = secondary_button(ui, "Cancel", true);
+        if first {
+            cancel.request_focus();
+        }
+        let action = confirm(ui);
+        if cancel.clicked() {
+            Choice::Cancel
+        } else if action.clicked() || (action.enabled() && submit) {
+            Choice::Confirm
+        } else {
+            Choice::None
+        }
+    })
+    .inner
+}
+
 /// The row at the foot of a dialog, aligned right: Cancel, then the default
 /// action, highlighted, last, as on macOS and GNOME. Pressing Enter in the
 /// dialog's field (`enter`) confirms too, when the action is enabled.
@@ -383,27 +544,14 @@ pub(super) fn dialog_buttons(
     // Inside a horizontal strip, so the right-aligned row keeps one line's height.
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let primary = egui::Button::new(RichText::new(confirm).color(if enabled {
-                theme.accent_text().color()
-            } else {
-                theme.muted.color()
-            }))
-            .fill(if enabled {
-                theme.accent.color()
-            } else {
-                theme.elevated.color()
-            })
-            .min_size(egui::vec2(72.0, 0.0));
-            if ui
-                .add_enabled(enabled, primary)
+            if primary_button(ui, theme, confirm, enabled)
                 .on_hover_text("Enter")
                 .clicked()
                 || (enabled && enter)
             {
                 choice = Choice::Confirm;
             }
-            if ui
-                .add(egui::Button::new("Cancel").min_size(egui::vec2(72.0, 0.0)))
+            if secondary_button(ui, "Cancel", true)
                 .on_hover_text("Esc")
                 .clicked()
             {
@@ -453,6 +601,148 @@ mod tests {
         crate::app::tests::run_pass(ctx, input, |ctx| {
             egui::CentralPanel::default().show_in_context(ctx, |ui| add(ui));
         })
+    }
+
+    #[test]
+    fn compact_actions_keep_focus_geometry_and_respect_disabled_state() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let draw = |enabled, events| {
+            let mut action = None;
+            let output = run(&ctx, events, |ui| {
+                action = Some(compact_button_enabled(ui, "Retry", enabled));
+            });
+            (action.unwrap(), output)
+        };
+        let (idle, _) = draw(true, vec![]);
+        idle.request_focus();
+        let (focused, output) = draw(true, vec![]);
+        assert!(focused.has_focus());
+        assert_eq!(focused.rect, idle.rect);
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == focused.rect.shrink(1.0) && r.stroke.width > 0.0)));
+        let enter = || vec![crate::app::tests::key(Key::Enter, Modifiers::NONE)];
+        assert!(draw(true, enter()).0.clicked());
+        draw(false, vec![]);
+        let (disabled, output) = draw(false, enter());
+        assert!(!disabled.clicked());
+        assert_eq!(disabled.rect, idle.rect);
+        assert!(output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.is_disabled() && node.label() == Some("Retry")));
+    }
+
+    #[test]
+    fn command_review_bounds_long_text_and_names_the_modal() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let theme = Theme::default();
+        theme.apply(&ctx);
+        hedit::ui_style::apply(&ctx, 20.0, hedit::ui_style::Density::Comfortable);
+        let title = "Long command ".repeat(26);
+        let size = egui::vec2(440.0, 360.0);
+        let draw = || {
+            crate::app::tests::run_pass(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    command_review(
+                        ctx,
+                        &title,
+                        Some("/tmp"),
+                        &"echo hello\n".repeat(100),
+                        |ui| {
+                            primary_button(ui, &theme, "Run task", false);
+                            secondary_button(ui, "Trust SSH workspace…", true);
+                            secondary_button(ui, "Cancel", true);
+                        },
+                    );
+                },
+            )
+        };
+        for _ in 0..3 {
+            draw();
+        }
+        let output = draw();
+        for label in ["Run task", "Trust SSH workspace…", "Cancel"] {
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(
+                        |s| crate::app::tests::text_rect(&s.shape, label).is_some_and(|r| s
+                            .clip_rect
+                            .contains_rect(r)
+                            && r.right() <= size.x
+                            && r.bottom() <= size.y)
+                    ),
+                "clipped {label}"
+            );
+        }
+        let tree = output.platform_output.accesskit_update.unwrap();
+        assert!(tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.is_modal() && node.label() == Some(&title)));
+        assert!(tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Run task") && node.is_disabled()));
+    }
+
+    #[test]
+    fn primary_button_changes_fill_without_moving_or_restyling_its_neighbors() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        theme.apply(&ctx);
+        let draw = |events| {
+            let mut response = None;
+            let output = run(&ctx, events, |ui| {
+                let before = ui.visuals().widgets.clone();
+                response = Some(primary_button(ui, &theme, "Save", true));
+                assert_eq!(ui.visuals().widgets, before);
+            });
+            let response = response.unwrap();
+            let fill = output
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.contains(response.rect.center()) && r.fill.is_opaque() =>
+                    {
+                        Some(r.fill)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            (response.rect, fill)
+        };
+        let (rect, idle) = draw(vec![]);
+        assert_eq!(idle, theme.accent.color());
+        let pos = rect.center();
+        let (hover_rect, hover) = draw(vec![egui::Event::PointerMoved(pos)]);
+        let (pressed_rect, pressed) = draw(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(rect, hover_rect);
+        assert_eq!(rect, pressed_rect);
+        assert_ne!(idle, hover);
+        assert_ne!(hover, pressed);
+        assert_ne!(idle, pressed);
     }
 
     #[test]

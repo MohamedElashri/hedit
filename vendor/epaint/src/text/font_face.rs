@@ -403,6 +403,8 @@ pub struct FontFace {
 
     /// The font as seen by `harfrust`, which caches its parsed GSUB/GPOS tables.
     shaper_font: harfrust::Font,
+    #[cfg(all(feature = "default_fonts", not(feature = "color_fonts")))]
+    pub(super) bundled_hack: bool,
 
     /// Location-independent: `char → GlyphId | Invisible`.
     ///
@@ -425,6 +427,10 @@ impl FontFace {
         index: u32,
         tweak: FontTweak,
     ) -> Result<Self, Box<dyn core::error::Error>> {
+        // A user font installed under the same name can have ligatures or kerning.
+        #[cfg(all(feature = "default_fonts", not(feature = "color_fonts")))]
+        let bundled_hack = index == 0
+            && AsRef::<[u8]>::as_ref(font_data.as_ref()) == epaint_default_fonts::HACK_REGULAR;
         let shaper_font =
             harfrust::Font::new(harfrust::font::Blob::from(Arc::clone(&font_data)), index)
                 .ok_or_else(|| format!("harfrust failed to parse font {name:?}"))?;
@@ -478,6 +484,8 @@ impl FontFace {
             tweak,
             subpixel_binning,
             shaper_font,
+            #[cfg(all(feature = "default_fonts", not(feature = "color_fonts")))]
+            bundled_hack,
             glyph_id_cache: Default::default(),
             advance_width_cache: Default::default(),
         })

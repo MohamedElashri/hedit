@@ -5,6 +5,7 @@ use super::{
     manifest::LuaPlugin,
     options,
 };
+use crate::app::controls;
 use crate::{
     app::{clipboard_lines, HeditApp},
     plugin_runtime::{self, RunningPlugin},
@@ -480,7 +481,7 @@ impl HeditApp {
                 Err(TryRecvError::Empty) => {}
             },
             Phase::Arguments => {
-                match show_arguments(ctx, &proposal.plugin, &mut proposal.arguments) {
+                match show_arguments(ctx, &proposal.plugin, &mut proposal.arguments, &self.theme) {
                     Some(true) => {
                         proposal
                             .invocation
@@ -594,7 +595,7 @@ impl HeditApp {
                     )?;
                 }
             }
-            Phase::Preview { diff, output } => match show_preview(ctx, diff) {
+            Phase::Preview { diff, output } => match show_preview(ctx, diff, &self.theme) {
                 Some(true) => {
                     proposal
                         .invocation
@@ -830,10 +831,11 @@ pub(super) fn show_arguments(
     ctx: &egui::Context,
     plugin: &LuaPlugin,
     values: &mut std::collections::BTreeMap<String, hedit::plugin_options::Value>,
+    theme: &crate::app::Theme,
 ) -> Option<bool> {
     use hedit::plugin_options::Value;
     let response = egui::Modal::new(egui::Id::unique("extension-command-inputs")).show(ctx, |ui| {
-        ui.heading("Extension command inputs");
+        controls::dialog_heading(ui, "Extension command inputs");
         ui.set_max_width((ctx.viewport_rect().width() - 48.0).clamp(180.0, 480.0));
         egui::ScrollArea::vertical()
             .max_height((ctx.viewport_rect().height() - 180.0).max(80.0))
@@ -862,19 +864,14 @@ pub(super) fn show_arguments(
                 }
             });
         let valid = values.values().all(Value::valid);
-        ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
-                Some(false)
-            } else if ui
-                .add_enabled(valid, egui::Button::new("Run command"))
-                .clicked()
-            {
-                Some(true)
-            } else {
-                None
-            }
-        })
-        .inner
+        let first = !ui.memory(|m| m.areas().visible_last_frame(&ui.layer_id()));
+        match controls::review_buttons(ui, first, false, |ui| {
+            controls::primary_button(ui, theme, "Run command", valid)
+        }) {
+            controls::Choice::Cancel => Some(false),
+            controls::Choice::Confirm => Some(true),
+            controls::Choice::None => None,
+        }
     });
     if response.should_close() {
         Some(false)
@@ -924,10 +921,10 @@ fn edit_diff(
     diff
 }
 
-fn show_preview(ctx: &egui::Context, diff: &Diff) -> Option<bool> {
+fn show_preview(ctx: &egui::Context, diff: &Diff, theme: &crate::app::Theme) -> Option<bool> {
     let modal = egui::Modal::new(egui::Id::unique("lua-edit-preview")).show(ctx, |ui| {
         ui.set_width((ctx.viewport_rect().width() - 64.0).clamp(224.0, 740.0));
-        ui.heading("Extension edit preview");
+        controls::dialog_heading(ui, "Extension edit preview");
         let height = ui.text_style_height(&egui::TextStyle::Monospace);
         egui::ScrollArea::both()
             .max_height((ctx.viewport_rect().height() * 0.52).max(70.0))
@@ -948,10 +945,14 @@ fn show_preview(ctx: &egui::Context, diff: &Diff) -> Option<bool> {
                 }
             });
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("Discard").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            let discard = controls::secondary_button(ui, "Discard", true);
+            if !ui.memory(|m| m.areas().visible_last_frame(&ui.layer_id())) {
+                discard.request_focus();
+            }
+            if discard.clicked() {
                 Some(false)
-            } else if ui.button("Apply changes").clicked() {
+            } else if controls::primary_button(ui, theme, "Apply changes", true).clicked() {
                 Some(true)
             } else {
                 None

@@ -79,7 +79,7 @@ raw-window-handle = "0.6"
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
-[target.'cfg(target_os = "macos")'.dependencies.eframe]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies.eframe]
 version = "0.38.1"
 default-features = false
 features = ["accesskit"]
@@ -94,10 +94,6 @@ plist = "1"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-# Exercise successive trees with the same consumer as the native adapter.
-accesskit_consumer = "=0.39.3"
 
 # Native editor row sharing and document layout; see DEVELOPER_GUIDE.md
 # and vendor/egui_commonmark/PATCH.md.
@@ -123,4 +119,6 @@ codegen-units = 1
 strip = true
 
 [dev-dependencies]
+# Exercise successive trees with the same consumer as the native adapter.
+accesskit_consumer = "=0.39.3"
 hedit-plugin = { path = "crates/hedit-plugin", features = ["test-support"] }

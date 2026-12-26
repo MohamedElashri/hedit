@@ -1189,6 +1189,17 @@ pub(super) struct PickList {
     pub items: Vec<(String, String, Pick)>,
 }
 
+enum SaveCloseAction {
+    SaveSettings,
+    CloseSettings,
+    ClosePdf,
+    CloseSearch,
+    CloseReview,
+    DeferNotebook,
+    SaveDocument,
+    CloseDocument(u64),
+}
+
 impl HeditApp {
     /// Show a list in the palette to choose from.
     pub(super) fn open_pick_list(
@@ -1211,21 +1222,53 @@ impl HeditApp {
         self.palette_focus = true;
         self.palette_index = 0;
     }
+    // A PDF or search can cover an active text buffer, including a notebook.
+    // Resolve the visible target before deferring anything to that buffer.
+    fn save_close_action(&self, command: Command) -> Option<SaveCloseAction> {
+        use SaveCloseAction::*;
+        if self.jobs.is_running() || self.closing {
+            return None;
+        }
+        let close = command == Command::Close;
+        if self.preferences_open {
+            return Some(if close { CloseSettings } else { SaveSettings });
+        }
+        if self.showing_pdf() {
+            return close.then_some(ClosePdf);
+        }
+        if self.showing_pinned_search() {
+            return close.then_some(CloseSearch);
+        }
+        if close && self.source_control.open {
+            return Some(CloseReview);
+        }
+        if close && !self.can_close_group_tab(self.workspace.active) {
+            return None;
+        }
+        if self.notebook_has_focus() {
+            return Some(DeferNotebook);
+        }
+        Some(if close {
+            CloseDocument(self.active().view.id)
+        } else {
+            SaveDocument
+        })
+    }
+
     pub(super) fn command_enabled(&self, command: Command) -> bool {
         if command == Command::Notifications {
             return !self.closing;
         }
+        if matches!(command, Command::Save | Command::Close) {
+            return self.save_close_action(command).is_some();
+        }
         if self.jobs.is_running() || self.closing {
             return false;
-        }
-        if self.preferences_open && matches!(command, Command::Save | Command::Close) {
-            return true;
         }
         if self.showing_pdf() {
             return matches!(
                 command,
-                Command::Close
-                    | Command::Open
+                Command::Open
                     | Command::New
                     | Command::NewFileFromTemplate
                     | Command::NewWindow
@@ -1283,7 +1326,6 @@ impl HeditApp {
                     command,
                     Command::Undo
                         | Command::Redo
-                        | Command::Save
                         | Command::SaveAs
                         | Command::Cut
                         | Command::Paste
@@ -1341,7 +1383,6 @@ impl HeditApp {
             Command::TablePreview => self.table_delimiter().is_some(),
             Command::PinSearchResults => self.can_pin_search(),
             Command::WorkspaceUndo => self.can_undo_workspace_edit(),
-            Command::Close if self.showing_pinned_search() => true,
             Command::ExplorerNewFile | Command::ExplorerNewFolder | Command::ExplorerRename => {
                 !self.workspace.folders.is_empty()
             }
@@ -1366,9 +1407,6 @@ impl HeditApp {
             Command::MarkdownRefresh => {
                 self.markdown_available()
                     && self.active().view.markdown_view != hedit::session::MarkdownView::Source
-            }
-            Command::Close => {
-                self.source_control.open || self.can_close_group_tab(self.workspace.active)
             }
             Command::NextOccurrence
             | Command::AllOccurrences
@@ -1477,11 +1515,7 @@ impl HeditApp {
                     && !self.active().follow
                     && self.quality.git_base.contains_key(&self.active().view.id)
             }
-            Command::Reopen => self
-                .workspace
-                .closed
-                .iter()
-                .any(|v| !self.opens.reopening(v.id)),
+            Command::Reopen => self.last_closed().is_some(),
             Command::Follow => {
                 self.active().page.info.path.is_some() && !self.active().page.info.dirty
             }
@@ -1569,24 +1603,44 @@ impl HeditApp {
         }
     }
     pub(super) fn execute(&mut self, ctx: &egui::Context, command: Command) {
-        if self.preferences_open {
-            if command == Command::Save {
-                self.save_scope_settings(ctx);
-                return;
+        if matches!(command, Command::Save | Command::Close) {
+            use SaveCloseAction::*;
+            match self.save_close_action(command) {
+                Some(SaveSettings) => self.save_scope_settings(ctx),
+                Some(CloseSettings) => {
+                    self.preferences_open = false;
+                    self.restore_transient_focus(ctx, overlays::Overlay::Preferences);
+                }
+                Some(ClosePdf) => {
+                    self.close_pdf(ctx);
+                }
+                Some(CloseSearch) => {
+                    self.close_pinned_search();
+                }
+                Some(CloseReview) => self.close_git_review(ctx),
+                Some(DeferNotebook) => {
+                    self.defer_notebook_command(ctx, command);
+                }
+                Some(SaveDocument) => {
+                    if self.source_control.open {
+                        self.leave_review();
+                        self.focus_editor = true;
+                    }
+                    self.save_from_command(ctx);
+                }
+                Some(CloseDocument(id)) => self.request_close(vec![id]),
+                None => (),
             }
-            if command == Command::Close {
-                self.preferences_open = false;
-                self.restore_transient_focus(ctx, overlays::Overlay::Preferences);
-                return;
-            }
-            if self.settings_scope.scope == settings_scope::Scope::Project
-                && self.quality.project_editor.dirty
-                && matches!(command, Command::SaveProject | Command::SaveProjectAs)
-            {
-                self.quality.project_editor.error =
-                    Some("Save the settings draft before saving the project file.".into());
-                return;
-            }
+            return;
+        }
+        if self.preferences_open
+            && self.settings_scope.scope == settings_scope::Scope::Project
+            && self.quality.project_editor.dirty
+            && matches!(command, Command::SaveProject | Command::SaveProjectAs)
+        {
+            self.quality.project_editor.error =
+                Some("Save the settings draft before saving the project file.".into());
+            return;
         }
         if self.notebook_visible() && command.requires_text_view() {
             self.notice = "Switch to JSON Source to use this command.".into();
@@ -1615,18 +1669,8 @@ impl HeditApp {
         if !self.command_enabled(command) {
             return;
         }
-        if command == Command::Close && !self.preferences_open && self.close_pdf(ctx) {
-            return;
-        }
-        if command == Command::Close && self.close_pinned_search() {
-            return;
-        }
         if self.source_control.open {
             if command == Command::PinTab && self.toggle_git_diff_pin() {
-                return;
-            }
-            if command == Command::Close {
-                self.close_git_review(ctx);
                 return;
             }
             if !matches!(
@@ -1770,7 +1814,12 @@ impl HeditApp {
             }
             Command::FileHistory => self.open_file_history(ctx),
             Command::GitDiff => self.compare_disk(ctx, true),
-            Command::Notifications => self.toggle_notifications(),
+            Command::Notifications => {
+                self.toggle_notifications();
+                if !self.notifications.open {
+                    self.restore_transient_focus(ctx, overlays::Overlay::Notifications);
+                }
+            }
             Command::FocusSidebar => self.focus_sidebar(ctx),
             Command::FocusExplorer => self.focus_explorer(ctx),
             Command::FocusEditor => self.focus_editor_command(ctx),
@@ -2032,18 +2081,9 @@ impl HeditApp {
             Command::OpenFolder => self.open_folder(ctx),
             Command::CloseFolder => self.close_folder(),
             Command::RefreshFolder => self.refresh_folder(),
-            Command::Save => self.save_from_command(ctx),
             Command::SaveAs => self.save_file(ctx, true),
-            Command::Close => {
-                self.request_close(vec![self.active().view.id]);
-            }
             Command::Reopen => {
-                if let Some(index) = self
-                    .workspace
-                    .closed
-                    .iter()
-                    .rposition(|view| !self.opens.reopening(view.id))
-                {
+                if let Some(index) = self.last_closed() {
                     self.reopen_closed(ctx, index);
                 }
             }
@@ -2385,7 +2425,7 @@ impl HeditApp {
         .resizable(false)
         .anchor(egui::Align2::CENTER_TOP, [0.0, 70.0])
         .default_width(560.0)
-        .frame(egui::Frame::window(&ctx.global_style()).inner_margin(10.0).corner_radius(4))
+        .frame(egui::Frame::window(&ctx.global_style()).inner_margin(10.0))
         .show(ctx, |ui| {
             let response = bidi_view::field(ui, &mut self.palette_query, |edit| {
                 edit.desired_width(f32::INFINITY).font(egui::FontId::proportional(16.0)).margin(egui::Margin::symmetric(8, 7)).hint_text(if let Some(list) = &self.pick_list {
@@ -2578,7 +2618,7 @@ impl HeditApp {
                         ui.spinner();
                         ui.weak("Indexing filenames…");
                     }
-                    if ui.small_button("Refresh folders").clicked() {
+                    if controls::compact_button(ui, "Refresh folders").clicked() {
                         self.project.refresh_search();
                         ctx.request_repaint();
                     }
@@ -2640,12 +2680,13 @@ impl HeditApp {
             }
             ui.separator();
             let height = (ctx.viewport_rect().height() - 190.0).clamp(120.0, 320.0);
+            let row_height = hedit::ui_style::Metrics::for_ui(ui).control.max(30.0);
             let mut scroll = egui::ScrollArea::vertical().id_salt("palette-results").max_height(height);
             if navigate || changed || targets_ready {
-                let stride = 28.0 + ui.spacing().item_spacing.y;
+                let stride = row_height + ui.spacing().item_spacing.y;
                 scroll = scroll.vertical_scroll_offset((self.palette_index as f32 * stride - height / 2.0).max(0.0));
             }
-            scroll.show_rows(ui, 28.0, items.len(), |ui, rows| {
+            scroll.show_rows(ui, row_height, items.len(), |ui, rows| {
                 use hedit::icons::FileIcon;
 
                 for index in rows {
@@ -2672,8 +2713,9 @@ impl HeditApp {
                             Some(text),
                         )
                         .selected(index == self.palette_index)
+                        .frame_when_inactive(index == self.palette_index)
                         .shortcut_text(shortcut)
-                        .min_size(egui::vec2(ui.available_width(), 28.0)),
+                        .min_size(egui::vec2(ui.available_width(), row_height)),
                     );
                     if response.clicked() {
                         chosen = Some(item.clone());
@@ -2767,5 +2809,59 @@ impl HeditApp {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_and_close_follow_preferences_then_pdf_over_a_notebook() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut workspace, _) = Workspace::restore(dir.path().join("session")).unwrap();
+        workspace.open[0].page.info.path = Some("notes.ipynb".into());
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let id = app.active().view.id;
+        assert!(app.notebook_visible());
+        app.opened_pdf(
+            &ctx,
+            app.panes.focused_id(),
+            dir.path().join("paper.pdf"),
+            true,
+        )
+        .unwrap();
+        app.preferences_open = true;
+        assert!(app.command_enabled(Command::Save));
+        assert!(app.command_enabled(Command::Close));
+        app.execute(&ctx, Command::Close);
+        assert!(!app.preferences_open);
+        assert!(app.showing_pdf());
+        assert!(!app.command_enabled(Command::Save));
+        assert!(app.command_enabled(Command::Close));
+        app.execute(&ctx, Command::Close);
+        assert!(!app.showing_pdf());
+        assert_eq!(app.active().view.id, id);
+        assert!(app.command_enabled(Command::Save));
+        assert!(app.command_enabled(Command::Close));
+    }
+
+    #[test]
+    fn disabled_close_cannot_dismiss_settings_during_a_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(dir.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.preferences_open = true;
+        app.start_test_job(None);
+        assert!(!app.command_enabled(Command::Save));
+        assert!(!app.command_enabled(Command::Close));
+        app.execute(&ctx, Command::Close);
+        assert!(app.preferences_open);
+        app.clear_test_job();
+        app.execute(&ctx, Command::Close);
+        assert!(!app.preferences_open);
+        assert!(!app.command_enabled(Command::Close));
     }
 }

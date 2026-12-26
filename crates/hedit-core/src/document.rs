@@ -33,6 +33,30 @@ struct Piece {
     start: u64,
     len: u64,
 }
+
+// Each edit source in a paged draft needs its own durable file. Keep a short
+// run of adjacent typing together, without mutating bytes shared with Undo
+// or a checkpoint in progress. Never copy a large paste to append one key.
+fn push_edit(pieces: &mut Vec<Piece>, bytes: Vec<u8>) {
+    const RUN_LIMIT: u64 = 4096;
+    let len = bytes.len() as u64;
+    if let Some(last) = pieces.last_mut() {
+        if let Source::Edit(prior) = &last.source {
+            if last.len + len <= RUN_LIMIT {
+                let prefix = &prior[last.start as usize..(last.start + last.len) as usize];
+                last.source = Source::Edit(Arc::new([prefix, &bytes].concat()));
+                last.start = 0;
+                last.len += len;
+                return;
+            }
+        }
+    }
+    pieces.push(Piece {
+        source: Source::Edit(Arc::new(bytes)),
+        start: 0,
+        len,
+    });
+}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
     size: u64,
@@ -138,24 +162,47 @@ struct EditState {
 fn utf8_encoding() -> String {
     "UTF-8".into()
 }
-#[derive(Clone, Serialize, Deserialize)]
-struct SavedHistoryState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    splice: Option<HistorySplice>,
-    pieces: Vec<SavedPiece>,
-    size: u64,
-    version: u64,
-    offset: u64,
-    eol: String,
-    encoding: String,
-    bom: bool,
+
+// Keep recent targets and a sparse index of the scanned prefix. A jump far
+// backwards should not have to read that prefix again after evicting a target.
+#[derive(Clone, Default)]
+struct LineStarts {
+    revision: u64,
+    entries: std::collections::VecDeque<(u64, u64)>,
+    checkpoints: Vec<(u64, u64)>,
 }
-#[derive(Clone, Serialize, Deserialize)]
-struct SavedHistory {
-    undo: Vec<SavedHistoryState>,
-    redo: Vec<SavedHistoryState>,
-    version: u64,
-    saved_version: Option<u64>,
+
+impl LineStarts {
+    const LIMIT: usize = 64;
+    const MAX_CHECKPOINTS: u64 = 1024;
+
+    fn nearest(&mut self, revision: u64, line: u64) -> (u64, u64) {
+        if self.revision != revision {
+            self.entries.clear();
+            self.checkpoints.clear();
+            self.revision = revision;
+        }
+        let through = self.checkpoints.partition_point(|&(n, _)| n <= line);
+        self.entries
+            .iter()
+            .copied()
+            .filter(|&(number, _)| number <= line)
+            .chain(self.checkpoints[..through].last().copied())
+            .max_by_key(|&(number, _)| number)
+            .unwrap_or((1, 0))
+    }
+
+    fn remember(&mut self, line: u64, byte: u64, size: u64) {
+        let spacing = size.div_ceil(Self::MAX_CHECKPOINTS).max(IO_SIZE);
+        let last = self.checkpoints.last().map_or(0, |&(_, at)| at);
+        if byte.saturating_sub(last) >= spacing {
+            self.checkpoints.push((line, byte));
+        }
+        if self.entries.len() == Self::LIMIT {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((line, byte));
+    }
 }
 
 #[derive(Clone)]
@@ -180,6 +227,7 @@ pub struct Document {
     redo: Vec<EditState>,
     version: u64,
     saved_version: Option<u64>,
+    line_starts: LineStarts,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SavedDocument {
@@ -192,8 +240,6 @@ pub struct SavedDocument {
     eol: String,
     #[serde(default = "utf8_encoding")]
     encoding: String,
-    #[serde(default)]
-    history: Option<SavedHistory>,
     pub buffer: Option<PathBuf>,
     #[serde(default)]
     pub pieces: Option<Vec<SavedPiece>>,
@@ -205,10 +251,10 @@ pub struct SavedPiece {
     len: u64,
 }
 impl SavedDocument {
-    pub fn without_history(&self) -> Option<Self> {
-        let mut content = self.clone();
-        content.history.take()?;
-        Some(content)
+    /// Older sessions also copied clean files to support persistent undo.
+    /// Recompute their next checkpoint from the recovered document instead.
+    pub fn has_unsaved_content(&self) -> bool {
+        (self.dirty || self.path.is_none()) && (self.buffer.is_some() || self.pieces.is_some())
     }
 
     pub fn missing_source_file(&self) -> bool {
@@ -223,114 +269,107 @@ impl SavedDocument {
         self.buffer
             .iter()
             .chain(self.pieces.iter().flatten().map(|piece| &piece.buffer))
-            .chain(
-                self.history
-                    .iter()
-                    .flat_map(|h| h.undo.iter().chain(&h.redo))
-                    .flat_map(|s| s.pieces.iter().map(|p| &p.buffer)),
-            )
     }
 }
 #[derive(Clone, Default)]
 pub struct SnapshotSources {
-    sources: std::collections::HashMap<usize, (Source, PathBuf)>,
+    // Pin the original allocation used as the key and identify its private copy.
+    sources: std::collections::HashMap<usize, (Source, PathBuf, Stamp)>,
     protected: std::collections::HashMap<usize, Source>,
-    histories: std::collections::HashMap<[u8; 32], PathBuf>,
 }
 impl SnapshotSources {
     pub fn register_recovery(&mut self, doc: &Document, saved: &SavedDocument) {
-        let buffers: Vec<_> = if let Some(pieces) = &saved.pieces {
-            pieces.iter().map(|piece| piece.buffer.clone()).collect()
-        } else {
-            saved.buffer.iter().cloned().collect()
-        };
-        for (piece, path) in doc.pieces.iter().zip(buffers) {
-            let key = match &piece.source {
-                Source::Disk(file, _) => Arc::as_ptr(file) as usize,
-                Source::Edit(bytes) => Arc::as_ptr(bytes) as usize,
-            };
-            self.sources.insert(key, (piece.source.clone(), path));
+        for (piece, path) in doc.pieces.iter().zip(saved.buffers()) {
+            if let Source::Disk(file, stamp) = &piece.source {
+                self.sources.insert(
+                    Arc::as_ptr(file) as usize,
+                    (piece.source.clone(), path.clone(), stamp.clone()),
+                );
+            }
         }
     }
-    pub fn retain(&mut self, paths: &std::collections::HashSet<PathBuf>) {
-        self.sources.retain(|_, (_, path)| paths.contains(path));
+    /// An open handle may still read the old bytes after a private file is
+    /// replaced. Never point a fresh manifest at the replacement.
+    pub fn revalidate(&mut self, directory: &Path) -> bool {
+        let before = self.sources.len();
+        self.sources.retain(|_, (_, path, stamp)| {
+            fs::symlink_metadata(directory.join(path)).is_ok_and(|meta| {
+                meta.is_file() && Stamp::from_metadata(&meta).is_ok_and(|now| stamp.matches(&now))
+            })
+        });
         self.protected
             .retain(|key, _| self.sources.contains_key(key));
-        self.histories.retain(|_, path| paths.contains(path));
+        before == self.sources.len()
     }
-    fn history(
-        &mut self,
-        bytes: &[u8],
-        directory: &Path,
-        relative: &Path,
-    ) -> Result<PathBuf, String> {
-        use sha2::{Digest, Sha256};
-        let hash: [u8; 32] = Sha256::digest(bytes).into();
-        if let Some(path) = self.histories.get(&hash) {
-            return Ok(path.clone());
-        }
-        let mut file = NamedTempFile::new_in(directory).map_err(err)?;
-        file.write_all(bytes).map_err(err)?;
-        file.flush().map_err(err)?;
-        file.as_file().sync_all().map_err(err)?;
-        let name = format!(
-            "history-{}.txt",
-            hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
-        // Identical states in the same stage share their immutable source.
-        let target = directory.join(&name);
-        if !target.exists() {
-            file.persist(&target).map_err(err)?;
-        }
-        let path = relative.join(name);
-        self.histories.insert(hash, path.clone());
-        Ok(path)
+    pub fn retain(&mut self, paths: &std::collections::HashSet<PathBuf>) {
+        self.sources.retain(|_, (_, path, _)| paths.contains(path));
+        self.protected
+            .retain(|key, _| self.sources.contains_key(key));
     }
     /// Move live pieces and history onto completed, private recovery sources.
     /// This also covers edits made while the checkpoint was streaming.
     pub fn protect(&mut self, doc: &mut Document, directory: &Path) -> Result<(), String> {
-        let mut candidate = doc.clone();
-        for (pieces, recovered) in
-            std::iter::once((&mut candidate.pieces, &mut candidate.recovered)).chain(
-                candidate
-                    .undo
-                    .iter_mut()
-                    .chain(&mut candidate.redo)
-                    .map(|state| (&mut state.pieces, &mut state.recovered)),
-            )
-        {
+        if self.sources.is_empty() {
+            return Ok(());
+        }
+        // Open and validate each replacement before touching the document.
+        // This keeps attachment atomic without cloning the whole undo stack.
+        for piece in doc.pieces.iter().chain(
+            doc.undo
+                .iter()
+                .chain(&doc.redo)
+                .flat_map(|state| &state.pieces),
+        ) {
+            let Source::Disk(file, stamp) = &piece.source else {
+                continue;
+            };
+            let key = Arc::as_ptr(file) as usize;
+            if self.protected.contains_key(&key) {
+                continue;
+            }
+            let Some((_, path, copied)) = self.sources.get(&key) else {
+                continue;
+            };
+            let file = Arc::new(
+                crate::file_io::open_regular_nofollow(&directory.join(path)).map_err(err)?,
+            );
+            let current = Stamp::from_metadata(&file.metadata().map_err(err)?)?;
+            if copied.size != stamp.size || !copied.matches(&current) {
+                return Err("A completed recovery source changed.".into());
+            }
+            let replacement_key = Arc::as_ptr(&file) as usize;
+            let replacement = Source::Disk(file, current);
+            self.sources.insert(
+                replacement_key,
+                (replacement.clone(), path.clone(), copied.clone()),
+            );
+            self.protected.insert(replacement_key, replacement.clone());
+            self.protected.insert(key, replacement);
+        }
+        for (pieces, recovered) in std::iter::once((&mut doc.pieces, &mut doc.recovered)).chain(
+            doc.undo
+                .iter_mut()
+                .chain(&mut doc.redo)
+                .map(|state| (&mut state.pieces, &mut state.recovered)),
+        ) {
             let mut independent = true;
             for piece in pieces {
-                let Source::Disk(file, stamp) = &piece.source else {
+                let Source::Disk(file, _) = &piece.source else {
                     continue;
                 };
                 let key = Arc::as_ptr(file) as usize;
-                let Some((_, path)) = self.sources.get(&key).cloned() else {
+                let Some(replacement) = self.protected.get(&key) else {
                     independent = false;
                     continue;
                 };
-                let replacement = if let Some(source) = self.protected.get(&key) {
-                    source.clone()
-                } else {
-                    let file = crate::file_io::open_regular(&directory.join(&path)).map_err(err)?;
-                    if file.metadata().map_err(err)?.len() != stamp.size {
-                        return Err("A completed recovery source changed size.".into());
+                if let Source::Disk(other, _) = replacement {
+                    if !Arc::ptr_eq(file, other) {
+                        piece.source = replacement.clone();
                     }
-                    let source = Source::disk(file)?;
-                    self.protected.insert(key, source.clone());
-                    source
-                };
-                if let Source::Disk(file, _) = &replacement {
-                    let replacement_key = Arc::as_ptr(file) as usize;
-                    self.sources
-                        .insert(replacement_key, (replacement.clone(), path));
-                    self.protected.insert(replacement_key, replacement.clone());
                 }
-                piece.source = replacement;
             }
             *recovered |= independent;
         }
-        *doc = candidate;
         Ok(())
     }
     fn copy(
@@ -343,7 +382,7 @@ impl SnapshotSources {
             Source::Disk(file, _) => Arc::as_ptr(file) as usize,
             Source::Edit(bytes) => Arc::as_ptr(bytes) as usize,
         };
-        if let Some((_, path)) = self.sources.get(&key) {
+        if let Some((_, path, _)) = self.sources.get(&key) {
             return Ok(path.clone());
         }
         let name = format!("source-{}.bin", self.sources.len());
@@ -355,29 +394,67 @@ impl SnapshotSources {
                         "The disk source changed before it could be copied for recovery.".into(),
                     );
                 }
-                let length = stamp.size;
-                let mut buffer = vec![0; IO_SIZE as usize];
-                let mut offset = 0;
-                while offset < length {
-                    let count = (length - offset).min(IO_SIZE) as usize;
-                    read_exact_at(file, &mut buffer[..count], offset)?;
-                    output.write_all(&buffer[..count]).map_err(err)?;
-                    offset += count as u64;
-                }
+                copy_snapshot_file(file, &mut output, stamp.size)?;
                 if Stamp::from_metadata(&file.metadata().map_err(err)?)? != *stamp {
                     return Err(
                         "The disk source changed while it was being copied for recovery.".into(),
                     );
                 }
             }
-            Source::Edit(bytes) => output.write_all(bytes).map_err(err)?,
+            Source::Edit(bytes) => {
+                #[cfg(target_os = "linux")]
+                reserve_output(&output, bytes.len() as u64);
+                output.write_all(bytes).map_err(err)?;
+            }
         }
         output.sync_all().map_err(err)?;
         let path = relative.join(name);
-        self.sources.insert(key, (source.clone(), path.clone()));
+        let stamp = Stamp::from_metadata(&output.metadata().map_err(err)?)?;
+        self.sources
+            .insert(key, (source.clone(), path.clone(), stamp));
         Ok(path)
     }
 }
+
+// Best effort only. KEEP_SIZE leaves a failed write short even if all its
+// blocks were reserved. Only use this for fresh files, after any clone attempt.
+#[cfg(target_os = "linux")]
+fn reserve_output(output: &File, length: u64) {
+    if length > SMALL_LIMIT {
+        let _ = rustix::fs::fallocate(output, rustix::fs::FallocateFlags::KEEP_SIZE, 0, length);
+    }
+}
+
+/// Try a private copy-on-write clone before streaming a large disk source.
+fn copy_snapshot_file(source: &File, output: &mut File, length: u64) -> Result<(), String> {
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "sparc", target_arch = "sparc64"))
+    ))]
+    if length > SMALL_LIMIT {
+        if rustix::fs::ioctl_ficlone(&*output, source).is_ok() {
+            if output.metadata().map_err(err)?.len() != length {
+                return Err("The cloned recovery source changed size.".into());
+            }
+            return Ok(());
+        }
+        // A failed clone may have written a prefix. Start the fallback cleanly.
+        output.set_len(0).map_err(err)?;
+        output.rewind().map_err(err)?;
+    }
+    #[cfg(target_os = "linux")]
+    reserve_output(output, length);
+    let mut buffer = vec![0; length.min(IO_SIZE) as usize];
+    let mut offset = 0;
+    while offset < length {
+        let count = (length - offset).min(IO_SIZE) as usize;
+        read_exact_at(source, &mut buffer[..count], offset)?;
+        output.write_all(&buffer[..count]).map_err(err)?;
+        offset += count as u64;
+    }
+    Ok(())
+}
+
 /// Resolve the file or its existing parent just as Save As does.
 pub fn save_destination(requested: &Path) -> Result<PathBuf, String> {
     if crate::backend::is_remote(requested) {
@@ -425,6 +502,60 @@ pub struct Page {
     pub start: u64,
     pub end: u64,
     pub info: Info,
+}
+/// Minimal UTF-8 byte range and replacement for a changed page.
+pub fn splice<'a>(old: &str, new: &'a str) -> (usize, usize, &'a str) {
+    // Comparing blocks lets the compiler use vectorized equality for the
+    // unchanged region; scalar comparison only locates the differing byte.
+    let matched = old
+        .as_bytes()
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(new.as_bytes().as_chunks::<64>().0.iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+        * 64;
+    let mut prefix = matched
+        + old.as_bytes()[matched..]
+            .iter()
+            .zip(new.as_bytes()[matched..].iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+    while !old.is_char_boundary(prefix) || !new.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let matched = old.as_bytes()[prefix..]
+        .rchunks_exact(64)
+        .zip(new.as_bytes()[prefix..].rchunks_exact(64))
+        .take_while(|(a, b)| a == b)
+        .count()
+        * 64;
+    let mut suffix = matched
+        + old.as_bytes()[prefix..old.len() - matched]
+            .iter()
+            .rev()
+            .zip(new.as_bytes()[prefix..new.len() - matched].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
+        suffix -= 1;
+    }
+    (prefix, old.len() - suffix, &new[prefix..new.len() - suffix])
+}
+
+impl Page {
+    /// Convert a document byte offset to a character index within this page.
+    pub fn cursor_at(&self, offset: u64) -> Result<usize, String> {
+        offset
+            .checked_sub(self.start)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| self.text.get(..offset))
+            .map(|prefix| prefix.chars().count())
+            .ok_or_else(|| {
+                "The requested position is outside the readable text on this page.".into()
+            })
+    }
 }
 impl<'de> Deserialize<'de> for Info {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -585,6 +716,7 @@ impl Document {
             redo: Vec::new(),
             version: self.version,
             saved_version: self.saved_version,
+            line_starts: LineStarts::default(),
         }
     }
     pub fn same_workspace_source(&self, other: &Self) -> bool {
@@ -925,6 +1057,7 @@ impl Document {
             redo: vec![],
             version: 0,
             saved_version: Some(0),
+            line_starts: LineStarts::default(),
         }
     }
 
@@ -1187,7 +1320,7 @@ impl Document {
         self.save_remote(None, Some(digest))
     }
     /// Drop edits and undo history without writing to disk. Keep revisions
-    /// increasing so recovery checkpoints cannot reuse an older buffer/history.
+    /// increasing so recovery checkpoints cannot reuse an older buffer.
     pub fn discard_changes(&mut self) -> Result<Page, String> {
         self.ensure_workspace_writable()?;
         if self.ephemeral {
@@ -1239,196 +1372,18 @@ impl Document {
         output.write_all(&bytes).map_err(err)?;
         output.sync_all().map_err(err)
     }
-    fn snapshot_history(
-        &self,
-        directory: &Path,
-        relative: &Path,
-        sources: &mut SnapshotSources,
-    ) -> Result<Option<SavedHistory>, String> {
-        if self.paged || self.undo.is_empty() && self.redo.is_empty() {
-            return Ok(None);
-        }
-        // Keep the on-disk history format readable by older editors and
-        // bound both the manifest and the number of source files they open.
-        const MIN_SHARED_HISTORY_BYTES: u64 = 64 * 1024;
-        let mut shared_sources = std::collections::HashSet::new();
-        let mut shared_references = 0;
-        let mut save = |states: &[EditState],
-                        sources: &mut SnapshotSources|
-         -> Result<Vec<SavedHistoryState>, String> {
-            let mut total = 0;
-            let mut out = Vec::new();
-            for state in states.iter().rev().take(64) {
-                total += state.size;
-                if total > 32 * 1024 * 1024 {
-                    break;
-                }
-                let mut historical = Self::empty(self.id);
-                historical.pieces = state.pieces.clone();
-                historical.size = state.size;
-                historical.recovered = state.recovered;
-                historical.check_source()?;
-                // Flatten small states to avoid syncing a separate recovery
-                // source for each keystroke in a short note.
-                let candidates: Option<std::collections::HashSet<_>> =
-                    if state.size >= MIN_SHARED_HISTORY_BYTES {
-                        state
-                            .pieces
-                            .iter()
-                            .map(|piece| match &piece.source {
-                                Source::Edit(bytes) if bytes.len() as u64 <= SMALL_LIMIT => {
-                                    Some(Arc::as_ptr(bytes) as usize)
-                                }
-                                Source::Disk(file, stamp) if stamp.size <= SMALL_LIMIT => {
-                                    Some(Arc::as_ptr(file) as usize)
-                                }
-                                _ => None,
-                            })
-                            .collect()
-                    } else {
-                        None
-                    };
-                let pieces = if let Some(candidates) = candidates.filter(|candidates| {
-                    shared_references + state.pieces.len() <= 2_048
-                        && shared_sources.len() + candidates.difference(&shared_sources).count()
-                            <= 896
-                }) {
-                    shared_references += state.pieces.len();
-                    shared_sources.extend(candidates);
-                    state
-                        .pieces
-                        .iter()
-                        .map(|piece| {
-                            Ok(SavedPiece {
-                                buffer: sources.copy(&piece.source, directory, relative)?,
-                                start: piece.start,
-                                len: piece.len,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, String>>()?
-                } else {
-                    let bytes = historical.read_range(0, state.size)?;
-                    if bytes.is_empty() {
-                        vec![]
-                    } else {
-                        vec![SavedPiece {
-                            buffer: sources.history(&bytes, directory, relative)?,
-                            start: 0,
-                            len: state.size,
-                        }]
-                    }
-                };
-                historical.check_source()?;
-                out.push(SavedHistoryState {
-                    splice: state.splice,
-                    pieces,
-                    size: state.size,
-                    version: state.version,
-                    offset: state.offset,
-                    eol: state.eol.into(),
-                    encoding: state.encoding.clone(),
-                    bom: state.bom,
-                });
-            }
-            out.reverse();
-            Ok(out)
-        };
-        Ok(Some(SavedHistory {
-            undo: save(&self.undo, sources)?,
-            redo: save(&self.redo, sources)?,
-            version: self.version,
-            saved_version: self.saved_version,
-        }))
-    }
     pub fn recover(id: u64, saved: &SavedDocument, directory: &Path) -> Result<Self, String> {
         crate::text_encoding::canonical(&saved.encoding)?;
         let mut doc = Self::recover_content(id, saved, directory)?;
-        if let Some(history) = &saved.history {
-            if history.undo.len() > 64 || history.redo.len() > 64 {
-                return Err("Invalid recovery undo history.".into());
-            }
-            let mut files = std::collections::HashMap::<PathBuf, Source>::new();
-            let mut load = |states: &[SavedHistoryState]| -> Result<Vec<EditState>, String> {
-                let mut out = Vec::new();
-                let mut total = 0u64;
-                for state in states {
-                    total = total
-                        .checked_add(state.size)
-                        .ok_or("Invalid recovery history size.")?;
-                    if total > 32 * 1024 * 1024 {
-                        return Err("Recovery undo history exceeds 32 MiB.".into());
-                    }
-                    crate::text_encoding::canonical(&state.encoding)?;
-                    let mut pieces = Vec::new();
-                    let mut size = 0u64;
-                    for piece in &state.pieces {
-                        validate_buffer_path(&piece.buffer)?;
-                        let source = if let Some(source) = files.get(&piece.buffer) {
-                            source.clone()
-                        } else {
-                            if files.len() >= 1024 {
-                                return Err(
-                                    "Recovery undo history has too many source files.".into()
-                                );
-                            }
-                            let source = Source::disk(
-                                crate::file_io::open_regular(&directory.join(&piece.buffer))
-                                    .map_err(err)?,
-                            )?;
-                            files.insert(piece.buffer.clone(), source.clone());
-                            source
-                        };
-                        let Source::Disk(_, stamp) = &source else {
-                            unreachable!()
-                        };
-                        if piece
-                            .start
-                            .checked_add(piece.len)
-                            .is_none_or(|end| end > stamp.size)
-                        {
-                            return Err("Invalid recovery history source range.".into());
-                        }
-                        size = size
-                            .checked_add(piece.len)
-                            .ok_or("Invalid recovery history lengths.")?;
-                        pieces.push(Piece {
-                            source,
-                            start: piece.start,
-                            len: piece.len,
-                        });
-                    }
-                    if size != state.size {
-                        return Err("Invalid recovery history size.".into());
-                    }
-                    out.push(EditState {
-                        splice: state.splice,
-                        pieces,
-                        size: state.size,
-                        version: state.version,
-                        offset: state.offset,
-                        recovered: true,
-                        eol: if state.eol == "CRLF" { "CRLF" } else { "LF" },
-                        encoding: state.encoding.clone(),
-                        bom: state.bom,
-                    });
-                }
-                Ok(out)
-            };
-            doc.undo = load(&history.undo)?;
-            doc.redo = load(&history.redo)?;
-            doc.version = history.version;
-            doc.saved_version = history.saved_version;
-            doc.revision = history
-                .version
-                .max(
-                    doc.undo
-                        .iter()
-                        .chain(&doc.redo)
-                        .map(|s| s.version)
-                        .max()
-                        .unwrap_or(0),
-                )
-                .saturating_add(1);
+        // Legacy clean buffers may be the only copy of a changed or deleted file.
+        // Keep the original stamp so Save still detects a conflicting writer.
+        if doc.recovered
+            && !doc.dirty
+            && doc.path.is_some()
+            && (doc.stamp.is_none() || doc.check_original().is_err())
+        {
+            doc.dirty = true;
+            doc.saved_version = None;
         }
         Ok(doc)
     }
@@ -1540,6 +1495,7 @@ impl Document {
             redo: vec![],
             version: 0,
             saved_version: if unsaved { None } else { Some(0) },
+            line_starts: LineStarts::default(),
             bom,
             eol: detected_eol(&sample),
             encoding: utf8_encoding(),
@@ -1738,6 +1694,19 @@ impl Document {
     }
 
     pub fn history(&mut self, redo: bool, offset: u64, revision: u64) -> Result<Page, String> {
+        self.history_at_cursor(redo, offset, revision, 0)
+            .map(|(page, _)| page)
+    }
+
+    /// Restore a local view whose saved cursor is relative to the old page.
+    /// Return the number of characters skipped before the restored page.
+    pub fn history_at_cursor(
+        &mut self,
+        redo: bool,
+        offset: u64,
+        revision: u64,
+        cursor: usize,
+    ) -> Result<(Page, usize), String> {
         self.ensure_workspace_writable()?;
         if self.ephemeral {
             if revision != self.revision {
@@ -1747,7 +1716,9 @@ impl Document {
             let backend = crate::backend::lookup(&path)?.ok_or("Remote workspace unavailable.")?;
             if self.remote_unloaded {
                 let info = backend.history_manifest(&path, redo, self.remote_sequence)?;
-                return self.install_remote_manifest(path, info);
+                return self
+                    .install_remote_manifest(path, info)
+                    .map(|page| (page, 0));
             }
             let buffer = backend.history(&path, redo, self.remote_sequence)?;
             let next = self.revision.wrapping_add(1);
@@ -1761,7 +1732,7 @@ impl Document {
                 buffer.bom,
             )?;
             self.remote_sequence = buffer.revision;
-            return self.page(offset);
+            return self.page(offset).map(|page| (page, 0));
         }
 
         if revision != self.revision {
@@ -1784,7 +1755,20 @@ impl Document {
             candidate.bom = saved.bom;
             candidate.revision += 1;
             candidate.dirty = candidate.saved_version != Some(candidate.version);
-            let page = candidate.page(saved.offset)?;
+            let mut page = candidate.page(saved.offset)?;
+            let mut skipped = 0;
+            // An edit can promote a full buffer to paged mode, or grow an
+            // existing page. Find the caret before committing the history
+            // change so a failed read leaves the current revision intact.
+            while cursor > skipped
+                && page.end < candidate.size
+                && cursor - skipped > page.text.chars().count()
+            {
+                // Overlap to keep nearby selections and the preceding line.
+                let next = candidate.page(page.start + PAGE_SIZE / 2)?;
+                skipped += page.cursor_at(next.start)?;
+                page = next;
+            }
             let mut current = self.edit_state(offset);
             current.splice = saved.splice.map(HistorySplice::reverse);
             if redo {
@@ -1795,9 +1779,9 @@ impl Document {
                 candidate.redo.push(current);
             }
             *self = candidate;
-            return Ok(page);
+            return Ok((page, skipped));
         }
-        self.page(offset)
+        self.page(offset).map(|page| (page, 0))
     }
     /// Read a bounded projection from a worker. Check disk-backed pieces on
     /// both sides of the read so callers can bind spans to this revision.
@@ -1858,6 +1842,18 @@ impl Document {
         }
         Ok(output)
     }
+    /// Open at a one-based line and UTF-16 column. Keep some context above a
+    /// jump, but avoid the separate source checks for the common first page.
+    pub fn page_at_location(&mut self, line: u64, column: u64) -> Result<(Page, usize), String> {
+        if (line, column) == (1, 1) {
+            return self.page(0).map(|page| (page, 0));
+        }
+        let offset = self.location_offset(line, column)?;
+        let page = self.page(offset.saturating_sub(4096))?;
+        let cursor = page.cursor_at(offset)?;
+        Ok((page, cursor))
+    }
+
     pub fn page(&mut self, offset: u64) -> Result<Page, String> {
         self.load_remote_content()?;
         self.check_source()?;
@@ -1946,9 +1942,6 @@ impl Document {
         }
         Ok(page)
     }
-    /// Resolve a whole-document, one-based location with bounded memory. Columns
-    /// use UTF-16 units, matching CodeMirror; never stop inside a UTF-8 scalar.
-    /// Line breaks match CodeMirror's explicit LF/CRLF separator, even in mixed text.
     /// Find the one-based line and UTF-16 column of an absolute byte offset.
     pub fn navigation_position(&self, offset: u64) -> Result<(u64, u64), String> {
         self.check_source()?;
@@ -1991,15 +1984,17 @@ impl Document {
         Ok((line, column - trailing_crs))
     }
 
+    /// Resolve a one-based line and UTF-16 column, counting LF and CRLF in mixed text.
     pub fn location_offset(&mut self, line: u64, col: u64) -> Result<u64, String> {
         if line == 0 || col == 0 {
             return Err("Line and column must be positive.".into());
         }
         self.load_remote_content()?;
         self.check_source()?;
-        let mut cursor = 0;
-        let mut current_line = 1;
-        let mut line_start = 0;
+        // Publish the new offsets only after the source passes its final check.
+        let mut starts = std::mem::take(&mut self.line_starts);
+        let (mut current_line, mut cursor) = starts.nearest(self.revision, line);
+        let mut line_start = cursor;
         let mut previous_cr = false;
         while cursor < self.size && current_line < line {
             let bytes = self.read_range(cursor, (self.size - cursor).min(IO_SIZE))?;
@@ -2020,17 +2015,29 @@ impl Document {
                     .unwrap();
                 line_start = cursor + index as u64 + 1;
                 current_line = line;
-            } else {
+            } else if count > 0 {
                 current_line += count;
+                if self.paged {
+                    line_start = cursor + memchr::memrchr(b'\n', &bytes).unwrap() as u64 + 1;
+                }
+            }
+            if self.paged && count > 0 {
+                starts.remember(current_line, line_start, self.size);
             }
             previous_cr = bytes.last() == Some(&b'\r');
             cursor += bytes.len() as u64;
         }
-        if current_line < line {
-            self.check_source()?;
-            return Ok(self.size);
-        }
-        cursor = line_start;
+        let offset = if current_line < line {
+            self.size
+        } else {
+            self.column_offset(line_start, col)?
+        };
+        self.check_source()?;
+        self.line_starts = starts;
+        Ok(offset)
+    }
+
+    fn column_offset(&mut self, mut cursor: u64, col: u64) -> Result<u64, String> {
         let mut remaining = col - 1;
         while cursor < self.size && remaining > 0 {
             let mut bytes = self.read_range(cursor, (self.size - cursor).min(IO_SIZE))?;
@@ -2056,12 +2063,10 @@ impl Document {
             for (index, character) in text[..end].char_indices() {
                 let width = character.len_utf16() as u64;
                 if remaining < width {
-                    self.check_source()?;
                     return Ok(cursor + index as u64);
                 }
                 remaining -= width;
                 if remaining == 0 {
-                    self.check_source()?;
                     return Ok(cursor + index as u64 + character.len_utf8() as u64);
                 }
             }
@@ -2070,7 +2075,6 @@ impl Document {
                 break;
             }
         }
-        self.check_source()?;
         Ok(cursor)
     }
     pub fn replace(
@@ -2080,6 +2084,19 @@ impl Document {
         text: String,
         revision: u64,
     ) -> Result<Info, String> {
+        self.replace_from_page(start, start..end, text, revision)
+    }
+
+    /// Replace an absolute byte range. Undo restores the original page because
+    /// the editor's saved selection is relative to that page.
+    pub fn replace_from_page(
+        &mut self,
+        page_start: u64,
+        range: std::ops::Range<u64>,
+        text: String,
+        revision: u64,
+    ) -> Result<Info, String> {
+        let (start, end) = (range.start, range.end);
         self.ensure_workspace_writable()?;
         if self.remote_unloaded {
             return Err("Wait for the SSH document to finish loading before editing.".into());
@@ -2091,7 +2108,7 @@ impl Document {
             return Err("The document changed before this edit could be applied.".into());
         }
         self.check_source()?;
-        if start > end || end > self.size {
+        if page_start > start || start > end || end > self.size {
             return Err("Invalid edit range.".into());
         }
         for boundary in [start, end] {
@@ -2114,7 +2131,7 @@ impl Document {
         // Once promoted, retain backend history and bounded views across undo.
         self.paged |= self.size - (end - start) + replacement_len > SMALL_LIMIT
             || text.split('\n').any(|line| line.len() > IO_SIZE as usize);
-        self.remember_edit(start);
+        self.remember_edit(page_start);
         if let Some(state) = self.undo.last_mut() {
             state.splice = Some(HistorySplice {
                 start,
@@ -2124,12 +2141,7 @@ impl Document {
         }
         let mut next = Vec::new();
         let mut logical = 0;
-        let added = Piece {
-            source: Source::Edit(Arc::new(text.into_bytes())),
-            start: 0,
-            len: replacement_len,
-        };
-        let mut inserted = false;
+        let mut added = (!text.is_empty()).then(|| text.into_bytes());
         for piece in &self.pieces {
             let piece_end = logical + piece.len;
             if logical < start {
@@ -2141,11 +2153,10 @@ impl Document {
                     });
                 }
             }
-            if !inserted && piece_end >= start {
-                if replacement_len > 0 {
-                    next.push(added.clone());
+            if piece_end >= start {
+                if let Some(bytes) = added.take() {
+                    push_edit(&mut next, bytes);
                 }
-                inserted = true;
             }
             if piece_end > end {
                 let skip = end.saturating_sub(logical);
@@ -2157,8 +2168,8 @@ impl Document {
             }
             logical = piece_end;
         }
-        if !inserted && replacement_len > 0 {
-            next.push(added);
+        if let Some(bytes) = added {
+            push_edit(&mut next, bytes);
         }
         self.pieces = next;
         self.size = self.size - (end - start) + replacement_len;
@@ -2203,6 +2214,8 @@ impl Document {
     }
     fn write_content(&self, output: &mut File, require_text: bool) -> Result<(), String> {
         self.check_source()?;
+        #[cfg(target_os = "linux")]
+        reserve_output(output, self.size + if self.bom { 3 } else { 0 });
         if self.bom {
             output.write_all(&[0xef, 0xbb, 0xbf]).map_err(err)?;
         }
@@ -2212,13 +2225,15 @@ impl Document {
             }
             output.write_all(bytes).map_err(err)
         };
-        let mut buffer = vec![0; IO_SIZE as usize];
+        let mut buffer = None;
         for piece in &self.pieces {
             match &piece.source {
                 Source::Edit(bytes) => {
                     write(&bytes[piece.start as usize..(piece.start + piece.len) as usize])?;
                 }
                 Source::Disk(file, _) => {
+                    let buffer =
+                        buffer.get_or_insert_with(|| vec![0; self.size.min(IO_SIZE) as usize]);
                     let mut local = 0;
                     while local < piece.len {
                         let count = (piece.len - local).min(IO_SIZE) as usize;
@@ -2263,9 +2278,7 @@ impl Document {
         } else {
             None
         };
-        let buffer = if pieces.is_none()
-            && (self.dirty || self.path.is_none() || !self.undo.is_empty() || !self.redo.is_empty())
-        {
+        let buffer = if pieces.is_none() && (self.dirty || self.path.is_none()) {
             let name = format!("buffer-{}.txt", self.id);
             let mut file = File::create(directory.join(&name)).map_err(err)?;
             self.write_content(&mut file, false)?;
@@ -2282,7 +2295,6 @@ impl Document {
             bom: self.bom,
             eol: self.eol.into(),
             encoding: self.encoding.clone(),
-            history: self.snapshot_history(directory, relative_directory, sources)?,
             buffer,
             pieces,
         })
@@ -2294,24 +2306,26 @@ impl Document {
         if let Some(saved_pieces) = &saved.pieces {
             let mut pieces = Vec::new();
             let mut size = 0u64;
+            // Many disjoint pieces can refer to the same recovery file.
+            // Use one handle and one consistent length and stamp per source.
             let mut files = std::collections::HashMap::new();
             for piece in saved_pieces {
                 validate_buffer_path(&piece.buffer)?;
-                let file = match files.get(&piece.buffer) {
-                    Some(file) => Arc::clone(file),
-                    None => {
+                let (file, stamp) = match files.entry(&piece.buffer) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
                         let file = Arc::new(
                             crate::file_io::open_regular(&directory.join(&piece.buffer))
                                 .map_err(err)?,
                         );
-                        files.insert(piece.buffer.clone(), Arc::clone(&file));
-                        file
+                        let stamp = Stamp::from_metadata(&file.metadata().map_err(err)?)?;
+                        entry.insert((file, stamp))
                     }
                 };
                 if piece
                     .start
                     .checked_add(piece.len)
-                    .is_none_or(|end| end > file.metadata().map(|meta| meta.len()).unwrap_or(0))
+                    .is_none_or(|end| end > stamp.size)
                 {
                     return Err("A recovery source is truncated or invalid.".into());
                 }
@@ -2319,10 +2333,7 @@ impl Document {
                     .checked_add(piece.len)
                     .ok_or("Invalid recovery size.")?;
                 pieces.push(Piece {
-                    source: Source::Disk(
-                        Arc::clone(&file),
-                        Stamp::from_metadata(&file.metadata().map_err(err)?)?,
-                    ),
+                    source: Source::Disk(Arc::clone(file), stamp.clone()),
                     start: piece.start,
                     len: piece.len,
                 });
@@ -2355,6 +2366,7 @@ impl Document {
                 redo: vec![],
                 version: 0,
                 saved_version: if saved.dirty { None } else { Some(0) },
+                line_starts: LineStarts::default(),
             });
         }
         let Some(buffer) = &saved.buffer else {
@@ -2408,6 +2420,7 @@ impl Document {
             redo: vec![],
             version: 0,
             saved_version: if saved.dirty { None } else { Some(0) },
+            line_starts: LineStarts::default(),
         })
     }
     fn save_remote(
@@ -2776,38 +2789,58 @@ impl Document {
         result
     }
 
+    /// Find a non-overlapping literal match, wrapping at either end. The
+    /// second value counts visited matches. Previous visits the whole file
+    /// for the match counter, while Next stops as soon as it has an answer.
+    pub fn find_literal(
+        &self,
+        query: &str,
+        anchor: u64,
+        previous: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<(u64, usize)>, String> {
+        let mut selected = None;
+        let mut wrap = None;
+        let mut count = 0;
+        self.literal_offsets(query, 0..self.size, previous, cancelled, |at| {
+            count += 1;
+            if previous {
+                wrap = Some(at);
+                if at < anchor {
+                    selected = Some(at);
+                }
+            } else {
+                wrap.get_or_insert(at);
+                if at >= anchor {
+                    selected = Some(at);
+                    return false;
+                }
+            }
+            true
+        })?;
+        Ok(selected.or(wrap).map(|offset| (offset, count)))
+    }
+
     // Count and locate adjacent matches without retaining an unbounded result list.
     pub fn scan_search(&self, query: &str, start: u64, anchor: u64) -> Result<SearchScan, String> {
-        self.check_source()?;
-        if query.is_empty() || query.len() > 4096 {
-            return Err("Enter between 1 and 4096 bytes to search.".into());
-        }
-        let mut cursor = start.min(self.size);
-        let scan_end = self.size.min(cursor.saturating_add(64 * 1024 * 1024));
-        let finder = memchr::memmem::Finder::new(query.as_bytes());
+        let start = start.min(self.size);
+        let end = self.size.min(start.saturating_add(64 * 1024 * 1024));
         let mut result = SearchScan {
             count: 0,
             next_offset: None,
             previous_offset: None,
             next_index: None,
             previous_index: None,
-            scanned_through: scan_end,
-            complete: scan_end >= self.size,
+            scanned_through: end,
+            complete: false,
             revision: self.revision,
         };
-        while cursor < scan_end {
-            let bytes = self.read_range(
-                cursor,
-                (self.size - cursor).min(IO_SIZE + query.len() as u64),
-            )?;
-            let covered = IO_SIZE.min(scan_end - cursor);
-            let mut local = 0;
-            while let Some(found) = finder.find(&bytes[local..]) {
-                let position = local + found;
-                if position as u64 >= covered {
-                    break;
-                }
-                let offset = cursor + position as u64;
+        self.literal_offsets(
+            query,
+            start..end,
+            false,
+            || false,
+            |offset| {
                 if offset >= anchor && result.next_offset.is_none() {
                     result.next_offset = Some(offset);
                     result.next_index = Some(result.count);
@@ -2817,18 +2850,277 @@ impl Document {
                     result.previous_index = Some(result.count);
                 }
                 result.count += 1;
-                local = position + query.len();
-            }
-            cursor += covered.max(local as u64);
+                result.scanned_through = end.max(offset + query.len() as u64);
+                true
+            },
+        )?;
+        result.complete = result.scanned_through == self.size;
+        Ok(result)
+    }
+
+    // Read enough overlap to finish a match starting in this block, then
+    // skip its consumed suffix. Keep the UTF-8 check of backwards regex Find.
+    fn literal_offsets(
+        &self,
+        query: &str,
+        range: std::ops::Range<u64>,
+        validate_utf8: bool,
+        cancelled: impl Fn() -> bool,
+        mut visit: impl FnMut(u64) -> bool,
+    ) -> Result<(), String> {
+        if query.is_empty() || query.len() > 4096 {
+            return Err("Enter between 1 and 4096 bytes to search.".into());
         }
         self.check_source()?;
-        Ok(result)
+        let finder = memchr::memmem::Finder::new(query.as_bytes());
+        let mut cursor = range.start;
+        'blocks: while cursor < range.end {
+            if cancelled() {
+                return Err("Search cancelled.".into());
+            }
+            let mut covered = IO_SIZE.min(range.end - cursor) as usize;
+            let len = (covered + query.len() - 1) as u64;
+            let bytes = self.read_range(cursor, len.min(self.size - cursor))?;
+            if validate_utf8 {
+                if let Err(error) = std::str::from_utf8(&bytes[..covered]) {
+                    if error.error_len().is_some() || cursor + covered as u64 == self.size {
+                        return Err(err(error));
+                    }
+                    covered = error.valid_up_to();
+                }
+            }
+            let mut consumed = covered;
+            for position in finder.find_iter(&bytes) {
+                if position >= covered {
+                    break;
+                }
+                if !visit(cursor + position as u64) {
+                    break 'blocks;
+                }
+                consumed = covered.max(position + query.len());
+            }
+            cursor += consumed as u64;
+        }
+        if cancelled() {
+            return Err("Search cancelled.".into());
+        }
+        self.check_source()
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests;
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_typing_shares_a_recovery_piece_and_keeps_each_undo_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.log");
+        fs::write(&path, "row\n".repeat(600_000)).unwrap();
+        let mut doc = Document::open(1, &path).unwrap();
+        let mut edits = String::new();
+        for ch in "h\u{e9}\u{20000}".repeat(64).chars() {
+            let at = edits.len() as u64;
+            doc.replace_from_page(0, at..at, ch.to_string(), doc.revision())
+                .unwrap();
+            edits.push(ch);
+        }
+        let mut sources = SnapshotSources::default();
+        let saved = doc
+            .snapshot(dir.path(), Path::new(""), &mut sources)
+            .unwrap();
+        assert_eq!(saved.pieces.as_ref().unwrap().len(), 2);
+        while edits.pop().is_some() {
+            let page = doc.history(false, 0, doc.revision()).unwrap();
+            assert_eq!(page.start, 0);
+            assert!(page.text.strip_prefix(&edits).unwrap().starts_with("row\n"));
+        }
+        assert!(!doc.info().dirty);
+        let mut recovered = Document::recover(2, &saved, dir.path()).unwrap();
+        assert!(recovered
+            .page(0)
+            .unwrap()
+            .text
+            .starts_with(&"h\u{e9}\u{20000}".repeat(64)));
+    }
+
+    #[test]
+    fn adjacent_typing_copies_only_the_kept_slice_and_bounds_large_pastes() {
+        let mut doc = Document::empty(1);
+        doc.replace(0, 0, "x".repeat(8192), 0).unwrap();
+        doc.replace(8192, 8192, "a".into(), 1).unwrap();
+        assert_eq!(doc.pieces.len(), 2);
+        doc.replace(8192, 8193, "abcdef".into(), 2).unwrap();
+        doc.replace(8192, 8195, String::new(), 3).unwrap();
+        doc.replace(8194, 8194, "\u{e9}".into(), 4).unwrap();
+        let text = doc.text(9000).unwrap();
+        assert_eq!(text, format!("{}de\u{e9}f", "x".repeat(8192)));
+        assert_eq!(doc.pieces.len(), 3);
+        assert_eq!(
+            doc.history(false, 0, 5).unwrap().text,
+            format!("{}def", "x".repeat(8192))
+        );
+    }
+
+    #[test]
+    fn recovery_copy_is_independent_and_rejects_a_truncated_source() {
+        // Cover the streaming path and the large-file clone where supported.
+        for size in [IO_SIZE + 1, SMALL_LIMIT + 1] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("original");
+            let copy = directory.path().join("copy");
+            let bytes = vec![b'x'; size as usize];
+            fs::write(&path, &bytes).unwrap();
+            let source = File::open(&path).unwrap();
+            copy_snapshot_file(&source, &mut File::create(&copy).unwrap(), size).unwrap();
+            fs::write(&path, "changed").unwrap();
+            assert_eq!(fs::read(&copy).unwrap(), bytes);
+            assert!(copy_snapshot_file(&source, &mut File::create(&copy).unwrap(), size).is_err());
+            assert!(copy.metadata().unwrap().len() < size);
+        }
     }
 }
 
 #[cfg(test)]
 mod location_tests {
     use super::*;
+
+    #[test]
+    fn paged_line_starts_resume_deep_jumps_and_keep_utf16_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deep.txt");
+        // Split the first CRLF across read blocks. Each subsequent row is eight
+        // bytes long and its second scalar takes two UTF-16 code units.
+        let mut text = "x".repeat(IO_SIZE as usize - 1);
+        text.push_str("\r\n");
+        text.push_str(&"A\u{20000}z\r\n".repeat(220_000));
+        fs::write(&path, text).unwrap();
+        let mut doc = Document::open(1, &path).unwrap();
+        let line = 200_000;
+        let start = IO_SIZE + 1 + (line - 2) * 8;
+        assert_eq!(doc.location_offset(line, 3).unwrap(), start + 1);
+        assert_eq!(doc.line_starts.nearest(doc.revision, line), (line, start));
+        let (nearby, byte) = doc.line_starts.nearest(doc.revision, line - 1);
+        assert!(nearby > 1 && start - byte < IO_SIZE);
+        assert_eq!(doc.location_offset(line - 1, 4).unwrap(), start - 8 + 5);
+        assert_eq!(doc.location_offset(line, 99).unwrap(), start + 6);
+        let (page, cursor) = doc.page_at_location(line, 4).unwrap();
+        assert_eq!(cursor, page.cursor_at(start + 5).unwrap());
+        assert_eq!(page.info.eol, "CRLF");
+    }
+
+    #[test]
+    fn paged_line_starts_recheck_the_source_and_follow_edits_undo_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deep.txt");
+        fs::write(&path, "row\n".repeat(600_000)).unwrap();
+        let mut doc = Document::open(1, &path).unwrap();
+        let line = 550_000;
+        let start = (line - 1) * 4;
+        assert_eq!(doc.location_offset(line, 1).unwrap(), start);
+        doc.replace(0, 0, "added\n".into(), doc.revision()).unwrap();
+        assert_eq!(doc.location_offset(line, 1).unwrap(), start + 2);
+        doc.history(false, 0, doc.revision()).unwrap();
+        assert_eq!(doc.location_offset(line, 1).unwrap(), start);
+        fs::write(&path, "short\n").unwrap();
+        assert!(doc.location_offset(line, 1).is_err());
+        doc.reload(0).unwrap();
+        assert_eq!(doc.location_offset(line, 1).unwrap(), 6);
+    }
+
+    #[test]
+    fn paged_line_starts_evict_old_entries_and_never_seek_past_a_target() {
+        let mut starts = LineStarts::default();
+        for line in 2..=LineStarts::LIMIT as u64 + 2 {
+            starts.remember(line, line * 10, 1024);
+        }
+        assert_eq!(starts.entries.len(), LineStarts::LIMIT);
+        assert_eq!(starts.nearest(0, 2), (1, 0));
+        assert_eq!(starts.nearest(0, 3), (3, 30));
+    }
+
+    #[test]
+    fn distant_jumps_keep_a_bounded_index_until_the_next_revision() {
+        let mut starts = LineStarts::default();
+        let blocks = 4096;
+        let size = blocks * IO_SIZE;
+        for line in 2..=blocks + 1 {
+            starts.remember(line, (line - 1) * IO_SIZE, size);
+        }
+        assert_eq!(starts.checkpoints.len() as u64, LineStarts::MAX_CHECKPOINTS);
+        assert_eq!(starts.nearest(0, 1002), (1001, 1000 * IO_SIZE));
+        starts.remember(1002, 1001 * IO_SIZE, size);
+        assert_eq!(starts.nearest(0, 1002), (1002, 1001 * IO_SIZE));
+        assert_eq!(starts.nearest(0, 1000), (997, 996 * IO_SIZE));
+        assert_eq!(starts.nearest(1, 1002), (1, 0));
+        assert!(starts.checkpoints.is_empty());
+    }
+
+    #[test]
+    fn literal_navigation_matches_regex_across_blocks_and_edited_pieces() {
+        let mut doc = Document::empty(1);
+        let mut text = "a".repeat(IO_SIZE as usize - 1);
+        text.push_str("\u{20000}ababa\r\n");
+        text.push_str(&"x".repeat(IO_SIZE as usize));
+        text.push_str("aba\u{20000}ababa");
+        doc.replace(0, 0, text, 0).unwrap();
+        doc.replace(IO_SIZE + 3, IO_SIZE + 4, "a".into(), 1)
+            .unwrap();
+        for query in ["\u{20000}a", "aba", "a\r\nx", "missing"] {
+            let regex = crate::search::Options::default().compile(query).unwrap();
+            for anchor in [0, IO_SIZE + 4, doc.size] {
+                for previous in [false, true] {
+                    let expected = doc
+                        .find_pattern(&regex, None, anchor, previous, false, || false)
+                        .unwrap();
+                    let found = doc.find_literal(query, anchor, previous, || false).unwrap();
+                    assert_eq!(
+                        found.map(|hit| hit.0),
+                        expected.as_ref().map(|hit| hit.0.start as u64)
+                    );
+                    if previous {
+                        assert_eq!(found.map(|hit| hit.1), expected.map(|hit| hit.1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn literal_navigation_stops_early_and_cancels_even_without_matches() {
+        let mut doc = Document::empty(1);
+        doc.replace(0, 0, "x".repeat(3 * IO_SIZE as usize), 0)
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 2
+        };
+        assert_eq!(
+            doc.find_literal("x", 0, false, cancel).unwrap(),
+            Some((0, 1))
+        );
+        calls.set(0);
+        assert!(doc
+            .find_literal("missing", 0, true, cancel)
+            .unwrap_err()
+            .contains("cancelled"));
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn backwards_literal_navigation_rejects_invalid_utf8_outside_the_match() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bad.log");
+        let mut bytes = vec![b'x'; SMALL_LIMIT as usize + 100];
+        bytes.extend_from_slice(b"needle\xff");
+        fs::write(&path, bytes).unwrap();
+        let doc = Document::open(1, &path).unwrap();
+        assert!(doc.find_literal("needle", 0, true, || false).is_err());
+    }
 
     #[test]
     fn advanced_find_preserves_multiline_unicode_matches_beyond_32_mib() {

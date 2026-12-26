@@ -93,16 +93,14 @@ impl ResourceReview {
             } else {
                 ui.weak("No directory selected. Workspace operations will be denied.");
             }
-            if ui
-                .add_enabled(
-                    !self.rights.is_empty(),
-                    egui::Button::new("Choose directory…"),
-                )
+            if controls::secondary_button(ui, "Choose directory…", !self.rights.is_empty())
                 .clicked()
             {
                 self.choose_scope = true;
             }
-            if self.scope.is_some() && ui.button("Remove directory access").clicked() {
+            if self.scope.is_some()
+                && controls::secondary_button(ui, "Remove directory access", true).clicked()
+            {
                 self.scope = None;
             }
             ui.weak("Hidden files, links, binary files and private editor data remain excluded. Edit access covers existing text files and requires a complete preview.");
@@ -147,7 +145,7 @@ impl ResourceReview {
                         ui.monospace(format!("SHA-256 {}", info.sha256));
                     } else if self.tools.contains_key(id) {
                         ui.label("An imported executable is selected.");
-                        if ui.button("Review selected image").clicked() { self.tool_action = Some(ToolAction::Inspect(id.clone())); }
+                        if controls::secondary_button(ui, "Review selected image", true).clicked() { self.tool_action = Some(ToolAction::Inspect(id.clone())); }
                     } else { ui.weak("No executable selected. This tool is denied."); }
                     if tool.workspace { ui.label("Receives a read-only copy of eligible files in the separately selected workspace."); }
                     else if tool.protocol == hedit_broker::declaration::ToolProtocol::LanguageServer {
@@ -159,8 +157,8 @@ impl ResourceReview {
                     }).collect();
                     ui.monospace(format!("Arguments: {}", recipe.join(" ")));
                     ui.horizontal_wrapped(|ui| {
-                            if ui.add_enabled(self.tools.contains_key(id) || self.tools.len() < 8, egui::Button::new("Choose native executable…")).clicked() { self.tool_action = Some(ToolAction::Pick(id.clone())); }
-                            if self.tools.contains_key(id) && ui.button("Remove tool access").clicked() { self.tools.remove(id); self.tool_info.remove(id); }
+                            if controls::secondary_button(ui, "Choose native executable…", self.tools.contains_key(id) || self.tools.len() < 8).clicked() { self.tool_action = Some(ToolAction::Pick(id.clone())); }
+                            if self.tools.contains_key(id) && controls::secondary_button(ui, "Remove tool access", true).clicked() { self.tools.remove(id); self.tool_info.remove(id); }
                         });
                     if tool.protocol == hedit_broker::declaration::ToolProtocol::Filter {
                         ui.weak("64 KiB input/output; ten-second wall deadline; two-second CPU budget.");
@@ -172,7 +170,7 @@ impl ResourceReview {
                     ui.separator();
                 });
             }
-            if ui.button("Clear unused tool imports").clicked() {
+            if controls::secondary_button(ui, "Clear unused tool imports", true).clicked() {
                 self.tool_action = Some(ToolAction::ClearUnused);
             }
             ui.weak("Imports keep a private copy and preserve execution trust marks. Updating the original executable does not replace an approved copy.");

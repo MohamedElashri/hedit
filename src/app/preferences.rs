@@ -80,6 +80,31 @@ pub(super) fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(2.0);
 }
 
+// Leave space for the action row, separator and the gap on either side.
+pub(super) fn footer_height(m: hedit::ui_style::Metrics) -> f32 {
+    m.control + 3.0 * m.gap
+}
+
+pub(super) fn footer(
+    ui: &mut egui::Ui,
+    status: &str,
+    detail: &str,
+    actions: impl FnOnce(&mut egui::Ui),
+) {
+    ui.add(egui::Separator::default().spacing(ui.spacing().item_spacing.y));
+    egui::containers::Sides::new()
+        .shrink_left()
+        .truncate()
+        .show(
+            ui,
+            |ui| {
+                ui.add(egui::Label::new(RichText::new(status).weak()).truncate())
+                    .on_hover_text(detail);
+            },
+            actions,
+        );
+}
+
 impl HeditApp {
     pub(super) fn open_preferences(&mut self, page: PreferencesPage) {
         self.settings_scope.scope = settings_scope::Scope::User;
@@ -163,7 +188,8 @@ impl HeditApp {
                                     .hint_text("Search settings by name or key…")
                                     .desired_width(width)
                                     .char_limit(256)
-                            });
+                            })
+                            .accessible_name("Search settings");
                         if std::mem::take(&mut self.settings_browser.focus_search) {
                             search.request_focus();
                         }
@@ -171,7 +197,7 @@ impl HeditApp {
                         let modified = ui
                             .checkbox(&mut self.settings_browser.modified, "Modified")
                             .changed();
-                        if ui.small_button("Clear").clicked() {
+                        if controls::compact_button(ui, "Clear").clicked() {
                             self.settings_browser.query.clear();
                             self.settings_browser.modified = false;
                             self.settings_browser.category = None;
@@ -208,8 +234,7 @@ impl HeditApp {
                     if compact {
                         self.settings_category_selector(ui, searching, &counts);
                     }
-                    let footer_height = 2.0 * m.control + 3.0 * m.gap + 4.0;
-                    let body_height = (ui.available_height() - footer_height).max(64.0);
+                    let body_height = (ui.available_height() - footer_height(m)).max(64.0);
                     ui.horizontal_top(|ui| {
                         ui.set_height(body_height);
                         if !compact {
@@ -304,41 +329,31 @@ impl HeditApp {
                             });
                         });
                     });
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                        if ui
-                            .add_enabled(
-                                self.settings_files.dir.is_some(),
-                                egui::Button::new("Open settings.json"),
-                            )
-                            .on_hover_text(
-                                self.settings_path()
-                                    .map_or("".into(), |p| p.display().to_string()),
-                            )
-                            .clicked()
+                    let status = if self.preferences_page == PreferencesPage::LanguageServers
+                        && !searching
+                    {
+                        "Server edits use Save configuration."
+                    } else if self.settings_files.broken {
+                        "Fix settings.json to resume saving."
+                    } else if self.settings_due().is_some() {
+                        "Changes pending."
+                    } else {
+                        "Valid changes save automatically."
+                    };
+                    footer(ui, status, status, |ui| {
+                        if controls::secondary_button(
+                            ui,
+                            "Open settings.json",
+                            self.settings_files.dir.is_some(),
+                        )
+                        .on_hover_text(
+                            self.settings_path()
+                                .map_or("".into(), |p| p.display().to_string()),
+                        )
+                        .clicked()
                         {
                             self.open_settings_file(ctx);
                         }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    if self.preferences_page == PreferencesPage::LanguageServers
-                                        && !searching
-                                    {
-                                        "Server edits use Save configuration."
-                                    } else if self.settings_files.broken {
-                                        "Fix settings.json to resume saving."
-                                    } else if self.settings_due().is_some() {
-                                        "Changes pending."
-                                    } else {
-                                        "Valid changes save automatically."
-                                    },
-                                )
-                                .weak(),
-                            )
-                            .wrap(),
-                        );
                     });
                 });
             self.preferences_open &= open;
@@ -379,7 +394,9 @@ impl HeditApp {
                     let tip = egui::Button::new(
                         egui::RichText::new(format!("♥ {}", controls::TIP_LABEL)).strong(),
                     );
-                    if ui.add(tip).clicked() {
+                    let tip = ui.add(tip);
+                    controls::focus_outline(ui, &tip);
+                    if tip.clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(controls::TIP_URL));
                     }
                     ui.add_space(8.0);
@@ -406,17 +423,14 @@ impl HeditApp {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = ui
-                            .add_sized([72.0, 28.0], egui::Button::new("Close"))
-                            .clicked();
+                        close = controls::secondary_button(ui, "Close", true).clicked();
                     });
                 });
             self.about_open = open && !close;
-            if !self.about_open {
-                self.focus_editor = true;
-            }
             if guide {
                 self.execute(ctx, Command::UserGuide);
+            } else if !self.about_open {
+                self.restore_transient_focus(ctx, overlays::Overlay::About);
             }
         }
         self.user_guide(ctx);
@@ -473,7 +487,7 @@ impl HeditApp {
         ui.label("Compute Sanitizer and nvidia-smi are found on PATH.");
         ui.label("Install the CUDA Toolkit and a compatible NVIDIA driver separately.");
         ui.add_space(14.0);
-        if ui.button("Open CUDA panel").clicked() {
+        if controls::secondary_button(ui, "Open CUDA panel", true).clicked() {
             self.gpu_open = true;
         }
     }
@@ -482,7 +496,10 @@ impl HeditApp {
         ui.add_space(12.0);
         ui.label(if self.checkpoint_pending {
             "Checkpoint in progress…"
-        } else if self.persisted == self.generation {
+        } else if self.persisted == self.generation
+            && !self.project_checkpoint_due
+            && self.checkpoint_error.is_none()
+        {
             "Recovery up to date"
         } else {
             "Changes waiting for a checkpoint"
@@ -493,18 +510,22 @@ impl HeditApp {
                 saved.elapsed().as_secs()
             ));
         }
-        if ui
-            .add_enabled(
-                !self.checkpoint_pending && !self.closing,
-                egui::Button::new("Checkpoint now"),
-            )
-            .clicked()
+        if controls::secondary_button(
+            ui,
+            "Checkpoint now",
+            !self.checkpoint_pending && !self.closing,
+        )
+        .clicked()
         {
             self.checkpoint(ctx);
         }
         ui.add_space(12.0);
-        ui.label("Closed files stay on the shelf. The 50-file history limit expands to keep unsaved notes, so closing a tab is never blocked by a full shelf.");
-        if ui.button("Browse closed files…").clicked() {
+        ui.label(if self.workspace.remote.is_some() {
+            "Closed SSH files and notes stay on the host."
+        } else {
+            "Quit to keep open drafts. Discard removes a draft. Only the last 10 closed file paths are kept."
+        });
+        if controls::secondary_button(ui, "Browse closed files…", true).clicked() {
             self.shelf_open = true;
         }
         ui.add_space(12.0);

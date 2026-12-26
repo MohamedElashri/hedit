@@ -131,7 +131,9 @@ impl HeditApp {
                 .id_salt(("syntax-rules", syntax))
                 .show(ui, |ui| {
                     format_fields(ui, syntax, rules);
-                    if ui.small_button("Remove these rules").clicked() {
+                    if controls::destructive_button(ui, &self.theme, "Remove these rules", true)
+                        .clicked()
+                    {
                         remove = Some(syntax.clone());
                     }
                 });
@@ -159,7 +161,7 @@ impl HeditApp {
                 .insert(syntax, FormatSettings::default());
         }
         ui.add_space(14.0);
-        if ui.button("Restore defaults").clicked() {
+        if controls::destructive_button(ui, &self.theme, "Restore defaults", true).clicked() {
             self.settings.format = FormatSettings::default();
             self.settings.syntax_specific.clear();
             self.settings.detect_indentation = Settings::default().detect_indentation;
@@ -197,7 +199,8 @@ impl HeditApp {
         bidi_view::prose_field(ui, &mut self.key_filter, |edit| {
             edit.hint_text("Filter commands or shortcuts…")
                 .desired_width(240.0)
-        });
+        })
+        .accessible_name("Filter commands or shortcuts");
         let filter = self.key_filter.to_lowercase();
         let mut shortcuts: Vec<(BindingCommand, String, String)> = Command::ALL
             .iter()
@@ -289,6 +292,13 @@ impl HeditApp {
                         } else {
                             "Click, then press the new keys"
                         });
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_label(format!(
+                            "Shortcut for {label}, {}",
+                            node.label().unwrap_or_default()
+                        ));
+                    });
+                    controls::focus_outline(ui, &response);
                     if response.clicked() {
                         self.key_capture = (!capturing).then(|| command.clone());
                         self.capture_first = None;
@@ -298,11 +308,14 @@ impl HeditApp {
                             ui.colored_label(self.theme.warning.color(), "⚠");
                         }
                         if let Some(builtin) = command.builtin() {
-                            if self.personally_bound(builtin) && ui.small_button("Reset").clicked()
+                            if self.personally_bound(builtin)
+                                && controls::compact_button(ui, "Reset").clicked()
                             {
                                 change = Some((command.clone(), None));
                             }
-                            if !shortcut.is_empty() && ui.small_button("Unbind").clicked() {
+                            if !shortcut.is_empty()
+                                && controls::compact_button(ui, "Unbind").clicked()
+                            {
                                 change = Some((command.clone(), Some(String::new())));
                             }
                         } else if self
@@ -311,7 +324,7 @@ impl HeditApp {
                             .keybindings
                             .iter()
                             .any(|binding| binding.command == *command)
-                            && ui.small_button("Unbind").clicked()
+                            && controls::compact_button(ui, "Unbind").clicked()
                         {
                             change = Some((command.clone(), None));
                         }
@@ -323,14 +336,14 @@ impl HeditApp {
             self.set_binding(command, shortcut);
         }
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui.button("Reset all").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if controls::destructive_button(ui, &self.theme, "Reset all", true).clicked() {
                 self.quality.config.keybindings.clear();
                 self.chord = None;
                 self.reset_terminal_binding();
             }
             if let Some(dir) = self.settings_files.dir.clone() {
-                if ui.button("Open keybindings.json").clicked() {
+                if controls::secondary_button(ui, "Open keybindings.json", true).clicked() {
                     self.close_transient(ctx);
                     self.open(ctx, Some(dir.join(settings_store::KEYBINDINGS_FILE)));
                 }
@@ -437,18 +450,7 @@ impl HeditApp {
             self.capture_first = None;
             return false;
         }
-        let pressed = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Key {
-                    key,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } => Some((*key, *modifiers)),
-                _ => None,
-            })
-        });
+        let pressed = chords::pressed(ctx);
         // Keep the keys away from menus, the editor, and other shortcuts.
         ctx.input_mut(|i| {
             i.events
@@ -543,7 +545,9 @@ impl HeditApp {
                                 .desired_width(f32::INFINITY)
                         },
                     );
-                    if ui.small_button("Remove snippet").clicked() {
+                    if controls::destructive_button(ui, &self.theme, "Remove snippet", true)
+                        .clicked()
+                    {
                         remove = Some(index);
                     }
                 });
@@ -552,8 +556,8 @@ impl HeditApp {
             self.quality.config.snippets.remove(index);
         }
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui.button("Add snippet").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if controls::secondary_button(ui, "Add snippet", true).clicked() {
                 self.quality
                     .config
                     .snippets
@@ -564,7 +568,9 @@ impl HeditApp {
                         language: None,
                     });
             }
-            if ui.button("Restore default snippets").clicked() {
+            if controls::destructive_button(ui, &self.theme, "Restore default snippets", true)
+                .clicked()
+            {
                 self.quality.config.snippets = hedit::intelligence::default_snippets();
             }
         });

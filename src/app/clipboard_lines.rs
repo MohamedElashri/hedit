@@ -358,6 +358,35 @@ impl HeditApp {
         let batch = advanced::replace(&b.page.text, &ranges, &pasted);
         self.batch(batch);
     }
+    // TextEdit applies selection keys in event order. Intercepting the following
+    // Copy or Cut here would use the previous frame's selection. Only let the
+    // widget copy its display text when it matches the original source.
+    pub(super) fn selection_before_copy(&self, earlier: &[egui::Event]) -> bool {
+        let b = self.active();
+        earlier.iter().any(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => match key {
+                Key::A => modifiers.command,
+                Key::Home
+                | Key::End
+                | Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight => modifiers.shift,
+                _ => false,
+            },
+            _ => false,
+        }) && b.view.selections.is_empty()
+            && b.view.folds.is_empty()
+            && !b.page.text.contains('\t')
+            && !self.jobs.is_running()
+            && self.editor_input_enabled()
+    }
+
     /// Copy, Cut, and Paste events for the editor, before it handles them.
     pub(super) fn clipboard_events(&mut self, ctx: &egui::Context) {
         if self.active().page.info.paged {
@@ -369,8 +398,13 @@ impl HeditApp {
         let mut handled = vec![];
         for (index, event) in events.iter().enumerate() {
             let done = match event {
-                egui::Event::Copy => self.copy_lines(ctx, false),
-                egui::Event::Cut => self.copy_lines(ctx, true),
+                egui::Event::Copy | egui::Event::Cut => {
+                    if self.selection_before_copy(&events[..index]) {
+                        self.line_clip = None;
+                        continue;
+                    }
+                    self.copy_lines(ctx, matches!(event, egui::Event::Cut))
+                }
                 egui::Event::Paste(_) if self.jobs.is_running() || self.closing => false,
                 egui::Event::Paste(text) if std::mem::take(&mut self.paste_indent) || shifted => {
                     if self.active().follow {

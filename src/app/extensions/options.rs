@@ -4,6 +4,7 @@ use super::{
     catalog,
     manifest::{ExtensionAction, LuaPlugin},
 };
+use crate::app::controls;
 use crate::{
     app::{clipboard_lines, settings_store, Action, HeditApp},
     plugin_runtime::{self, Input},
@@ -179,7 +180,7 @@ impl HeditApp {
                 let mut remove = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("On Save · {}", binding.command));
-                    remove = ui.button("Turn off").clicked();
+                    remove = controls::secondary_button(ui, "Turn off", true).clicked();
                 });
                 if remove {
                     self.settings.extensions.save_hooks.remove(language.id());
@@ -197,12 +198,12 @@ impl HeditApp {
                 };
                 let enabled =
                     self.settings.extensions.save_hooks.get(language.id()) == Some(&binding);
-                if ui
-                    .add_enabled(
-                        !enabled,
-                        egui::Button::new(format!("Allow {} on Save", command.title)),
-                    )
-                    .clicked()
+                if controls::secondary_button(
+                    ui,
+                    &format!("Allow {} on Save", command.title),
+                    !enabled,
+                )
+                .clicked()
                 {
                     self.settings
                         .extensions

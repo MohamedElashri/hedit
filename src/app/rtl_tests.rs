@@ -271,3 +271,89 @@ fn input_method_commits_without_composing_all_reach_the_editor() {
     );
     assert_eq!(app.active().page.text, "سلام你");
 }
+
+fn preedit(text: &str) -> egui::Event {
+    let end = text.chars().count();
+    egui::Event::Ime(egui::ImeEvent::Preedit {
+        text: text.into(),
+        active_range_chars: Some(end..end),
+    })
+}
+
+#[test]
+fn navigation_cancels_an_rtl_candidate_without_touching_the_document() {
+    let (_directory, ctx, mut app) = app_with("abc");
+    let candidate = "\u{0633}\u{0644}\u{0627}\u{0645}";
+    let output = frame(&ctx, &mut app, vec![preedit(candidate)]);
+    let (pos, galley) = drawn(&output, candidate);
+    let anchor = output.platform_output.ime.unwrap().cursor_rect;
+    assert!(anchor.center().x < pos.x + galley.size().x / 2.0);
+    frame(&ctx, &mut app, vec![key(Key::ArrowRight, Modifiers::NONE)]);
+    assert!(app.editor_preedit.is_none());
+    assert_eq!(app.active().page.text, "abc");
+}
+
+#[test]
+fn checkpoint_and_focus_transfer_ignore_a_pending_candidate() {
+    let (directory, ctx, mut app) = app_with("alpha\tbeta");
+    ctx.enable_accesskit();
+    frame(&ctx, &mut app, vec![egui::Event::Text("z".into())]);
+    let committed = app.active().page.text.clone();
+    let output = frame(&ctx, &mut app, vec![preedit("ue9")]);
+    let tree =
+        accesskit_consumer::Tree::new(output.platform_output.accesskit_update.unwrap(), true);
+    assert_eq!(
+        tree.state().focus().unwrap().document_range().text(),
+        committed
+    );
+    app.workspace.checkpoint().unwrap();
+    app.execute(&ctx, Command::Find);
+    for _ in 0..2 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(app.editor_preedit.is_none());
+    assert_eq!(app.active().page.text, committed);
+    drop(app);
+    let (restored, errors) = Workspace::restore(directory.path().into()).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(restored.open[restored.active].page.text, committed);
+}
+
+#[test]
+fn composition_is_visible_but_only_the_commit_enters_editor_history() {
+    let (_directory, ctx, mut app) = app_with("alpha\tbeta");
+    let revision = app.active().page.info.revision;
+    app.set_selections(vec![hedit::advanced::Selection { anchor: 0, head: 2 }]);
+    for candidate in ["u", "ue", "ue9"] {
+        let output = frame(&ctx, &mut app, vec![preedit(candidate)]);
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| super::tests::text_rect(&s.shape, candidate).is_some()));
+        assert_eq!(app.active().page.text, "alpha\tbeta");
+        assert_eq!(app.active().page.info.revision, revision);
+        assert_eq!((app.active().view.anchor, app.active().view.head), (0, 2));
+    }
+    frame(&ctx, &mut app, vec![preedit("")]);
+    assert_eq!(app.active().page.text, "alpha\tbeta");
+    assert!(app.editor_preedit.is_none());
+    frame(&ctx, &mut app, vec![preedit("ni")]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![
+            preedit(""),
+            egui::Event::Ime(egui::ImeEvent::Commit("\u{4f60}".into())),
+        ],
+    );
+    assert_eq!(app.active().page.text, "\u{4f60}pha\tbeta");
+    assert_eq!(app.active().page.info.revision, revision + 1);
+    app.execute(&ctx, Command::Undo);
+    super::tests::finish_app_job(&mut app, &ctx);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.active().page.text, "alpha\tbeta");
+    app.execute(&ctx, Command::Redo);
+    super::tests::finish_app_job(&mut app, &ctx);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.active().page.text, "\u{4f60}pha\tbeta");
+}

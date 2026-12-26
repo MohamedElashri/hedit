@@ -582,6 +582,8 @@ impl ContextImpl {
             viewport.this_pass.accesskit_state = Some(AccessKitPassState {
                 nodes,
                 parent_map: IdMap::default(),
+                text_runs: Vec::new(),
+                run_index: IdMap::default(),
             });
         }
 
@@ -679,6 +681,11 @@ impl ContextImpl {
     fn accesskit_node_builder(&mut self, id: Id) -> Option<&mut accesskit::Node> {
         let this_pass = &mut self.viewport().this_pass;
         let state = this_pass.accesskit_state.as_mut()?;
+
+        // A custom layouter can still refine the geometry of a text run.
+        if let Some(&index) = state.run_index.get(&id) {
+            return Some(&mut state.text_runs[index].1);
+        }
 
         if !is_accesskit_visible(&this_pass.widgets, &state.parent_map, id) {
             return None;
@@ -3223,13 +3230,17 @@ impl ContextImpl {
                     .focused()
                     .filter(|id| state.nodes.contains_key(id))
                     .map_or(root_id, |id| id.accesskit_id());
-                // The `(id, node)` pairs of the coming `accesskit::TreeUpdate`:
-                let mut nodes: Vec<(accesskit::NodeId, accesskit::Node)> = state
-                    .nodes
-                    .into_iter()
-                    .map(|(id, node)| (id.accesskit_id(), node))
-                    .collect();
+                // Text runs are leaves with no label chains. Publish them
+                // in reading order after their parents, in every update.
+                let mut nodes = Vec::with_capacity(state.nodes.len() + state.text_runs.len());
+                nodes.extend(
+                    state
+                        .nodes
+                        .into_iter()
+                        .map(|(id, node)| (id.accesskit_id(), node)),
+                );
                 flatten_labelled_by(&mut nodes);
+                nodes.extend(state.text_runs);
                 platform_output.accesskit_update = Some(accesskit::TreeUpdate {
                     nodes,
                     tree: Some(accesskit::TreeInfo::new(root_id)),
@@ -4254,7 +4265,9 @@ impl Context {
                 .this_pass
                 .accesskit_state
                 .as_ref()
-                .is_some_and(|state| state.nodes.contains_key(&id))
+                .is_some_and(|state| {
+                    state.nodes.contains_key(&id) || state.run_index.contains_key(&id)
+                })
         })
     }
 

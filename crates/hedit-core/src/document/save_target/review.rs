@@ -64,7 +64,7 @@ impl Record {
 
 struct Transaction {
     marker: PathBuf,
-    lock: File,
+    lock: MarkerLock,
     stage: PathBuf,
     record: Record,
 }
@@ -187,6 +187,16 @@ fn staged_file_id(file: &File) -> Option<(u32, u64)> {
     (success != 0 && index != 0).then_some((information.dwVolumeSerialNumber, index))
 }
 
+struct MarkerLock(File);
+
+impl Drop for MarkerLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold the file description.
+        // Release even when a listing returns before creating a transaction.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Transaction {
     fn begin(target: &Path, directory: TempDir, record: Record) -> Result<Self, String> {
         let marker = marker_path(target)?;
@@ -196,7 +206,7 @@ impl Transaction {
         file.flush().map_err(err)?;
         file.as_file().try_lock().map_err(err)?;
         file.as_file().sync_all().map_err(err)?;
-        let lock = file.persist_noclobber(&marker).map_err(err)?;
+        let lock = MarkerLock(file.persist_noclobber(&marker).map_err(err)?);
         let stage = directory.keep();
         let transaction = Self {
             marker,
@@ -309,7 +319,7 @@ impl Transaction {
     fn finish_record(&self, target: &Path, preserve: bool) -> io::Result<()> {
         sync_rename(target, &self.stage)?;
         let marker_stamp =
-            Stamp::from_metadata(&self.lock.metadata()?).map_err(io::Error::other)?;
+            Stamp::from_metadata(&self.lock.0.metadata()?).map_err(io::Error::other)?;
         if !matches_entry(&self.marker, &marker_stamp, None) {
             return Err(io::Error::other("the reviewed save record changed"));
         }
@@ -361,11 +371,20 @@ fn recover_marker(marker: PathBuf, missing_only: bool) -> Result<Option<PathBuf>
             ))
         }
     };
+    recover_open_marker(marker, missing_only, lock)
+}
+
+fn recover_open_marker(
+    marker: PathBuf,
+    missing_only: bool,
+    lock: File,
+) -> Result<Option<PathBuf>, String> {
     lock.try_lock().map_err(|error| match error {
         fs::TryLockError::WouldBlock => "A reviewed save is in progress.".into(),
         fs::TryLockError::Error(error) => err(error),
     })?;
-    let marker_stamp = Stamp::from_metadata(&lock.metadata().map_err(err)?)?;
+    let lock = MarkerLock(lock);
+    let marker_stamp = Stamp::from_metadata(&lock.0.metadata().map_err(err)?)?;
     if !matches_entry(&marker, &marker_stamp, None) {
         // The live owner may have completed the transaction after we opened
         // its lock file. Never use a record that no longer owns this name.
@@ -374,8 +393,8 @@ fn recover_marker(marker: PathBuf, missing_only: bool) -> Result<Option<PathBuf>
         }
         return Err("The reviewed save record changed. Try again.".into());
     }
-    let bytes =
-        crate::file_io::read_bounded(lock.try_clone().map_err(err)?, RECORD_LIMIT).map_err(err)?;
+    let bytes = crate::file_io::read_bounded(lock.0.try_clone().map_err(err)?, RECORD_LIMIT)
+        .map_err(err)?;
     let record: Record = serde_json::from_slice(&bytes).map_err(err)?;
     if record.version != VERSION
         || !record
@@ -512,6 +531,38 @@ mod tests {
         };
         let transaction = Transaction::begin(&target, stage, record).unwrap();
         (target, transaction)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_descriptor_does_not_extend_a_finished_save_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let (target, transaction) = interrupted_save(root.path());
+        let inherited = transaction.lock.0.try_clone().unwrap();
+        assert!(recover(&target).unwrap_err().contains("in progress"));
+        drop(transaction);
+        recover(&target).unwrap();
+        assert!(!marker_path(&target).unwrap().exists());
+        drop(inherited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_a_present_target_releases_the_lock_before_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let (target, transaction) = interrupted_save(root.path());
+        drop(transaction);
+        let marker = marker_path(&target).unwrap();
+        let file = open_marker(&marker).unwrap();
+        let inherited = file.try_clone().unwrap();
+        assert!(recover_open_marker(marker.clone(), true, file)
+            .unwrap()
+            .is_none());
+        assert!(marker.exists());
+        recover(&target).unwrap();
+        assert!(!marker.exists());
+        assert_eq!(fs::read(target).unwrap(), b"reviewed text");
+        drop(inherited);
     }
 
     #[test]

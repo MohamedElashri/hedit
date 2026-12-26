@@ -753,6 +753,41 @@ fn scoped_find_with_the_panel_closed_cannot_search_another_tab() {
 }
 
 #[test]
+fn paged_literal_find_wraps_both_ways_and_selects_exact_unicode_text() {
+    let (directory, ctx, mut app) = app_with("");
+    let path = directory.path().join("large.log");
+    let query = "a\u{20000}z";
+    let text = format!("{query}\n{}{query}", "row\n".repeat(600_000));
+    std::fs::write(&path, &text).unwrap();
+    app.open(&ctx, Some(path));
+    finish_app_job(&mut app, &ctx);
+    assert!(app.active().page.info.paged);
+    app.query = query.into();
+    let last = text.len() as u64;
+    let first = query.len() as u64;
+    for (previous, end) in [
+        (false, first),
+        (true, last),
+        (true, first),
+        (false, last),
+        (false, first),
+    ] {
+        if previous {
+            app.execute(&ctx, Command::FindPrevious);
+        } else {
+            app.find(&ctx);
+        }
+        finish_app_job(&mut app, &ctx);
+        assert_eq!(app.active().cursor_offset(), end);
+        let b = app.active();
+        assert_eq!(b.view.head - b.view.anchor, query.chars().count());
+        if previous {
+            assert_eq!(app.quality.match_status, "2 matches");
+        }
+    }
+}
+
+#[test]
 fn scoped_find_keeps_a_different_paged_tab_out_of_scope() {
     let (directory, ctx, mut app) = app_with("needle here");
     app.quality.selection_only = true;

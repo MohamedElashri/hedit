@@ -4,7 +4,7 @@ use emath::OrderedFloat;
 use nohash_hasher::IntMap;
 
 use crate::text::{
-    ByteIndex, Galley, LayoutJob, LayoutSection, fonts::FontsImpl, text_layout::layout,
+    ByteIndex, Galley, LayoutJob, LayoutSection, fonts::FontsImpl, text_layout::layout_impl,
 };
 
 /// A laid-out [`Galley`], and what we need to know to evict it.
@@ -37,6 +37,7 @@ impl GalleyCache {
         mut job: LayoutJob,
         pixels_per_point: f32,
         allow_split_paragraphs: bool,
+        defer: bool,
     ) -> (u64, Arc<Galley>) {
         if job.wrap.max_width.is_finite() {
             // Protect against rounding errors in egui layout code.
@@ -63,7 +64,8 @@ impl GalleyCache {
             job.wrap.max_width = job.wrap.max_width.round();
         }
 
-        let hash = crate::util::hash((&job, OrderedFloat(pixels_per_point))); // TODO(emilk): even faster hasher?
+        // Ordinary callers expect a complete mesh, even for the same text.
+        let hash = crate::util::hash((&job, OrderedFloat(pixels_per_point), defer));
 
         let galley = match self.cache.entry(hash) {
             std::collections::hash_map::Entry::Occupied(entry) => {
@@ -90,8 +92,12 @@ impl GalleyCache {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let job = Arc::new(job);
                 if allow_split_paragraphs && should_cache_each_paragraph_individually(&job) {
-                    let (child_galleys, child_hashes) =
-                        self.layout_each_paragraph_individually(fonts, &job, pixels_per_point);
+                    let (child_galleys, child_hashes) = self.layout_each_paragraph_individually(
+                        fonts,
+                        &job,
+                        pixels_per_point,
+                        defer,
+                    );
                     debug_assert_eq!(
                         child_hashes.len(),
                         child_galleys.len(),
@@ -109,7 +115,7 @@ impl GalleyCache {
                     );
                     galley
                 } else {
-                    let galley = layout(fonts, pixels_per_point, job);
+                    let galley = layout_impl(fonts, pixels_per_point, job, defer);
                     let galley = Arc::new(galley);
                     entry.insert(CachedGalley {
                         last_used: self.generation,
@@ -130,8 +136,9 @@ impl GalleyCache {
         pixels_per_point: f32,
         job: LayoutJob,
         allow_split_paragraphs: bool,
+        defer: bool,
     ) -> Arc<Galley> {
-        self.layout_internal(fonts, job, pixels_per_point, allow_split_paragraphs)
+        self.layout_internal(fonts, job, pixels_per_point, allow_split_paragraphs, defer)
             .1
     }
 
@@ -141,6 +148,7 @@ impl GalleyCache {
         fonts: &mut FontsImpl,
         job: &LayoutJob,
         pixels_per_point: f32,
+        defer: bool,
     ) -> (Vec<Arc<Galley>>, Vec<u64>) {
         profiling::function_scope!();
 
@@ -225,7 +233,7 @@ impl GalleyCache {
 
             // TODO(emilk): we could lay out each paragraph in parallel to get a nice speedup on multicore machines.
             let (hash, galley) =
-                self.layout_internal(fonts, paragraph_job, pixels_per_point, false);
+                self.layout_internal(fonts, paragraph_job, pixels_per_point, false, defer);
             child_hashes.push(hash);
 
             // This will prevent us from invalidating cache entries unnecessarily:
@@ -273,6 +281,7 @@ fn should_cache_each_paragraph_individually(job: &LayoutJob) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::text_layout::layout;
     use crate::text::{FontDefinitions, FontFamily, FontId, TextOptions, TextWrapping};
     use crate::{Stroke, text::TextFormat};
     use ecolor::Color32;
@@ -389,6 +398,7 @@ mod tests {
                             pixels_per_point,
                             job.clone(),
                             false,
+                            false,
                         );
 
                         let split = GalleyCache::default().layout(
@@ -396,6 +406,7 @@ mod tests {
                             pixels_per_point,
                             job.clone(),
                             true,
+                            false,
                         );
 
                         for (i, row) in whole.rows.iter().enumerate() {

@@ -433,11 +433,9 @@ impl HeditApp {
                             )
                         }
                     };
-                    if ui
-                        .add_enabled(enabled, egui::Button::new(label).small().truncate())
-                        .on_hover_text(detail)
-                        .clicked()
-                    {
+                    let row = ui.add_enabled(enabled, egui::Button::new(label).small().truncate());
+                    controls::focus_outline(ui, &row);
+                    if row.on_hover_text(detail).clicked() {
                         picked = Some(entry.clone());
                     }
                 }

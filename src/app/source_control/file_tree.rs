@@ -181,7 +181,7 @@ impl HeditApp {
             let has_collapsed_groups = self.source_control.view == View::Changes
                 && !self.source_control.ux.collapsed_changes.is_empty();
             if (has_collapsed_folders || has_collapsed_groups)
-                && ui.small_button("Expand all").clicked()
+                && controls::compact_button(ui, "Expand all").clicked()
             {
                 self.expand_git_trees();
             }

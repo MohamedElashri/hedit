@@ -73,6 +73,10 @@ impl ScrollTarget {
 pub struct AccessKitPassState {
     pub nodes: IdMap<accesskit::Node>,
     pub parent_map: IdMap<Id>,
+    /// Text leaves belong to one visible widget. Keep them in reading order
+    /// until this pass is published, outside the widget and label indexes.
+    pub text_runs: Vec<(accesskit::NodeId, accesskit::Node)>,
+    pub run_index: IdMap<usize>,
 }
 
 #[cfg(debug_assertions)]

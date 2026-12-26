@@ -636,7 +636,6 @@ fn kept_and_pinned_diff_tabs_round_trip_without_restoring_a_preview() {
     assert!(restored.diff_tabs.is_empty());
 }
 
-#[cfg(target_os = "macos")]
 fn accessible_node<'a>(output: &'a egui::FullOutput, label: &str) -> &'a egui::accesskit::Node {
     &output
         .platform_output
@@ -650,7 +649,6 @@ fn accessible_node<'a>(output: &'a egui::FullOutput, label: &str) -> &'a egui::a
         .1
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn compact_diff_layout_controls_report_the_actual_layout_and_restore_the_preference() {
     let (_directory, ctx, mut app, _git) = fixture();
@@ -681,7 +679,6 @@ fn compact_diff_layout_controls_report_the_actual_layout_and_restore_the_prefere
     assert!(!visible(&output, "Before"));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn pending_diff_actions_stay_visible_disabled_and_keep_the_selection_highlight() {
     let (_directory, ctx, mut app, _git) = fixture();
@@ -1749,6 +1746,58 @@ fn source_control_uses_compact_row_and_action_dimensions() {
         19.0,
         "20-point target inset for its outline"
     );
+}
+
+#[test]
+fn large_git_actions_fit_the_sidebar_and_drop_starts_on_cancel() {
+    let (_directory, ctx, mut app, git) = fixture();
+    ctx.enable_accesskit();
+    app.settings.ui_font_size = 20.0;
+    app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+    let size = egui::vec2(720.0, 620.0);
+    for _ in 0..3 {
+        frame_size(&ctx, &mut app, vec![], size);
+    }
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    let sidebar = sidebar_bounds(&ctx);
+    let commit = accessible_node(&output, "Commit").bounds().unwrap();
+    let choices = accessible_node(&output, "Commit Actions").bounds().unwrap();
+    assert!(commit.height() >= 35.0 && choices.height() >= 35.0);
+    assert!(choices.width() >= 35.0 && commit.x1 <= choices.x0);
+    assert!(choices.x1 <= f64::from(sidebar.right()));
+
+    let root = app.source_control.root.clone().unwrap();
+    git.execute(&root, &Operation::Stash("Review this stash".into()))
+        .unwrap();
+    app.source_control.visit(&ctx, View::Stashes, false);
+    finish_git(&ctx, &mut app);
+    for _ in 0..3 {
+        frame_size(&ctx, &mut app, vec![], size);
+    }
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    for label in ["Preview", "Pop...", "Apply", "Drop…"] {
+        let rect = accessible_node(&output, label).bounds().unwrap();
+        assert!(
+            rect.x1 <= f64::from(sidebar_bounds(&ctx).right()),
+            "{label} {rect:?}"
+        );
+        assert!(rect.height() >= 35.0, "{label} {rect:?}");
+    }
+    let drop = output
+        .shapes
+        .iter()
+        .find_map(|s| text_rect(&s.shape, "Drop…").filter(|r| s.clip_rect.contains_rect(*r)))
+        .unwrap();
+    click_at(&ctx, &mut app, drop.center(), size);
+    frame_size(&ctx, &mut app, vec![], size);
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    let (_, focus) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+    assert_eq!(focus.label(), Some("Cancel"));
+    frame_size(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)], size);
+    assert!(app.source_control.prompt.is_none());
+    assert!(!app.source_control.pending);
+    assert_eq!(git.snapshot(&root, 10).unwrap().stashes.len(), 1);
 }
 
 #[test]
@@ -3068,7 +3117,6 @@ fn contextual_back_and_view_switches_restore_the_review_and_filters() {
     assert_eq!(app.source_control.selection, selection);
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn commit_readiness_shortcut_feedback_and_amend_confirmation_are_consistent() {
     let (_directory, ctx, mut app, git) = fixture();
@@ -3108,7 +3156,6 @@ fn commit_readiness_shortcut_feedback_and_amend_confirmation_are_consistent() {
     );
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn background_refresh_keeps_navigation_live_and_repository_actions_disabled() {
     let (_directory, ctx, mut app, _git) = fixture();
@@ -3370,7 +3417,6 @@ fn missing_repository_and_filtered_changes_offer_a_useful_next_step() {
     assert!(!visible(&output, "Working tree clean"));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn diverged_branches_and_operation_banners_offer_actions_that_can_succeed() {
     let (_directory, ctx, mut app, _git) = fixture();
@@ -3786,7 +3832,6 @@ fn history_rows_select_when_clicking_the_subject_author_or_reference_text() {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn history_rows_expose_accessible_selection_state() {
     let (_directory, ctx, mut app, _git) = fixture();
@@ -3930,6 +3975,22 @@ fn activity_bar_switches_workspaces_without_losing_commit_drafts() {
     assert_eq!(app.sidebar, workbench_navigation::Sidebar::SourceControl);
     assert_eq!(app.active().view.id, id);
     assert_eq!(app.source_control.draft, "Keep my activity bar draft");
+}
+
+#[test]
+fn background_commit_editor_does_not_take_text_input_from_the_focused_group() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    app.split(1);
+    app.open_git_commit_editor(&ctx, None);
+    app.focus_group(1, false);
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(visible(&output, "Commit Message"));
+    assert!(!app.git_commit_editor_visible());
+    frame(&ctx, &mut app, vec![egui::Event::Text("draft".into())]);
+    assert!(app.source_control.draft.is_empty());
+    assert_eq!(app.active().page.text, "draft");
+    app.focus_group(0, false);
+    assert!(app.git_commit_editor_visible());
 }
 
 #[test]

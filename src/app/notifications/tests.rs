@@ -652,6 +652,107 @@ fn forwarded_open_result(
 }
 
 #[test]
+fn checkpoint_alert_offers_save_as_without_stealing_focus_and_keeps_it_after_dismissal() {
+    let (_dir, ctx, mut app) = fixture();
+    ctx.enable_accesskit();
+    let save_as_enabled = |output: &egui::FullOutput| {
+        !output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(Command::SaveAs.label()))
+            .expect("Save As button")
+            .1
+            .is_disabled()
+    };
+    app.settings.show_sidebar = false;
+    app.checkpoint_at = Instant::now() + Duration::from_secs(60);
+    let size = egui::vec2(440.0, 360.0);
+    frame_size(&ctx, &mut app, vec![], size);
+    frame_size(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Text("draft".into())],
+        size,
+    );
+    assert!(ctx.memory(|m| m.has_focus(app.editor_id())));
+    app.checkpoint_failed("Scratch storage is full".into());
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    assert!(ctx.memory(|m| m.has_focus(app.editor_id())));
+    for label in [
+        "Retry checkpoint",
+        Command::SaveAs.label(),
+        "Recent edits may be lost. Save each modified tab to disk.",
+        "Scratch storage is full",
+    ] {
+        assert!(
+            output.shapes.iter().any(|s| {
+                text_rect(&s.shape, label)
+                    .is_some_and(|rect| rect.right() <= size.x && s.clip_rect.contains_rect(rect))
+            }),
+            "{label} bounds and clip {:?}",
+            output
+                .shapes
+                .iter()
+                .find_map(|s| text_rect(&s.shape, label).map(|rect| (rect, s.clip_rect)))
+        );
+    }
+    assert!(save_as_enabled(&output));
+
+    app.dismiss_error();
+    app.toggle_notifications();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let output = frame(&ctx, &mut app, vec![]);
+    for label in ["Retry checkpoint", Command::SaveAs.label()] {
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| text_rect(&s.shape, label).is_some()));
+    }
+    assert!(save_as_enabled(&output));
+    assert_eq!(app.active().page.text, "draft");
+    app.workspace.new_buffer().unwrap();
+    assert!(!save_as_enabled(&frame(&ctx, &mut app, vec![])));
+}
+
+#[test]
+fn checkpoint_save_as_cannot_target_a_hidden_or_switched_document() {
+    let (_dir, ctx, mut app) = fixture();
+    let action = Action::SaveDraftAs {
+        view: app.active().view.id,
+    };
+    app.checkpoint_failed("Scratch storage is full".into());
+    assert!(!action.available(&app));
+    app.workspace.open[0].page.text = "first".into();
+    app.workspace.edit(0, "").unwrap();
+    assert!(action.available(&app));
+    app.preferences_open = true;
+    assert!(!action.available(&app));
+    app.preferences_open = false;
+    app.dismiss_error();
+    app.toggle_notifications();
+    app.workspace.new_buffer().unwrap();
+    app.workspace.open[1].page.text = "second".into();
+    app.workspace.edit(1, "").unwrap();
+    assert!(!action.available(&app));
+    app.notification_action(&ctx, action);
+    assert!(app.notifications.open);
+    assert!(!app.jobs.is_running());
+    assert_eq!(app.active().page.text, "second");
+    let current = Action::SaveDraftAs {
+        view: app.active().view.id,
+    };
+    assert!(current.available(&app));
+    app.checkpoint_error = None;
+    assert!(!current.available(&app));
+}
+
+#[test]
 fn automatic_checkpoint_retries_do_not_repeat_the_same_alert() {
     let (dir, ctx, mut app) = fixture();
     let manifest = dir.path().join("session/session.json");

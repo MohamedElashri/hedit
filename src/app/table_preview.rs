@@ -229,11 +229,9 @@ impl View {
                                 {
                                     label.push_str(if descending { " ↓" } else { " ↑" });
                                 }
-                                if ui
-                                    .add(egui::Button::new(&label).truncate())
-                                    .on_hover_text(label)
-                                    .clicked()
-                                {
+                                let sort = ui.add(egui::Button::new(&label).truncate());
+                                controls::focus_outline(ui, &sort);
+                                if sort.on_hover_text(label).clicked() {
                                     clicked_column = Some(column);
                                 }
                             });
@@ -243,8 +241,7 @@ impl View {
                         body.rows(height, self.order.len(), |mut row| {
                             let source = &table.rows[self.order[row.index()]];
                             row.col(|ui| {
-                                if ui
-                                    .small_button(source.line.to_string())
+                                if controls::compact_button(ui, source.line.to_string())
                                     .on_hover_text("Go to source line")
                                     .clicked()
                                 {
@@ -281,7 +278,10 @@ impl View {
 
 impl HeditApp {
     pub(super) fn table_delimiter(&self) -> Option<char> {
-        let buffer = self.active();
+        Self::table_delimiter_for(self.active())
+    }
+
+    fn table_delimiter_for(buffer: &Buffer) -> Option<char> {
         if buffer.page.info.paged || buffer.page.text.len() > MAX_BYTES {
             return None;
         }
@@ -312,11 +312,10 @@ impl HeditApp {
         });
     }
 
-    pub(super) fn table_pane(&mut self, ui: &mut egui::Ui, pane: usize) -> bool {
-        let Some(delimiter) = self.table_delimiter() else {
+    pub(super) fn table_pane(&mut self, ui: &mut egui::Ui, pane: usize, index: usize) -> bool {
+        let Some(delimiter) = Self::table_delimiter_for(&self.workspace.open[index]) else {
             return false;
         };
-        let index = self.workspace.active;
         let id = self.workspace.open[index].view.id;
         let view = self.tables.views.entry(id).or_default();
         if ui.selectable_label(view.shown, "Table Preview").clicked() {
@@ -337,7 +336,7 @@ impl HeditApp {
         }
         ui.scope_builder(egui::UiBuilder::new().max_rect(source), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(source));
-            self.editor_source_pane(ui, pane);
+            self.editor_source_for(ui, pane, index);
         });
         let buffer = &self.workspace.open[index];
         let view = self.tables.views.get_mut(&id).unwrap();
@@ -348,7 +347,7 @@ impl HeditApp {
                 view.show(ui, pane)
             })
             .inner;
-        if let Some(line) = jump {
+        if let Some(line) = jump.filter(|_| pane == self.panes.focused) {
             let ctx = ui.ctx().clone();
             self.jump_to_line(&ctx, line, None);
         }

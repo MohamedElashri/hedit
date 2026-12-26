@@ -69,9 +69,10 @@ impl Review {
         ui: &mut egui::Ui,
         ready: bool,
         feedback: Option<&str>,
+        theme: &Theme,
     ) -> Option<Request> {
         let shown = egui::Modal::new(egui::Id::unique("extension-workspace-recovery"))
-            .show(ui.ctx(), |ui| self.contents(ui, ready, feedback));
+            .show(ui.ctx(), |ui| self.contents(ui, ready, feedback, theme));
         if shown.should_close() {
             Some(Request::Close)
         } else {
@@ -83,10 +84,75 @@ impl Review {
         ui: &mut egui::Ui,
         ready: bool,
         feedback: Option<&str>,
+        theme: &Theme,
+    ) -> Option<Request> {
+        let viewport = ui.ctx().viewport_rect();
+        ui.set_width((viewport.width() - 48.0).clamp(0.0, 640.0));
+        controls::dialog_heading(ui, "Workspace recovery");
+        // Long before/after previews scroll independently of their recovery actions.
+        let rows = if matches!(self, Self::Selected { view: Some(_), .. }) {
+            5.0
+        } else {
+            2.0
+        };
+        let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        let body = (viewport.height() - rows * row_height - 40.0).clamp(48.0, 540.0);
+        let mut request = egui::ScrollArea::vertical()
+            .max_height(body)
+            .show(ui, |ui| self.details(ui, ready, feedback, theme))
+            .inner;
+        if let Self::Selected {
+            view: Some(view),
+            created,
+            ..
+        } = self
+        {
+            let live = ready && created.elapsed() < Duration::from_secs(120);
+            let conflict = view.files.iter().any(|f| f.current == Current::Conflict);
+            ui.add_enabled_ui(live && !conflict, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if controls::secondary_button(
+                        ui,
+                        "Resume reviewed edit",
+                        view.files.iter().all(|f| f.can_resume),
+                    )
+                    .clicked()
+                    {
+                        request = Some(Request::Execute(Operation::Resume));
+                    }
+                    if controls::secondary_button(ui, "Restore originals", true).clicked() {
+                        request = Some(Request::Execute(Operation::Restore));
+                    }
+                    if controls::destructive_button(
+                        ui,
+                        theme,
+                        "Delete recovery history",
+                        view.files.iter().all(|f| f.current != Current::Missing),
+                    )
+                    .clicked()
+                    {
+                        request = Some(Request::Execute(Operation::Discard));
+                    }
+                });
+            });
+        }
+        let close = controls::secondary_button(ui, "Close", ready);
+        if !ui.memory(|m| m.areas().visible_last_frame(&ui.layer_id())) {
+            close.request_focus();
+        }
+        if close.clicked() {
+            return Some(Request::Close);
+        }
+        request
+    }
+    fn details(
+        &mut self,
+        ui: &mut egui::Ui,
+        ready: bool,
+        feedback: Option<&str>,
+        theme: &Theme,
     ) -> Option<Request> {
         let mut request = None;
-        ui.set_width(640.0);
-        ui.heading("Workspace recovery");
         if let Some(error) = feedback {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -96,24 +162,16 @@ impl Review {
                 if records.is_empty() {
                     ui.label("No retained workspace edits.");
                 }
-                egui::ScrollArea::vertical()
-                    .max_height(400.0)
-                    .show(ui, |ui| {
-                        for record in records {
-                            ui.horizontal(|ui| {
-                                ui.monospace(record.id.to_string());
-                                if ui
-                                    .add_enabled(
-                                        ready,
-                                        egui::Button::new("Choose original directory…"),
-                                    )
-                                    .clicked()
-                                {
-                                    request = Some(Request::Choose(record.clone()));
-                                }
-                            });
+                for record in records {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(record.id.to_string());
+                        if controls::secondary_button(ui, "Choose original directory…", ready)
+                            .clicked()
+                        {
+                            request = Some(Request::Choose(record.clone()));
                         }
                     });
+                }
             }
             Self::Selected {
                 record,
@@ -130,9 +188,13 @@ impl Review {
                 if let Some(error) = error {
                     ui.colored_label(ui.visuals().error_fg_color, error.as_str());
                     ui.label("Data is preserved. Cleanup below succeeds only for a verified incomplete preparation containing no captured originals or ledger. Damaged ledgers require manual inspection.");
-                    if ui
-                        .add_enabled(ready, egui::Button::new("Clean up incomplete preparation"))
-                        .clicked()
+                    if controls::destructive_button(
+                        ui,
+                        theme,
+                        "Clean up incomplete preparation",
+                        ready,
+                    )
+                    .clicked()
                     {
                         request = Some(Request::Execute(Operation::DiscardUnprepared));
                     }
@@ -175,48 +237,15 @@ impl Review {
                     ui.label("Replacement");
                     let (text, count) = item.after_page(*after);
                     presentation::indexed_page(ui, text, after, count);
-                    let live = ready && created.elapsed() < Duration::from_secs(120);
-                    let conflict = view.files.iter().any(|f| f.current == Current::Conflict);
-                    ui.add_enabled_ui(live && !conflict, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    view.files.iter().all(|f| f.can_resume),
-                                    egui::Button::new("Resume reviewed edit"),
-                                )
-                                .clicked()
-                            {
-                                request = Some(Request::Execute(Operation::Resume));
-                            }
-                            if ui.button("Restore originals").clicked() {
-                                request = Some(Request::Execute(Operation::Restore));
-                            }
-                            if ui
-                                .add_enabled(
-                                    view.files.iter().all(|f| f.current != Current::Missing),
-                                    egui::Button::new("Delete recovery history"),
-                                )
-                                .clicked()
-                            {
-                                request = Some(Request::Execute(Operation::Discard));
-                            }
-                        });
-                    });
                     ui.weak("Deleting history keeps current files and removes retained versions. Resume and restore preserve history until you explicitly delete it.");
-                    if !live && ready {
+                    if ready && created.elapsed() >= Duration::from_secs(120) {
                         ui.label("Preview expired. Choose the directory again to refresh it.");
                     }
                 }
-                if ui
-                    .add_enabled(ready, egui::Button::new("Choose directory again…"))
-                    .clicked()
-                {
+                if controls::secondary_button(ui, "Choose directory again…", ready).clicked() {
                     request = Some(Request::Choose(record.as_ref().clone()));
                 }
             }
-        }
-        if ui.add_enabled(ready, egui::Button::new("Close")).clicked() {
-            request = Some(Request::Close);
         }
         request
     }
