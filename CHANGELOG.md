@@ -29,6 +29,7 @@
 
 ### Fixed
 
+- Retry cleanup of temporary native tool files when Windows briefly keeps them open after a tool exits.
 - Route Quit from the macOS app menu and Cmd+Q through the session checkpoint.
 - Keep pending input method text out of saves, restored drafts and Undo. Cancelling preserves the selection, and switching focus clears text still being composed.
 - Report each tab character once to screen readers and keep selection offsets aligned with the document.

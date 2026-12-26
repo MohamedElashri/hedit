@@ -526,9 +526,13 @@ impl Runs {
         drop(directory);
         drop(lease);
         let removed = format!(".removed-{}", record.id);
-        self.directory
-            .rename(record.id.to_string(), &self.directory, &removed)
-            .map_err(|error| context("rename retired bundle", error))?;
+        let rename = || {
+            self.directory
+                .rename(record.id.to_string(), &self.directory, &removed)
+        };
+        #[cfg(windows)]
+        let rename = || retry_retirement(rename, || std::thread::sleep(Duration::from_millis(10)));
+        rename().map_err(|error| context("rename retired bundle", error))?;
         native::sync_dir(&self.directory)?;
         self.cleanup_retired(&removed)
             .map_err(|error| context("remove retired payload", error))
@@ -662,6 +666,31 @@ impl Runs {
         directory.remove_file("lease")?;
         native::sync_dir(directory)
     }
+}
+
+#[cfg(windows)]
+fn retry_retirement(
+    mut rename: impl FnMut() -> io::Result<()>,
+    mut wait: impl FnMut(),
+) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+    // A transient open handle in the bundle can outlast the tool process.
+    // Bound the wait under the index lock and keep the reservation on failure.
+    for _ in 0..10 {
+        match rename() {
+            Err(error)
+                if matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                ) =>
+            {
+                wait();
+            }
+            result => return result,
+        }
+    }
+    rename()
 }
 
 fn finish_snapshot(file: File) -> io::Result<()> {
