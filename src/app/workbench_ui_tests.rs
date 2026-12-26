@@ -1,4 +1,4 @@
-//! Regression coverage for the redesigned chrome using actual pointer/key events.
+//! Pointer and keyboard regression tests for the workbench.
 use super::tests::{click_at, finish_app_job, frame_size, key, text_rect};
 use super::*;
 
@@ -559,7 +559,7 @@ fn split_dividers_separate_the_visible_panes_in_both_themes() {
 }
 
 #[test]
-fn redesign_tabs_display_rtl_filenames_and_switch_to_the_correct_buffer() {
+fn tabs_display_rtl_filenames_and_switch_to_the_correct_buffer() {
     for name in ["ملاحظات.txt", "שלום.txt", "notes-مرحبا.rs"] {
         let (_directory, ctx, mut app) = app();
         app.workspace.name_scratchpad(0, name).unwrap();
@@ -585,7 +585,7 @@ fn redesign_tabs_display_rtl_filenames_and_switch_to_the_correct_buffer() {
 }
 
 #[test]
-fn redesign_status_actions_stay_reachable_with_multicursor_and_a_long_notice() {
+fn status_actions_stay_reachable_with_multicursor_and_a_long_notice() {
     let (_directory, ctx, mut app) = app();
     ctx.all_styles_mut(|style| style.animation_time = 0.0);
     let language = syntax::Language::ALL
@@ -704,7 +704,7 @@ fn redesign_status_actions_stay_reachable_with_multicursor_and_a_long_notice() {
 }
 
 #[test]
-fn redesign_find_and_replace_remain_clickable_beside_a_wide_sidebar() {
+fn find_and_replace_remain_clickable_beside_a_wide_sidebar() {
     for theme in [Theme::default(), Theme::paper()] {
         let (_directory, ctx, mut app) = app();
         app.set_theme(&ctx, theme);

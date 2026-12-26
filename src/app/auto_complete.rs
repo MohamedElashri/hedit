@@ -851,11 +851,11 @@ impl HeditApp {
 }
 
 #[cfg(test)]
-mod redesign_tests {
+mod popup_tests {
     use super::*;
 
     #[test]
-    fn redesign_completion_stays_on_screen_with_long_snippet_descriptions() {
+    fn completion_stays_on_screen_with_long_snippet_descriptions() {
         let directory = tempfile::tempdir().unwrap();
         let (workspace, _) = Workspace::restore(directory.path().into()).unwrap();
         let ctx = egui::Context::default();

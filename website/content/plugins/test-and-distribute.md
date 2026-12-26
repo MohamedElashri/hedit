@@ -43,7 +43,7 @@ native image, and endpoint the plugin requests.
 ## Measure complete invocations
 
 Use `--timings` and **Recent Lua activity**. Compare wall time with worker
-evaluation. Prompt and preview dwell are measured separately. Phases can overlap.
+evaluation. Prompt and preview dwell are measured separately. Timings can overlap.
 Measure realistic documents and sustained typing. Debounce automatic callbacks.
 See the [performance probes](@/reference/document-sdk.md#validation-and-performance-probes).
 

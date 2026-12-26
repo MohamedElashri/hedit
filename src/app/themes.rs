@@ -39,7 +39,7 @@ __global__ void scale(float* data, int n) {
 struct Result { const char* label = \"done\"; };";
 
 // Older versions persisted entire built-in palettes in window state. Refresh
-// only exact, unmodified defaults; a user's colors must survive the redesign.
+// exact matches for older defaults so customized palettes keep their colors.
 const LEGACY_INK: &str = "#10161F #161E29 #131A24 #202B39 #2B3949 #DCE6F0 #8DA0B4 #64D8CB #264E54 #EEFCFA
     #EDBE7B #F69797 #93D3A1 #859CA3 #BEA7F4 #B0D29A #EDBE7B #64D8CB #DCE6F0 #DCE6F0 #EDBE7B #DCE6F0 #BEA7F4 #BEA7F4";
 const LEGACY_PAPER: &str = "#FAF8F3 #F0EEE8 #F4F2EC #E5E7DF #CCD2CB #243832 #556B62 #147568 #D1E8DE #163E33

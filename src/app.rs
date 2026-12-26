@@ -25,13 +25,13 @@ mod document_navigation;
 mod edit_actions;
 #[cfg(test)]
 mod editing_tests;
+#[cfg(test)]
+mod editor_command_tests;
 mod editor_ime;
 mod editor_interaction;
 mod editor_layout;
 mod explorer;
 mod extensions;
-#[cfg(test)]
-mod third_audit;
 pub(crate) use extensions::run_plugin_cli;
 mod file_history;
 mod file_reference;
@@ -109,8 +109,6 @@ mod quality_windows;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
-mod redesign_tests;
-#[cfg(test)]
 mod regression_tests;
 mod remote;
 #[cfg(test)]
@@ -155,6 +153,8 @@ mod wait;
 mod workbench;
 mod workbench_navigation;
 mod workbench_panel;
+#[cfg(test)]
+mod workbench_ui_tests;
 mod workspace_symbols;
 mod workspace_trust;
 mod workspace_undo;

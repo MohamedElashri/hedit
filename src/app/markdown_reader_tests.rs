@@ -469,7 +469,7 @@ fn main() {
 "#;
 
 #[test]
-#[ignore = "writes reader audit screenshots to HEDIT_PREVIEW_DIR"]
+#[ignore = "writes reader layout screenshots to HEDIT_PREVIEW_DIR"]
 fn export_markdown_reader_previews() {
     let output = PathBuf::from(std::env::var_os("HEDIT_PREVIEW_DIR").unwrap());
     std::fs::create_dir_all(&output).unwrap();

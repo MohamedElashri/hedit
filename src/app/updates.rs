@@ -722,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn redesign_expanded_update_errors_keep_retry_and_close_visible() {
+    fn expanded_update_errors_keep_retry_and_close_visible() {
         use super::super::tests::text_rect;
         for size in [egui::vec2(720.0, 480.0), egui::vec2(480.0, 360.0)] {
             let directory = tempfile::tempdir().unwrap();
@@ -788,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn redesign_update_close_buttons_preserve_installation_and_return_editor_focus() {
+    fn update_close_buttons_preserve_installation_and_return_editor_focus() {
         use super::super::tests::text_rect;
         for (state, button) in [
             ("installing", "Close"),

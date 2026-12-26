@@ -255,7 +255,7 @@ fn close_actions_belong_to_the_named_dialog_for_the_dirty_document() {
 
 #[test]
 fn accessibility_exposes_navigation_and_editor_text() {
-    let (_dir, ctx, mut app) = fixture("Accessible audit note");
+    let (_dir, ctx, mut app) = fixture("Accessible sample note");
     let output = frame(&ctx, &mut app, vec![]);
     let tree = output
         .platform_output
@@ -272,7 +272,7 @@ fn accessibility_exposes_navigation_and_editor_text() {
     assert!(
         tree.nodes.iter().any(|(_, node)| node
             .value()
-            .is_some_and(|value| value.contains("Accessible audit note"))),
+            .is_some_and(|value| value.contains("Accessible sample note"))),
         "the editor contents must reach the accessibility tree"
     );
 }
