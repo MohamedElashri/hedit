@@ -15,28 +15,36 @@ impl HeditApp {
         use egui::{Event, ImeEvent};
 
         let id = self.editor_id();
-        if !ctx.memory(|m| m.owns_ime_events(id)) || !self.editor_input_enabled() {
-            self.editor_preedit = None;
-            return;
-        }
-        self.ime_composing = false;
+        let owns_ime = ctx.memory(|m| m.owns_ime_events(id)) && self.editor_input_enabled();
         let b = self.active();
         let revision = b.page.info.revision;
         let selection = (b.view.anchor, b.view.head);
-        let mut interrupt = self
-            .editor_preedit
-            .as_ref()
-            .is_some_and(|p| p.owner != id || p.revision != revision || p.selection != selection);
-        if interrupt {
-            self.editor_preedit = None;
+        if self.editor_preedit.as_ref().is_some_and(|p| {
+            !owns_ime || p.owner != id || p.revision != revision || p.selection != selection
+        }) {
+            self.cancel_editor_preedit(ctx);
+            // A commit delivered with the owner change still belongs to the old
+            // document or selection. Do not forward it to a new text field.
+            ctx.input_mut(|input| input.events.retain(|e| !matches!(e, Event::Ime(_))));
+            return;
         }
+        if !owns_ime {
+            return;
+        }
+        self.ime_composing = false;
+        let mut interrupt = false;
+        let mut saw_preedit = self.editor_preedit.is_some();
         ctx.input_mut(|input| {
             input.events.retain_mut(|event| {
                 match event {
+                    Event::Ime(_) if interrupt => return false,
                     Event::Ime(ImeEvent::Preedit {
                         text,
                         active_range_chars,
                     }) => {
+                        // AppKit sends an empty preedit immediately before a
+                        // commit. Remember its owner until this batch ends.
+                        saw_preedit |= !text.is_empty();
                         self.editor_preedit = (!text.is_empty()).then(|| Preedit {
                             owner: id,
                             revision,
@@ -48,6 +56,7 @@ impl HeditApp {
                     }
                     Event::Ime(ImeEvent::Commit(text)) => {
                         self.editor_preedit = None;
+                        saw_preedit = false;
                         if matches!(text.as_str(), "" | "\n" | "\r") {
                             return false;
                         }
@@ -78,7 +87,16 @@ impl HeditApp {
                     | Event::Text(_)
                     | Event::Paste(_)
                     | Event::Cut => {
-                        interrupt |= self.editor_preedit.take().is_some();
+                        interrupt |= saw_preedit;
+                    }
+                    Event::Key {
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.command || modifiers.ctrl => {
+                        // Shortcuts can change tabs, focus, or start a save
+                        // before the editor sees the remaining input events.
+                        interrupt |= saw_preedit;
                     }
                     _ => {}
                 }
@@ -86,6 +104,13 @@ impl HeditApp {
             });
         });
         if interrupt {
+            self.editor_preedit = None;
+            ctx.memory_mut(|m| m.interrupt_ime());
+        }
+    }
+
+    pub(super) fn cancel_editor_preedit(&mut self, ctx: &egui::Context) {
+        if self.editor_preedit.take().is_some() {
             ctx.memory_mut(|m| m.interrupt_ime());
         }
     }

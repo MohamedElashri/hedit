@@ -36,6 +36,8 @@
 
 ### Fixed
 
+- Route Quit from the macOS app menu and Cmd+Q through the session checkpoint.
+- Discard an input method commit delivered after its editor selection or focus changes in the same input batch.
 - Keep pending input method text out of editor saves, restored drafts and Undo. Cancelling leaves the selected text intact.
 - Report each tab character once to screen readers and keep selection offsets aligned with the document.
 - Announce the terminal title on first focus and when switching shells with Orca on Linux.

@@ -9,7 +9,7 @@ macro_rules! documents {
 }
 documents! {
     "USER_GUIDE.md", "DEVELOPER_GUIDE.md", "CHANGELOG.md", "LICENSE",
-    "docs/linux-gui-comparison.md",
+    "docs/linux-gui-comparison.md", "docs/macos-phase-7.md",
     "assets/licenses/theme-palettes.md", "vendor/egui_commonmark/PATCH.md",
     "vendor/libghostty-vt-sys/PATCH.md",
     "assets/dictionaries/en_US-LICENSE.txt",

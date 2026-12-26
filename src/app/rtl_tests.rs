@@ -357,3 +357,46 @@ fn composition_is_visible_but_only_the_commit_enters_editor_history() {
     frame(&ctx, &mut app, vec![]);
     assert_eq!(app.active().page.text, "\u{4f60}pha\tbeta");
 }
+
+#[test]
+fn navigation_in_the_commit_batch_keeps_the_candidate_out_of_recovery() {
+    let (directory, ctx, mut app) = app_with("alpha\tbeta");
+    let revision = app.active().page.info.revision;
+    app.set_selections(vec![hedit::advanced::Selection { anchor: 0, head: 2 }]);
+    frame(&ctx, &mut app, vec![preedit("ni")]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![
+            preedit(""),
+            key(Key::ArrowRight, Modifiers::NONE),
+            egui::Event::Ime(egui::ImeEvent::Commit("你".into())),
+        ],
+    );
+    assert!(app.editor_preedit.is_none());
+    assert_eq!(app.active().page.info.revision, revision);
+    app.workspace.checkpoint().unwrap();
+    drop(app);
+    let (restored, errors) = Workspace::restore(directory.path().into()).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(restored.open[restored.active].page.text, "alpha\tbeta");
+}
+
+#[test]
+fn focus_loss_does_not_forward_a_commit_into_find() {
+    let (_directory, ctx, mut app) = app_with("alpha");
+    frame(&ctx, &mut app, vec![preedit("ni")]);
+    app.execute(&ctx, Command::Find);
+    ctx.memory_mut(|m| m.request_focus(egui::Id::unique("other field")));
+    frame(
+        &ctx,
+        &mut app,
+        vec![
+            preedit(""),
+            egui::Event::Ime(egui::ImeEvent::Commit("你".into())),
+        ],
+    );
+    assert_eq!(app.active().page.text, "alpha");
+    assert!(app.query.is_empty());
+    assert!(app.editor_preedit.is_none());
+}

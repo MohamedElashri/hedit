@@ -117,7 +117,8 @@ impl HeditApp {
             1.0
         };
         // Blank space below the last line can still be scrollable after
-        // Ctrl+End. Page Down at the final caret should reach actual text.
+        // moving the caret to the end of the page. Page Down at the final
+        // caret should reach actual text.
         let at_end = page_key
             && forward
             && before.head == b.page.text.chars().count()
@@ -393,16 +394,17 @@ mod tests {
     }
 
     #[test]
-    fn page_down_after_ctrl_end_skips_scroll_past_end_padding() {
+    fn page_down_after_page_end_skips_scroll_past_end_padding() {
         let (_dir, ctx, mut app) = paged();
         app.settings.scroll_past_end = true;
         let edge = app.active().page.end;
         frame(&ctx, &mut app, vec![]);
-        frame(
-            &ctx,
-            &mut app,
-            vec![key(Key::End, Modifiers::CTRL | Modifiers::COMMAND)],
-        );
+        let last = if cfg!(target_os = "macos") {
+            key(Key::ArrowDown, Modifiers::COMMAND | Modifiers::MAC_CMD)
+        } else {
+            key(Key::End, Modifiers::CTRL | Modifiers::COMMAND)
+        };
+        frame(&ctx, &mut app, vec![last]);
         frame(&ctx, &mut app, vec![]);
         assert_eq!(
             app.active().view.head,

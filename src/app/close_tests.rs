@@ -974,8 +974,8 @@ fn discarding_two_notes_keeps_all_fifty_other_open_drafts() {
     assert!(errors.is_empty(), "{errors:?}");
     assert!(workspace.closed.is_empty());
     assert_eq!(workspace.open.len(), 50);
-    for n in 0..50 {
-        assert_eq!(workspace.open[n].page.text, format!("other note {n}"));
+    for (n, buffer) in workspace.open.iter().enumerate() {
+        assert_eq!(buffer.page.text, format!("other note {n}"));
     }
 }
 
@@ -1137,4 +1137,65 @@ fn quit_flushes_project_state_deferred_by_a_running_job() {
         .tabs
         .iter()
         .any(|t| t.text.as_deref() == Some("latest draft")));
+}
+
+#[test]
+fn native_window_close_checkpoints_edits_without_the_pending_ime_candidate() {
+    let (directory, ctx, mut app, path, id) = disk_app();
+    app.focus_editor = true;
+    frame(&ctx, &mut app, vec![]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "ni".into(),
+            active_range_chars: None,
+        })],
+    );
+    assert!(app.editor_preedit.is_some());
+
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    input
+        .events
+        .push(egui::Event::Ime(egui::ImeEvent::Commit("你".into())));
+    super::tests::run_app_frame(&ctx, &mut app, input);
+    assert!(app.closing);
+    assert!(app.editor_preedit.is_none());
+    finish_quit(&mut app, &ctx);
+    drop(app);
+
+    let (restored, errors) = Workspace::restore(directory.path().join("session")).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let buffer = restored.open.iter().find(|b| b.view.id == id).unwrap();
+    assert_eq!(buffer.page.text, "edited\n");
+    assert!(buffer.page.info.dirty);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "original\n");
+}
+
+#[test]
+fn saving_while_composing_writes_only_committed_text() {
+    let (_directory, ctx, mut app, path, _) = disk_app();
+    app.focus_editor = true;
+    frame(&ctx, &mut app, vec![]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "ni".into(),
+            active_range_chars: None,
+        })],
+    );
+    assert!(app.editor_preedit.is_some());
+    app.execute(&ctx, Command::Save);
+    assert!(app.editor_preedit.is_none());
+    finish_app_job(&mut app, &ctx);
+    assert_eq!(app.active().page.text, "edited\n");
+    assert!(!app.active().page.info.dirty);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "edited\n");
 }

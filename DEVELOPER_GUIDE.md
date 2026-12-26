@@ -786,8 +786,18 @@ make macos
 The Apple Silicon app targets macOS 11+. Packaging verifies the ARM64 binaries,
 signs the bundle, and checksums the ZIP. Default signing is ad hoc.
 `--identity` on `scripts/package-macos.py` selects a Developer ID. CI checks the
-shipped executable and signature. Desktop checks cover clipboard, scaling,
-accessibility, dialogs, and windows.
+shipped executable and signature. See the [macOS Phase 7 report](docs/macos-phase-7.md)
+for native checks, measurements and remaining desktop coverage.
+
+For desktop checks, set `HEDIT_CONFIG_DIR` and `--session-dir` to private
+paths with mode 0700. Give the app process a temporary `HOME` and
+`CFFIXED_USER_HOME` as well. On macOS, the file history and managed language
+servers resolve their data directory under `HOME/Library/Application Support`.
+The temporary home redirects both of those paths. Run all input, save, and
+recovery checks against synthetic documents and inspect the test window's
+accessibility tree. The application menu's Quit action uses the same
+window close request as the red close button so hedit can finish recovery
+before the process exits.
 
 ## Windows builds
 

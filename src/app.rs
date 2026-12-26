@@ -1241,6 +1241,7 @@ impl HeditApp {
         });
     }
     fn save_file(&mut self, ctx: &egui::Context, save_as: bool) {
+        self.cancel_editor_preedit(ctx);
         let id = self.active().view.id;
         if self.notebooks.dirty(id) {
             self.defer_notebook_command(

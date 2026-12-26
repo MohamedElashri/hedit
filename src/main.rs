@@ -4,6 +4,8 @@ mod app;
 mod checkpoint_test;
 mod launcher;
 #[cfg(target_os = "macos")]
+mod macos_menu;
+#[cfg(target_os = "macos")]
 mod macos_privacy;
 #[cfg(test)]
 mod preview;
@@ -228,6 +230,8 @@ fn run(
         "hedit",
         native_options,
         Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            macos_menu::route_quit_through_window(cc);
             let mut app = app::HeditApp::new(cc, workspace, errors, paths, restart_requested);
             app.request_activation(&cc.egui_ctx, activation);
             if let Some(marker) = wait_marker {

@@ -1626,6 +1626,7 @@ impl HeditApp {
                         self.leave_review();
                         self.focus_editor = true;
                     }
+                    self.cancel_editor_preedit(ctx);
                     self.save_from_command(ctx);
                 }
                 Some(CloseDocument(id)) => self.request_close(vec![id]),

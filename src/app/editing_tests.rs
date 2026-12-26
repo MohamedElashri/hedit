@@ -2009,13 +2009,25 @@ fn batched_copy_uses_the_new_selection_after_typing_on_a_paged_file() {
     app.workspace.open[0].page.info.paged = true;
     app.set_selections(vec![hedit::advanced::Selection { anchor: 0, head: 6 }]);
     frame(&ctx, &mut app, vec![]);
+    let (page_start, select_to_line_end) = if cfg!(target_os = "macos") {
+        let cmd = Modifiers::COMMAND | Modifiers::MAC_CMD;
+        (
+            key(Key::ArrowUp, cmd),
+            key(Key::ArrowRight, cmd | Modifiers::SHIFT),
+        )
+    } else {
+        (
+            key(Key::Home, Modifiers::CTRL),
+            key(Key::End, Modifiers::SHIFT),
+        )
+    };
     let output = frame(
         &ctx,
         &mut app,
         vec![
             egui::Event::Text("x".into()),
-            key(Key::Home, Modifiers::CTRL),
-            key(Key::End, Modifiers::SHIFT),
+            page_start,
+            select_to_line_end,
             egui::Event::Copy,
         ],
     );

@@ -305,6 +305,10 @@ See the [developer guide](DEVELOPER_GUIDE.md#ssh-architecture-and-testing) for h
 Use **Edit** or right-click the text for editing commands. Each local tab
 starts with an empty Undo and Redo history after a restart.
 
+On macOS, **Cmd+Left/Right** moves to the start or end of the editor row.
+**Cmd+Up/Down** moves to the start or end of the loaded text. Hold **Shift**
+to extend the selection.
+
 | Task | Shortcut or menu |
 | --- | --- |
 | Copy or cut a line | Use Copy or Cut with no selection. Pasting a whole line inserts it above the current line. |
