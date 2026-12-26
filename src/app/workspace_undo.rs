@@ -156,12 +156,13 @@ impl HeditApp {
                             }
                         }
                     });
-                apply = ui
-                    .add_enabled(
-                        available > 0 && !self.jobs.is_running() && !self.closing,
-                        egui::Button::new(format!("Undo changes in {available} files")),
-                    )
-                    .clicked();
+                apply = controls::primary_button(
+                    ui,
+                    &self.theme,
+                    &format!("Undo changes in {available} files"),
+                    available > 0 && !self.jobs.is_running() && !self.closing,
+                )
+                .clicked();
             });
         if apply {
             self.undo_workspace_edit(ctx);

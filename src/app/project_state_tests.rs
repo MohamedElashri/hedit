@@ -352,3 +352,135 @@ fn a_project_switch_discards_its_result_after_the_outgoing_draft_changes() {
         .as_deref()
         .is_some_and(|error| error.contains("workspace changed")));
 }
+
+fn checkpoint_and_wait(app: &mut HeditApp, ctx: &egui::Context) {
+    app.checkpoint(ctx);
+    app.checkpoint_worker.take().unwrap().wait();
+    app.receive(ctx);
+    assert!(!app.checkpoint_pending);
+    assert_eq!(app.checkpoint_error, None);
+}
+
+#[test]
+fn loose_tabs_restore_only_their_own_workspace_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_at(dir.path());
+    app.quality.project_settings.formatting.indent_size = Some(7);
+    let mut storage = super::tests::MemoryStorage::default();
+    eframe::App::save(&mut app, &mut storage);
+    drop(app);
+    for expected in [Some(7), None] {
+        let (workspace, errors) = Workspace::restore(dir.path().join("session")).unwrap();
+        assert!(errors.is_empty());
+        let app = HeditApp::from_context(&ctx, Some(&storage), workspace, errors, vec![]);
+        assert_eq!(app.quality.project_path, None);
+        assert_eq!(
+            app.quality.project_settings.formatting.indent_size,
+            expected
+        );
+        eframe::set_value(
+            &mut storage,
+            "project_path",
+            &Some(dir.path().join("other.hedit-project")),
+        );
+    }
+}
+
+#[test]
+fn restored_tabs_keep_their_project_even_if_window_state_saved_a_different_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session");
+    let first = dir.path().join("first.hedit-project");
+    let second = dir.path().join("second.hedit-project");
+    let (ctx, mut app) = app_at(dir.path());
+    for (path, text) in [(&second, "second draft"), (&first, "first draft")] {
+        app.quality.project_path = Some(path.clone());
+        set_draft(&mut app, text);
+        app.save_project(&ctx, false);
+        finish_app_job(&mut app, &ctx);
+    }
+    checkpoint_and_wait(&mut app, &ctx);
+    drop(app);
+
+    // A stdin launch can checkpoint before the desktop takes over.
+    let (workspace, errors) = Workspace::restore(session.clone()).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    workspace.checkpoint().unwrap();
+    drop(workspace);
+    let mut storage = super::tests::MemoryStorage::default();
+    eframe::set_value(&mut storage, "project_path", &Some(&second));
+    let (workspace, errors) = Workspace::restore(session).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut app = HeditApp::from_context(&ctx, Some(&storage), workspace, errors, vec![]);
+    assert_eq!(
+        app.quality.project_path,
+        Some(first.canonicalize().unwrap())
+    );
+    assert_eq!(app.active().page.text, "first draft");
+    checkpoint_and_wait(&mut app, &ctx);
+    app.load_project(&ctx, Some(second));
+    finish_app_job(&mut app, &ctx);
+    assert_eq!(app.active().page.text, "second draft");
+}
+
+#[test]
+fn incomplete_or_legacy_sessions_cannot_overwrite_private_project_drafts() {
+    for case in ["legacy", "missing buffer", "backup"] {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session");
+        let project = dir.path().join("work.hedit-project");
+        let (ctx, mut app) = app_at(dir.path());
+        app.quality.project_path = Some(project.clone());
+        set_draft(&mut app, "earlier draft");
+        app.save_project(&ctx, false);
+        finish_app_job(&mut app, &ctx);
+        checkpoint_and_wait(&mut app, &ctx);
+        set_draft(&mut app, "latest draft");
+        checkpoint_and_wait(&mut app, &ctx);
+        drop(app);
+
+        let path = session.join("session.json");
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        match case {
+            "legacy" => {
+                saved
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("projectPath")
+                    .unwrap();
+                fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+            }
+            "missing buffer" => {
+                let buffer = saved["open"][0]["document"]["buffer"].as_str().unwrap();
+                fs::remove_file(session.join(buffer)).unwrap();
+            }
+            _ => fs::write(&path, "interrupted").unwrap(),
+        }
+        let mut storage = super::tests::MemoryStorage::default();
+        eframe::set_value(&mut storage, "project_path", &Some(&project));
+        let (workspace, errors) = Workspace::restore(session).unwrap();
+        assert_eq!(errors.is_empty(), case == "legacy", "{case}: {errors:?}");
+        let mut app = HeditApp::from_context(&ctx, Some(&storage), workspace, errors, vec![]);
+        assert_eq!(app.quality.project_path, None, "{case}");
+        if case != "legacy" {
+            let warning = app.error.take().expect("show recovery warning");
+            assert!(warning.contains("Reopen the project"), "{warning}");
+        }
+        match case {
+            "legacy" => assert_eq!(app.active().page.text, "latest draft"),
+            "missing buffer" => assert!(app.active().page.text.is_empty()),
+            _ => assert_eq!(app.active().page.text, "earlier draft"),
+        }
+        set_draft(&mut app, "loose edit");
+        checkpoint_and_wait(&mut app, &ctx);
+        app.load_project(&ctx, Some(project));
+        finish_app_job(&mut app, &ctx);
+        assert_eq!(app.active().page.text, "latest draft", "{case}");
+        assert!(app
+            .workspace
+            .open
+            .iter()
+            .any(|b| b.page.text == "loose edit"));
+    }
+}

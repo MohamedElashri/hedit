@@ -1,6 +1,8 @@
 pub mod activation;
 pub mod bidi;
 pub mod brand;
+#[cfg(test)]
+mod checkpoint_test;
 pub mod cli;
 pub mod completion;
 pub mod counterpart;

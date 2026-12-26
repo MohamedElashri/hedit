@@ -194,6 +194,53 @@ fn compact_search_and_replacement_keep_their_controls_visible() {
 }
 
 #[test]
+fn large_search_controls_reserve_space_for_actions_and_recheck_the_preview() {
+    let (_directory, ctx, mut app) = fixture(30);
+    ctx.enable_accesskit();
+    app.settings.ui_font_size = 20.0;
+    app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+    app.quality.folder_replace = true;
+    app.folder_search(&ctx, true);
+    finish_app_job(&mut app, &ctx);
+    app.quality.results.plans[0].selected = false;
+    let size = egui::vec2(720.0, 480.0);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let check = |app: &mut HeditApp, disabled| {
+        for _ in 0..3 {
+            frame_size(&ctx, app, vec![], size);
+        }
+        let output = frame_size(&ctx, app, vec![], size);
+        for label in [
+            "Preview",
+            "Previous",
+            "Next",
+            "Pin results",
+            "Apply to 1 file",
+        ] {
+            assert!(
+                output.shapes.iter().any(|s| text_rect(&s.shape, label)
+                    .is_some_and(|r| screen.contains_rect(r) && s.clip_rect.contains_rect(r))),
+                "clipped {label} at {:?}",
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| Some((text_rect(&s.shape, label)?, s.clip_rect)))
+            );
+        }
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let action = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Apply to 1 file"))
+            .unwrap();
+        assert_eq!(action.1.is_disabled(), disabled);
+    };
+    check(&mut app, false);
+    app.quality.folder_replacement.push('!');
+    check(&mut app, true);
+}
+
+#[test]
 fn f4_reveals_offscreen_matches_and_expands_their_file_group() {
     let (_directory, ctx, mut app) = fixture(1500);
     let size = egui::vec2(720.0, 480.0);

@@ -324,7 +324,10 @@ impl State {
             let shortcut = ui
                 .ctx()
                 .format_shortcut(&egui::KeyboardShortcut::new(keys, Key::F5));
-            if ui.small_button(label).on_hover_text(shortcut).clicked() {
+            if controls::compact_button(ui, label)
+                .on_hover_text(shortcut)
+                .clicked()
+            {
                 self.navigate_hunk(diff, forward, self.accessible_line.is_some());
             }
         }
@@ -475,7 +478,7 @@ impl State {
                 self.hunk.unwrap_or(0) + 1,
                 diff.hunks.len()
             ));
-            if ui.small_button("Close").clicked() {
+            if controls::compact_button(ui, "Close").clicked() {
                 self.close_accessible_viewer(range.start);
             }
         });
@@ -518,6 +521,7 @@ impl State {
                     if self.focus_accessible_line && index == line {
                         response.request_focus();
                     }
+                    controls::focus_outline(ui, &response);
                     if response.has_focus() {
                         self.accessible_focus = Some(response.id);
                         self.accessible_line = Some(index);
@@ -712,7 +716,9 @@ impl HeditApp {
         };
         let clicked = ui
             .add_enabled_ui(!pending, |ui| {
-                ui.put(target.1, egui::Button::new(label).small()).clicked()
+                let action = ui.put(target.1, egui::Button::new(label).small());
+                controls::focus_outline(ui, &action);
+                action.clicked()
             })
             .inner;
         if clicked {
@@ -780,18 +786,18 @@ impl HeditApp {
                 } else {
                     "Stage selected"
                 };
-                if ui.small_button(format!("{action} ({count})")).clicked() {
+                if controls::compact_button(ui, format!("{action} ({count})")).clicked() {
                     let lines = self.source_control.selected_lines.iter().copied().collect();
                     self.git_apply_lines(ctx, selection, diff, lines);
                 }
                 if selection.kind == DiffKind::Working
-                    && ui.small_button("Discard selected...").clicked()
+                    && controls::compact_button(ui, "Discard selected...").clicked()
                 {
                     let lines = self.source_control.selected_lines.iter().copied().collect();
                     self.git_confirm_discard_lines(selection, diff, lines);
                 }
             });
-            if ui.small_button("Clear selection").clicked() {
+            if controls::compact_button(ui, "Clear selection").clicked() {
                 self.source_control.clear_line_selection();
             }
         });

@@ -46,6 +46,35 @@ fn shifted_alt_layout_shortcuts_never_insert_their_native_text() {
 }
 
 #[test]
+#[cfg(not(target_os = "macos"))]
+fn shifted_number_row_layout_handles_a_logical_punctuation_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    frame(&ctx, &mut app, vec![]);
+    app.execute(&ctx, Command::SplitColumns);
+    frame(&ctx, &mut app, vec![egui::Event::Text("keep".into())]);
+    app.execute(&ctx, Command::SelectAll);
+    let mut press = key(Key::Exclamationmark, Modifiers::ALT | Modifiers::SHIFT);
+    if let egui::Event::Key { physical_key, .. } = &mut press {
+        *physical_key = Some(Key::Num1);
+    }
+    frame(&ctx, &mut app, vec![press, egui::Event::Text("!".into())]);
+    assert_eq!(app.panes.mode, 0);
+    assert_eq!(app.active().page.text, "keep");
+    frame(
+        &ctx,
+        &mut app,
+        vec![
+            key(Key::Exclamationmark, Modifiers::SHIFT),
+            egui::Event::Text("!".into()),
+        ],
+    );
+    assert_eq!(app.active().page.text, "!");
+}
+
+#[test]
 fn consuming_an_alt_shortcut_preserves_other_text_in_the_input_batch() {
     let ctx = egui::Context::default();
     let _ = crate::app::tests::run_pass(

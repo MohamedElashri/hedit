@@ -1,4 +1,5 @@
 //! Shared host-rendered extension results. All output is bounded plain text.
+use crate::app::controls;
 use crate::plugin_runtime::{
     self,
     service::{Action, ResultSet},
@@ -43,18 +44,12 @@ pub(super) fn indexed_page(ui: &mut egui::Ui, text: &str, page: &mut usize, page
             ui.monospace(text);
         });
     if pages > 1 {
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(*page > 0, egui::Button::new("Previous"))
-                .clicked()
-            {
+        ui.horizontal_wrapped(|ui| {
+            if controls::secondary_button(ui, "Previous", *page > 0).clicked() {
                 *page -= 1;
             }
             ui.label(format!("{} / {pages}", *page + 1));
-            if ui
-                .add_enabled(*page + 1 < pages, egui::Button::new("Next"))
-                .clicked()
-            {
+            if controls::secondary_button(ui, "Next", *page + 1 < pages).clicked() {
                 *page += 1;
             }
         });
@@ -71,7 +66,9 @@ pub(super) fn render(
 ) -> Option<Action> {
     let mut chosen = None;
     let mut button = |ui: &mut egui::Ui, title: &str, action: &dyn Fn() -> Action| {
-        if ui.add(egui::Button::new(title).truncate()).clicked() {
+        let response = ui.add(egui::Button::new(title).truncate());
+        controls::focus_outline(ui, &response);
+        if response.clicked() {
             chosen = Some(action());
         }
     };
@@ -175,7 +172,7 @@ pub(super) fn render(
                 let valid = value.valid()
                     && value.same_type(&prompt.default)
                     && (prompt.choices.is_empty() || prompt.choices.contains(value));
-                if ui.add_enabled(valid, egui::Button::new("Submit")).clicked() {
+                if controls::secondary_button(ui, "Submit", valid).clicked() {
                     chosen = Some(Action::Callback {
                         name: prompt.name.clone(),
                         value: value.clone(),

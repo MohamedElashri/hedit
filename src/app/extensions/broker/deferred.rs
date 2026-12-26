@@ -19,6 +19,7 @@ impl HeditApp {
                 | Action::Reloaded(id, ..)
                 | Action::History(id, ..)
                 | Action::Saved { view: id, .. }
+                | Action::LocalDiscarded(id, ..)
                 | Action::Discarded(id, ..),
             ) => self.workspace.editor.workspace_document_frozen(*id),
             _ => false,
@@ -52,11 +53,8 @@ impl HeditApp {
                     if let Ok(Action::Add(document, page, position)) = &mut deferred.event {
                         let refreshed = document.reload(page.start).and_then(|fresh| {
                             if let Some(position) = position {
-                                let (fresh, cursor) = opening::page_at_location(
-                                    document,
-                                    position.line,
-                                    position.column,
-                                )?;
+                                let (fresh, cursor) =
+                                    document.page_at_location(position.line, position.column)?;
                                 position.cursor = cursor;
                                 return Ok(fresh);
                             }

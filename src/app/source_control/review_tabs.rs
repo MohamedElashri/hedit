@@ -195,7 +195,8 @@ impl HeditApp {
         let active_pinned = self.git_diff_pinned().unwrap_or(false);
         let reveal =
             active_pinned == pinned_only && std::mem::take(&mut self.source_control.reveal_review);
-        let commit_editor = self.git_commit_editor_visible();
+        let commit_editor =
+            self.source_control.review_selected && self.git_review_shows_commit_editor();
         let state = &self.source_control;
         let tabs = &state.diff_tabs;
         let active = tabs

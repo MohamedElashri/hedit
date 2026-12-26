@@ -1289,17 +1289,17 @@ impl HeditApp {
         };
         ui.label(root.display().to_string());
         if self.languages.local_trust.permits(&root) {
-            if ui.button("Revoke Language Server Trust").clicked() {
+            if controls::secondary_button(ui, "Revoke Language Server Trust", true).clicked() {
                 self.forget_language_workspace(&root);
             }
         } else {
             ui.weak("Language servers may run code from this workspace.");
-            if ui
-                .add_enabled(
-                    !self.closing && self.languages.trust_pending.is_none(),
-                    egui::Button::new("Trust Workspace for Language Servers"),
-                )
-                .clicked()
+            if controls::secondary_button(
+                ui,
+                "Trust Workspace for Language Servers",
+                !self.closing && self.languages.trust_pending.is_none(),
+            )
+            .clicked()
             {
                 self.languages.trust_pending = Some(LocalTrust::request(root, scope, ui.ctx()));
             }
@@ -1312,15 +1312,13 @@ impl HeditApp {
             return;
         }
         ui.weak("Install servers privately for hedit, or configure an existing executable. Installs require curl. External executables remain on disk when removed.");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             crate::app::bidi_view::prose_field(ui, &mut self.languages.filter, |edit| {
                 edit.hint_text("Filter servers or languages")
                     .desired_width(220.0)
-            });
-            if ui
-                .add_enabled(!self.languages.managing(), egui::Button::new("Refresh"))
-                .clicked()
-            {
+            })
+            .accessible_name("Filter servers or languages");
+            if controls::secondary_button(ui, "Refresh", !self.languages.managing()).clicked() {
                 self.start_language_operation();
                 self.languages.blocked = false;
                 self.ensure_language_servers(ui.ctx());
@@ -1330,10 +1328,10 @@ impl HeditApp {
             }
         });
         if !self.languages.progress.is_empty() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 ui.label(&self.languages.progress);
-                if ui.small_button("Cancel").clicked() {
+                if controls::compact_button(ui, "Cancel").clicked() {
                     self.cancel_language_work();
                 }
             });
@@ -1468,26 +1466,24 @@ impl HeditApp {
             let busy = self.languages.managing();
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if needs_verification && ui.button("Verify installed version").clicked() {
-                        self.manage_language_server(Operation::Verify { id: id.clone() });
-                    }
-                    if managed
-                        && ui
-                            .button(
-                                if installed
-                                    .as_ref()
-                                    .is_some_and(|e| e.registration.managed.is_some())
-                                {
-                                    "Update / Repair"
-                                } else {
-                                    "Install"
-                                },
-                            )
+                    if needs_verification
+                        && controls::secondary_button(ui, "Verify installed version", true)
                             .clicked()
                     {
+                        self.manage_language_server(Operation::Verify { id: id.clone() });
+                    }
+                    let install = if installed
+                        .as_ref()
+                        .is_some_and(|e| e.registration.managed.is_some())
+                    {
+                        "Update / Repair"
+                    } else {
+                        "Install"
+                    };
+                    if managed && controls::secondary_button(ui, install, true).clicked() {
                         self.manage_language_server(Operation::Install { id: id.clone() });
                     }
-                    if ui.button("Configure").clicked() {
+                    if controls::secondary_button(ui, "Configure", true).clicked() {
                         let registration = installed
                             .as_ref()
                             .map(|e| e.registration.clone())
@@ -1497,13 +1493,13 @@ impl HeditApp {
                             Some(Configuration::new(id.clone(), registration, false));
                     }
                     if installed.is_some() {
-                        if ui.button("Restart").clicked() {
+                        if controls::secondary_button(ui, "Restart", true).clicked() {
                             self.manage_language_server(Operation::Restart { id: id.clone() });
                         }
-                        if ui.button("Stop").clicked() {
+                        if controls::secondary_button(ui, "Stop", true).clicked() {
                             self.manage_language_server(Operation::Stop { id: id.clone() });
                         }
-                        if ui.button("Remove").clicked() {
+                        if controls::destructive_button(ui, &self.theme, "Remove", true).clicked() {
                             self.manage_language_server(Operation::Remove { id: id.clone() });
                         }
                     }
@@ -1557,11 +1553,7 @@ impl HeditApp {
             });
         }
         ui.separator();
-        if ui
-            .add_enabled(
-                !self.languages.managing(),
-                egui::Button::new("Add external server…"),
-            )
+        if controls::secondary_button(ui, "Add external server…", !self.languages.managing())
             .clicked()
         {
             self.languages.editor = Some(Configuration::new(
@@ -1581,13 +1573,16 @@ impl HeditApp {
         let mut keep = true;
         let mut save = false;
         let busy = self.languages.managing();
+        let mut actions = |ui: &mut egui::Ui, theme: &Theme| {
+            ui.horizontal_wrapped(|ui| {
+                save |= controls::primary_button(ui, theme, "Save configuration", true).clicked();
+                keep &= !controls::secondary_button(ui, "Cancel editing", true).clicked();
+            });
+        };
         ui.group(|ui| {
             ui.strong(format!("Configure {}", if editor.id.is_empty() { "external server" } else { &editor.id }));
             ui.add_enabled_ui(!busy, |ui| {
-                ui.horizontal(|ui| {
-                    save |= ui.button("Save configuration").clicked();
-                    if ui.button("Cancel editing").clicked() { keep = false; }
-                });
+                actions(ui, &self.theme);
                 if editor.new { ui.label("Server ID"); ui.text_edit_singleline(&mut editor.id); }
                 ui.checkbox(&mut editor.registration.enabled, "Enabled by default");
                 if let Some(path) = self.active().page.info.path.as_ref().map(PathBuf::from) {
@@ -1607,7 +1602,7 @@ impl HeditApp {
                 ui.text_edit_singleline(&mut editor.languages);
                 ui.label("Executable path (empty uses managed installation)");
                 ui.text_edit_singleline(&mut editor.executable);
-                if manager::catalog().iter().any(|e| e.id == editor.id) && ui.button("Detect installed on PATH").clicked() {
+                if manager::catalog().iter().any(|e| e.id == editor.id) && controls::secondary_button(ui, "Detect installed on PATH", true).clicked() {
                     self.start_language_operation();
                     if let Err(e) = self.languages.send(Operation::Detect { id: editor.id.clone() }, Intent::Detect(editor.id.clone())) { self.report_language_error(e, Some(editor.id.clone())); }
                 }
@@ -1629,7 +1624,7 @@ impl HeditApp {
                     }
                 });
                 if editor.executable.trim().is_empty() { ui.checkbox(&mut editor.override_arguments, "Override default launch arguments"); }
-                if ui.small_button("Use preset arguments").clicked() {
+                if controls::compact_button(ui, "Use preset arguments").clicked() {
                     let pack = self.extensions.iter().find(|pack| {
                         self.workspace.remote.is_none() && pack.id == editor.id
                     }).and_then(extensions::Contribution::language_server);
@@ -1658,10 +1653,7 @@ impl HeditApp {
                     ui.text_edit_singleline(&mut editor.markers);
                     ui.small("Files or directories relative to a project root. Empty uses language defaults. Search stays inside the workspace.");
                 });
-                ui.horizontal(|ui| {
-                    save |= ui.button("Save configuration").clicked();
-                    if ui.button("Cancel editing").clicked() { keep = false; }
-                });
+                actions(ui, &self.theme);
             });
         });
         if keep && save {
@@ -1840,7 +1832,10 @@ impl HeditApp {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        if ui.small_button(label).on_hover_text(detail).clicked() {
+        if controls::compact_button(ui, label)
+            .on_hover_text(detail)
+            .clicked()
+        {
             if from_pack {
                 self.languages.filter = language.to_owned();
             }

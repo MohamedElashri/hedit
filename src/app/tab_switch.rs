@@ -29,8 +29,14 @@ fn take_exact_input(
     suppress_text: bool,
 ) -> bool {
     ctx.input_mut(|i| {
+        // On X11 Shift+1 can report the logical key "!" and physical key 1.
+        // Only use the number row fallback for shifted layout shortcuts.
+        let layout_digit = modifiers.alt && modifiers.shift && matches!(
+            key, Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5 | Key::Num8 | Key::Num9
+        );
         let matches = |e: &egui::Event| {
-            matches!(e, egui::Event::Key { key: k, pressed: true, modifiers: m, .. } if *k == key && m.matches_exact(modifiers))
+            matches!(e, egui::Event::Key { key: k, physical_key, pressed: true, modifiers: m, .. }
+                if m.matches_exact(modifiers) && (*k == key || (layout_digit && *physical_key == Some(key))))
         };
         let found = i.events.iter().position(matches);
         let Some(n) = found else {

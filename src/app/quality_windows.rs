@@ -183,7 +183,11 @@ impl HeditApp {
                         && !self.notebooks.dirty(previous)
                 }) {
                     if !self.detach_shared_preview(owner, previous) {
-                        let result = self.workspace.close(index);
+                        let result = if self.workspace.remote.is_some() {
+                            self.workspace.close(index)
+                        } else {
+                            self.workspace.forget(index)
+                        };
                         self.report(result);
                     }
                 }
@@ -242,7 +246,9 @@ impl HeditApp {
                 .default_width(480.0)
                 .show(ctx, |ui| {
                     for path in &self.quality.recent {
-                        if ui.button(path.display().to_string()).clicked() {
+                        if controls::secondary_button(ui, &path.display().to_string(), true)
+                            .clicked()
+                        {
                             selected = Some(path.clone());
                         }
                     }
@@ -285,13 +291,14 @@ impl HeditApp {
                         edit.id(egui::Id::unique(SYMBOLS_FIELD))
                             .return_key(None)
                             .hint_text("Filter symbols")
-                    });
+                    })
+                    .accessible_name("Filter symbols");
                 if self.quality.symbol_focus {
                     response.request_focus();
                     self.quality.symbol_focus = false;
                 }
                 ui.add_enabled_ui(!busy, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let scope = ui.add_enabled(
                             project_available,
                             egui::Checkbox::new(
@@ -307,7 +314,7 @@ impl HeditApp {
                                 "Open a local folder to search its symbols.",
                             );
                         }
-                        reload |= ui.button("Refresh symbols").clicked();
+                        reload |= controls::secondary_button(ui, "Refresh symbols", true).clicked();
                     });
                 });
                 let lookup = self.quality.symbols.as_ref();
@@ -386,12 +393,31 @@ impl HeditApp {
             if let Some((left, right)) = files {
                 ui.label(format!("{} → {}", left.display(), right.display()));
             }
-            if self.quality.diff.is_empty(){ui.label("No changes.");}
-            egui::ScrollArea::both().max_height(460.0).show(ui,|ui|{let mut text=self.quality.diff.as_str();ui.add(egui::TextEdit::multiline(&mut text).code_editor().desired_width(f32::INFINITY));});
-            if !self.quality.git_diff && files.is_none() {
-                let valid=!self.jobs.is_running()&&self.quality.diff_target.as_ref().is_some_and(|(id,revision,_)|*id==self.active().view.id&&*revision==self.active().page.info.revision)&&!self.active().page.info.paged;
+            if self.quality.diff.is_empty() {
+                ui.label("No changes.");
+            }
+            let compare_disk = !self.quality.git_diff && files.is_none();
+            let height = if compare_disk {
+                // Leave the overwrite warning and both choices outside the scrolling diff.
+                (ctx.viewport_rect().height() * 0.4).min(460.0)
+            } else {
+                460.0
+            };
+            egui::ScrollArea::both().max_height(height).show(ui, |ui| {
+                let mut text = self.quality.diff.as_str();
+                ui.add(egui::TextEdit::multiline(&mut text).code_editor().desired_width(f32::INFINITY));
+            });
+            if compare_disk {
+                let target = self.quality.diff_target.as_ref().map(|(id, revision, _)| (*id, *revision));
+                let valid = !self.jobs.is_running() && !self.active().page.info.paged
+                    && target == Some((self.active().view.id, self.active().page.info.revision));
                 ui.label("Taking the disk version keeps your previous text in Undo. Keeping the editor version overwrites the compared disk version.");
-                ui.horizontal(|ui|{disk=ui.add_enabled(valid,egui::Button::new("Take disk version")).clicked();mine=ui.add_enabled(valid,egui::Button::new("Keep editor version and save")).clicked();});
+                ui.push_id(target, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        disk = controls::secondary_button(ui, "Take disk version", valid).clicked();
+                        mine = controls::destructive_button(ui, &self.theme, "Keep editor version and save", valid).clicked();
+                    });
+                });
             }
         });
         self.quality.diff_open = open;
@@ -419,12 +445,17 @@ impl HeditApp {
             .vscroll(true)
             .collapsible(false)
             .show(ctx, |ui| {
-                ui.label(action.path.display().to_string());
+                let first = !ctx.memory(|m| m.areas().visible_last_frame(&ui.layer_id()));
+                egui::ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() * 0.3)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(action.path.display().to_string()).wrap());
+                    });
                 let mut enter = false;
                 match action.operation {
                     FileOperation::Rename | FileOperation::Duplicate => {
                         let response = ui.text_edit_singleline(&mut self.quality.file_name);
-                        if !ctx.memory(|m| m.areas().visible_last_frame(&ui.layer_id())) {
+                        if first {
                             response.request_focus();
                             self.focus_editor = false;
                         }
@@ -448,17 +479,19 @@ impl HeditApp {
                 } else {
                     title
                 };
-                choice = controls::dialog_buttons(
-                    ui,
-                    &self.theme,
-                    confirm,
-                    !self.jobs.is_running() && !self.closing,
-                    enter,
-                );
+                let enabled = !self.jobs.is_running() && !self.closing;
+                choice = ui.push_id(&action.path, |ui| match action.operation {
+                    FileOperation::Trash | FileOperation::Delete => {
+                        controls::review_buttons(ui, first, false, |ui| {
+                            controls::destructive_button(ui, &self.theme, confirm, enabled)
+                        })
+                    }
+                    _ => controls::dialog_buttons(ui, &self.theme, confirm, enabled, enter),
+                }).inner;
             });
         if !open || choice == controls::Choice::Cancel {
             self.quality.file_action = None;
-            self.focus_editor = true;
+            self.restore_transient_focus(ctx, overlays::Overlay::FileAction);
         } else if choice == controls::Choice::Confirm {
             self.perform_file_action(ctx);
         }
@@ -476,7 +509,7 @@ impl HeditApp {
             ui.collapsing("Command identifiers",|ui|{egui::ScrollArea::vertical().max_height(120.0).show(ui,|ui|{for command in Command::ALL{ui.label(format!("{} — {}",serde_json::to_value(command).unwrap().as_str().unwrap(),command.label()));}});});
             ui.label("Formatting defaults are under Settings → Formatting.");
             egui::ScrollArea::vertical().max_height((ctx.viewport_rect().height()-260.0).clamp(100.0,380.0)).show(ui,|ui|{super::bidi_view::code_field(ui, &mut self.quality.settings_json, egui::Id::unique("advanced-settings-json"), |edit| edit.desired_rows(18).desired_width(f32::INFINITY));});
-            save=ui.add_enabled(!self.jobs.is_running(),egui::Button::new("Save settings")).clicked();
+            save = controls::primary_button(ui, &self.theme, "Save settings", !self.jobs.is_running()).clicked();
         });
         self.quality.settings_open = open;
         if save {
@@ -523,9 +556,9 @@ impl HeditApp {
             egui::ComboBox::from_label("Encoding").selected_text(&self.quality.encoding).show_ui(ui,|ui|{for &label in hedit::text_encoding::LABELS{ui.selectable_value(&mut self.quality.encoding,label.to_owned(),label);}});
             ui.label("Conversion rejects characters the target encoding cannot represent. UTF-16 BOMs are detected automatically; legacy encodings must be selected explicitly.");
             ui.add_enabled_ui(!self.jobs.is_running()&&!self.active().follow,|ui|{
-                convert=ui.button("Use encoding for next save").clicked();
-                reopen=ui.add_enabled(!self.active().page.info.dirty&&self.active().page.info.path.is_some(),egui::Button::new("Reopen current file with encoding")).clicked();
-                choose=ui.button("Open file with encoding…").clicked();
+                convert = controls::primary_button(ui, &self.theme, "Use encoding for next save", true).clicked();
+                reopen = controls::secondary_button(ui, "Reopen current file with encoding", !self.active().page.info.dirty && self.active().page.info.path.is_some()).clicked();
+                choose = controls::secondary_button(ui, "Open file with encoding…", true).clicked();
             });
         });
         self.quality.encoding_open = open;
@@ -584,7 +617,8 @@ impl HeditApp {
                     ui,
                     &mut self.quality.snippet_query,
                     |edit| edit.id(egui::Id::unique(SNIPPETS_FIELD)),
-                );
+                )
+                .accessible_name("Filter snippets");
                 if self.quality.snippet_focus {
                     response.request_focus();
                     self.quality.snippet_focus = false;
@@ -601,9 +635,12 @@ impl HeditApp {
                     if format!("{} {}", snippet.trigger, snippet.description)
                         .to_lowercase()
                         .contains(&query)
-                        && ui
-                            .button(format!("{} — {}", snippet.trigger, snippet.description))
-                            .clicked()
+                        && controls::secondary_button(
+                            ui,
+                            &format!("{} — {}", snippet.trigger, snippet.description),
+                            !self.jobs.is_running(),
+                        )
+                        .clicked()
                     {
                         selected = Some(snippet.clone());
                     }

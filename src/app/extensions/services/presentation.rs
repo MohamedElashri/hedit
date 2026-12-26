@@ -1,5 +1,6 @@
 //! Native, owner-scoped result views. Only the selected provider renders details.
 use super::*;
+use crate::app::controls;
 impl Services {
     pub(super) fn show(&mut self, app: &mut HeditApp, ctx: &egui::Context, now: u64) {
         if !self.open {
@@ -33,7 +34,8 @@ impl Services {
                                         selected = Some(entry.contribution.id.clone());
                                     }
                                     if entry.state.stopped || entry.state.quarantined {
-                                        if ui.button("Resume").clicked() {
+                                        if controls::secondary_button(ui, "Resume", true).clicked()
+                                        {
                                             self.stopped.remove(&entry.contribution.id);
                                             if let Some(token) = entry.plugin.approval_id() {
                                                 self.quarantined.remove(&(
@@ -48,7 +50,8 @@ impl Services {
                                             }
                                             entry.error = None;
                                         }
-                                    } else if ui.button("Stop").clicked() {
+                                    } else if controls::secondary_button(ui, "Stop", true).clicked()
+                                    {
                                         if let Some(job) = entry.job.take() {
                                             app.extension_manager.record(
                                                 job.invocation,

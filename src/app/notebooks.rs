@@ -253,8 +253,8 @@ impl HeditApp {
         self.workspace.remote.is_some() && self.active().source_pending()
     }
 
-    pub(super) fn show_unloaded_source(&mut self, ui: &mut egui::Ui) {
-        let info = self.active().page.info.clone();
+    pub(super) fn show_unloaded_source(&mut self, ui: &mut egui::Ui, index: usize) {
+        let info = &self.workspace.open[index].page.info;
         let key = DocumentRevision(info.id, info.revision);
         if let Some((_, error)) = self
             .notebooks
@@ -263,11 +263,11 @@ impl HeditApp {
             .filter(|(prior, _)| *prior == key)
         {
             ui.label(error);
-            if ui.button("Retry loading source").clicked() {
+            if controls::secondary_button(ui, "Retry loading source", true).clicked() {
                 self.notebooks.source_error = None;
             }
         } else {
-            self.notebook_load(ui.ctx(), &info, true, true);
+            self.notebook_load(ui.ctx(), index, true, true);
             ui.spinner();
             ui.label("Loading source…");
         }
@@ -380,7 +380,9 @@ impl HeditApp {
         ctx.request_repaint();
     }
 
-    fn notebook_load(&mut self, ctx: &egui::Context, info: &Info, hydrating: bool, source: bool) {
+    fn notebook_load(&mut self, ctx: &egui::Context, index: usize, hydrating: bool, source: bool) {
+        let buffer = &self.workspace.open[index];
+        let info = &buffer.page.info;
         let key = DocumentRevision(info.id, info.revision);
         if (!source && self.notebooks.get(key).is_some()) || self.notebooks.reading.is_some() {
             return;
@@ -395,7 +397,7 @@ impl HeditApp {
         }
         let editor = self.workspace.editor.clone();
         let size = info.size;
-        let offset = self.active().view.page_start;
+        let offset = buffer.view.page_start;
         let wake = ctx.clone();
         let (sender, reply) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -669,16 +671,18 @@ impl HeditApp {
         }
     }
 
-    pub(super) fn notebook_pane(&mut self, ui: &mut egui::Ui, pane: usize) -> bool {
-        let info = self.active().page.info.clone();
-        if !is_notebook(&info) {
+    pub(super) fn notebook_pane(&mut self, ui: &mut egui::Ui, pane: usize, index: usize) -> bool {
+        let buffer = &self.workspace.open[index];
+        if !is_notebook(&buffer.page.info) {
             return false;
         }
+        let focused = pane == self.panes.focused;
+        let info = buffer.page.info.clone();
         let ctx = ui.ctx().clone();
         let key = DocumentRevision(info.id, info.revision);
-        let hydrating = self.unloaded_remote_buffer();
-        let mut source = self.active().view.notebook_source;
-        ui.horizontal(|ui| {
+        let hydrating = self.workspace.remote.is_some() && buffer.source_pending();
+        let mut source = buffer.view.notebook_source;
+        ui.horizontal_wrapped(|ui| {
             if ui.selectable_label(!source, "Notebook").clicked() {
                 source = false;
             }
@@ -703,44 +707,43 @@ impl HeditApp {
                     "Applying cell edit…"
                 });
             }
-            if !source && ui.small_button("Find in cells").clicked() {
+            if !source && controls::compact_button(ui, "Find in cells").clicked() && focused {
                 self.open_notebook_find(&ctx);
             }
         });
-        if source && !self.active().view.notebook_source {
+        if source && !self.workspace.open[index].view.notebook_source {
             self.notebooks.reveal_source = Some(info.id);
             source = false;
             ctx.request_repaint();
-        } else if !source && self.active().view.notebook_source {
-            self.workspace.open[self.workspace.active]
-                .view
-                .notebook_source = source;
+        } else if !source && self.workspace.open[index].view.notebook_source {
+            self.workspace.open[index].view.notebook_source = source;
             self.changed();
             self.focus_editor = true;
         }
         self.pending_notebook_draft(ui, key);
         if source {
             if !hydrating {
-                self.editor_source_pane(ui, pane);
+                self.editor_source_for(ui, pane, index);
             } else {
-                self.show_unloaded_source(ui);
+                self.show_unloaded_source(ui, index);
             }
             return true;
         }
-        self.external_file_banner(ui);
+        self.external_file_banner_for(ui, index);
         if !hydrating
             && info.encoding == "UTF-8"
             && info.size <= 1024
-            && self.active().page.text.trim().is_empty()
+            && self.workspace.open[index].page.text.trim().is_empty()
         {
-            if ui
-                .add_enabled(
-                    !self.jobs.is_running()
-                        && self.editor_input_enabled()
-                        && !self.active().external,
-                    egui::Button::new("Create notebook"),
-                )
-                .clicked()
+            if controls::primary_button(
+                ui,
+                &self.theme,
+                "Create notebook",
+                !self.jobs.is_running()
+                    && self.editor_input_enabled()
+                    && !self.workspace.open[index].external,
+            )
+            .clicked()
             {
                 self.start_notebook_edit(
                     &ctx,
@@ -754,7 +757,7 @@ impl HeditApp {
             return true;
         }
         let Some(result) = self.notebooks.get(key).cloned() else {
-            self.notebook_load(&ctx, &info, hydrating, false);
+            self.notebook_load(&ctx, index, hydrating, false);
             ui.spinner();
             return true;
         };
@@ -763,7 +766,7 @@ impl HeditApp {
             Err(error) => {
                 ui.label(error);
                 if hydrating {
-                    if ui.button("Retry loading notebook").clicked() {
+                    if controls::secondary_button(ui, "Retry loading notebook", true).clicked() {
                         self.notebooks.loaded.remove(&key.0);
                     }
                 } else {
@@ -772,12 +775,15 @@ impl HeditApp {
                 return true;
             }
         };
-        let view = &self.active().view;
-        let mut cell = view
-            .notebook_cell_id
-            .as_deref()
+        let view = &self.workspace.open[index].view;
+        let (selected, cell_id) = if focused {
+            (view.notebook_cell, view.notebook_cell_id.as_deref())
+        } else {
+            self.panes.background_notebook_selection(pane)
+        };
+        let mut cell = cell_id
             .and_then(|id| model.cell_index(id))
-            .unwrap_or_else(|| view.notebook_cell.min(model.cells.len().saturating_sub(1)));
+            .unwrap_or_else(|| selected.min(model.cells.len().saturating_sub(1)));
         let draft_cell = self
             .notebooks
             .draft
@@ -796,34 +802,37 @@ impl HeditApp {
         let can_change = !self.jobs.is_running()
             && !self.notebooks.has_draft()
             && self.editor_input_enabled()
-            && !self.active().external;
+            && !self.workspace.open[index].external;
         let original_cell = cell;
         let mut mutation = None;
         let mut added_cell = None;
+        let mut hide_find = false;
         if let Some((_, query, focus)) = self
             .notebooks
             .find
             .as_mut()
             .filter(|(id, _, _)| *id == key.0)
         {
-            let mut hide = false;
-            ui.horizontal(|ui| {
-                let response =
-                    bidi_view::prose_field(ui, query, |edit| edit.hint_text("Find cell source"));
-                if std::mem::take(focus) {
+            ui.horizontal_wrapped(|ui| {
+                let actions = controls::action_width(ui, "Next match")
+                    + controls::action_width(ui, "Close find")
+                    + 2.0 * ui.spacing().item_spacing.x;
+                let width = (ui.available_width() - actions)
+                    .clamp(72.0, ui.spacing().text_edit_width.max(72.0));
+                let response = bidi_view::prose_field(ui, query, |edit| {
+                    edit.hint_text("Find cell source").desired_width(width)
+                });
+                if focused && std::mem::take(focus) {
                     self.focus_editor = false;
                     response.request_focus();
                 }
-                let next = ui
-                    .add_enabled(
-                        can_select && !query.is_empty(),
-                        egui::Button::new("Next match"),
-                    )
-                    .clicked()
-                    || (can_select
-                        && !query.is_empty()
-                        && response.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                let next =
+                    controls::secondary_button(ui, "Next match", can_select && !query.is_empty())
+                        .clicked()
+                        || (can_select
+                            && !query.is_empty()
+                            && response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)));
                 if next {
                     let len = model.cells.len();
                     if let Some(index) = (1..=len)
@@ -835,13 +844,10 @@ impl HeditApp {
                         self.notice = "No matching notebook cells.".into();
                     }
                 }
-                hide = ui.small_button("Close find").clicked();
+                hide_find = controls::compact_button(ui, "Close find").clicked();
             });
-            if hide {
-                self.notebooks.find = None;
-            }
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(can_change, |ui| {
                 ui.menu_button("Add cell", |ui| {
                     for kind in [Kind::Code, Kind::Markdown, Kind::Raw] {
@@ -868,27 +874,36 @@ impl HeditApp {
                         }
                     }
                 });
-                if ui
-                    .add_enabled(!model.cells.is_empty(), egui::Button::new("Delete cell"))
-                    .clicked()
+                if controls::destructive_button(
+                    ui,
+                    &self.theme,
+                    "Delete cell",
+                    !model.cells.is_empty(),
+                )
+                .clicked()
                 {
                     if let Ok(edit) = model.delete_cell(cell) {
                         mutation = Some(edit);
                     }
                 }
             });
-            if ui
-                .add_enabled(can_select && cell > 0, egui::Button::new("Previous cell"))
-                .clicked()
+            let navigation_width = controls::action_width(ui, "Previous cell")
+                + controls::action_width(ui, "Next cell")
+                + ui.spacing().item_spacing.x;
+            if ui.available_size_before_wrap().x < navigation_width
+                && ui.available_width() >= navigation_width
             {
+                ui.end_row();
+            }
+            if controls::secondary_button(ui, "Previous cell", can_select && cell > 0).clicked() {
                 cell -= 1;
             }
-            if ui
-                .add_enabled(
-                    can_select && cell + 1 < model.cells.len(),
-                    egui::Button::new("Next cell"),
-                )
-                .clicked()
+            if controls::secondary_button(
+                ui,
+                "Next cell",
+                can_select && cell + 1 < model.cells.len(),
+            )
+            .clicked()
             {
                 cell += 1;
             }
@@ -918,6 +933,14 @@ impl HeditApp {
             ui.separator();
             self.notebook_cell(ui, &model, key, pane, original_cell, item);
         }
+        // Restore focus after the click has passed through the cell editor.
+        if hide_find {
+            self.notebooks.find = None;
+            if focused {
+                self.focus_editor = true;
+                ctx.request_repaint();
+            }
+        }
         if let Some(edit) = mutation {
             if self.notebooks.has_draft() {
                 self.notice = "Apply the pending cell edit before changing the cell list.".into();
@@ -929,7 +952,7 @@ impl HeditApp {
                 }
             }
         }
-        if !editing_structure && draft_cell.is_none() {
+        if focused && !editing_structure && draft_cell.is_none() {
             self.remember_notebook_cell(
                 cell,
                 model.cells.get(cell).and_then(|item| item.id.as_deref()),
@@ -973,7 +996,9 @@ impl HeditApp {
                 && !self.notebooks.draft.as_ref().is_some_and(|draft| {
                     draft.key == key && draft.cell == index && draft.pane == pane
                 });
-        let editable = !locked
+        let focused = pane == self.panes.focused;
+        let editable = focused
+            && !locked
             && self.editor_input_enabled()
             && !self.active().external
             && (!self.jobs.is_running() || self.notebooks.writing_source(key));
@@ -983,7 +1008,15 @@ impl HeditApp {
             .as_ref()
             .is_some_and(|draft| draft.key == key && draft.cell == index);
         let mut copy = std::borrow::Cow::Borrowed(cell.source.as_str());
-        let text: &mut dyn egui::TextBuffer = if active {
+        let mut passive;
+        let text: &mut dyn egui::TextBuffer = if !focused {
+            passive = if active {
+                self.notebooks.draft.as_ref().unwrap().text.as_str()
+            } else {
+                cell.source.as_str()
+            };
+            &mut passive
+        } else if active {
             &mut self.notebooks.draft.as_mut().unwrap().text
         } else {
             &mut copy
@@ -1059,7 +1092,7 @@ impl HeditApp {
                             .font(FontId::monospace(size))
                             .desired_width(f32::INFINITY)
                             .desired_rows(5)
-                            .interactive(editable)
+                            .interactive(editable || !focused)
                     },
                 );
                 // The document owns history. A hidden cell's widget should
@@ -1068,7 +1101,7 @@ impl HeditApp {
                 output.response.changed()
             })
             .inner;
-        if changed {
+        if editable && changed {
             if active {
                 let writing = self.notebooks.writing_source(key);
                 let draft = self.notebooks.draft.as_mut().unwrap();
@@ -1104,20 +1137,23 @@ impl HeditApp {
             .filter(|draft| draft.key.0 == key.0 && draft.error.is_some())
         {
             ui.label(draft.error.as_deref().unwrap_or_default());
-            ui.horizontal(|ui| {
-                if ui.button("Copy pending text").clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if controls::secondary_button(ui, "Copy pending text", true).clicked() {
                     ui.ctx().copy_text(draft.text.clone());
                 }
-                if ui
-                    .add_enabled(
-                        draft.key == key && draft.text.len() <= notebook::MAX_SOURCE_BYTES,
-                        egui::Button::new("Retry cell edit"),
-                    )
-                    .clicked()
+                if controls::primary_button(
+                    ui,
+                    &self.theme,
+                    "Retry cell edit",
+                    draft.key == key && draft.text.len() <= notebook::MAX_SOURCE_BYTES,
+                )
+                .clicked()
                 {
                     draft.error = None;
                 }
-                if ui.button("Discard pending edit").clicked() {
+                if controls::destructive_button(ui, &self.theme, "Discard pending edit", true)
+                    .clicked()
+                {
                     draft.dirty = false;
                 }
             });
@@ -1258,8 +1294,7 @@ mod tests {
         );
         assert_eq!(app.active().view.page_start, offset);
 
-        let info = app.active().page.info.clone();
-        app.notebook_load(&ctx, &info, true, true);
+        app.notebook_load(&ctx, app.workspace.active, true, true);
         let deadline = Instant::now() + Duration::from_secs(8);
         while app.active().page.text.is_empty() {
             app.receive(&ctx);
@@ -1566,6 +1601,41 @@ mod tests {
     }
 
     #[test]
+    fn narrow_notebook_find_keeps_cell_actions_visible_and_restores_focus() {
+        use super::super::tests::{click_at, frame_size, text_rect};
+        let (_session, ctx, mut app, _, _) = open_text(INITIAL);
+        app.settings.ui_font_size = 20.0;
+        app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+        app.settings.show_sidebar = false;
+        app.open_notebook_find(&ctx);
+        let size = egui::vec2(440.0, 640.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        for _ in 0..3 {
+            frame_size(&ctx, &mut app, vec![], size);
+        }
+        let out = frame_size(&ctx, &mut app, vec![], size);
+        let bounds = |label| {
+            out.shapes
+                .iter()
+                .find_map(|s| {
+                    text_rect(&s.shape, label)
+                        .filter(|r| screen.contains_rect(*r) && s.clip_rect.contains_rect(*r))
+                })
+                .unwrap_or_else(|| panic!("{label} is clipped"))
+        };
+        let close = bounds("Close find");
+        assert!(!bounds("Next match").intersects(close));
+        assert!(!bounds("Delete cell").intersects(bounds("Previous cell")));
+        assert!(!bounds("Next cell").intersects(bounds("Previous cell")));
+        click_at(&ctx, &mut app, close.center(), size);
+        frame_size(&ctx, &mut app, vec![], size);
+        let (_, editor) = app.notebooks.editors[0].unwrap();
+        assert!(app.notebooks.find.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
+        assert_eq!(app.active().page.text, INITIAL);
+    }
+
+    #[test]
     fn notebook_waits_for_cell_input_before_showing_json_source() {
         use super::super::tests::frame;
         let (_session, ctx, mut app, _, revision) = open_text(INITIAL);
@@ -1601,6 +1671,31 @@ mod tests {
         assert!(app.notebooks.has_draft());
         finish(&mut app, &ctx);
         assert!(app.active().page.text.contains("allowed"));
+    }
+
+    #[test]
+    fn background_notebook_keeps_its_cell_without_restoring_the_shared_buffer() {
+        use super::super::tests::frame;
+        let initial = INITIAL.replace(
+            r#""execution_count":null}]"#,
+            r#""execution_count":null},{"id":"last","cell_type":"raw","source":"last","metadata":{}}]"#,
+        );
+        let (_session, ctx, mut app, _, _) = open_text(&initial);
+        frame(&ctx, &mut app, vec![]);
+        app.split(1);
+        app.focus_group(1, false);
+        app.remember_notebook_cell(1, Some("last"));
+        app.focus_group(0, false);
+        app.workspace.open[app.workspace.active].restore_cursor = false;
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(!app.active().restore_cursor);
+        assert_eq!(app.active().view.notebook_cell, 0);
+        assert!(output
+            .shapes
+            .iter()
+            .any(|shape| { super::super::tests::text_rect(&shape.shape, "last").is_some() }));
+        app.focus_group(1, false);
+        assert_eq!(app.active().view.notebook_cell, 1);
     }
 
     #[test]

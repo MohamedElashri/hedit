@@ -1,5 +1,5 @@
 use super::close::Choice;
-use super::tests::{click_label, finish_app_job, frame, key, text_rect};
+use super::tests::{click_label, finish_app_job, frame, frame_size, key, text_rect};
 use super::*;
 
 fn disk_app() -> (tempfile::TempDir, egui::Context, HeditApp, PathBuf, u64) {
@@ -33,13 +33,23 @@ fn edit(app: &mut HeditApp, text: &str) {
 }
 
 #[test]
-fn shelving_and_reopening_rotate_document_lifetimes_without_a_ui_frame() {
+fn closing_and_reopening_rotate_document_lifetimes_without_a_ui_frame() {
     let (_directory, _ctx, mut app, _path, id) = disk_app();
     let old = app.workspace.editor.document_lifetime(id).unwrap();
+    app.workspace.open[app.workspace.active].page.info = app
+        .workspace
+        .editor
+        .get(id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .save(None)
+        .unwrap();
     app.workspace.close(app.workspace.active).unwrap();
     assert!(!old.current());
-    assert!(app.workspace.editor.get(id).is_ok()); // The recovery shelf keeps text.
+    assert!(app.workspace.editor.get(id).is_err());
     app.workspace.reopen().unwrap();
+    let id = app.active().view.id;
     let reopened = app.workspace.editor.document_lifetime(id).unwrap();
     assert!(reopened.current() && !reopened.same(&old));
     app.workspace.forget(app.workspace.active).unwrap();
@@ -135,7 +145,7 @@ fn close_prompts_without_writing_and_cancel_keeps_edits() {
     assert_eq!(app.active().view.id, id);
     frame(&ctx, &mut app, vec![]);
     let output = frame(&ctx, &mut app, vec![]);
-    for label in ["Save", "Don't Save", "Cancel"] {
+    for label in ["Save", "Discard", "Cancel"] {
         assert!(output
             .shapes
             .iter()
@@ -146,6 +156,17 @@ fn close_prompts_without_writing_and_cancel_keeps_edits() {
     assert!(!app.closing);
     assert_eq!(app.active().page.text, "edited\n");
     assert!(app.active().page.info.dirty);
+}
+
+#[test]
+fn toolbar_save_writes_the_active_file_and_keeps_it_open() {
+    let (_directory, ctx, mut app, path, id) = disk_app();
+    frame(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "Save");
+    finish_app_job(&mut app, &ctx);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "edited\n");
+    assert_eq!(app.active().view.id, id);
+    assert!(!app.active().page.info.dirty);
 }
 
 #[test]
@@ -170,7 +191,7 @@ fn dont_save_discards_from_shelf_undo_and_recovery_without_writing() {
     let (directory, ctx, mut app, path, id) = disk_app();
     app.execute(&ctx, Command::Close);
     frame(&ctx, &mut app, vec![]);
-    click_label(&ctx, &mut app, "Don't Save");
+    click_label(&ctx, &mut app, "Discard");
     finish_app_job(&mut app, &ctx);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\n");
     assert!(!app.workspace.open.iter().any(|b| b.view.id == id));
@@ -304,7 +325,7 @@ fn quit_preserves_all_unsaved_buffers_without_prompting_across_restarts() {
             }
             assert!(app.close_flow.is_none(), "quitting must not ask to save");
             let output = frame(&ctx, &mut app, vec![]);
-            for label in ["Save", "Don't Save", "Cancel"] {
+            for label in ["Save", "Discard", "Cancel"] {
                 assert!(!output
                     .shapes
                     .iter()
@@ -332,7 +353,7 @@ fn quit_preserves_all_unsaved_buffers_without_prompting_across_restarts() {
     }
 }
 
-fn finish_quit(app: &mut HeditApp, ctx: &egui::Context) {
+pub(super) fn finish_quit(app: &mut HeditApp, ctx: &egui::Context) {
     let started = Instant::now();
     while !app.exit_ready {
         assert!(
@@ -399,6 +420,170 @@ fn failed_save_aborts_close_and_retains_edits() {
         std::fs::read_to_string(&path).unwrap(),
         "external changes with a different size\n"
     );
+}
+
+#[test]
+fn long_close_prompt_keeps_warning_and_keyboard_actions_visible_at_large_ui_sizes() {
+    let (_directory, ctx, mut app, path, id) = disk_app();
+    app.settings.ui_font_size = 20.0;
+    app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+    // Exercise long display paths without depending on OS filename limits.
+    let buffer = &mut app.workspace.open[app.workspace.active];
+    buffer.view.name = format!("{}notes.txt", "long-name-".repeat(18));
+    buffer.page.info.path = Some(format!("/{}{}", "directory/".repeat(120), buffer.view.name));
+    // Both prompts use the same keyboard. A held Enter must not activate the next one.
+    let tap = |code| {
+        let press = key(code, Modifiers::NONE);
+        let mut release = press.clone();
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        vec![press, release]
+    };
+    for size in [egui::vec2(440.0, 360.0), egui::vec2(720.0, 480.0)] {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        app.execute(&ctx, Command::Close);
+        for _ in 0..3 {
+            frame_size(&ctx, &mut app, vec![], size);
+        }
+        for label in [Command::Save.label(), "Discard", "Cancel"] {
+            if label != Command::Save.label() {
+                frame_size(&ctx, &mut app, tap(Key::Tab), size);
+            }
+            let output = frame_size(&ctx, &mut app, vec![], size);
+            let focused = ctx.memory(|m| m.focused()).expect("focused close action");
+            let button = ctx.read_response(focused).unwrap().rect;
+            assert!(screen.contains_rect(button), "{label} outside {size:?}");
+            assert!(
+                output.shapes.iter().any(|s| {
+                    text_rect(&s.shape, label).is_some_and(|rect| {
+                        button.contains(rect.center()) && s.clip_rect.contains_rect(rect)
+                    })
+                }),
+                "{label} clipped or unfocused at {size:?}"
+            );
+            assert!(
+                output.shapes.iter().any(|s| {
+                    text_rect(
+                        &s.shape,
+                        "Your changes will be lost if you don't save them.",
+                    )
+                    .is_some_and(|rect| {
+                        screen.contains_rect(rect) && s.clip_rect.contains_rect(rect)
+                    })
+                }),
+                "warning clipped at {size:?}"
+            );
+        }
+        frame_size(&ctx, &mut app, tap(Key::Enter), size);
+        assert!(
+            app.close_flow.is_none() && !app.jobs.is_running(),
+            "Cancel failed at {size:?}"
+        );
+        assert_eq!(app.active().view.id, id);
+        assert_eq!(app.active().page.text, "edited\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\n");
+    }
+}
+
+#[test]
+fn keyboard_tab_reaches_cancel_without_saving_the_dirty_file() {
+    let (_directory, ctx, mut app, path, id) = disk_app();
+    app.execute(&ctx, Command::Close);
+    frame(&ctx, &mut app, vec![]);
+    let mut output = frame(&ctx, &mut app, vec![]);
+    for label in ["Save", "Discard", "Cancel"] {
+        let focused = ctx.memory(|m| m.focused()).expect("focused close action");
+        // Between frames read_response sees the preceding pass first. Advance
+        // once so its rectangle belongs to this output, not the sizing pass.
+        frame(&ctx, &mut app, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(focused)), "{label} lost focus");
+        let response = ctx.read_response(focused).unwrap();
+        assert!(
+            output.shapes.iter().any(|s| {
+                text_rect(&s.shape, label).is_some_and(|rect| response.rect.contains(rect.center()))
+            }),
+            "expected keyboard focus on {label}, focused rect {:?}, labels {:?}",
+            response.rect,
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| text_rect(&s.shape, label))
+                .collect::<Vec<_>>(),
+        );
+        if label != "Cancel" {
+            output = frame(&ctx, &mut app, vec![key(Key::Tab, Modifiers::NONE)]);
+        }
+    }
+    frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(app.close_flow.is_none() && !app.jobs.is_running());
+    assert_eq!(app.active().view.id, id);
+    assert_eq!(app.active().page.text, "edited\n");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "original\n");
+}
+
+#[test]
+fn holding_a_discard_key_cannot_confirm_the_next_dirty_tab() {
+    for activation in [Key::Enter, Key::Space] {
+        let (directory, ctx, mut app, path, first) = disk_app();
+        let other_path = directory.path().join("other.txt");
+        std::fs::write(&other_path, "other\n").unwrap();
+        app.open(&ctx, Some(other_path.clone()));
+        finish_app_job(&mut app, &ctx);
+        let second = app.active().view.id;
+        edit(&mut app, "other edited\n");
+        app.request_close(vec![first, second]);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![key(Key::Tab, Modifiers::NONE)]);
+        let press = key(activation, Modifiers::NONE);
+        frame(&ctx, &mut app, vec![press.clone()]);
+        finish_app_job(&mut app, &ctx);
+        assert!(!app.workspace.open.iter().any(|b| b.view.id == first));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original\n");
+        for _ in 0..2 {
+            frame(&ctx, &mut app, vec![press.clone()]);
+            assert!(app.close_flow.is_some() && !app.jobs.is_running());
+            assert_eq!(app.active().view.id, second);
+            assert_eq!(app.active().page.text, "other edited\n");
+        }
+        frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(!app.closing);
+        assert_eq!(std::fs::read_to_string(other_path).unwrap(), "other\n");
+    }
+}
+
+#[test]
+fn holding_discard_does_not_type_into_the_next_editor() {
+    for activation in [Key::Enter, Key::Space] {
+        let (_directory, ctx, mut app, path, _) = disk_app();
+        app.execute(&ctx, Command::Close);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![key(Key::Tab, Modifiers::NONE)]);
+        let press = key(activation, Modifiers::NONE);
+        let mut events = vec![press.clone()];
+        if activation == Key::Space {
+            events.push(egui::Event::Text(" ".into()));
+        }
+        frame(&ctx, &mut app, events.clone());
+        finish_app_job(&mut app, &ctx);
+        assert!(app.close_flow.is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original\n");
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, events.clone());
+        assert!(app.active().page.text.is_empty());
+        let mut release = press;
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        events.insert(0, release);
+        frame(&ctx, &mut app, events);
+        assert_eq!(
+            app.active().page.text,
+            if activation == Key::Space { " " } else { "\n" }
+        );
+    }
 }
 
 #[test]
@@ -568,7 +753,7 @@ fn clean_files_close_without_prompting_but_nonempty_untitled_tabs_prompt() {
     assert!(app.close_flow.is_some());
     frame(&ctx, &mut app, vec![]);
     let output = frame(&ctx, &mut app, vec![]);
-    for label in ["Save", "Don't Save", "Cancel"] {
+    for label in ["Save", "Discard", "Cancel"] {
         assert!(output
             .shapes
             .iter()
@@ -580,25 +765,29 @@ fn clean_files_close_without_prompting_but_nonempty_untitled_tabs_prompt() {
 }
 
 #[test]
-fn nonempty_closed_notes_appear_in_closed_files_and_reopen_after_restart() {
+fn discarded_notes_do_not_return_in_closed_files_or_after_restart() {
     let directory = tempfile::tempdir().unwrap();
     let session = directory.path().join("session");
     let (workspace, _) = Workspace::restore(session.clone()).unwrap();
     let ctx = egui::Context::default();
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
-    edit(&mut app, "recover these notes\nwith another line λ");
-    let text = app.active().page.text.clone();
+    edit(&mut app, "recover these notes\nwith another line");
     let id = app.active().view.id;
+    app.checkpoint(&ctx);
     app.execute(&ctx, Command::Close);
     frame(&ctx, &mut app, vec![]);
-    click_label(&ctx, &mut app, "Don't Save");
+    click_label(&ctx, &mut app, "Discard");
+    finish_app_job(&mut app, &ctx);
     assert!(app.close_flow.is_none());
-    assert!(!app.workspace.open.iter().any(|b| b.view.id == id));
-    assert_eq!(app.workspace.closed.len(), 1);
-    app.workspace.checkpoint().unwrap();
+    assert!(app.workspace.editor.get(id).is_err());
+    assert!(!app.command_enabled(Command::Reopen));
+    // No extra checkpoint or orderly quit to mask an incomplete discard.
     drop(app);
     let (workspace, errors) = Workspace::restore(session).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
+    assert!(workspace.closed.is_empty() && workspace.recently_closed.is_empty());
+    assert_eq!(workspace.open.len(), 1);
+    assert!(workspace.open[0].page.text.is_empty());
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
     app.execute(&ctx, Command::Shelf);
     frame(&ctx, &mut app, vec![]);
@@ -606,16 +795,34 @@ fn nonempty_closed_notes_appear_in_closed_files_and_reopen_after_restart() {
     assert!(output
         .shapes
         .iter()
-        .any(|s| text_rect(&s.shape, "recover these notes").is_some()));
-    click_label(&ctx, &mut app, "Reopen");
-    finish_app_job(&mut app, &ctx);
-    assert_eq!(app.active().page.text, text);
-    assert!(app.active().page.info.path.is_none());
-    assert!(app.workspace.closed.is_empty());
+        .any(|s| text_rect(&s.shape, "No recently closed files.").is_some()));
 }
 
 #[test]
-fn cancelling_save_as_cancels_close_and_a_chosen_path_saves_then_shelves_the_note() {
+fn failed_discard_keeps_the_live_document_and_undo() {
+    let (directory, ctx, mut app, path, id) = disk_app();
+    let manifest = directory.path().join("session/session.json");
+    std::fs::rename(&manifest, manifest.with_extension("before-failure.json")).unwrap();
+    std::fs::create_dir(&manifest).unwrap();
+    app.request_close(vec![id]);
+    app.choose_close(&ctx, Choice::Discard);
+    let response = app.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    app.tx.send(response).unwrap();
+    app.receive(&ctx);
+    assert!(!app.jobs.is_running());
+    assert!(app.error.is_some());
+    assert!(!app.closing);
+    assert_eq!(app.active().page.text, "edited\n");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "original\n");
+    assert!(app.workspace.recently_closed.is_empty());
+    let doc = app.workspace.editor.get(id).unwrap();
+    let mut doc = doc.lock().unwrap();
+    let revision = doc.revision();
+    assert_eq!(doc.history(false, 0, revision).unwrap().text, "original\n");
+}
+
+#[test]
+fn cancelling_save_as_cancels_close_and_a_chosen_path_saves_then_remembers_the_path() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("saved-notes.txt");
     let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
@@ -640,9 +847,15 @@ fn cancelling_save_as_cancels_close_and_a_chosen_path_saves_then_shelves_the_not
     app.receive(&ctx);
     finish_app_job(&mut app, &ctx);
     assert!(!app.closing);
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "keep these notes\n");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "keep these notes\n"
+    );
     assert!(!app.workspace.open.iter().any(|b| b.view.id == id));
-    assert!(app.workspace.closed.iter().any(|b| b.id == id));
+    assert_eq!(
+        app.workspace.recently_closed,
+        [path.canonicalize().unwrap()]
+    );
     app.execute(&ctx, Command::Reopen);
     finish_app_job(&mut app, &ctx);
     assert_eq!(app.active().page.text, "keep these notes\n");
@@ -650,7 +863,7 @@ fn cancelling_save_as_cancels_close_and_a_chosen_path_saves_then_shelves_the_not
 }
 
 #[test]
-fn bulk_close_prompts_for_each_nonempty_note_and_keeps_both_on_the_shelf() {
+fn bulk_close_prompts_for_each_nonempty_note_and_discards_only_confirmed_notes() {
     let directory = tempfile::tempdir().unwrap();
     let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
     let ctx = egui::Context::default();
@@ -665,12 +878,13 @@ fn bulk_close_prompts_for_each_nonempty_note_and_keeps_both_on_the_shelf() {
         assert!(app.close_flow.is_some());
         assert_eq!(app.active().view.id, id);
         app.choose_close(&ctx, Choice::Discard);
-        assert!(app.workspace.closed.iter().any(|b| b.id == id));
+        finish_app_job(&mut app, &ctx);
+        assert!(app.workspace.editor.get(id).is_err());
     }
     assert!(app.close_flow.is_none());
     assert_eq!(app.workspace.open.len(), 1);
     assert!(app.active().page.text.is_empty());
-    assert_eq!(app.workspace.closed.len(), 2);
+    assert!(app.workspace.closed.is_empty() && app.workspace.recently_closed.is_empty());
 }
 
 #[test]
@@ -726,86 +940,201 @@ fn save_as_formatting_failure_cancels_tab_close_and_keeps_the_note() {
 }
 
 #[test]
-fn dont_save_closes_untitled_tabs_when_the_shelf_is_full_without_losing_notes() {
+fn discarding_two_notes_keeps_all_fifty_other_open_drafts() {
     let directory = tempfile::tempdir().unwrap();
     let session = directory.path().join("session");
     let (workspace, _) = Workspace::restore(session.clone()).unwrap();
     let ctx = egui::Context::default();
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
     for n in 0..50 {
-        edit(&mut app, &format!("shelved note {n}"));
-        app.workspace.close(app.workspace.active).unwrap();
+        edit(&mut app, &format!("other note {n}"));
+        app.execute(&ctx, Command::New);
     }
-    let original: Vec<_> = app.workspace.closed.iter().map(|v| v.id).collect();
-    edit(&mut app, "first newly closed note λ");
+    edit(&mut app, "first newly closed note");
     let first = app.active().view.id;
     app.execute(&ctx, Command::New);
-    edit(&mut app, "second newly closed note λ");
+    edit(&mut app, "second newly closed note");
     let second = app.active().view.id;
-    app.execute(&ctx, Command::CloseAll);
+    app.request_close(vec![second, first]);
     for _ in 0..2 {
         for _ in 0..3 {
             frame(&ctx, &mut app, vec![]);
         }
-        click_label(&ctx, &mut app, "Don't Save");
+        click_label(&ctx, &mut app, "Discard");
+        finish_app_job(&mut app, &ctx);
         assert!(app.error.is_none(), "{:?}", app.error);
     }
     assert!(!app.closing);
     assert!(app.close_flow.is_none());
-    assert_eq!(app.workspace.open.len(), 1);
-    assert!(app.active().page.text.is_empty());
-    assert_eq!(app.workspace.closed.len(), 52);
-    for id in &original {
-        assert!(app.workspace.closed.iter().any(|v| v.id == *id));
-    }
     for id in [first, second] {
-        assert!(app.workspace.closed.iter().any(|v| v.id == id));
-        assert!(!app.workspace.open.iter().any(|b| b.view.id == id));
+        assert!(app.workspace.editor.get(id).is_err());
     }
-    app.workspace.checkpoint().unwrap();
     drop(app);
-    let (mut workspace, errors) = Workspace::restore(session).unwrap();
+    let (workspace, errors) = Workspace::restore(session).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(workspace.closed.len(), 52);
-    for text in ["first newly closed note λ", "second newly closed note λ"] {
-        let index = workspace
-            .closed
-            .iter()
-            .position(|v| v.name == text)
-            .unwrap();
-        workspace.reopen_at(index).unwrap();
-        assert_eq!(workspace.open[workspace.active].page.text, text);
+    assert!(workspace.closed.is_empty());
+    assert_eq!(workspace.open.len(), 50);
+    for n in 0..50 {
+        assert_eq!(workspace.open[n].page.text, format!("other note {n}"));
     }
 }
 
 #[test]
-fn consecutive_reopen_shortcuts_reserve_distinct_closed_notes() {
+fn consecutive_reopen_shortcuts_reserve_distinct_files_and_read_current_text() {
     let directory = tempfile::tempdir().unwrap();
     let (mut workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
-    let first = workspace.open[0].view.id;
-    workspace.open[0].page.text = "first note".into();
-    workspace.edit(0, "").unwrap();
-    workspace.new_buffer().unwrap();
-    let second = workspace.open[1].view.id;
-    workspace.open[1].page.text = "second note".into();
-    workspace.edit(1, "").unwrap();
-    workspace.close(0).unwrap();
-    workspace.close(0).unwrap();
+    for name in ["first", "second"] {
+        let path = directory.path().join(name);
+        std::fs::write(&path, "old text").unwrap();
+        let mut doc = Document::open(workspace.editor.id(), &path).unwrap();
+        let page = doc.page(0).unwrap();
+        workspace.add(doc, page).unwrap();
+        workspace.close(workspace.active).unwrap();
+        std::fs::write(&path, name).unwrap();
+    }
     let ctx = egui::Context::default();
     let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
     app.execute(&ctx, Command::Reopen);
     app.execute(&ctx, Command::Reopen);
+    assert!(!app.command_enabled(Command::Reopen));
     finish_app_job(&mut app, &ctx);
-    assert!(app.workspace.closed.is_empty());
-    assert!(app
-        .workspace
-        .open
+    assert!(app.workspace.recently_closed.is_empty());
+    assert_eq!(app.workspace.open.len(), 3);
+    assert!(app.workspace.open.iter().any(|b| b.page.text == "second"));
+    assert_eq!(app.active().page.text, "first");
+}
+
+#[test]
+fn discard_removes_the_draft_from_both_project_and_session() {
+    let (directory, ctx, mut app, path, id) = disk_app();
+    let project = directory.path().join("notes.hedit-project");
+    app.quality.project_path = Some(project.clone());
+    app.save_project(&ctx, false);
+    finish_app_job(&mut app, &ctx);
+    let read = |app: &HeditApp| {
+        hedit::projects::open_project_for_session(&project, &app.workspace.store)
+            .unwrap()
+            .state
+            .unwrap()
+    };
+    assert!(read(&app)
+        .tabs
         .iter()
-        .any(|b| b.view.id == first && b.page.text == "first note"));
-    assert!(app
-        .workspace
-        .open
+        .any(|t| t.text.as_deref() == Some("edited\n")));
+    app.checkpoint(&ctx);
+    app.request_close(vec![id]);
+    app.choose_close(&ctx, Choice::Discard);
+    finish_app_job(&mut app, &ctx);
+    assert!(!read(&app)
+        .tabs
         .iter()
-        .any(|b| b.view.id == second && b.page.text == "second note"));
-    assert_eq!(app.active().view.id, first);
+        .any(|t| t.path.as_ref() == Some(&path) || t.text.as_deref() == Some("edited\n")));
+    drop(app);
+    let (ws, errors) = Workspace::restore(directory.path().join("session")).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ws.recently_closed, [path.canonicalize().unwrap()]);
+    assert!(!ws.open.iter().any(|b| b.page.text == "edited\n"));
+}
+
+#[test]
+fn interrupted_project_discard_recovers_the_note_until_retry() {
+    let ctx = egui::Context::default();
+    let restore = |session: PathBuf| {
+        let (workspace, errors) = Workspace::restore(session).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        HeditApp::from_context(&ctx, None, workspace, vec![], vec![])
+    };
+    let discard = |app: &mut HeditApp| {
+        assert_eq!(app.active().page.text, "discard me");
+        // A scheduled checkpoint must not mask a stale discard write.
+        app.checkpoint_at = Instant::now() + Duration::from_secs(60);
+        app.request_close(vec![app.active().view.id]);
+        app.choose_close(&ctx, Choice::Discard);
+        finish_app_job(app, &ctx);
+        assert!(!app.checkpoint_pending);
+    };
+    if let Some(session) = crate::checkpoint_test::child_session() {
+        discard(&mut restore(session));
+        panic!("discard passed the interruption point");
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let session = directory.path().join("session");
+    let mut app = restore(session.clone());
+    edit(&mut app, "keep me");
+    app.workspace.new_buffer().unwrap();
+    edit(&mut app, "discard me");
+    app.quality.project_path = Some(directory.path().join("work.hedit-project"));
+    app.save_project(&ctx, false);
+    finish_app_job(&mut app, &ctx);
+    let project = app.quality.project_path.clone().unwrap();
+    let project_notes = |app: &HeditApp| {
+        hedit::projects::open_project_for_session(&project, &app.workspace.store)
+            .unwrap()
+            .state
+            .unwrap()
+            .tabs
+            .into_iter()
+            .map(|tab| tab.text.unwrap())
+            .collect::<Vec<_>>()
+    };
+    app.request_quit();
+    finish_quit(&mut app, &ctx);
+    assert_eq!(project_notes(&app), ["keep me", "discard me"]);
+    drop(app);
+
+    let mut other = restore(directory.path().join("other"));
+    edit(&mut other, "private to another window");
+    hedit::projects::save_workspace_for_session(
+        &project,
+        &other.project_snapshot().unwrap().read().unwrap(),
+        &other.workspace.store,
+    )
+    .unwrap();
+
+    crate::checkpoint_test::interrupt(&session, "project-written");
+
+    let mut app = restore(session.clone());
+    assert_eq!(app.quality.project_path.as_ref(), Some(&project));
+    assert_eq!(project_notes(&app), ["keep me"]);
+    assert_eq!(app.workspace.open.len(), 2);
+    assert!(app.active().page.info.dirty);
+    discard(&mut app);
+    drop(app);
+
+    // Read the private project directly before any switch can resave it.
+    let app = restore(session);
+    assert_eq!(app.workspace.open.len(), 1);
+    assert_eq!(app.active().page.text, "keep me");
+    assert!(!app.command_enabled(Command::Reopen));
+    assert_eq!(project_notes(&app), ["keep me"]);
+    assert_eq!(project_notes(&other), ["private to another window"]);
+}
+
+#[test]
+fn quit_flushes_project_state_deferred_by_a_running_job() {
+    let (directory, ctx, mut app, _, _) = disk_app();
+    let project = directory.path().join("draft.hedit-project");
+    app.quality.project_path = Some(project.clone());
+    app.save_project(&ctx, false);
+    finish_app_job(&mut app, &ctx);
+    edit(&mut app, "latest draft");
+    app.start_test_job(None);
+    app.checkpoint(&ctx);
+    app.checkpoint_worker.take().unwrap().wait();
+    app.receive(&ctx);
+    assert_eq!(app.generation, app.persisted);
+    assert!(app.project_checkpoint_due);
+    app.request_quit();
+    app.send_test_job_result(Ok(Action::Nothing));
+    finish_quit(&mut app, &ctx);
+    assert!(!app.project_checkpoint_due);
+    let saved = hedit::projects::open_project_for_session(&project, &app.workspace.store)
+        .unwrap()
+        .state
+        .unwrap();
+    assert!(saved
+        .tabs
+        .iter()
+        .any(|t| t.text.as_deref() == Some("latest draft")));
 }

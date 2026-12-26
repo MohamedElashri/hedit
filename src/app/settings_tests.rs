@@ -26,6 +26,35 @@ fn refocus(ctx: &egui::Context, app: &mut HeditApp) {
 }
 
 #[test]
+fn keyboard_confirmation_starts_on_cancel_for_file_removal() {
+    for operation in [
+        quality::FileOperation::Delete,
+        quality::FileOperation::Trash,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = app_in(directory.path(), None);
+        let path = directory.path().join("missing/file.txt");
+        app.begin_file_action(&ctx, path, operation);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        let output = frame(&ctx, &mut app, vec![]);
+        let focus = ctx.memory(|m| m.focused()).expect("focused Cancel");
+        let button = ctx.read_response(focus).unwrap();
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| super::tests::text_rect(&s.shape, "Cancel")
+                .is_some_and(
+                    |rect| button.rect.contains_rect(rect) && s.clip_rect.contains_rect(rect)
+                )));
+        frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(app.quality.file_action.is_none());
+        assert!(!app.jobs.is_running() && app.error.is_none());
+    }
+}
+
+#[test]
 fn trash_confirmation_can_be_disabled_only_by_confirming() {
     let directory = tempfile::tempdir().unwrap();
     let (ctx, mut app) = app_in(directory.path(), None);

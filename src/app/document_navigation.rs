@@ -84,11 +84,11 @@ impl State {
     }
 }
 impl HeditApp {
-    pub(super) fn document_breadcrumbs(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn document_breadcrumbs(&mut self, ui: &mut egui::Ui, pane: usize, index: usize) {
         if !self.settings.show_breadcrumbs || self.distraction_free {
             return;
         }
-        let b = &self.workspace.open[self.workspace.active];
+        let b = &self.workspace.open[index];
         let Some(path) = b.page.info.path.as_deref() else {
             let name: String = b
                 .view
@@ -128,7 +128,7 @@ impl HeditApp {
         }
         let root = self.workspace.containing_root(Path::new(path));
         let can_reveal = root.is_some();
-        let group = self.panes.focused_id();
+        let group = self.panes.group_id(pane);
         let (crumbs, fresh) = self
             .document_navigation
             .breadcrumbs(group, b.view.id, path, root);

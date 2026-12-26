@@ -113,6 +113,146 @@ fn sidebar_button_restores_the_sidebar_from_distraction_free_mode() {
 }
 
 #[test]
+fn narrow_local_menu_wraps_and_help_still_opens() {
+    let (_directory, ctx, mut app) = app();
+    app.settings.ui_font_size = 20.0;
+    app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+    for size in [SIZE, egui::vec2(440.0, 360.0), SIZE] {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        for _ in 0..3 {
+            frame_size(&ctx, &mut app, vec![], size);
+        }
+        let output = frame_size(&ctx, &mut app, vec![], size);
+        let mut titles = Vec::new();
+        for label in [
+            "File",
+            "Edit",
+            "Find",
+            "View",
+            "Goto",
+            "Project",
+            "Tools",
+            "Preferences",
+            "Help",
+        ] {
+            let rect = output
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    text_rect(&s.shape, label)
+                        .filter(|r| screen.contains_rect(*r) && s.clip_rect.contains_rect(*r))
+                })
+                .unwrap_or_else(|| panic!("{label} clipped at {size:?}"));
+            assert!(titles.iter().all(|other| !rect.intersects(*other)));
+            titles.push(rect);
+        }
+        for label in ["Notifications", "Status", "Spaces: 4", "LF", "UTF-8"] {
+            assert!(
+                output.shapes.iter().any(|s| text_rect(&s.shape, label)
+                    .is_some_and(|r| screen.contains_rect(r) && s.clip_rect.contains_rect(r))),
+                "status action {label} clipped at {size:?}"
+            );
+        }
+        if size == SIZE {
+            let notifications = output
+                .shapes
+                .iter()
+                .find_map(|s| text_rect(&s.shape, "Notifications"))
+                .unwrap();
+            assert!(
+                size.y - notifications.center().y < 32.0,
+                "wide status bar still occupies two rows: {notifications:?}"
+            );
+        }
+        click_at(&ctx, &mut app, titles.last().unwrap().center(), size);
+        frame_size(&ctx, &mut app, vec![], size);
+        let menu = frame_size(&ctx, &mut app, vec![], size);
+        assert!(menu
+            .shapes
+            .iter()
+            .any(|s| text_rect(&s.shape, Command::About.label())
+                .is_some_and(|r| screen.contains_rect(r) && s.clip_rect.contains_rect(r))));
+        egui::Popup::close_all(&ctx);
+    }
+}
+
+#[test]
+fn toolbar_save_cancels_drag_out_and_switching_documents_during_a_press() {
+    let (directory, ctx, mut app) = app();
+    let size = egui::vec2(1280.0, 820.0);
+    ctx.enable_accesskit();
+    let files = ["one.txt", "two.txt"].map(|name| directory.path().join(name));
+    let mut indices = vec![];
+    for path in &files {
+        std::fs::write(path, "original").unwrap();
+        app.open(&ctx, Some(path.clone()));
+        finish_app_job(&mut app, &ctx);
+        let index = app.workspace.active;
+        app.workspace.open[index].page.text = "unsaved".into();
+        app.workspace.edit(index, "original").unwrap();
+        indices.push(index);
+    }
+    app.set_selections(vec![hedit::advanced::Selection { anchor: 1, head: 5 }]);
+    let draw = |app: &mut HeditApp, events| frame_size(&ctx, app, events, size);
+    let save_id = |out: &egui::FullOutput| {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == egui::Role::Button && n.label() == Some(Command::Save.label())
+            })
+            .expect("accessible Save button")
+            .0
+    };
+    draw(&mut app, vec![]);
+    let output = draw(&mut app, vec![]);
+    let id = save_id(&output);
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|s| text_rect(&s.shape, "Save"))
+        .unwrap()
+        .center();
+    let pointer = |pos, pressed| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    draw(&mut app, pointer(pos, true));
+    assert_eq!((app.active().view.anchor, app.active().view.head), (1, 5));
+    assert!(!app.jobs.is_running());
+    draw(&mut app, pointer(pos + egui::vec2(0.0, 90.0), false));
+    assert!(!app.jobs.is_running());
+    draw(&mut app, pointer(pos, true));
+    app.select_tab(indices[0]);
+    let switched = draw(&mut app, pointer(pos, false));
+    assert_ne!(id, save_id(&switched));
+    finish_app_job(&mut app, &ctx);
+    for path in &files {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+    }
+    app.select_tab(indices[1]);
+    draw(&mut app, vec![]);
+    click_at(&ctx, &mut app, pos, size);
+    finish_app_job(&mut app, &ctx);
+    assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "unsaved");
+    assert_eq!(
+        save_id(&draw(&mut app, vec![])),
+        id,
+        "emphasis changes must preserve identity"
+    );
+}
+
+#[test]
 fn narrow_ssh_menu_keeps_state_and_every_command_menu_reachable() {
     let (_directory, ctx, mut app) = app();
     app.settings.ui_font_size = 20.0;

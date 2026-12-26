@@ -48,10 +48,15 @@ const LEGACY_PAPER: &str = "#FAF8F3 #F0EEE8 #F4F2EC #E5E7DF #CCD2CB #243832 #556
 const PRE_WORKBENCH_INK: &str = "#303030 #383838 #262626 #424242 #454545 #D8DEE9 #A0A0A0 #E9B56B #4B5668 #F5F5F5 #E9B56B #EC7B85 #A6C88A #909090 #C5A5D9 #A6C88A #D6AA78 #78C4CC #83B6DE #E3C68F #D6AA78 #C5A5D9 #C5A5D9 #C5A5D9";
 const PRE_WORKBENCH_PAPER: &str = "#FAFAFA #F2F2F2 #E8E8E8 #DDDDDD #CECECE #383838 #686868 #8B5C18 #D6E2F0 #273444 #8B5C18 #AA3540 #357544 #787878 #7952A3 #50782D #A05A2C #197885 #2868A5 #876320 #A05A2C #7952A3 #383838 #7952A3";
 
+const V087_INK: &str = "#1F1F1F #202020 #181818 #2D2D30 #2B2B2B #D4D4D4 #9D9D9D #0078D4 #264F78 #FFFFFF
+    #CCA700 #F14C4C #73C991 #909090 #C5A5D9 #A6C88A #D6AA78 #78C4CC #83B6DE #E3C68F #D6AA78 #C5A5D9 #C5A5D9 #C5A5D9";
+const V087_PAPER: &str = "#FFFFFF #FFFFFF #F3F3F3 #ECECEC #E5E5E5 #1F1F1F #616161 #005FB8 #ADD6FF #000000
+    #8B6900 #C42B1C #16825D #787878 #7952A3 #50782D #A05A2C #197885 #2868A5 #876320 #A05A2C #7952A3 #383838 #7952A3";
+
 pub(super) fn refresh_saved_theme(theme: Theme) -> Theme {
     let legacy = match (theme.name.as_str(), theme.dark) {
-        (catalog::INK, true) => [LEGACY_INK, PRE_WORKBENCH_INK],
-        (catalog::PAPER, false) => [LEGACY_PAPER, PRE_WORKBENCH_PAPER],
+        (catalog::INK, true) => [LEGACY_INK, PRE_WORKBENCH_INK, V087_INK],
+        (catalog::PAPER, false) => [LEGACY_PAPER, PRE_WORKBENCH_PAPER, V087_PAPER],
         _ => return theme,
     };
     if legacy.iter().any(|legacy| {
@@ -355,7 +360,7 @@ impl HeditApp {
     pub(super) fn theme_preferences(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.workbench_preferences(ui);
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(!self.appearance.customizing, "Themes")
                 .clicked()
@@ -369,22 +374,22 @@ impl HeditApp {
             {
                 self.appearance.customizing = true;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(!self.jobs.is_running(), egui::Button::new("Export…"))
-                    .on_hover_text("Save the current colors as a JSON file")
-                    .clicked()
-                {
-                    self.export_theme(ctx);
-                }
-                if ui
-                    .add_enabled(!self.jobs.is_running(), egui::Button::new("Import…"))
-                    .on_hover_text("Add a hedit theme JSON file to your themes")
-                    .clicked()
-                {
-                    self.import_theme(ctx);
-                }
-            });
+            let actions = controls::action_width(ui, "Import…")
+                + controls::action_width(ui, "Export…")
+                + ui.spacing().item_spacing.x;
+            ui.add_space((ui.available_size_before_wrap().x - actions).max(0.0));
+            if controls::secondary_button(ui, "Import…", !self.jobs.is_running())
+                .on_hover_text("Add a hedit theme JSON file to your themes")
+                .clicked()
+            {
+                self.import_theme(ctx);
+            }
+            if controls::secondary_button(ui, "Export…", !self.jobs.is_running())
+                .on_hover_text("Save the current colors as a JSON file")
+                .clicked()
+            {
+                self.export_theme(ctx);
+            }
         });
         ui.separator();
         if self.appearance.customizing {
@@ -394,10 +399,13 @@ impl HeditApp {
         }
         ui.add_space(6.0);
         if self.theme != self.appearance.original
-            && ui
-                .button(format!("Revert to {}", self.appearance.original.name))
-                .on_hover_text("Restore the theme you had when Preferences opened")
-                .clicked()
+            && controls::secondary_button(
+                ui,
+                &format!("Revert to {}", self.appearance.original.name),
+                true,
+            )
+            .on_hover_text("Restore the theme you had when Preferences opened")
+            .clicked()
         {
             let original = self.appearance.original.clone();
             self.choose_theme(ctx, original);
@@ -413,7 +421,7 @@ impl HeditApp {
             self.set_follow_system(ctx, follow);
         }
         if self.appearance.follow_system {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (slot, label, theme) in [
                     (Slot::Dark, "When dark", &self.appearance.dark),
                     (Slot::Light, "When light", &self.appearance.light),
@@ -432,7 +440,8 @@ impl HeditApp {
         ui.add_space(4.0);
         crate::app::bidi_view::prose_field(ui, &mut self.appearance.query, |edit| {
             edit.hint_text("Filter themes…").desired_width(220.0)
-        });
+        })
+        .accessible_name("Filter themes");
         ui.add_space(4.0);
         let all = self.appearance.all();
         // Lead with the kind of theme in use when Preferences opened, without
@@ -496,8 +505,10 @@ impl HeditApp {
                         let selected = self.theme == *theme;
                         let modified =
                             !selected && self.theme.name == format!("{} (modified)", theme.name);
+                        let card_id = ui.make_persistent_id(("theme-card", &theme.name, path));
                         let response = theme_card(
                             ui,
+                            card_id,
                             theme,
                             selected || modified,
                             self.theme.accent.color(),
@@ -568,11 +579,12 @@ impl HeditApp {
                 ));
             });
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Name");
             crate::app::bidi_view::prose_field(ui, &mut self.theme.name, |edit| {
                 edit.char_limit(80).desired_width(190.0)
-            });
+            })
+            .accessible_name("Theme name");
             ui.checkbox(&mut self.theme.dark, "Dark controls")
                 .on_hover_text("Use dark menus, scroll bars, and other native controls");
         });
@@ -603,18 +615,21 @@ impl HeditApp {
                         }
                         let valid = Rgb::try_from(self.appearance.hex[index].clone()).is_ok();
                         // A fixed size: grid cells would otherwise keep a first-frame width.
-                        let response = ui.add_sized(
-                            [76.0, 20.0],
-                            egui::TextEdit::singleline(&mut self.appearance.hex[index])
-                                .id_salt(("hex", index))
-                                .font(egui::TextStyle::Monospace)
-                                .char_limit(7)
-                                .text_color(if valid {
-                                    self.theme.text.color()
-                                } else {
-                                    self.theme.error.color()
-                                }),
-                        );
+                        let metrics = hedit::ui_style::Metrics::for_ui(ui);
+                        let response = ui
+                            .add_sized(
+                                [(5.0 * metrics.font).max(76.0), metrics.control],
+                                egui::TextEdit::singleline(&mut self.appearance.hex[index])
+                                    .id_salt(("hex", index))
+                                    .font(egui::TextStyle::Monospace)
+                                    .char_limit(7)
+                                    .text_color(if valid {
+                                        self.theme.text.color()
+                                    } else {
+                                        self.theme.error.color()
+                                    }),
+                            )
+                            .accessible_name(format!("{} hex color", role.label()));
                         if response.changed() {
                             if let Ok(color) = Rgb::try_from(self.appearance.hex[index].clone()) {
                                 *self.theme.color_mut(role) = color;
@@ -626,8 +641,8 @@ impl HeditApp {
                         }
                         match &base {
                             Some(base) if base.color(role) != self.theme.color(role) => {
-                                if ui
-                                    .small_button("↺")
+                                if controls::compact_button(ui, "↺")
+                                    .accessible_name(format!("Reset {} color", role.label()))
                                     .on_hover_text(format!(
                                         "Reset to {} from {}",
                                         base.color(role).hex(),
@@ -676,18 +691,18 @@ impl HeditApp {
         let mut save = None;
         ui.horizontal_wrapped(|ui| {
             if let Some((path, true)) = &saved {
-                if ui.button("Save changes").clicked() {
+                if controls::primary_button(ui, &self.theme, "Save changes", true).clicked() {
                     save = Some((self.theme.name.clone(), Some(path.clone())));
                 }
             }
             if self.appearance.save_name.is_none()
-                && ui
-                    .add_enabled(
-                        self.appearance.dir.is_some(),
-                        egui::Button::new("Save as new theme…"),
-                    )
-                    .on_disabled_hover_text("No theme folder is available on this system.")
-                    .clicked()
+                && controls::secondary_button(
+                    ui,
+                    "Save as new theme…",
+                    self.appearance.dir.is_some(),
+                )
+                .on_disabled_hover_text("No theme folder is available on this system.")
+                .clicked()
             {
                 let taken: Vec<_> = self
                     .appearance
@@ -702,7 +717,9 @@ impl HeditApp {
                 ));
             }
             if let Some(base) = &base {
-                if *base != self.theme && ui.button(format!("Reset all to {}", base.name)).clicked()
+                if *base != self.theme
+                    && controls::secondary_button(ui, &format!("Reset all to {}", base.name), true)
+                        .clicked()
                 {
                     let base = base.clone();
                     self.choose_theme(ctx, base);
@@ -711,21 +728,21 @@ impl HeditApp {
         });
         if let Some(name) = &mut self.appearance.save_name {
             let mut cancel = false;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let response = crate::app::bidi_view::prose_field(ui, name, |edit| {
                     edit.char_limit(80)
                         .desired_width(190.0)
                         .hint_text("Theme name")
-                });
+                })
+                .accessible_name("New theme name");
                 let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if ui
-                    .add_enabled(!name.trim().is_empty(), egui::Button::new("Save"))
+                if controls::primary_button(ui, &self.theme, "Save", !name.trim().is_empty())
                     .clicked()
                     || (enter && !name.trim().is_empty())
                 {
                     save = Some((name.clone(), None));
                 }
-                cancel = ui.button("Cancel").clicked();
+                cancel = controls::secondary_button(ui, "Cancel", true).clicked();
             });
             if cancel {
                 self.appearance.save_name = None;
@@ -808,6 +825,7 @@ impl HeditApp {
                                     .min_size(egui::vec2(ui.available_width(), 26.0)),
                             );
                             swatches(ui, response.rect, theme);
+                            controls::focus_outline(ui, &response);
                             if (down || up || opened) && index == self.palette_index {
                                 response.scroll_to_me(None);
                             }
@@ -823,7 +841,7 @@ impl HeditApp {
                 ui.horizontal(|ui| {
                     ui.weak("↑ ↓ preview    Enter choose    Esc cancel");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        browse = ui.small_button("Customize…").clicked();
+                        browse = controls::compact_button(ui, "Customize…").clicked();
                     });
                 });
             });
@@ -907,14 +925,41 @@ fn swatches(ui: &egui::Ui, rect: egui::Rect, theme: &Theme) {
 /// A miniature editor window painted in `theme`'s colors, with its name below.
 fn theme_card(
     ui: &mut egui::Ui,
+    id: egui::Id,
     theme: &Theme,
     selected: bool,
     ring: egui::Color32,
     width: f32,
 ) -> egui::Response {
     let height = (width * 0.56).round();
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, height + 20.0), egui::Sense::click());
+    let mut job = egui::text::LayoutJob::single_section(
+        if selected {
+            format!("✓ {}", theme.name)
+        } else {
+            theme.name.clone()
+        },
+        egui::TextFormat {
+            font_id: egui::TextStyle::Small.resolve(ui.style()),
+            color: if selected {
+                ui.visuals().strong_text_color()
+            } else {
+                ui.visuals().text_color()
+            },
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((width - 2.0).max(0.0));
+    let galley = ui.fonts_mut(|fonts| {
+        let galley = fonts.layout_job(job);
+        crate::app::bidi_view::reorder_galley(fonts, galley, crate::app::bidi_view::Base::Ltr).0
+    });
+    // Font fallback can make the shaped caption taller than the default row.
+    let caption = (galley.size().y.ceil() + 6.0).max(ui.spacing().interact_size.y);
+    let (_, rect) = ui.allocate_space(egui::vec2(width, height + caption));
+    let response = ui.interact(rect, id, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &theme.name)
+    });
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -1007,33 +1052,79 @@ fn theme_card(
         egui::Stroke::new(1.0_f32, theme.border.color())
     };
     painter.rect_stroke(preview, 6.0, stroke, egui::StrokeKind::Inside);
-    let mut job = egui::text::LayoutJob::single_section(
-        if selected {
-            format!("✓ {}", theme.name)
-        } else {
-            theme.name.clone()
-        },
-        egui::TextFormat {
-            font_id: FontId::proportional(12.0),
-            color: if selected {
-                ui.visuals().strong_text_color()
-            } else {
-                ui.visuals().text_color()
-            },
-            ..Default::default()
-        },
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-    let galley = ui.fonts_mut(|fonts| {
-        let galley = fonts.layout_job(job);
-        crate::app::bidi_view::reorder_galley(fonts, galley, crate::app::bidi_view::Base::Ltr).0
-    });
     painter.galley(
         egui::pos2(rect.left() + 1.0, preview.bottom() + 4.0),
         galley,
         ui.visuals().text_color(),
     );
+    controls::focus_outline(ui, &response);
     response
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+
+    #[test]
+    fn theme_card_scales_and_reports_selection_during_keyboard_activation() {
+        use crate::app::tests::{key, run_pass, text_rect};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let theme = Theme::default();
+        let id = egui::Id::unique("theme-card-test");
+        let draw = |selected, events| {
+            let mut clicked = false;
+            let mut rect = egui::Rect::NOTHING;
+            let output = run_pass(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show_in_context(ctx, |ui| {
+                        let response =
+                            theme_card(ui, id, &theme, selected, theme.accent.color(), 190.0);
+                        rect = response.rect;
+                        clicked |= response.clicked();
+                    });
+                },
+            );
+            let label = if selected {
+                format!("✓ {}", theme.name)
+            } else {
+                theme.name.clone()
+            };
+            let caption = output
+                .shapes
+                .iter()
+                .find_map(|s| text_rect(&s.shape, &label))
+                .unwrap();
+            assert!(rect.contains_rect(caption), "{rect:?} {caption:?}");
+            let tree = output.platform_output.accesskit_update.unwrap();
+            assert!(tree.nodes.iter().any(|(_, node)| {
+                node.role() == egui::Role::Button
+                    && node.label() == Some(theme.name.as_str())
+                    && node.toggled()
+                        == Some(if selected {
+                            egui::accesskit::Toggled::True
+                        } else {
+                            egui::accesskit::Toggled::False
+                        })
+            }));
+            (rect.height(), clicked)
+        };
+        hedit::ui_style::apply(&ctx, 13.0, hedit::ui_style::Density::Default);
+        let (small, _) = draw(false, vec![]);
+        hedit::ui_style::apply(&ctx, 20.0, hedit::ui_style::Density::Comfortable);
+        ctx.memory_mut(|m| m.request_focus(id));
+        let (large, activated) = draw(false, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(large > small && activated);
+        let (selected, activated) = draw(true, vec![]);
+        assert!(!activated);
+        assert_eq!(large, selected);
+    }
 }
 
 #[cfg(test)]
@@ -1048,6 +1139,8 @@ mod migration_tests {
             ("theme_light", catalog::PAPER, LEGACY_PAPER),
             ("theme_dark", catalog::INK, PRE_WORKBENCH_INK),
             ("theme_light", catalog::PAPER, PRE_WORKBENCH_PAPER),
+            ("theme_dark", catalog::INK, V087_INK),
+            ("theme_light", catalog::PAPER, V087_PAPER),
         ] {
             let mut old = catalog::builtin(name).unwrap();
             for (role, color) in Role::ALL.into_iter().zip(colors.split_whitespace()) {

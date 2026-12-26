@@ -255,8 +255,7 @@ impl HeditApp {
                             egui::CollapsingHeader::new(label)
                                 .id_salt(root)
                                 .show(ui, |ui| {
-                                    if ui
-                                        .add_enabled(enabled, egui::Button::new("Open Repository"))
+                                    if controls::secondary_button(ui, "Open Repository", enabled)
                                         .on_hover_text(root.display().to_string())
                                         .clicked()
                                     {
@@ -327,11 +326,9 @@ fn repository_changes(ui: &mut egui::Ui, changes: &Changes, enabled: bool) -> Op
                 .unwrap_or(file.path.as_os_str())
                 .to_string_lossy();
             ui.push_id((&file.path, title), |ui| {
-                if ui
-                    .add_enabled(enabled, egui::Button::new(label).frame(false).small())
-                    .on_hover_text(path)
-                    .clicked()
-                {
+                let row = ui.add_enabled(enabled, egui::Button::new(label).frame(false).small());
+                controls::focus_outline(ui, &row);
+                if row.on_hover_text(path).clicked() {
                     selected = Some(file.selection(if file.untracked() {
                         DiffKind::Untracked
                     } else {

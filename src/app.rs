@@ -1,5 +1,6 @@
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod accessibility_tests;
+mod accessible_tabs;
 mod advanced_edit;
 mod auto_complete;
 mod bidi_view;
@@ -24,6 +25,7 @@ mod document_navigation;
 mod edit_actions;
 #[cfg(test)]
 mod editing_tests;
+mod editor_ime;
 mod editor_interaction;
 mod editor_layout;
 mod explorer;
@@ -86,6 +88,7 @@ mod opening;
 #[cfg(test)]
 mod overlay_tests;
 mod overlays;
+mod page_turn;
 mod panes;
 mod paste_history;
 mod pdf_viewer;
@@ -198,6 +201,7 @@ enum Action {
     ExplorerEntry(u64, Result<explorer::EntryOutcome, String>),
     RefactorApplied(Box<language_servers::refactor::Applied>),
     Page(u64, Page, Option<(usize, usize)>),
+    PageTurn(Result<Page, String>),
     GotoPreview(u64, Result<(Page, usize), String>),
     Reloaded(u64, Page, Option<(usize, usize)>),
     History(
@@ -206,6 +210,7 @@ enum Action {
         bool,
         Vec<hedit::advanced::Selection>,
         Option<hedit::document::HistorySplice>,
+        usize,
     ),
     CopyFileLocation(String),
     Saved {
@@ -221,6 +226,7 @@ enum Action {
     SaveTo(u64, PathBuf),
     SaveCancelled,
     Discarded(u64, Option<Page>),
+    LocalDiscarded(u64, u64, Option<PathBuf>),
     ThemeImported(Theme),
     DebugProgram(PathBuf),
     DebugStarted(DebugSession),
@@ -314,6 +320,8 @@ pub struct HeditApp {
     checkpoint_tx: Sender<Checkpoint>,
     checkpoint_rx: Receiver<Checkpoint>,
     checkpoint_pending: bool,
+    project_checkpoint_due: bool,
+    discard_job: Option<jobs::Id>,
     checkpoint_worker: Option<jobs::CheckpointWorker>,
     checkpoint_at: Instant,
     checkpoint_error: Option<String>,
@@ -325,6 +333,7 @@ pub struct HeditApp {
     goto_matches: goto_matches::TargetCache,
     closing: bool,
     close_flow: Option<close::CloseFlow>,
+    close_key_held: Option<Key>,
     exit_ready: bool,
     /// Shared with main: relaunch only after the UI and session lock are dropped.
     restart_requested: Arc<AtomicBool>,
@@ -385,6 +394,7 @@ pub struct HeditApp {
     recent_files: Vec<String>,
     /// A scroll position for a view, applied without moving its cursor.
     scroll_request: Option<(u64, f64)>,
+    pending_page: Option<page_turn::Origin>,
     /// A line holding only the indentation Enter added.
     auto_indent: Option<trim_indent::AutoIndent>,
     /// Cursors made by Add cursor above/below and the column they keep.
@@ -419,6 +429,7 @@ pub struct HeditApp {
     fonts_listing: bool,
     /// An input method is composing text (it sent a non-empty preedit).
     ime_composing: bool,
+    editor_preedit: Option<editor_ime::Preedit>,
     key_filter: String,
     panes: panes::Panes,
     pinned_search: pinned_search::Tabs,
@@ -478,6 +489,19 @@ pub struct HeditApp {
     bookmarks_open: bool,
     updates: updates::Updates,
 }
+// A piped note must survive even if the display fails to start. At this
+// point the old split layout still refers to the previous process's IDs.
+pub(crate) fn checkpoint_stdin(workspace: &Workspace) -> Result<(), String> {
+    let mut view = workspace.view();
+    if let Some(layout) = view.pane_views.take() {
+        if let Ok(mut panes) = serde_json::from_value::<panes::Panes>(layout) {
+            panes.remap(&workspace.restored_layout.ids, &workspace.open);
+            view.pane_views = panes.snapshot(workspace, None);
+        }
+    }
+    workspace.store.save(&workspace.editor, view)
+}
+
 impl HeditApp {
     pub fn request_activation(&mut self, ctx: &egui::Context, launch: hedit::activation::Launch) {
         self.activation.request(ctx, launch);
@@ -510,7 +534,7 @@ impl HeditApp {
     fn from_context(
         ctx: &egui::Context,
         storage: Option<&dyn eframe::Storage>,
-        workspace: Workspace,
+        mut workspace: Workspace,
         errors: Vec<String>,
         paths: Vec<PathBuf>,
     ) -> Self {
@@ -552,9 +576,15 @@ impl HeditApp {
         if let Some(folder) = workspace.folders.first() {
             settings.show_folders = folder.visible;
         }
-        let mut panes: panes::Panes = storage
-            .and_then(|s| eframe::get_value(s, "panes"))
+        let layout = std::mem::take(&mut workspace.restored_layout);
+        let mut panes: panes::Panes = layout
+            .panes
+            .and_then(|value| serde_json::from_value(value).ok())
+            .or_else(|| storage.and_then(|s| eframe::get_value(s, "panes")))
             .unwrap_or_default();
+        if !layout.ids.is_empty() {
+            panes.remap(&layout.ids, &workspace.open);
+        }
         panes.normalize();
         let mut app = Self {
             native_perf: None,
@@ -573,6 +603,8 @@ impl HeditApp {
             checkpoint_tx,
             checkpoint_rx,
             checkpoint_pending: false,
+            project_checkpoint_due: false,
+            discard_job: None,
             checkpoint_worker: None,
             checkpoint_at: Instant::now() - Duration::from_secs(3),
             checkpoint_error: None,
@@ -584,6 +616,7 @@ impl HeditApp {
             goto_matches: Default::default(),
             closing: false,
             close_flow: None,
+            close_key_held: None,
             exit_ready: false,
             restart_requested: Arc::new(AtomicBool::new(false)),
             pending_paths: paths.into_iter().map(Into::into).collect(),
@@ -630,6 +663,7 @@ impl HeditApp {
             line_clip: None,
             paste_indent: false,
             scroll_request: None,
+            pending_page: None,
             auto_indent: None,
             recent_files: storage
                 .and_then(|s| eframe::get_value(s, "recent_files"))
@@ -658,6 +692,7 @@ impl HeditApp {
             font_picker_pending: false,
             fonts_listing: false,
             ime_composing: false,
+            editor_preedit: None,
             key_filter: String::new(),
             rectangle_start: None,
             pinned_search: Default::default(),
@@ -718,10 +753,12 @@ impl HeditApp {
         };
         // Install the bundled document fonts before the first frame. Tests do
         // not read system fonts unless they explicitly load fallbacks.
+        let ready = settings_store::fallback_fonts_ready();
         settings_store::set_editor_font(ctx, None);
-        if !cfg!(test) {
+        if !cfg!(test) && !ready {
             settings_store::load_fallback_fonts(app.tx.clone(), ctx);
         }
+        app.quality.project_path = layout.project_path;
         app.init_quality(storage);
         app.quality.config = config;
         app.apply_settings();
@@ -741,6 +778,7 @@ impl HeditApp {
     fn workspace_is_empty(&self) -> bool {
         self.workspace.folders.is_empty()
             && self.workspace.closed.is_empty()
+            && self.workspace.recently_closed.is_empty()
             && self.workspace.open.iter().all(|b| {
                 b.page.info.size == 0 && b.page.info.path.is_none() && b.view.custom_name.is_none()
             })
@@ -793,11 +831,27 @@ impl HeditApp {
     fn active(&self) -> &Buffer {
         &self.workspace.open[self.workspace.active]
     }
+    fn session_view(&self) -> hedit::session::SessionView {
+        self.session_view_except(None)
+    }
+    fn session_view_except(&self, omit: Option<u64>) -> hedit::session::SessionView {
+        let mut view = self.workspace.view();
+        if let Some(id) = omit {
+            view.open.retain(|tab| tab.id != id);
+        }
+        if self.workspace.remote.is_none() {
+            view.project_path = self.quality.project_path.clone();
+            view.pane_views = self.panes.snapshot(&self.workspace, omit);
+        }
+        view
+    }
+
     fn can_checkpoint(&self) -> bool {
         // A save/reload job can hold a remote document lock while waiting for
         // SSH. Its host journal already owns content recovery; defer view
         // metadata until the job finishes instead of waiting on the UI thread.
         !self.checkpoint_pending
+            && !self.discard_job.is_some_and(|id| self.jobs.owns(id))
             && !self.notebooks.has_draft()
             && !self
                 .quality
@@ -838,7 +892,7 @@ impl HeditApp {
         let store: Arc<SessionStore> = Arc::clone(&self.workspace.store);
         let snapshot = match hedit::session::SessionSnapshot::capture(
             &self.workspace.editor,
-            self.workspace.view(),
+            self.session_view(),
         ) {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -857,6 +911,8 @@ impl HeditApp {
                 .clone()
                 .map(|path| (path, self.project_snapshot()))
         };
+        self.project_checkpoint_due =
+            self.quality.project_path.is_some() && project_state.is_none();
         self.checkpoint_job(ctx, self.generation, move || {
             store.save_snapshot(snapshot).and_then(|()| {
                 if let Some((ref path, state)) = project_state {
@@ -988,7 +1044,7 @@ impl HeditApp {
                     return Ok(Action::Add(Box::new(doc), page, None));
                 }
                 let (line, column) = location.unwrap_or((1, 1));
-                let (page, cursor) = opening::page_at_location(&mut doc, line, column)?;
+                let (page, cursor) = doc.page_at_location(line, column)?;
                 let position = location.map(|(line, column)| opening::Position {
                     line,
                     column,
@@ -1090,7 +1146,7 @@ impl HeditApp {
                 }
                 let shared = editor.get(*id)?;
                 let mut doc = shared.lock().map_err(|e| e.to_string())?.clone();
-                let (page, cursor) = opening::page_at_location(&mut doc, line, col)?;
+                let (page, cursor) = doc.page_at_location(line, col)?;
                 return Ok(Action::Page(*id, page, Some((cursor, cursor))));
             }
             if let Some((tab, _)) = open_pdfs.iter().find(|(_, path)| path == &canonical_path) {
@@ -1128,7 +1184,7 @@ impl HeditApp {
             } else {
                 Document::open(editor.id(), &path)?
             };
-            let (page, cursor) = opening::page_at_location(&mut doc, line, col)?;
+            let (page, cursor) = doc.page_at_location(line, col)?;
             Ok(Action::Add(
                 Box::new(doc),
                 page,
@@ -1359,72 +1415,27 @@ impl HeditApp {
         let offset = self.active().page.start;
         let revision = self.active().page.info.revision;
         let cursors = self.selections();
+        let buffer = self.active();
+        let target = if redo {
+            &buffer.cursor_redo
+        } else {
+            &buffer.cursor_undo
+        };
+        let head = target
+            .last()
+            .and_then(|ranges| ranges.last())
+            .map_or(0, |s| s.head);
         let editor = Arc::clone(&self.workspace.editor);
         self.job(ctx, move || {
             let shared = editor.get(id)?;
             let mut document = shared.lock().map_err(|e| e.to_string())?;
             let splice = document.history_splice(redo);
-            let page = document.history(redo, offset, revision)?;
-            Ok(Action::History(id, page, redo, cursors, splice))
+            let (page, skipped) = document.history_at_cursor(redo, offset, revision, head)?;
+            Ok(Action::History(id, page, redo, cursors, splice, skipped))
         });
     }
     fn find(&mut self, ctx: &egui::Context) {
-        if self.query.is_empty() {
-            return;
-        }
-        if !self.active().page.info.paged
-            || self.quality.options.regex
-            || !self.quality.options.case_sensitive
-            || self.quality.options.whole_word
-            || self.quality.selection_only
-        {
-            self.find_advanced(ctx, false);
-            return;
-        }
-        if self.query.is_empty() {
-            return;
-        }
-        let id = self.active().page.info.id;
-        let query = self.query.clone();
-        let anchor = self.active().page.start
-            + self
-                .active()
-                .page
-                .text
-                .chars()
-                .take(self.active().view.head)
-                .map(char::len_utf8)
-                .sum::<usize>() as u64;
-        let editor = Arc::clone(&self.workspace.editor);
-        self.job_with_cancel(ctx, move |cancel| {
-            let shared = editor.get(id)?;
-            let mut doc = shared.lock().map_err(|e| e.to_string())?;
-            let mut start = 0;
-            let mut first = None;
-            let found = loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Search cancelled.".into());
-                }
-                let scan = doc.scan_search(&query, start, anchor)?;
-                if first.is_none() {
-                    first = doc.scan_search(&query, start, 0)?.next_offset;
-                }
-                if let Some(offset) = scan.next_offset {
-                    break offset;
-                }
-                if scan.complete {
-                    break first.ok_or("No matches found.")?;
-                }
-                start = scan.scanned_through;
-            };
-            let page = doc.page(found.saturating_sub(4096))?;
-            let cursor = opening::page_cursor(&page, found)?;
-            Ok(Action::Page(
-                id,
-                page,
-                Some((cursor, cursor + query.chars().count())),
-            ))
-        });
+        self.find_advanced(ctx, false);
     }
     fn replace_selection(&mut self) {
         self.replace_advanced(false);
@@ -1446,7 +1457,7 @@ impl HeditApp {
         self.job(ctx, move || {
             let shared = editor.get(id)?;
             let mut doc = shared.lock().map_err(|e| e.to_string())?;
-            let (page, cursor) = opening::page_at_location(&mut doc, line, column)?;
+            let (page, cursor) = doc.page_at_location(line, column)?;
             Ok(Action::Page(id, page, Some((cursor, cursor))))
         });
     }
@@ -1519,7 +1530,7 @@ impl HeditApp {
                 Action::Page(id, page, _)
                 | Action::Reloaded(id, page, _)
                 | Action::ReopenRead(id, page, _)
-                | Action::History(id, page, _, _, _)
+                | Action::History(id, page, ..)
                 | Action::Discarded(id, Some(page)),
             ) = &event
             {
@@ -1619,6 +1630,7 @@ impl HeditApp {
                 }
                 Ok(Action::Quality(event)) => self.quality_event(ctx, *event),
                 Ok(Action::GotoPreview(epoch, result)) => self.finish_goto_preview(epoch, result),
+                Ok(Action::PageTurn(result)) => self.finish_page_turn(ctx, result),
                 Ok(Action::Activate(id, position)) => {
                     if let Some(index) = self
                         .workspace
@@ -1718,7 +1730,7 @@ impl HeditApp {
                 Ok(Action::AddTemplate(doc, page, template)) => {
                     self.finish_opened_document(*doc, page, None, None, false, Some(template));
                 }
-                Ok(Action::History(id, page, redo, current, splice)) => {
+                Ok(Action::History(id, page, redo, current, splice, skipped)) => {
                     if let Some(index) = self
                         .workspace
                         .open
@@ -1756,7 +1768,18 @@ impl HeditApp {
                         }
                         buffer.set_page(page);
                         buffer.external = false;
-                        if let Some(selection) = selection {
+                        if let Some(mut selection) = selection {
+                            if skipped > 0 {
+                                // Don't turn off-page cursors into extra edits at column zero.
+                                selection.retain_mut(|range| {
+                                    if range.head < skipped {
+                                        return false;
+                                    }
+                                    range.head -= skipped;
+                                    range.anchor = range.anchor.saturating_sub(skipped);
+                                    true
+                                });
+                            }
                             self.set_selections(selection);
                         } else {
                             let b = &mut self.workspace.open[index];
@@ -1835,6 +1858,9 @@ impl HeditApp {
                     self.focus_editor = !self.closing;
                 }
                 Ok(Action::SaveTo(..) | Action::SaveCancelled) => (),
+                Ok(Action::LocalDiscarded(id, revision, path)) => {
+                    self.finish_discard(id, revision, path)
+                }
                 Ok(Action::Discarded(id, page)) => {
                     if let Some(index) = self.workspace.open.iter().position(|b| b.view.id == id) {
                         if let Some(page) = page {
@@ -2061,13 +2087,17 @@ impl HeditApp {
             && !self.notebooks.has_draft()
             && !self.updates.installing()
         {
-            if self.generation == self.persisted {
+            if self.generation == self.persisted
+                && !self.project_checkpoint_due
+                && self.checkpoint_error.is_none()
+            {
                 self.exit_ready = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
                 self.checkpoint(ctx);
             }
-        } else if self.generation != self.persisted
+        } else if (self.generation != self.persisted
+            || (self.project_checkpoint_due && !self.jobs.is_running()))
             && self.checkpoint_at.elapsed() >= Duration::from_secs(2)
         {
             self.checkpoint(ctx);
@@ -2167,8 +2197,10 @@ impl HeditApp {
             self.transient_error
                 .as_ref()
                 .map(|(_, shown)| due(*shown, FILE_ERROR_TIME)),
-            (self.generation != self.persisted && !self.notebooks.has_draft())
-                .then(|| due(self.checkpoint_at, Duration::from_secs(2))),
+            ((self.generation != self.persisted
+                || self.project_checkpoint_due && !self.jobs.is_running())
+                && !self.notebooks.has_draft())
+            .then(|| due(self.checkpoint_at, Duration::from_secs(2))),
             // Followed logs and files on disk are checked once a second.
             (self.active().follow
                 && self.external_probe.is_none()
@@ -2283,6 +2315,10 @@ impl HeditApp {
         });
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        self.editor_ime(ctx);
+        if self.close_flow.is_some() || self.close_key_held.is_some() {
+            self.filter_close_repeats(ctx);
+        }
         if self.source_control.prompt.is_some() || self.quality.local_run_review.is_some() {
             self.escape(ctx);
             return;
@@ -2558,6 +2594,17 @@ impl HeditApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme.background.color())
+                    .corner_radius(14)
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 2],
+                        blur: 6,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(if theme.dark { 48 } else { 22 }),
+                    })
+                    .outer_margin(egui::Margin {
+                        right: 4,
+                        ..Default::default()
+                    })
                     .inner_margin(egui::Margin::symmetric(4, 6)),
             )
             .show(root, |ui| {
@@ -2566,17 +2613,22 @@ impl HeditApp {
         self.git_prompt(ctx);
         self.finish_tab_drag(ctx);
     }
-    fn editor_pane(&mut self, ui: &mut egui::Ui, pane_id: usize) {
-        if self.notebook_pane(ui, pane_id) {
+    fn editor_pane(&mut self, ui: &mut egui::Ui, pane_id: usize, index: usize) {
+        if self.pdf_pane(ui, pane_id) || self.pinned_search_pane(ui, pane_id) {
             return;
         }
-        if self.unloaded_remote_buffer() {
-            self.show_unloaded_source(ui);
-        } else if !self.table_pane(ui, pane_id) {
-            self.markdown_pane(ui, pane_id);
+        self.document_breadcrumbs(ui, pane_id, index);
+        if self.notebook_pane(ui, pane_id, index) {
+            return;
+        }
+        if self.workspace.remote.is_some() && self.workspace.open[index].source_pending() {
+            self.show_unloaded_source(ui, index);
+        } else if !self.table_pane(ui, pane_id, index) {
+            self.markdown_pane(ui, pane_id, index);
         }
     }
-    fn editor_source_pane(&mut self, ui: &mut egui::Ui, pane_id: usize) {
+
+    fn editor_source_for(&mut self, ui: &mut egui::Ui, pane_id: usize, index: usize) {
         if self.distraction_free {
             let mut rect = ui.available_rect_before_wrap();
             let width = ui
@@ -2589,10 +2641,10 @@ impl HeditApp {
                 rect.max.x -= margin;
             }
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                self.editor_surface(ui, pane_id)
+                self.editor_surface(ui, pane_id, index)
             });
         } else {
-            self.editor_surface(ui, pane_id);
+            self.editor_surface(ui, pane_id, index);
         }
     }
     fn editor_input_enabled(&self) -> bool {
@@ -2623,85 +2675,69 @@ impl HeditApp {
             && self.quality.file_action.is_none()
     }
 
-    fn external_file_banner(&mut self, ui: &mut egui::Ui) {
+    fn external_file_banner_for(&mut self, ui: &mut egui::Ui, index: usize) {
         let context = ui.ctx().clone();
         let ctx = &context;
-        if self.active().external {
+        if self.workspace.open[index].external {
+            let active = index == self.workspace.active;
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
                     self.theme.warning.color(),
                     "File changed outside hedit. Your open text has been kept.",
                 );
-                if ui
-                    .add_enabled(
-                        !self.jobs.is_running()
-                            && !self.active().page.info.dirty
-                            && !self.notebooks.dirty(self.active().view.id),
-                        egui::Button::new("Reload file"),
-                    )
-                    .clicked()
-                {
-                    self.load_page(ctx, self.active().page.start, true);
+                let ready = active && !self.jobs.is_running() && !self.closing;
+                let clean = !self.workspace.open[index].page.info.dirty
+                    && !self.notebooks.dirty(self.workspace.open[index].view.id);
+                if controls::secondary_button(ui, "Reload file", ready && clean).clicked() {
+                    self.load_page(ctx, self.workspace.open[index].page.start, true);
                 }
-                if ui
-                    .add_enabled(
-                        !self.jobs.is_running(),
-                        egui::Button::new("Compare changes…"),
-                    )
-                    .clicked()
-                {
+                if controls::secondary_button(ui, "Compare changes…", ready).clicked() {
                     self.compare_disk(ctx, false);
                 }
-                if ui
-                    .add_enabled(!self.jobs.is_running(), egui::Button::new("Save file as…"))
-                    .clicked()
-                {
+                if controls::secondary_button(ui, "Save file as…", ready).clicked() {
                     self.save_file(ctx, true);
                 }
             });
         }
     }
 
-    fn editor_surface(&mut self, ui: &mut egui::Ui, pane_id: usize) {
+    fn editor_surface(&mut self, ui: &mut egui::Ui, pane_id: usize, index: usize) {
         let context = ui.ctx().clone();
         let ctx = &context;
         let theme = self.theme.clone();
-        let markdown_split = self.markdown_available()
-            && self.active().view.markdown_view == hedit::session::MarkdownView::Split;
-        let find_matches = self.find_highlights_in(ctx, pane_id);
-        let word_matches = self.selection_highlights_in(ctx, pane_id);
-
-        self.external_file_banner(ui);
-        if self.active().page.info.paged {
+        let focused = pane_id == self.panes.focused;
+        let markdown_split = self.markdown_available_for(index)
+            && self.workspace.open[index].view.markdown_view == hedit::session::MarkdownView::Split;
+        self.external_file_banner_for(ui, index);
+        if self.workspace.open[index].page.info.paged {
+            let page = &self.workspace.open[index].page;
+            let mut target = None;
             ui.add_enabled_ui(!self.jobs.is_running() && !self.closing, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("|‹ Start").clicked() {
-                        self.load_page(ctx, 0, false);
+                ui.horizontal_wrapped(|ui| {
+                    let before = page.start > 0;
+                    let after = page.end < page.info.size;
+                    for (label, enabled, offset) in [
+                        ("|‹ Start", before, 0),
+                        ("‹ Previous", before, page.start.saturating_sub(PAGE_SIZE)),
+                        ("Next ›", after, page.end),
+                        ("End ›|", after, page.info.size.saturating_sub(PAGE_SIZE)),
+                    ] {
+                        if controls::secondary_button(ui, label, enabled).clicked() {
+                            target = Some(offset);
+                        }
                     }
-                    if ui.button("‹ Previous").clicked() {
-                        self.load_page(
-                            ctx,
-                            self.active().page.start.saturating_sub(PAGE_SIZE),
-                            false,
-                        );
-                    }
-                    if ui.button("Next ›").clicked() {
-                        self.load_page(ctx, self.active().page.end, false);
-                    }
-                    if ui.button("End ›|").clicked() {
-                        self.load_page(
-                            ctx,
-                            self.active().page.info.size.saturating_sub(PAGE_SIZE),
-                            false,
-                        );
-                    }
-                    let page = &self.active().page;
                     ui.label(format!(
                         "Bytes {}–{} of {}",
                         page.start, page.end, page.info.size
                     ));
                 })
             });
+            if let Some(offset) = target {
+                if !focused {
+                    self.focus_group(pane_id, false);
+                }
+                self.load_page(ctx, offset, false);
+            }
         }
         // The editor's right-click menu, worked out before borrowing the buffer.
         let context_menu: Vec<Vec<(Command, &str, String, bool)>> = [
@@ -2721,6 +2757,7 @@ impl HeditApp {
             &[Command::CopyPath, Command::RevealInSidebar][..],
         ]
         .iter()
+        .filter(|_| focused)
         .map(|group| {
             group
                 .iter()
@@ -2729,14 +2766,14 @@ impl HeditApp {
         })
         .collect();
         let mut context_command = None;
-        let git_markers_fresh = self.editor_mini_diff_ready();
-        let blame_menu = self.editor_blame_menu();
+        let git_markers_fresh = index == self.workspace.active && self.editor_mini_diff_ready();
+        let blame_menu = focused.then(|| self.editor_blame_menu()).flatten();
         let blame_rows = (pane_id == self.panes.focused)
             .then(|| self.editor_blame_rows(ctx))
             .flatten();
         let mut toggle_blame = false;
         let mut spell_choice = None;
-        let active_view = self.active().view.id;
+        let active_view = self.workspace.open[index].view.id;
         let misspelled: Vec<std::ops::Range<usize>> = if self.settings.spell_check {
             self.misspellings(active_view)
                 .map(<[_]>::to_vec)
@@ -2745,10 +2782,18 @@ impl HeditApp {
             vec![]
         };
         let mut word_menu_at = None;
-        let editable = !self.jobs.is_running()
+        let editable = focused
+            && !self.jobs.is_running()
             && !self.notebooks.dirty(active_view)
             && self.editor_input_enabled();
-        let index = self.workspace.active;
+        let find_matches = self.find_highlights_for(ctx, pane_id, index);
+        let mut editor_view = if focused {
+            panes::CursorView::take_source(&mut self.workspace.open[index])
+        } else {
+            self.panes
+                .take_background_cursor(pane_id, &self.workspace.open[index])
+        };
+        let word_matches = self.selection_highlights_in(ctx, pane_id, index, &editor_view);
         let buffer = &mut self.workspace.open[index];
         let base_id = egui::Id::unique(("editor", buffer.page.info.id, buffer.page.start));
         let id = if pane_id == 0 {
@@ -2759,17 +2804,17 @@ impl HeditApp {
         };
         let source_index = self.projections[pane_id].source_index(&buffer.page.text);
         let count = source_index.chars;
-        buffer.view.anchor = buffer.view.anchor.min(count);
-        buffer.view.head = buffer.view.head.min(count);
-        buffer.view.folds.retain(|f| {
-            f.end <= count && !(f.start < buffer.view.head && buffer.view.head < f.end)
+        editor_view.anchor = editor_view.anchor.min(count);
+        editor_view.head = editor_view.head.min(count);
+        editor_view.folds.retain(|f| {
+            f.end <= count && !(f.start < editor_view.head && editor_view.head < f.end)
         });
         let projection = self.projections[pane_id]
-            .projection(buffer.view.tab_size.unwrap_or(4), &buffer.view.folds);
+            .projection(buffer.view.tab_size.unwrap_or(4), &editor_view.folds);
         let mut display = std::borrow::Cow::Borrowed(projection.text.as_str());
         let original_selection = hedit::advanced::Selection {
-            anchor: buffer.view.anchor,
-            head: buffer.view.head,
+            anchor: editor_view.anchor,
+            head: editor_view.head,
         };
         // Lines with right-to-left text are drawn by hedit; see bidi_view.
         let rtl_layout = if pane_id == 0 {
@@ -2781,7 +2826,7 @@ impl HeditApp {
         .filter(|(galley, bidi)| bidi.any() && galley.text() == projection.text);
         if let Some((galley, bidi)) = &rtl_layout {
             // Left and Right move across right-to-left text as it appears.
-            let display_head = projection.display(buffer.view.head);
+            let display_head = projection.display(editor_view.head);
             let step = ctx.input(|i| {
                 i.events.iter().find_map(|event| match event {
                     egui::Event::Key {
@@ -2795,12 +2840,14 @@ impl HeditApp {
                     _ => None,
                 })
             });
-            if let Some((key, modifiers)) = step.filter(|_| ctx.memory(|m| m.has_focus(id))) {
-                let next = if !modifiers.shift && buffer.view.anchor != buffer.view.head {
+            if let Some((key, modifiers)) =
+                step.filter(|_| focused && ctx.memory(|m| m.has_focus(id)))
+            {
+                let next = if !modifiers.shift && editor_view.anchor != editor_view.head {
                     Some(bidi_view::visual_selection_edge(
                         galley,
                         bidi,
-                        projection.display(buffer.view.anchor),
+                        projection.display(editor_view.anchor),
                         display_head,
                         key == Key::ArrowRight,
                     ))
@@ -2809,9 +2856,9 @@ impl HeditApp {
                 };
                 if let Some(next) = next {
                     ctx.input_mut(|i| i.consume_key(modifiers, key));
-                    buffer.view.head = projection.source(next);
+                    editor_view.head = projection.source(next);
                     if !modifiers.shift {
-                        buffer.view.anchor = buffer.view.head;
+                        editor_view.anchor = editor_view.head;
                     }
                 }
             }
@@ -2820,11 +2867,11 @@ impl HeditApp {
         {
             let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
             state.clear_undoer();
-            let anchor = projection.display(buffer.view.anchor);
-            let head = projection.display(buffer.view.head);
+            let anchor = projection.display(editor_view.anchor);
+            let head = projection.display(editor_view.head);
             // Keep egui's preferred column and soft-wrap affinity across repaints.
             // Explicit navigation and changed display text must discard that state.
-            if buffer.reveal_cursor
+            if focused && buffer.reveal_cursor
                 || !self.row_indexes[pane_id].text_matches(&projection)
                 || state.cursor.char_range().is_none_or(|range| {
                     range.primary.index.0 != head || range.secondary.index.0 != anchor
@@ -2881,17 +2928,22 @@ impl HeditApp {
         layout_cache.custom = extensions::language_pack_for(&self.extensions, buffer)
             .and_then(extensions::Contribution::language_definition)
             .cloned();
+        if focused && !projection.is_identity() {
+            if let Some((galley, _)) = layout_cache.last() {
+                accessible_tabs::input(ctx, id, &projection, &galley);
+            }
+        }
         layout_cache.set_semantic(
             self.languages.semantic_for(buffer),
             &projection,
-            &buffer.view.folds,
+            &editor_view.folds,
         );
         let hints = self
             .settings
             .show_inlay_hints
             .then(|| self.languages.inlay.get(buffer))
             .flatten();
-        let display_inlays = layout_cache.set_inlays(hints, &projection, &buffer.view.folds);
+        let display_inlays = layout_cache.set_inlays(hints, &projection, &editor_view.folds);
         let row_height = ui.fonts_mut(|f| f.row_height(&typography.id()));
         let line_height = typography.line_height;
         // Like Sublime, the last line can scroll up to the top: the editor is a
@@ -2935,21 +2987,22 @@ impl HeditApp {
             }
             galley
         };
-        let markdown_navigation = buffer.reveal_cursor
-            || self
-                .scroll_request
-                .is_some_and(|(view, _)| view == buffer.view.id)
-            || ctx.memory(|m| m.has_focus(id))
-                && ctx.input(|input| {
-                    input.events.iter().any(|event| {
-                        matches!(
-                            event,
-                            egui::Event::Key { pressed: true, .. }
-                                | egui::Event::Text(_)
-                                | egui::Event::Ime(egui::ImeEvent::Commit(_))
-                        )
-                    })
-                });
+        let markdown_navigation = focused
+            && (buffer.reveal_cursor
+                || self
+                    .scroll_request
+                    .is_some_and(|(view, _)| view == buffer.view.id)
+                || ctx.memory(|m| m.has_focus(id))
+                    && ctx.input(|input| {
+                        input.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                egui::Event::Key { pressed: true, .. }
+                                    | egui::Event::Text(_)
+                                    | egui::Event::Ime(egui::ImeEvent::Commit(_))
+                            )
+                        })
+                    }));
         let mut scroll = egui::ScrollArea::both()
             .id_salt((
                 "page-scroll",
@@ -2959,10 +3012,10 @@ impl HeditApp {
             ))
             .auto_shrink([false, false])
             .stick_to_bottom(buffer.follow);
-        if buffer.restore_cursor {
+        if !focused || buffer.restore_cursor {
             scroll = scroll
-                .vertical_scroll_offset(buffer.view.scroll_top as f32)
-                .horizontal_scroll_offset(buffer.view.scroll_left as f32);
+                .vertical_scroll_offset(editor_view.scroll_top as f32)
+                .horizontal_scroll_offset(editor_view.scroll_left as f32);
         } else if let Some(top) = self
             .scroll_request
             .take_if(|(view, _)| *view == buffer.view.id)
@@ -2978,14 +3031,14 @@ impl HeditApp {
             }
         }
         let mut markdown_layout = None;
-        let restore = buffer.restore_cursor;
+        let restore = !focused || buffer.restore_cursor;
         let gutter_color = self.theme.muted.color();
         let gutter_background = self.theme.background.color();
         let gutter_text = self.theme.text.color();
         let current_line = source_index
             .line_column(
                 &buffer.page.text,
-                buffer.view.head,
+                editor_view.head,
                 buffer.view.tab_size.unwrap_or(4) as usize,
             )
             .0
@@ -3005,11 +3058,11 @@ impl HeditApp {
         } else {
             Arc::default()
         };
-        let folded_heads = if gutter > 0.0 && !buffer.view.folds.is_empty() {
+        let folded_heads = if gutter > 0.0 && !editor_view.folds.is_empty() {
             self.fold_cache.folded(
                 buffer.view.id,
                 buffer.page.info.revision,
-                &buffer.view.folds,
+                &editor_view.folds,
                 &buffer.page.text,
             )
         } else {
@@ -3030,10 +3083,15 @@ impl HeditApp {
             .scope_builder(egui::UiBuilder::new().max_rect(editor_area), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(editor_area));
                 scroll.show(ui, |ui| {
+                    use egui::emath::GuiRounding as _;
                     let content_top = ui.max_rect().top();
+                    // TextEdit snaps glyphs to pixels. Match that edge so a fractional
+                    // gutter cannot clip the caret at the start of a line.
+                    let text_left =
+                        (ui.clip_rect().left() + gutter).round_to_pixels(ui.pixels_per_point());
                     let gutter_rect = egui::Rect::from_min_max(
                         ui.clip_rect().min,
-                        egui::pos2(ui.clip_rect().left() + gutter, ui.clip_rect().bottom()),
+                        egui::pos2(text_left, ui.clip_rect().bottom()),
                     );
                     let gutter_painter = ui.painter().clone();
                     ui.horizontal_top(|ui| {
@@ -3050,7 +3108,15 @@ impl HeditApp {
                             crlf: buffer.page.info.eol == "CRLF",
                             index: projection.is_identity().then(|| source_index.clone()),
                         };
-                        let edit = egui::TextEdit::multiline(&mut editor_text)
+                        // Keep the hit target live for the first click into another split.
+                        // Only the focused pane may mutate the shared document.
+                        let mut background_text = projection.text.as_str();
+                        let text: &mut dyn egui::TextBuffer = if focused {
+                            &mut editor_text
+                        } else {
+                            &mut background_text
+                        };
+                        let edit = egui::TextEdit::multiline(text)
                             .paint_selection(false)
                             .id(id)
                             .font(FontId::monospace(font_size))
@@ -3065,10 +3131,10 @@ impl HeditApp {
                                 f32::INFINITY
                             })
                             .layouter(&mut layouter)
-                            .interactive(editable);
+                            .interactive(editable || !focused);
                         // Asking again resets egui's key filter, and the next
                         // arrow or Tab press would move focus out of the editor.
-                        if self.focus_editor && !ctx.memory(|m| m.has_focus(id)) {
+                        if focused && self.focus_editor && !ctx.memory(|m| m.has_focus(id)) {
                             ctx.memory_mut(|m| m.request_focus(id));
                         }
                         let line_background = ui.painter().add(egui::Shape::Noop);
@@ -3079,6 +3145,9 @@ impl HeditApp {
                             ui.visuals_mut().text_cursor.stroke.color = egui::Color32::TRANSPARENT;
                         }
                         let mut output = edit.show(ui);
+                        ctx.accesskit_node_builder(id, |node| {
+                            node.set_label(buffer.view.name.clone())
+                        });
                         if !wrap {
                             // Let the last caret clear the clip edge at maximum scroll.
                             ui.add_space(2.0);
@@ -3134,7 +3203,6 @@ impl HeditApp {
                             projection.display(original_selection.anchor),
                         );
                         if bidi_rows.any() {
-                            #[cfg(target_os = "macos")]
                             bidi_view::accessibility(ctx, id, &output.galley, &bidi_rows);
                             bidi_view::interact(
                                 ui,
@@ -3152,6 +3220,7 @@ impl HeditApp {
                                 },
                             );
                         }
+                        accessible_tabs::publish(ctx, id, &projection, &output.galley);
                         if !bidi_rows.any() && output.response.has_focus() {
                             if let Some(range) = &output.cursor_range {
                                 ui.painter().set(
@@ -3195,7 +3264,7 @@ impl HeditApp {
                                 );
                             }
                         }
-                        for fold in buffer.view.folds.clone() {
+                        for fold in editor_view.folds.clone() {
                             let display_start = projection.display(fold.start);
                             if projection.source(display_start) != fold.start {
                                 continue;
@@ -3225,7 +3294,7 @@ impl HeditApp {
                                 )
                                 .clicked()
                             {
-                                buffer.view.folds.retain(|f| *f != fold);
+                                editor_view.folds.retain(|f| *f != fold);
                                 self.focus_editor = true;
                                 self.generation = self.generation.wrapping_add(1);
                             }
@@ -3263,8 +3332,8 @@ impl HeditApp {
                         // egui paints the main selection only while the editor has
                         // focus; keep a found match visible while typing in Find.
                         let primary = hedit::advanced::Selection {
-                            anchor: buffer.view.anchor,
-                            head: buffer.view.head,
+                            anchor: editor_view.anchor,
+                            head: editor_view.head,
                         };
                         let unfocused = (!output.response.has_focus()
                             && primary.start() != primary.end())
@@ -3328,7 +3397,7 @@ impl HeditApp {
                                 }
                             }
                         }
-                        for selection in buffer.view.selections.iter().chain(unfocused.iter()) {
+                        for selection in editor_view.selections.iter().chain(unfocused.iter()) {
                             let start = projection.display(selection.start());
                             let end = projection.display(selection.end());
                             let offset = output.galley_pos.to_vec2();
@@ -3573,7 +3642,7 @@ impl HeditApp {
                                 }
                             }
                         }
-                        if self.focus_editor {
+                        if focused && self.focus_editor {
                             if !output.response.has_focus() {
                                 output.response.request_focus();
                             }
@@ -3622,13 +3691,16 @@ impl HeditApp {
                                 .translate(output.galley_pos.to_vec2());
                                 ui.clip_rect().contains(rect.center()).then_some(rect)
                             });
+                            if let Some(preedit) = &self.editor_preedit {
+                                preedit.paint(ui, id, self.caret_screen, typography.id(), &theme);
+                            }
                         }
-                        if restore && buffer.reveal_cursor {
+                        if focused && restore && buffer.reveal_cursor {
                             // TextEdit only returns a cursor range when focused.
                             // Find keeps focus in its field, so reveal the stored
                             // selection head in display coordinates instead.
                             let head = output.cursor_range.map_or_else(
-                                || projection.display(buffer.view.head),
+                                || projection.display(editor_view.head),
                                 |range| range.primary.index.0,
                             );
                             let rect = bidi_view::caret_rect(&output.galley, &bidi_rows, head)
@@ -3636,14 +3708,14 @@ impl HeditApp {
                             ui.scroll_to_rect(rect, Some(egui::Align::Center));
                         }
                         if let Some(range) = output.cursor_range {
-                            let previous = (buffer.view.anchor, buffer.view.head);
+                            let previous = (editor_view.anchor, editor_view.head);
                             let selection = hedit::advanced::Selection {
                                 anchor: range.secondary.index.0,
                                 head: range.primary.index.0,
                             };
-                            if output.response.changed() {
+                            if focused && output.response.changed() {
                                 let changed_chars = edited_chars.filter(|_| {
-                                    known_splice.is_some() && buffer.view.folds.is_empty()
+                                    known_splice.is_some() && editor_view.folds.is_empty()
                                 });
                                 let edited = if let Some(count) = changed_chars {
                                     hedit::advanced::Batch {
@@ -3656,7 +3728,7 @@ impl HeditApp {
                                 } else {
                                     projection.edited(&old, &display, selection)
                                 };
-                                let touched = if buffer.view.folds.is_empty() {
+                                let touched = if editor_view.folds.is_empty() {
                                     false
                                 } else {
                                     let (a, b, _) =
@@ -3672,13 +3744,13 @@ impl HeditApp {
                                     edited_text = Some(edited.text);
                                 }
                                 let selected = edited.selections[0];
-                                buffer.view.anchor = selected.anchor;
-                                buffer.view.head = selected.head;
-                                buffer.view.folds.clear();
+                                editor_view.anchor = selected.anchor;
+                                editor_view.head = selected.head;
+                                editor_view.folds.clear();
                                 self.generation = self.generation.wrapping_add(1);
                             } else {
-                                buffer.view.anchor = projection.source(selection.anchor);
-                                buffer.view.head = projection.source(selection.head);
+                                editor_view.anchor = projection.source(selection.anchor);
+                                editor_view.head = projection.source(selection.head);
                             }
                             if completed_drag
                                 || output.response.clicked()
@@ -3686,7 +3758,7 @@ impl HeditApp {
                             {
                                 let modifiers = ctx.input(|i| i.modifiers);
                                 if modifiers.alt && !buffer.page.info.paged {
-                                    let head = buffer.view.head;
+                                    let head = editor_view.head;
                                     if modifiers.shift {
                                         let mut ranges = hedit::advanced::rectangle(
                                             edited_text.as_deref().unwrap_or(&old),
@@ -3700,30 +3772,29 @@ impl HeditApp {
                                             buffer.view.tab_size.unwrap_or(4) as usize,
                                         );
                                         if let Some(primary) = ranges.pop() {
-                                            buffer.view.anchor = primary.anchor;
-                                            buffer.view.head = primary.head;
+                                            editor_view.anchor = primary.anchor;
+                                            editor_view.head = primary.head;
                                         }
-                                        buffer.view.selections = ranges;
+                                        editor_view.selections = ranges;
                                     } else if output.response.clicked()
-                                        && buffer.view.selections.len()
+                                        && editor_view.selections.len()
                                             < hedit::advanced::MAX_SELECTIONS - 1
                                     {
-                                        buffer.view.selections.push(original_selection);
+                                        editor_view.selections.push(original_selection);
                                     }
                                 } else {
-                                    buffer.view.selections.clear();
+                                    editor_view.selections.clear();
                                 }
                                 if let Some(at) = output.response.interact_pointer_pos() {
                                     let cursor =
                                         output.galley.cursor_from_pos(at - output.galley_pos);
                                     let source = projection.source(cursor.index.0);
-                                    buffer
-                                        .view
+                                    editor_view
                                         .folds
                                         .retain(|f| !(f.start <= source && source <= f.end));
                                 }
                             }
-                            if previous != (buffer.view.anchor, buffer.view.head) {
+                            if previous != (editor_view.anchor, editor_view.head) {
                                 self.generation = self.generation.wrapping_add(1);
                             }
                         }
@@ -3862,13 +3933,13 @@ impl HeditApp {
                                 // Until the word is looked up, show no stale entries.
                                 self.spell.menu = None;
                                 let (a, b) = (
-                                    buffer.view.anchor.min(buffer.view.head),
-                                    buffer.view.anchor.max(buffer.view.head),
+                                    editor_view.anchor.min(editor_view.head),
+                                    editor_view.anchor.max(editor_view.head),
                                 );
                                 if a == b || source < a || source > b {
-                                    buffer.view.anchor = source;
-                                    buffer.view.head = source;
-                                    buffer.view.selections.clear();
+                                    editor_view.anchor = source;
+                                    editor_view.head = source;
+                                    editor_view.selections.clear();
                                     buffer.restore_cursor = true;
                                 }
                             }
@@ -3942,15 +4013,15 @@ impl HeditApp {
         };
         if let Some((fold, folded)) = fold_click.filter(|_| previous.is_none()) {
             if folded {
-                buffer.view.folds.retain(|f| *f != fold);
+                editor_view.folds.retain(|f| *f != fold);
             } else {
-                buffer.view.folds.push(fold);
+                editor_view.folds.push(fold);
                 // A cursor inside would unfold it again; keep it at the header.
-                if fold.start < buffer.view.head && buffer.view.head < fold.end {
-                    buffer.view.anchor = fold.start;
-                    buffer.view.head = fold.start;
+                if fold.start < editor_view.head && editor_view.head < fold.end {
+                    editor_view.anchor = fold.start;
+                    editor_view.head = fold.start;
                 }
-                buffer.view.selections.clear();
+                editor_view.selections.clear();
             }
             buffer.restore_cursor = true;
             self.generation = self.generation.wrapping_add(1);
@@ -4005,60 +4076,43 @@ impl HeditApp {
                 );
             }
         }
-        buffer.restore_cursor = false;
-        buffer.reveal_cursor = false;
-        if buffer.view.scroll_top != scroll_output.state.clamped_offset().y as f64
-            || buffer.view.scroll_left != scroll_output.state.clamped_offset().x as f64
+        let prior_scroll_top = editor_view.scroll_top;
+        if editor_view.scroll_top != scroll_output.state.clamped_offset().y as f64
+            || editor_view.scroll_left != scroll_output.state.clamped_offset().x as f64
         {
-            buffer.view.scroll_top = scroll_output.state.clamped_offset().y as f64;
-            buffer.view.scroll_left = scroll_output.state.clamped_offset().x as f64;
+            editor_view.scroll_top = scroll_output.state.clamped_offset().y as f64;
+            editor_view.scroll_left = scroll_output.state.clamped_offset().x as f64;
             self.generation = self.generation.wrapping_add(1);
         }
         if let Some(target) = minimap_target {
-            buffer.view.scroll_top = target;
-            buffer.restore_cursor = true;
+            editor_view.scroll_top = target;
         }
-        if let Some(old) = previous {
-            let b = &mut self.workspace.open[index];
-            let mut cursors = b.view.selections.clone();
-            cursors.push(original_selection);
-            b.pending_selection = Some(cursors);
-            match self
-                .workspace
-                .edit_with_splice(index, &old, None, known_splice)
-            {
-                Ok(()) => self.changed(),
-                Err(error) => {
-                    // If an external writer invalidates a paged source, keep
-                    // the user's edited view in a new independent unsaved file.
-                    let text = self.workspace.open[index].page.text.clone();
-                    self.workspace.open[index].page.text = old;
-                    if self.workspace.remote.is_some() {
+        if focused {
+            editor_view.apply_source(buffer);
+            buffer.restore_cursor = minimap_target.is_some();
+            buffer.reveal_cursor = false;
+            if let Some(old) = previous {
+                let b = &mut self.workspace.open[index];
+                let mut cursors = b.view.selections.clone();
+                cursors.push(original_selection);
+                b.pending_selection = Some(cursors);
+                match self.workspace.commit_page_edit(index, old, known_splice) {
+                    Ok(None) => self.changed(),
+                    Ok(Some(warning)) => {
+                        self.changed();
+                        self.focus_editor = true;
+                        self.error = Some(warning);
+                    }
+                    Err(error) => {
                         self.error = Some(error);
                         return;
                     }
-                    let result = (|| {
-                        let mut doc = Document::empty(self.workspace.editor.id());
-                        doc.replace(0, 0, text, 0)?;
-                        let page = doc.page(0)?;
-                        self.workspace.add(doc, page)
-                    })();
-                    self.report(result);
-                    self.error = Some(format!(
-                        "{error}\nThe edited page has been kept in a new unsaved file."
-                    ));
                 }
+            } else if editable && self.active().page.info.paged {
+                self.page_turn_input(ui, &scroll_output, prior_scroll_top, original_selection);
             }
-        }
-        if let Some(line) = sticky_top.and_then(|top| {
-            self.sticky_scopes[pane_id].show(
-                ui,
-                editor_area.intersect(scroll_output.inner_rect),
-                top,
-                &theme,
-            )
-        }) {
-            self.jump_to_line(ctx, line, None);
+        } else {
+            self.panes.save_background_cursor(pane_id, editor_view);
         }
         if let Some((galley, projection, inset)) = markdown_layout {
             self.markdown.scroll.source(
@@ -4073,6 +4127,19 @@ impl HeditApp {
                     navigation: markdown_navigation,
                 },
             );
+        }
+        if !focused {
+            return;
+        }
+        if let Some(line) = sticky_top.and_then(|top| {
+            self.sticky_scopes[pane_id].show(
+                ui,
+                editor_area.intersect(scroll_output.inner_rect),
+                top,
+                &theme,
+            )
+        }) {
+            self.jump_to_line(ctx, line, None);
         }
         if let Some(at) = word_menu_at {
             if self.settings.spell_check {
@@ -4112,85 +4179,87 @@ impl HeditApp {
                     if controls::close_button(ui, "Hide CUDA panel").clicked() { self.gpu_open = false; }
                 });
             });
-            let live = self.debug.as_ref().is_some_and(|d| d.state != State::Exited);
-            ui.add_enabled_ui(!live, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Executable");
-                    ui.add(egui::TextEdit::singleline(&mut self.debug_program).desired_width(280.0).hint_text("/path/to/cuda-program"));
-                    if ui.add_enabled(!self.jobs.is_running(), egui::Button::new("Browse…")).clicked() {
-                        // Native dialogs block; run it off the UI thread like the others.
-                        self.job(ctx, || Ok(rfd::FileDialog::new().pick_file().map_or(Action::Nothing, Action::DebugProgram)));
-                    }
-                    ui.label("Args (JSON)");
-                    ui.add(egui::TextEdit::singleline(&mut self.debug_args).desired_width(180.0).hint_text("[\"arg one\", \"arg2\"]"));
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Tool settings…").clicked() {
-                        self.open_preferences(PreferencesPage::Tools);
-                    }
-                    let can_start = !self.jobs.is_running() && !self.closing;
-                    if ui.add_enabled(can_start, egui::Button::new("Start CUDA-GDB")).clicked() {
-                        let debugger = self.settings.cuda_gdb_path.clone();
-                        let program = PathBuf::from(&self.debug_program);
-                        let args = self.debug_args.clone();
-                        self.job(ctx, move || {
-                            let args = serde_json::from_str::<Vec<String>>(&args)
-                                .map_err(|e| format!("Arguments must be a JSON array of strings: {e}"))?;
-                            DebugSession::launch(&debugger, &program, &args, None).map(Action::DebugStarted)
-                        });
-                    }
-                    egui::ComboBox::from_id_salt("sanitizer").selected_text(&self.sanitizer).show_ui(ui, |ui| {
-                        for tool in ["memcheck", "racecheck", "initcheck", "synccheck"] { ui.selectable_value(&mut self.sanitizer, tool.into(), tool); }
-                    });
-                    if ui.add_enabled(can_start, egui::Button::new("Run sanitizer")).clicked() {
-                        let program = PathBuf::from(&self.debug_program);
-                        let args = self.debug_args.clone();
-                        let tool = self.sanitizer.clone();
-                        self.job(ctx, move || {
-                            let args = serde_json::from_str::<Vec<String>>(&args)
-                                .map_err(|e| format!("Arguments must be a JSON array of strings: {e}"))?;
-                            DebugSession::sanitizer(&program, &args, &tool).map(Action::DebugStarted)
-                        });
-                    }
-                    if ui.add_enabled(can_start, egui::Button::new("GPU info")).clicked() {
-                        self.job(ctx, || DebugSession::gpu_info().map(Action::DebugStarted));
-                    }
-                });
-            });
-            if let Some(debug) = &mut self.debug {
-                let mi = debug.accepts_commands();
-                ui.horizontal_wrapped(|ui| {
-                    for (label, command) in [("Run", "-exec-run"), ("Continue", "-exec-continue"), ("Pause", "-exec-interrupt --all"),
-                        ("Step", "-exec-step"), ("Next", "-exec-next"), ("Finish", "-exec-finish"), ("Stack", "-stack-list-frames"), ("Locals", "-stack-list-variables --all-values")] {
-                        if ui.add_enabled(mi, egui::Button::new(label)).clicked() { if let Err(e) = debug.send(command) { self.error = Some(e); } }
-                    }
-                    if ui.add_enabled(live, egui::Button::new("Stop")).clicked() { debug.stop(); }
-                    if ui.button("Clear output").clicked() { debug.transcript.clear(); }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.breakpoint).desired_width(180.0).hint_text("kernel_name or file.cu:42"));
-                    if ui.add_enabled(mi, egui::Button::new("Add breakpoint")).clicked() { if let Err(e) = debug.breakpoint(&self.breakpoint) { self.error = Some(e); } }
-                    for (label, command) in [("Devices", "info cuda devices"), ("Kernels", "info cuda kernels"), ("Threads", "info cuda threads"), ("Warps", "info cuda warps")] {
-                        if ui.add_enabled(mi, egui::Button::new(label)).clicked() { if let Err(e) = debug.console(command) { self.error = Some(e); } }
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    let response = ui.add_enabled(mi, egui::TextEdit::singleline(&mut self.console).desired_width(420.0).hint_text("GDB command: cuda kernel 0, print value, break ..."));
-                    let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if ui.add_enabled(mi, egui::Button::new("Send")).clicked() || mi && enter {
-                        match debug.console(&self.console) {
-                            Ok(()) => self.console.clear(),
-                            Err(error) => self.error = Some(error),
+            egui::ScrollArea::vertical().id_salt("cuda-panel-content").show(ui, |ui| {
+                let live = self.debug.as_ref().is_some_and(|d| d.state != State::Exited);
+                ui.add_enabled_ui(!live, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Executable");
+                        ui.add(egui::TextEdit::singleline(&mut self.debug_program).desired_width(280.0).hint_text("/path/to/cuda-program")).accessible_name("Executable");
+                        if controls::secondary_button(ui, "Browse…", !self.jobs.is_running()).clicked() {
+                            // Native dialogs block; run it off the UI thread like the others.
+                            self.job(ctx, || Ok(rfd::FileDialog::new().pick_file().map_or(Action::Nothing, Action::DebugProgram)));
                         }
-                        response.request_focus();
-                    }
+                        ui.label("Args (JSON)");
+                        ui.add(egui::TextEdit::singleline(&mut self.debug_args).desired_width(180.0).hint_text("[\"arg one\", \"arg2\"]")).accessible_name("Args (JSON)");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if controls::secondary_button(ui, "Tool settings…", true).clicked() {
+                            self.open_preferences(PreferencesPage::Tools);
+                        }
+                        let can_start = !self.jobs.is_running() && !self.closing;
+                        if controls::primary_button(ui, &theme, "Start CUDA-GDB", can_start).clicked() {
+                            let debugger = self.settings.cuda_gdb_path.clone();
+                            let program = PathBuf::from(&self.debug_program);
+                            let args = self.debug_args.clone();
+                            self.job(ctx, move || {
+                                let args = serde_json::from_str::<Vec<String>>(&args)
+                                    .map_err(|e| format!("Arguments must be a JSON array of strings: {e}"))?;
+                                DebugSession::launch(&debugger, &program, &args, None).map(Action::DebugStarted)
+                            });
+                        }
+                        egui::ComboBox::from_id_salt("sanitizer").selected_text(&self.sanitizer).show_ui(ui, |ui| {
+                            for tool in ["memcheck", "racecheck", "initcheck", "synccheck"] { ui.selectable_value(&mut self.sanitizer, tool.into(), tool); }
+                        });
+                        if controls::secondary_button(ui, "Run sanitizer", can_start).clicked() {
+                            let program = PathBuf::from(&self.debug_program);
+                            let args = self.debug_args.clone();
+                            let tool = self.sanitizer.clone();
+                            self.job(ctx, move || {
+                                let args = serde_json::from_str::<Vec<String>>(&args)
+                                    .map_err(|e| format!("Arguments must be a JSON array of strings: {e}"))?;
+                                DebugSession::sanitizer(&program, &args, &tool).map(Action::DebugStarted)
+                            });
+                        }
+                        if controls::secondary_button(ui, "GPU info", can_start).clicked() {
+                            self.job(ctx, || DebugSession::gpu_info().map(Action::DebugStarted));
+                        }
+                    });
                 });
-                egui::ScrollArea::vertical().id_salt("debug-output").stick_to_bottom(true).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(&debug.transcript).monospace().size(12.0)).selectable(true));
-                });
-            } else {
-                ui.label(RichText::new("Build with nvcc -g -G, then select the executable. Start loads symbols; Run launches it. CUDA Toolkit tools are optional.").small().color(theme.muted.color()));
-            }
+                if let Some(debug) = &mut self.debug {
+                    let mi = debug.accepts_commands();
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, command) in [("Run", "-exec-run"), ("Continue", "-exec-continue"), ("Pause", "-exec-interrupt --all"),
+                            ("Step", "-exec-step"), ("Next", "-exec-next"), ("Finish", "-exec-finish"), ("Stack", "-stack-list-frames"), ("Locals", "-stack-list-variables --all-values")] {
+                            if controls::compact_button_enabled(ui, label, mi).clicked() { if let Err(e) = debug.send(command) { self.error = Some(e); } }
+                        }
+                        if controls::destructive_button(ui, &theme, "Stop", live).clicked() { debug.stop(); }
+                        if controls::compact_button(ui, "Clear output").clicked() { debug.transcript.clear(); }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.breakpoint).desired_width(180.0).hint_text("kernel_name or file.cu:42")).accessible_name("Breakpoint");
+                        if controls::secondary_button(ui, "Add breakpoint", mi).clicked() { if let Err(e) = debug.breakpoint(&self.breakpoint) { self.error = Some(e); } }
+                        for (label, command) in [("Devices", "info cuda devices"), ("Kernels", "info cuda kernels"), ("Threads", "info cuda threads"), ("Warps", "info cuda warps")] {
+                            if controls::compact_button_enabled(ui, label, mi).clicked() { if let Err(e) = debug.console(command) { self.error = Some(e); } }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let response = ui.add_enabled(mi, egui::TextEdit::singleline(&mut self.console).desired_width(ui.available_width().min(420.0)).hint_text("GDB command: cuda kernel 0, print value, break ...")).accessible_name("GDB command");
+                        let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if controls::secondary_button(ui, "Send", mi).clicked() || mi && enter {
+                            match debug.console(&self.console) {
+                                Ok(()) => self.console.clear(),
+                                Err(error) => self.error = Some(error),
+                            }
+                            response.request_focus();
+                        }
+                    });
+                    egui::ScrollArea::vertical().id_salt("debug-output").max_height(ui.available_height().max(120.0)).stick_to_bottom(true).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&debug.transcript).monospace().size(12.0)).selectable(true));
+                    });
+                } else {
+                    ui.label(RichText::new("Build with nvcc -g -G, then select the executable. Start loads symbols; Run launches it. CUDA Toolkit tools are optional.").small().color(theme.muted.color()));
+                }
+            });
         });
     }
     fn open_appearance(&mut self) {
@@ -4369,22 +4438,53 @@ impl HeditApp {
                 .default_width(480.0)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.label("Closed files keep their text, names, and bookmarks.");
-                    let filter = bidi_view::prose_field(ui, &mut self.shelf_query, |edit| { edit
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Filter closed files…") });
+                    let count = self.workspace.closed.len() + self.workspace.recently_closed.len();
+                    if self.workspace.remote.is_none() {
+                        ui.label(
+                            "Reopen the current file from disk. Only the last 10 paths are kept.",
+                        );
+                    } else {
+                        ui.label("Closed SSH files keep their text, names, and bookmarks.");
+                    }
+                    let filter = bidi_view::prose_field(ui, &mut self.shelf_query, |edit| {
+                        edit.desired_width(f32::INFINITY)
+                            .hint_text("Filter closed files…")
+                    })
+                    .accessible_name("Filter closed files");
                     // Type to filter as soon as the window appears.
                     if !ctx.memory(|m| m.areas().visible_last_frame(&ui.layer_id())) {
                         filter.request_focus();
                     }
-                    if self.workspace.closed.is_empty() {
-                        ui.label("The shelf is empty. Close a tab to keep it here.");
+                    if count == 0 {
+                        ui.label("No recently closed files.");
                     }
                     let filter = self.shelf_query.to_lowercase();
                     let mut matches = 0;
                     egui::ScrollArea::vertical()
                         .max_height(320.0)
                         .show(ui, |ui| {
+                            for (index, path) in
+                                self.workspace.recently_closed.iter().enumerate().rev()
+                            {
+                                let label = path.to_string_lossy();
+                                if !label.to_lowercase().contains(&filter) {
+                                    continue;
+                                }
+                                matches += 1;
+                                ui.horizontal(|ui| {
+                                    if controls::secondary_button(
+                                        ui,
+                                        "Reopen",
+                                        !self.jobs.is_running() && !self.closing,
+                                    )
+                                    .clicked()
+                                    {
+                                        restore = Some(self.workspace.closed.len() + index);
+                                    }
+                                    ui.add(egui::Label::new(label.as_ref()).truncate())
+                                        .on_hover_text(label.as_ref());
+                                });
+                            }
                             for (index, view) in self.workspace.closed.iter().enumerate().rev() {
                                 if !view.name.to_lowercase().contains(&filter) {
                                     continue;
@@ -4392,12 +4492,12 @@ impl HeditApp {
                                 matches += 1;
                                 ui.push_id(view.id, |ui| {
                                     ui.horizontal(|ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !self.jobs.is_running() && !self.closing,
-                                                egui::Button::new("Reopen"),
-                                            )
-                                            .clicked()
+                                        if controls::secondary_button(
+                                            ui,
+                                            "Reopen",
+                                            !self.jobs.is_running() && !self.closing,
+                                        )
+                                        .clicked()
                                         {
                                             restore = Some(index);
                                         }
@@ -4416,18 +4516,9 @@ impl HeditApp {
                                 });
                             }
                         });
-                    if matches == 0 && !self.workspace.closed.is_empty() {
+                    if matches == 0 && count > 0 {
                         ui.label("No closed files match that name.");
                     }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "{} closed files. Unsaved notes are kept beyond the 50-file history limit.",
-                            self.workspace.closed.len()
-                        ))
-                        .small()
-                        .color(self.theme.muted.color()),
-                    );
                 });
             self.shelf_open = open && !overlays::clicked_away(ctx, &shown);
             if let Some(index) = restore {
@@ -4449,15 +4540,15 @@ impl HeditApp {
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label(RichText::new(&self.active().view.name).strong());
-                    if ui
-                        .add_enabled(
-                            !self.jobs.is_running() && !self.closing,
-                            egui::Button::new(format!(
-                                "Toggle at cursor · {}",
-                                Command::Bookmark.shortcut()
-                            )),
-                        )
-                        .clicked()
+                    if controls::secondary_button(
+                        ui,
+                        &format!(
+                            "Toggle at cursor · {}",
+                            self.shortcut_text(Command::Bookmark)
+                        ),
+                        !self.jobs.is_running() && !self.closing,
+                    )
+                    .clicked()
                     {
                         self.toggle_bookmark();
                     }
@@ -4471,15 +4562,12 @@ impl HeditApp {
                         .max_height(300.0)
                         .show(ui, |ui| {
                             for bookmark in bookmarks {
-                                if ui
-                                    .add_enabled(
-                                        !self.jobs.is_running() && !self.closing,
-                                        egui::Button::new(format!(
-                                            "{}  ·  byte {}",
-                                            bookmark.label, bookmark.offset
-                                        )),
-                                    )
-                                    .clicked()
+                                if controls::secondary_button(
+                                    ui,
+                                    &format!("{}  ·  byte {}", bookmark.label, bookmark.offset),
+                                    !self.jobs.is_running() && !self.closing,
+                                )
+                                .clicked()
                                 {
                                     target = Some(bookmark.offset);
                                 }
@@ -4625,6 +4713,9 @@ impl eframe::App for HeditApp {
                     r.config.target.host
                 ))
         );
+        ctx.accesskit_node_builder(egui::accesskit_root_id(), |node| {
+            node.set_label(title.clone())
+        });
         if self.window_title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
@@ -4677,7 +4768,6 @@ impl eframe::App for HeditApp {
         eframe::set_value(storage, "recent_files", &self.recent_files);
         eframe::set_value(storage, "project_path", &self.quality.project_path);
         eframe::set_value(storage, "project_settings", &self.quality.project_settings);
-        eframe::set_value(storage, "panes", &self.panes);
         let mut theme = self.theme.clone();
         if theme.name.trim().is_empty() {
             theme.name = "My theme".into();
@@ -4714,7 +4804,21 @@ impl eframe::App for HeditApp {
         if let Some(worker) = self.checkpoint_worker.take() {
             worker.wait();
         }
-        let checkpoint = self.workspace.checkpoint();
+        // Normal quit already waited for this exact generation. Unexpected
+        // exits and late changes still get the synchronous fallback.
+        let durable = self.exit_ready
+            && self.generation == self.persisted
+            && !self.project_checkpoint_due
+            && self.checkpoint_error.is_none();
+        let checkpoint = if durable {
+            Ok(())
+        } else if self.workspace.remote.is_none() {
+            self.workspace
+                .store
+                .save(&self.workspace.editor, self.session_view())
+        } else {
+            self.workspace.checkpoint()
+        };
         if let Err(error) = &checkpoint {
             self.restart_requested.store(false, Ordering::Relaxed);
             eprintln!("hedit: final recovery checkpoint failed: {error}");
@@ -4728,6 +4832,9 @@ impl eframe::App for HeditApp {
             {
                 eprintln!("hedit: could not update the window restore marker: {error}");
             }
+        }
+        if durable {
+            return;
         }
         if let Some(path) = &self.quality.project_path {
             if let Err(error) = self
@@ -4764,6 +4871,10 @@ fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     }
 }
+pub fn preload_fonts() {
+    thread::spawn(settings_store::initialize_fallback_fonts);
+}
+
 pub fn icon() -> egui::IconData {
     brand::icon()
 }
@@ -4903,7 +5014,7 @@ mod tests {
         assert_eq!(app.active().page.info.id, id);
         assert_eq!(app.active().view.head, 5);
         assert_eq!(app.workspace.open.len(), 2);
-        app.workspace.close(index).unwrap();
+        assert!(app.workspace.close(index).is_err());
         app.open(&ctx, Some(path));
         finish_app_job(&mut app, &ctx);
         assert_eq!(app.active().page.info.id, id);
@@ -5234,7 +5345,7 @@ mod tests {
     }
 
     #[test]
-    fn native_shortcuts_discard_blank_tabs_and_reopen_nonempty_notes() {
+    fn native_shortcuts_cannot_reopen_discarded_notes() {
         let directory = tempfile::tempdir().unwrap();
         let (workspace, _) = Workspace::restore(directory.path().into()).unwrap();
         let ctx = egui::Context::default();
@@ -5258,7 +5369,8 @@ mod tests {
         );
         frame(&ctx, &mut app, vec![key(Key::W, Modifiers::COMMAND)]);
         app.choose_close(&ctx, close::Choice::Discard);
-        assert_eq!(app.workspace.closed.len(), 1);
+        finish_app_job(&mut app, &ctx);
+        assert!(app.workspace.closed.is_empty() && app.workspace.recently_closed.is_empty());
         frame(
             &ctx,
             &mut app,
@@ -5271,7 +5383,7 @@ mod tests {
             )],
         );
         finish_app_job(&mut app, &ctx);
-        assert_eq!(app.workspace.open.len(), 2);
+        assert_eq!(app.workspace.open.len(), 1);
         assert!(app.workspace.closed.is_empty());
     }
     #[derive(Default)]
@@ -5492,7 +5604,8 @@ mod tests {
         assert_eq!(app.active().page.text, "one\ntwo\nthree\n");
         app.execute(&ctx, Command::SplitRows);
         frame(&ctx, &mut app, vec![]);
-        app.workspace.checkpoint().unwrap();
+        app.request_quit();
+        crate::app::close_tests::finish_quit(&mut app, &ctx);
         let mut storage = MemoryStorage::default();
         eframe::App::save(&mut app, &mut storage);
         drop(app);
@@ -6999,13 +7112,18 @@ mod tests {
         workspace.edit(0, "").unwrap();
         workspace.name_scratchpad(0, "Named notes").unwrap();
         workspace.toggle_bookmark(0).unwrap();
-        workspace.close(0).unwrap();
+        let mut legacy = workspace.view();
+        legacy.closed.push(legacy.open.remove(0));
+        workspace.store.save(&workspace.editor, legacy).unwrap();
+        drop(workspace);
+        let (workspace, errors) = Workspace::restore(directory.path().into()).unwrap();
+        assert!(errors.is_empty());
         let ctx = egui::Context::default();
         let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
         app.shelf_open = true;
         frame(&ctx, &mut app, vec![]);
         app.shelf_open = false;
-        app.workspace.reopen_at(0).unwrap();
+        assert!(app.workspace.closed.is_empty());
         app.bookmarks_open = true;
         frame(&ctx, &mut app, vec![]);
         app.bookmarks_open = false;

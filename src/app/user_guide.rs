@@ -9,6 +9,7 @@ macro_rules! documents {
 }
 documents! {
     "USER_GUIDE.md", "DEVELOPER_GUIDE.md", "CHANGELOG.md", "LICENSE",
+    "docs/linux-gui-comparison.md",
     "assets/licenses/theme-palettes.md", "vendor/egui_commonmark/PATCH.md",
     "vendor/libghostty-vt-sys/PATCH.md",
     "assets/dictionaries/en_US-LICENSE.txt",
@@ -190,6 +191,7 @@ impl HeditApp {
         let response = egui::Modal::new(egui::Id::unique("user-guide"))
             .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(14.0))
             .show(ctx, |ui| {
+                controls::name_dialog(ui, self.guide.title());
                 ui.set_width(width);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(self.guide.title()).size(20.0).strong());
@@ -199,8 +201,7 @@ impl HeditApp {
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!self.guide.history.is_empty(), egui::Button::new("Back"))
+                    if controls::secondary_button(ui, "Back", !self.guide.history.is_empty())
                         .clicked()
                     {
                         self.guide.back();

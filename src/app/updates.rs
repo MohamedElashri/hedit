@@ -355,33 +355,23 @@ impl HeditApp {
                         } else if !active {
                             close =
                                 controls::primary_button(ui, &self.theme, "Done", true).clicked();
-                            check = ui
-                                .add(
-                                    egui::Button::new("Check again")
-                                        .frame(false)
-                                        .min_size(egui::vec2(80.0, 28.0)),
-                                )
-                                .clicked();
+                            check = controls::secondary_button(ui, "Check again", true).clicked();
                         }
                         if installed || active || newer || failed || self.updates.release.is_none()
                         {
-                            close = ui
-                                .add_sized(
-                                    [64.0, 28.0],
-                                    egui::Button::new(if installed || newer && !active {
-                                        "Later"
-                                    } else {
-                                        "Close"
-                                    }),
-                                )
-                                .clicked();
+                            let label = if installed || newer && !active {
+                                "Later"
+                            } else {
+                                "Close"
+                            };
+                            close = controls::secondary_button(ui, label, true).clicked();
                         }
                     });
                 });
             });
         self.updates.open = open && !close;
         if !self.updates.open {
-            self.focus_editor = true;
+            self.restore_transient_focus(ctx, overlays::Overlay::Updates);
         }
         if check {
             self.updates.check(ctx);

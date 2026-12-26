@@ -42,10 +42,10 @@ impl RepositoryPrompt {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
+        theme: &Theme,
         first: bool,
         submit: bool,
-        keep: &mut bool,
-    ) -> bool {
+    ) -> controls::Choice {
         let (entered, ready, button) = match self {
             Self::BranchFrom {
                 reference, name, ..
@@ -101,19 +101,7 @@ impl RepositoryPrompt {
             }
         };
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
-                *keep = false;
-                return false;
-            }
-            let accepted = ui.add_enabled(ready, egui::Button::new(button)).clicked()
-                || (ready && (entered || submit));
-            if accepted {
-                *keep = false;
-            }
-            accepted
-        })
-        .inner
+        controls::dialog_buttons(ui, theme, button, ready, entered || submit)
     }
 
     pub(super) fn operation(&self) -> Operation {
@@ -312,6 +300,7 @@ impl HeditApp {
             ("Stash Staged Changes...", StashMode::Staged, staged),
         ] {
             let response = ui.add_enabled(available && enabled, egui::Button::new(label));
+            controls::focus_outline(ui, &response);
             let response = if mode == StashMode::Staged {
                 response.on_hover_text("Requires Git 2.35 or later")
             } else {
@@ -328,7 +317,7 @@ impl HeditApp {
     }
 
     pub(super) fn git_pop_stash(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, stash: &Stash) {
-        if ui.button("Pop...").clicked() {
+        if controls::secondary_button(ui, "Pop...", true).clicked() {
             self.git_confirm(
                 "Pop Stash",
                 format!("Restore {} and its staging state, then drop the stash if restoration succeeds?", stash.subject),

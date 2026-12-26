@@ -82,11 +82,11 @@ server, with execution restricted and an edited file awaiting a separate Save.
 
 [![An SSH workspace showing a remote Rust project and host recovery status](docs/images/ssh.png)](docs/images/ssh.png)
 
-**Pick up an unfinished note.** Type a note without saving a file, close its tab,
-reopen the session, and recover it from Closed Files. This demo uses a completed
-recovery checkpoint. [Recovery behavior](USER_GUIDE.md#recovery).
+**Pick up an unfinished note.** Leave its tab open when you quit. Hedit saves
+the draft in your local session and restores it when you return.
+[Recovery behavior](USER_GUIDE.md#recovery).
 
-[![An unsaved note recovered from Closed Files after reopening the session](docs/images/recovery.gif)](docs/images/recovery.png)
+[![An open Markdown note restored with its unsaved text after restart](docs/images/recovery.gif)](docs/images/recovery.png)
 
 | Review only the changes you want | Keep notes beside their rendered document |
 | :---: | :---: |

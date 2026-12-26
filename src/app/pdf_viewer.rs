@@ -324,7 +324,7 @@ impl Tabs {
         self.tiles.clear();
     }
 
-    fn active(&self, group: u64) -> Option<u64> {
+    pub(super) fn active(&self, group: u64) -> Option<u64> {
         self.groups.get(&group)?.selected
     }
 
@@ -867,8 +867,8 @@ impl HeditApp {
             .tick(ctx, self.settings_files.dir.clone(), selected);
     }
 
-    pub(super) fn pdf_tabs(&mut self, ui: &mut egui::Ui, group: usize) -> bool {
-        let group = self.panes.group_id(group);
+    pub(super) fn pdf_tabs(&mut self, ui: &mut egui::Ui, pane: usize) -> bool {
+        let group = self.panes.group_id(pane);
         let Some(view) = self.pdf_tabs.groups.get(&group) else {
             return false;
         };
@@ -896,6 +896,9 @@ impl HeditApp {
             self.pdf_tabs.close(group, id);
         }
         if let Some(id) = select.filter(|id| Some(*id) != close) {
+            if self.panes.focused != pane {
+                self.focus_group(pane, false);
+            }
             self.pdf_tabs.select_pdf(group, id);
             self.focus_pdf(ui.ctx());
             return true;
@@ -903,8 +906,8 @@ impl HeditApp {
         false
     }
 
-    pub(super) fn pdf_pane(&mut self, ui: &mut egui::Ui) -> bool {
-        let group = self.panes.focused_id();
+    pub(super) fn pdf_pane(&mut self, ui: &mut egui::Ui, pane: usize) -> bool {
+        let group = self.panes.group_id(pane);
         let Some(id) = self.pdf_tabs.active(group) else {
             return false;
         };

@@ -104,6 +104,7 @@ pub fn adjust_colors(
                 let galley = Arc::make_mut(galley);
                 for placed_row in &mut galley.rows {
                     let row = Arc::make_mut(&mut placed_row.row);
+                    row.materialize_mesh(galley.pixels_per_point);
                     for vertex in &mut row.visuals.mesh.vertices {
                         adjust_color(&mut vertex.color);
                     }

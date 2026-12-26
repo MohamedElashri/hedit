@@ -131,7 +131,7 @@ fn closing_tabs_and_splits_releases_derived_layouts() {
 
     app.select_tab(1);
     frame(&ctx, &mut app, vec![]);
-    app.workspace.close(0).unwrap();
+    app.workspace.forget(0).unwrap();
     app.sync_groups();
     assert!(!app.quality.git_base.contains_key(&id));
     app.editor_layout.activate((id, 0));
@@ -271,7 +271,6 @@ fn visible_selection_rectangles_match_eguis_original_mesh_rectangles() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn accessible_tabs_keep_full_names_selected_state_and_bounded_visible_nodes() {
     let (_dir, ctx, mut app) = app("", 100);
     let name = "A long accessible filename containing שלום and αβγ.txt";
@@ -420,7 +419,6 @@ fn profile_long_line_typing() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn accessible_word_boundaries_cover_long_identifiers_and_unicode_without_overflow() {
     for text in [
         "x".repeat(600),
@@ -453,7 +451,6 @@ fn accessible_word_boundaries_cover_long_identifiers_and_unicode_without_overflo
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn pure_rtl_accessibility_reports_direction_and_positions_from_the_right_edge() {
     let text = "שלום";
     let (_dir, ctx, mut app) = app(text, 1);
@@ -478,7 +475,6 @@ fn pure_rtl_accessibility_reports_direction_and_positions_from_the_right_edge() 
     assert!(positions.windows(2).all(|p| p[0] <= p[1]));
 }
 
-#[cfg(target_os = "macos")]
 fn assert_accessible_focus_is_reachable(out: egui::FullOutput) {
     let tree = out.platform_output.accesskit_update.unwrap();
     let root = tree.tree.unwrap().root;
@@ -511,7 +507,6 @@ fn assert_accessible_focus_is_reachable(out: egui::FullOutput) {
     );
 }
 #[test]
-#[cfg(target_os = "macos")]
 fn a_focus_request_for_a_future_widget_cannot_export_a_dangling_accessibility_id() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
@@ -532,7 +527,6 @@ fn a_focus_request_for_a_future_widget_cannot_export_a_dangling_accessibility_id
     assert_accessible_focus_is_reachable(out);
 }
 #[test]
-#[cfg(target_os = "macos")]
 fn accessibility_focus_stays_reachable_through_split_undo_busy_and_hidden_editor_states() {
     let (_dir, ctx, mut app) = app("α🦀 one\r\nשלום two\r\n", 100);
     ctx.enable_accesskit();
@@ -583,7 +577,6 @@ fn plain_arrows_collapse_rtl_selections_to_the_visual_edge_before_moving() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn native_accessibility_consumer_accepts_successive_split_undo_trees() {
     use accesskit_consumer::{NodeRef, TreeChangeHandler};
 
@@ -638,7 +631,6 @@ fn native_accessibility_consumer_accepts_successive_split_undo_trees() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn split_editor_ids_cannot_alias_the_primary_editors_accessibility_rows() {
     let (_dir, ctx, mut app) = app("first\nsecond\nthird\n", 1);
     ctx.enable_accesskit();
@@ -704,7 +696,6 @@ fn duplicate_tab_locations_refresh_on_save_as_close_and_reopen() {
     assert_eq!(app.tab_strip.label(1), "config.json · tools");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn duplicate_tabs_expose_locations_in_accessibility_and_close_labels() {
     let (_dir, ctx, mut app) = app("", 2);

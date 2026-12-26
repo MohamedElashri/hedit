@@ -1,5 +1,6 @@
 //! Visible page layout, controls and texture composition.
 use super::*;
+use crate::app::controls;
 
 impl Zoom {
     fn scale(self, available: egui::Vec2, page: [f32; 2]) -> f32 {
@@ -65,10 +66,7 @@ impl Tabs {
         let mut reload = false;
         let mut settings = false;
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(view.page > 0, egui::Button::new("Previous page"))
-                .clicked()
-            {
+            if controls::secondary_button(ui, "Previous page", view.page > 0).clicked() {
                 view.page -= 1;
                 view.within_page = 0.0;
                 view.jump = true;
@@ -90,55 +88,45 @@ impl Tabs {
                 }
                 ui.label(format!("of {count}"));
             }
-            if ui
-                .add_enabled(view.page + 1 < count, egui::Button::new("Next page"))
-                .clicked()
-            {
+            if controls::secondary_button(ui, "Next page", view.page + 1 < count).clicked() {
                 view.page += 1;
                 view.within_page = 0.0;
                 view.jump = true;
             }
             for (label, zoom) in [("Fit width", Zoom::Width), ("Fit page", Zoom::Page)] {
-                if ui.button(label).clicked() {
+                if controls::secondary_button(ui, label, true).clicked() {
                     view.zoom = zoom;
                     view.jump = true;
                     invalidate = true;
                 }
             }
             for (label, delta) in [("Zoom out", 0.8), ("Zoom in", 1.25)] {
-                if ui
-                    .add_enabled(count > 0, egui::Button::new(label))
-                    .clicked()
-                {
+                if controls::secondary_button(ui, label, count > 0).clicked() {
                     zoom_step = Some(delta);
                     view.jump = true;
                     invalidate = true;
                 }
             }
-            if ui.button("Rotate").clicked() {
+            if controls::secondary_button(ui, "Rotate", true).clicked() {
                 view.rotation = (view.rotation + 90) % 360;
                 view.jump = true;
                 invalidate = true;
             }
-            if ui.button("100%").clicked() {
+            if controls::secondary_button(ui, "100%", true).clicked() {
                 view.zoom = Zoom::Fixed(1.0);
                 view.jump = true;
                 invalidate = true;
             }
-            if ui
-                .button(if doc.error.is_some() {
-                    "Retry"
-                } else {
-                    "Reload"
-                })
-                .clicked()
-            {
-                reload = true;
-            }
+            let label = if doc.error.is_some() {
+                "Retry"
+            } else {
+                "Reload"
+            };
+            reload = controls::secondary_button(ui, label, true).clicked();
         });
         if let Some(message) = &doc.error {
             super::super::notifications::Kind::Error.inline(ui, theme, message);
-            settings = ui.button("Extension settings").clicked();
+            settings = controls::secondary_button(ui, "Extension settings", true).clicked();
         } else if doc.generation != doc.displayed {
             ui.label(if doc.displayed == 0 {
                 "Opening PDF…"

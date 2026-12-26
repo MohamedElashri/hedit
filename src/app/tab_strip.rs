@@ -2,7 +2,7 @@
 use super::*;
 use egui::Color32;
 use hedit::icons::{FileIcon, FILE_ICON_SIZE};
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 pub(super) struct TabInteraction {
     pub rect: egui::Rect,
@@ -19,23 +19,23 @@ impl HeditApp {
         ui: &mut egui::Ui,
         index: usize,
         selected: bool,
-        can_close: bool,
-        split: bool,
     ) -> TabInteraction {
+        let can_close = self.can_close_group_tab(index);
+        let split = self.panes.mode != 0;
         let buffer = &self.workspace.open[index];
         let dirty = buffer.page.info.dirty || self.notebooks.dirty(buffer.view.id);
         let label = self.tab_strip.label(index);
         let background = if selected {
-            self.theme.background
+            self.theme.selection
         } else {
-            self.theme.panel
+            self.theme.elevated
         };
         let muted = controls::readable_text(&self.theme, self.theme.muted, background);
         let button = self.tab_strip.button(
             ui,
             index,
             if selected {
-                controls::readable_text(&self.theme, self.theme.text, background)
+                controls::readable_text(&self.theme, self.theme.selection_text, background)
             } else {
                 muted
             },
@@ -46,6 +46,7 @@ impl HeditApp {
         let mut closed = false;
         let frame = egui::Frame::new()
             .fill(background.color())
+            .corner_radius(18)
             .inner_margin(egui::Margin::symmetric(10, 3))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -61,7 +62,6 @@ impl HeditApp {
                             label,
                         )
                     });
-                    #[cfg(target_os = "macos")]
                     ui.ctx().accesskit_node_builder(tab.id, |node| {
                         node.set_role(egui::accesskit::Role::Tab);
                         node.set_selected(selected);
@@ -127,11 +127,12 @@ impl HeditApp {
                 })
                 .inner
             });
-        if selected {
-            ui.painter().hline(
-                frame.response.rect.x_range(),
-                frame.response.rect.top() + 0.5,
+        if frame.inner.hovered() || frame.inner.has_focus() {
+            ui.painter().rect_stroke(
+                frame.response.rect,
+                18,
                 egui::Stroke::new(1.0, self.theme.accent.color()),
+                egui::StrokeKind::Inside,
             );
         }
         TabInteraction {
@@ -148,13 +149,30 @@ impl HeditApp {
 #[derive(Default)]
 pub(super) struct Cache {
     entries: Vec<Entry>,
+    index_by_id: HashMap<u64, usize>,
     offsets: Vec<f32>,
+    group_offsets: Vec<f32>,
     style: Option<(egui::FontId, f32, f32)>,
-    last_active: Option<(u64, usize)>,
-    last_width: f32,
+    last_active: Option<Reveal>,
     dirty: bool,
     font_refresh: u8,
     height: f32,
+}
+
+#[derive(PartialEq)]
+struct Reveal {
+    strip: egui::Id,
+    id: u64,
+    position: usize,
+    width: f32,
+    prefix: f32,
+}
+
+pub(super) struct Layout {
+    pub track: egui::Rect,
+    pub visible: std::ops::Range<usize>,
+    pub before: f32,
+    pub after: f32,
 }
 
 fn title_job(
@@ -289,6 +307,16 @@ impl Cache {
                 e.id != b.view.id || e.name != b.view.name || e.path != b.page.info.path
             }))
         .then(|| locations(workspace));
+        if locations.is_some() {
+            self.index_by_id.clear();
+            self.index_by_id.extend(
+                workspace
+                    .open
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| (b.view.id, i)),
+            );
+        }
         let mut changed = restyle || self.entries.len() != workspace.open.len() || self.dirty;
         for (i, b) in workspace.open.iter().enumerate() {
             let close = workspace.can_close(i);
@@ -402,33 +430,83 @@ impl Cache {
     pub fn label(&self, i: usize) -> &str {
         &self.entries[i].label
     }
-    pub fn offset(&self, i: usize) -> f32 {
-        self.offsets[i]
+    pub fn group_indices(&self, ids: &[u64]) -> Vec<usize> {
+        ids.iter()
+            .filter_map(|id| self.index_by_id.get(id).copied())
+            .collect()
     }
-    pub fn entry_width(&self, i: usize) -> f32 {
-        self.offsets[i + 1] - self.offsets[i]
-    }
+    #[cfg(test)]
     pub fn width(&self) -> f32 {
         self.offsets.last().copied().unwrap_or(0.0)
     }
     pub fn height(&self) -> f32 {
         self.height
     }
-    pub fn visible(&self, viewport: egui::Rect) -> std::ops::Range<usize> {
-        let first = self
-            .offsets
+    /// Positions refer to the displayed strip, which may reorder or omit workspace tabs.
+    pub fn layout(
+        &mut self,
+        ui: &mut egui::Ui,
+        viewport: egui::Rect,
+        prefix: f32,
+        extra_width: f32,
+        group: Option<&[usize]>,
+        active: Option<usize>,
+    ) -> Layout {
+        let height = self.height();
+        let mut active_position = active;
+        let offsets = if let Some(indices) = group {
+            self.group_offsets.clear();
+            self.group_offsets.push(0.0);
+            let mut width = 0.0;
+            active_position = None;
+            for (position, &index) in indices.iter().enumerate() {
+                if Some(index) == active {
+                    active_position = Some(position);
+                }
+                width += self.offsets[index + 1] - self.offsets[index];
+                self.group_offsets.push(width);
+            }
+            &self.group_offsets
+        } else {
+            &self.offsets
+        };
+        let count = offsets.len() - 1;
+        let total = offsets[count];
+        let origin = ui.cursor().min + egui::vec2(prefix, 0.0);
+        let viewport = viewport.translate(egui::vec2(-prefix, 0.0));
+        // Keep a neighboring tab on each side so scrolling can reveal it immediately.
+        let first = offsets
             .partition_point(|x| *x < viewport.left())
             .saturating_sub(2)
-            .min(self.entries.len());
-        let end =
-            (self.offsets.partition_point(|x| *x <= viewport.right()) + 1).min(self.entries.len());
-        first..end.max(first)
-    }
-    pub fn reveal(&mut self, id: u64, index: usize, width: f32) -> bool {
-        let reveal = self.last_active != Some((id, index)) || self.last_width != width;
-        self.last_active = Some((id, index));
-        self.last_width = width;
-        reveal
+            .min(count);
+        let end = (offsets.partition_point(|x| *x <= viewport.right()) + 1).clamp(first, count);
+        if let (Some(index), Some(position)) = (active, active_position) {
+            let reveal = Reveal {
+                strip: ui.scope_id(),
+                id: self.entries[index].id,
+                position,
+                width: viewport.width(),
+                prefix,
+            };
+            if self.last_active.as_ref() != Some(&reveal) {
+                ui.scroll_to_rect(
+                    egui::Rect::from_min_max(
+                        origin + egui::vec2(offsets[position], 0.0),
+                        origin + egui::vec2(offsets[position + 1], height),
+                    ),
+                    None,
+                );
+                self.last_active = Some(reveal);
+            }
+        }
+        ui.set_min_size(egui::vec2(total + extra_width, height));
+        ui.spacing_mut().item_spacing.x = 2.0;
+        Layout {
+            track: egui::Rect::from_min_size(origin, egui::vec2(total, height)),
+            visible: first..end,
+            before: offsets[first],
+            after: total - offsets[end],
+        }
     }
     pub fn measured(&mut self, i: usize, width: f32) -> bool {
         if (self.entries[i].width - width).abs() > 0.01 {
@@ -443,6 +521,46 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_layout_accounts_for_pinned_tabs_and_group_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut workspace, _) = Workspace::restore(dir.path().join("session")).unwrap();
+        for _ in 0..6 {
+            workspace.new_buffer().unwrap();
+        }
+        let ctx = egui::Context::default();
+        let _ = crate::app::tests::run_pass(&ctx, Default::default(), |ctx| {
+            egui::CentralPanel::default().show_in_context(ctx, |ui| {
+                let mut cache = Cache::default();
+                cache.sync(ui, &workspace);
+                let ids: Vec<_> = workspace.open.iter().map(|b| b.view.id).collect();
+                let indices = cache.group_indices(&ids);
+                assert_eq!(indices, [0, 1, 2, 3, 4, 5, 6]);
+                let prefix = 184.0;
+                let viewport = egui::Rect::from_min_size(
+                    egui::pos2(prefix + cache.offsets[3] + 1.0, 0.0),
+                    egui::vec2(20.0, cache.height()),
+                );
+                let single = cache.layout(ui, viewport, prefix, prefix, None, Some(0));
+                assert_eq!(single.visible, 2..5);
+                assert_eq!(single.before, cache.offsets[2]);
+                assert_eq!(single.after, cache.width() - cache.offsets[5]);
+                let split = cache.layout(ui, viewport, prefix, prefix, Some(&indices), Some(0));
+                assert_eq!(split.visible, single.visible);
+                assert_eq!(split.before, single.before);
+                assert_eq!(split.after, single.after);
+
+                let reordered = cache.group_indices(&[ids[6], ids[4], ids[0]]);
+                let _ = cache.layout(ui, viewport, prefix, prefix, Some(&reordered), Some(0));
+                assert_eq!(cache.last_active.as_ref().unwrap().position, 2);
+                let empty = cache.layout(ui, viewport, prefix, prefix, Some(&[]), None);
+                assert!(empty.visible.is_empty());
+                assert_eq!(empty.track.width(), 0.0);
+                assert_eq!(cache.last_active.as_ref().unwrap().position, 2);
+            });
+        });
+    }
 
     #[test]
     fn duplicate_names_expand_only_to_the_first_distinct_parent() {

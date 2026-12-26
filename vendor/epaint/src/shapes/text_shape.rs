@@ -133,7 +133,7 @@ impl TextShape {
             mesh_bounds,
             num_vertices: _,
             num_indices: _,
-            pixels_per_point: _,
+            pixels_per_point,
             intrinsic_size,
         } = Arc::make_mut(galley);
 
@@ -150,16 +150,19 @@ impl TextShape {
         {
             *pos *= transform.scaling;
 
+            let row = Arc::make_mut(row);
+            row.materialize_mesh(*pixels_per_point);
             let text::Row {
                 section_index_at_start: _,
                 glyphs: _, // TODO(emilk): would it make sense to transform these?
                 size,
                 visuals,
-            } = Arc::make_mut(row);
+            } = row;
 
             *size *= transform.scaling;
 
             let text::RowVisuals {
+                deferred: _,
                 mesh_cache,
                 mesh,
                 mesh_bounds,

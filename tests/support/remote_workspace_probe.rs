@@ -689,6 +689,9 @@ fn run() -> Result<(), String> {
         draft.replace(0, 0, "UNLISTED_PRIVATE_DRAFT".into(), draft.info().revision)?;
         remote.flush()?;
         let view = hedit::session::SessionView {
+            pane_views: None,
+            project_path: None,
+            recently_closed: vec![],
             open: vec![],
             closed: vec![],
             active: None,
@@ -765,6 +768,9 @@ fn run() -> Result<(), String> {
     let buffer = hedit::workspace::Buffer::new(page, None);
     editor.insert(doc)?;
     let view = hedit::session::SessionView {
+        pane_views: None,
+        project_path: None,
+        recently_closed: vec![],
         open: vec![buffer.view],
         closed: vec![],
         active: Some(1),

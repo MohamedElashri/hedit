@@ -32,6 +32,9 @@ pub(super) enum Action {
         scope: u64,
     },
     Checkpoint,
+    SaveDraftAs {
+        view: u64,
+    },
     SearchRun {
         run: u64,
     },
@@ -185,6 +188,7 @@ impl Action {
             Self::LanguageSession { .. } => "Open Language Servers",
             Self::GitLog { .. } => "Open Git output",
             Self::Checkpoint => "Retry checkpoint",
+            Self::SaveDraftAs { .. } => Command::SaveAs.label(),
             Self::SearchRun { .. } => "Open Search",
             Self::UpdateRun { .. } => "Open Updates",
         }
@@ -196,7 +200,7 @@ impl Action {
             Self::Output { .. } => Source::Build,
             Self::LanguageSession { .. } => Source::Language,
             Self::GitLog { .. } => Source::Git,
-            Self::Checkpoint => Source::Recovery,
+            Self::Checkpoint | Self::SaveDraftAs { .. } => Source::Recovery,
             Self::SearchRun { .. } => Source::Search,
             Self::UpdateRun { .. } => Source::Updates,
         }
@@ -205,7 +209,7 @@ impl Action {
     fn scope(&self) -> Scope {
         match *self {
             Self::RetrySave { view, .. } => Scope::Save(view),
-            Self::Checkpoint => Scope::Recovery,
+            Self::Checkpoint | Self::SaveDraftAs { .. } => Scope::Recovery,
             Self::Output { run } => Scope::Build(run),
             Self::GitLog { scope } => Scope::Git(scope),
             Self::LanguageSession { session } => Scope::Language(session),
@@ -238,6 +242,15 @@ impl Action {
                             .any(|buffer| buffer.view.id == *view && buffer.page.info.path == *path)
                 }
                 Self::Checkpoint => app.can_checkpoint(),
+                Self::SaveDraftAs { view } => {
+                    app.checkpoint_error.is_some()
+                        && app.workspace.remote.is_none()
+                        && app.editor_input_enabled()
+                        && !app.source_control.open
+                        && app.active().view.id == *view
+                        && (app.active().page.info.dirty || app.notebooks.dirty(*view))
+                        && app.command_enabled(Command::SaveAs)
+                }
                 _ => true,
             }
     }
@@ -256,6 +269,9 @@ impl Action {
             Self::RetrySave { .. } => response.on_disabled_hover_text(
                 "Retry when the original document is open and the editor is idle",
             ),
+            Self::SaveDraftAs { .. } => response
+                .on_hover_text(format!("Save {} to disk", app.active().view.name))
+                .on_disabled_hover_text("Select a modified local tab when the editor is idle"),
             _ if !self.current(app) => response.on_disabled_hover_text("This operation has ended"),
             _ => response,
         }
@@ -950,6 +966,12 @@ impl HeditApp {
                     self.checkpoint_error = None;
                     self.checkpoint(ctx);
                 }
+            }
+            Action::SaveDraftAs { .. } => {
+                if !action.available(self) {
+                    return;
+                }
+                self.execute(ctx, Command::SaveAs);
             }
             Action::SearchRun { .. } => self.show_search_sidebar(),
             Action::UpdateRun { .. } => self.show_updates(),

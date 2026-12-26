@@ -46,6 +46,7 @@ pub fn paint_text_selection(
     for ri in min.row..=max.row {
         let placed_row = &mut galley.rows[ri];
         let row = Arc::make_mut(&mut placed_row.row);
+        row.materialize_mesh(galley.pixels_per_point);
 
         let left = if ri == min.row {
             row.x_offset(min.column)

@@ -441,7 +441,7 @@ fn export_workbench_settings_screenshots() {
 }
 
 #[test]
-#[ignore = "writes a real checkpoint/restart/closed-note recovery demo to HEDIT_PREVIEW_DIR"]
+#[ignore = "writes a checkpoint and restart demo for an open note to HEDIT_PREVIEW_DIR"]
 fn export_readme_recovery_demo() {
     let output =
         PathBuf::from(std::env::var_os("HEDIT_PREVIEW_DIR").expect("set HEDIT_PREVIEW_DIR"));
@@ -459,17 +459,11 @@ fn export_readme_recovery_demo() {
     let index = scene.app.workspace.active;
     scene.app.workspace.open[index].set_language(Some(hedit::syntax::Language::Markdown));
     scene.app.changed();
-    let id = scene.app.active().view.id;
     assert_eq!(scene.app.active().page.text, note);
     assert!(scene.app.active().page.info.path.is_none());
     scene.save(&output, "recovery-01");
-    scene.app.execute(&scene.ctx, Command::Close);
-    assert!(scene.app.close_flow.is_some());
-    scene
-        .app
-        .choose_close(&scene.ctx, super::close::Choice::Discard);
-    assert!(scene.app.workspace.closed.iter().any(|b| b.id == id));
-    scene.save(&output, "recovery-closed");
+    scene.app.open_preferences(PreferencesPage::Recovery);
+    scene.save(&output, "recovery-02");
 
     // Drop the actual app/store, then reopen the same session from disk.
     let directory = std::mem::replace(&mut scene._directory, tempfile::tempdir().unwrap());
@@ -477,21 +471,18 @@ fn export_readme_recovery_demo() {
     drop(scene);
     let (workspace, errors) = Workspace::restore(directory.path().join("session")).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
-    let recovered_id = workspace
-        .closed
-        .iter()
-        .find(|view| view.custom_name.as_deref() == Some("Field notebook"))
-        .expect("the named unsaved note is recovered on the shelf")
-        .id;
     let mut scene = Scene::from_workspace(directory, root, workspace, false);
-    scene.app.execute(&scene.ctx, Command::Shelf);
-    scene.save(&output, "recovery-02");
-    scene.app.shelf_open = false;
-    scene.app.execute(&scene.ctx, Command::Reopen);
-    finish_app_job(&mut scene.app, &scene.ctx);
-    assert_eq!(scene.app.active().view.id, recovered_id);
+    assert_eq!(
+        scene.app.active().view.custom_name.as_deref(),
+        Some("Field notebook")
+    );
     assert_eq!(scene.app.active().page.text, note);
     assert!(scene.app.active().page.info.path.is_none());
+    assert!(scene.app.active().page.info.dirty);
+    assert_eq!(
+        scene.app.active().language(),
+        hedit::syntax::Language::Markdown
+    );
     scene.save(&output, "recovery-03");
 }
 

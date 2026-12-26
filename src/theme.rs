@@ -248,9 +248,9 @@ const BUILTINS: &[Builtin] = &[
     // background surface panel elevated border text muted accent selection selection_text
     // warning error success | comment keyword string number cuda function type constant operator property preprocessor
     Builtin { name: INK, dark: true, colors: [
-        "#1F1F1F", "#202020", "#181818", "#2D2D30", "#2B2B2B", "#D4D4D4", "#9D9D9D", "#0078D4", "#264F78", "#FFFFFF",
-        "#CCA700", "#F14C4C", "#73C991",
-        "#909090", "#C5A5D9", "#A6C88A", "#D6AA78", "#78C4CC", "#83B6DE", "#E3C68F", "#D6AA78", "#C5A5D9", "#C5A5D9", "#C5A5D9"] },
+        "#201E1B", "#302C27", "#171512", "#302C27", "#474139", "#F0E9DD", "#C5BBAF", "#F4B45D", "#6A4422", "#FFF5E2",
+        "#F2C267", "#FFAA9D", "#91CF9E",
+        "#ABA092", "#E3A5CA", "#B5CF89", "#F4A171", "#76CDC9", "#8FC5E6", "#E8C783", "#F6B598", "#D0AFE7", "#A6D4C0", "#DFA7A1"] },
     Builtin { name: "One Dark", dark: true, colors: [
         "#282C34", "#2C313A", "#21252B", "#333842", "#3E4451", "#ABB2BF", "#8B929E", "#528BFF", "#3E4451", "#E6E9EF",
         "#E5C07B", "#E06C75", "#98C379",
@@ -292,9 +292,9 @@ const BUILTINS: &[Builtin] = &[
         "#F6C177", "#EB6F92", "#9CCFD8",
         "#6E6A86", "#31748F", "#F6C177", "#EBBCBA", "#9CCFD8", "#EBBCBA", "#9CCFD8", "#EBBCBA", "#908CAA", "#C4A7E7", "#EB6F92"] },
     Builtin { name: PAPER, dark: false, colors: [
-        "#FFFFFF", "#FFFFFF", "#F3F3F3", "#ECECEC", "#E5E5E5", "#1F1F1F", "#616161", "#005FB8", "#ADD6FF", "#000000",
-        "#8B6900", "#C42B1C", "#16825D",
-        "#787878", "#7952A3", "#50782D", "#A05A2C", "#197885", "#2868A5", "#876320", "#A05A2C", "#7952A3", "#383838", "#7952A3"] },
+        "#FFFCF6", "#FFFEF9", "#F5EFE4", "#EBE5DA", "#D9D2C6", "#302C26", "#655B50", "#944600", "#FFCE8C", "#462809",
+        "#805101", "#A53330", "#216944",
+        "#72685C", "#92457E", "#536D2B", "#AB4821", "#176D73", "#286391", "#875715", "#A0424E", "#74508F", "#326656", "#9D475C"] },
     Builtin { name: "One Light", dark: false, colors: [
         "#FAFAFA", "#F0F0F1", "#EAEAEB", "#E5E5E6", "#DBDBDC", "#383A42", "#696C77", "#526FFF", "#E5E5E6", "#232324",
         "#C18401", "#E45649", "#50A14F",
@@ -519,8 +519,7 @@ impl Theme {
     }
     /// Neutral control and menu hover surface, shared across the workbench.
     pub fn hover(&self) -> Rgb {
-        // Keep neutral hover surfaces visible on both the panel and editor.
-        // Custom themes retain their elevated role whenever it is readable.
+        // Menus, the menu bar and the inset sidebar use different backgrounds.
         for step in 0..=20 {
             let t = step as f32 / 20.0;
             let hover = Rgb(std::array::from_fn(|i| {
@@ -528,6 +527,7 @@ impl Theme {
             }));
             if Self::contrast(hover, self.surface) >= 1.2
                 && Self::contrast(hover, self.panel) >= 1.2
+                && Self::contrast(hover, self.elevated) >= 1.2
                 && Self::contrast(self.text, hover) >= 3.0
             {
                 return hover;
@@ -568,8 +568,8 @@ impl Theme {
         v.selection.bg_fill = self.selection.color();
         v.selection.stroke = Stroke::new(1.0_f32, self.selection_text.color());
         v.window_stroke = Stroke::new(1.0_f32, self.border.color());
-        v.window_corner_radius = egui::CornerRadius::same(5);
-        v.menu_corner_radius = egui::CornerRadius::same(3);
+        v.window_corner_radius = egui::CornerRadius::same(14);
+        v.menu_corner_radius = egui::CornerRadius::same(10);
         v.window_shadow = egui::epaint::Shadow {
             offset: [0, 5],
             blur: 16,
@@ -596,7 +596,8 @@ impl Theme {
             w.weak_bg_fill = self.surface.color();
             w.bg_stroke = Stroke::new(1.0_f32, self.border.color());
             w.fg_stroke = Stroke::new(1.0_f32, self.text.color());
-            w.corner_radius = egui::CornerRadius::same(2);
+            w.corner_radius = egui::CornerRadius::same(8);
+            w.expansion = 0.0;
         }
         v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, self.border.color());
         v.widgets.active.bg_stroke = Stroke::new(1.0_f32, self.accent.color());
@@ -604,6 +605,7 @@ impl Theme {
         v.widgets.hovered.weak_bg_fill = self.hover().color();
         v.widgets.open.weak_bg_fill = self.hover().color();
         v.widgets.active.bg_fill = self.selection.color();
+        v.widgets.active.weak_bg_fill = self.selection.color();
         v.widgets.active.fg_stroke = Stroke::new(1.0_f32, self.selection_text.color());
         v.text_cursor.stroke = Stroke::new(1.5_f32, self.accent.color());
         style.visuals = v;

@@ -570,7 +570,6 @@ pub(super) fn visual_step(
 
 /// Correct pure RTL AccessKit runs after TextEdit built its generic LTR nodes.
 /// Positions are measured from the right edge when the run reads right to left.
-#[cfg(target_os = "macos")]
 pub(super) fn accessibility(ctx: &egui::Context, id: egui::Id, galley: &Galley, bidi: &BidiRows) {
     if ctx.accesskit_node_builder(id, |_| ()).is_none() {
         return;
@@ -591,7 +590,7 @@ pub(super) fn accessibility(ctx: &egui::Context, id: egui::Id, galley: &Galley, 
         if row.ends_with_newline {
             positions.push(row.size.x);
         }
-        // Match egui 0.37's fixed-size AccessKit text runs.
+        // Match egui's fixed-size AccessKit text runs.
         for (part, positions) in positions.chunks(u8::MAX as usize).enumerate() {
             let origin = positions[0];
             ctx.accesskit_node_builder(id.with(index).with(part), |node| {
@@ -1015,7 +1014,6 @@ fn show_field(
             let rows = 0..output.galley.rows.len();
             interact(ui, &mut output, &bidi, background, rows, look);
             output.state.clone().store(ui.ctx(), output.response.id);
-            #[cfg(target_os = "macos")]
             accessibility(ui.ctx(), output.response.id, &output.galley, &bidi);
         }
         let layout = bidi.any().then(|| (Arc::clone(&output.galley), bidi));

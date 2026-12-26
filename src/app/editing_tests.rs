@@ -323,6 +323,9 @@ fn two_key_shortcuts_run_commands_and_can_be_recorded() {
     frame(&ctx, &mut app, ctrl(Key::K));
     assert!(app.chord.is_some());
     assert!(app.notice.contains("Waiting for the second key"));
+    // Re-pressing Ctrl between strokes emits a separate modifier event.
+    frame(&ctx, &mut app, vec![key(Key::ControlLeft, Modifiers::CTRL)]);
+    assert!(app.chord.is_some());
     frame(&ctx, &mut app, ctrl(Key::U));
     assert_eq!(app.active().page.text, "ABC def\nsecond\n");
     assert!(app.chord.is_none());
@@ -362,6 +365,12 @@ fn two_key_shortcuts_run_commands_and_can_be_recorded() {
     // Recording: a second key soon after the first makes a chord.
     app.open_preferences(PreferencesPage::Keys);
     app.key_capture = Some(Command::Goto.into());
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(Key::ControlRight, Modifiers::CTRL)],
+    );
+    assert!(app.capture_first.is_none());
     frame(&ctx, &mut app, ctrl(Key::K));
     frame(&ctx, &mut app, ctrl(Key::G));
     assert_eq!(app.key_capture, None);
@@ -1758,14 +1767,15 @@ fn close_all_and_unmodified_keep_pinned_and_changed_files() {
     app.execute(&ctx, Command::CloseAll);
     assert!(app.close_flow.is_some());
     app.choose_close(&ctx, super::close::Choice::Discard);
+    finish_app_job(&mut app, &ctx);
     assert_eq!(
         app.workspace.open.iter().filter(|b| b.view.pinned).count(),
         1
     );
     assert!(app.workspace.open.iter().all(|b| b.page.text.is_empty()));
     assert!(
-        !app.workspace.closed.is_empty(),
-        "the changed file is on the shelf"
+        app.workspace.closed.is_empty() && app.workspace.recently_closed.is_empty(),
+        "discarded notes cannot be reopened"
     );
 }
 
@@ -1991,6 +2001,88 @@ fn find_shortcuts_keep_text_literal_in_regex_mode() {
     assert_eq!(app.query, "a\\.b");
     app.execute(&ctx, Command::SelectAllMatches);
     assert_eq!(app.selections().len(), 1, "axb is not a match");
+}
+
+#[test]
+fn batched_copy_uses_the_new_selection_after_typing_on_a_paged_file() {
+    let (_directory, ctx, mut app) = app_with("marker\nnext\n");
+    app.workspace.open[0].page.info.paged = true;
+    app.set_selections(vec![hedit::advanced::Selection { anchor: 0, head: 6 }]);
+    frame(&ctx, &mut app, vec![]);
+    let output = frame(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::Text("x".into()),
+            key(Key::Home, Modifiers::CTRL),
+            key(Key::End, Modifiers::SHIFT),
+            egui::Event::Copy,
+        ],
+    );
+    assert_eq!(app.active().page.text, "x\nnext\n");
+    assert_eq!(copied_texts(&output), ["x"]);
+}
+
+fn copied_texts(output: &egui::FullOutput) -> Vec<&str> {
+    output
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|command| {
+            if let egui::OutputCommand::CopyText(text) = command {
+                Some(text.as_str())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn batched_copy_and_cut_select_before_applying_the_whole_line_policy() {
+    for event in [egui::Event::Copy, egui::Event::Cut] {
+        let (_directory, ctx, mut app) = app_with("caf\u{e9}\nnext\n");
+        app.settings.copy_with_empty_selection = true;
+        app.set_selections(vec![hedit::advanced::Selection::caret(1)]);
+        frame(&ctx, &mut app, vec![]);
+        let cut = matches!(event, egui::Event::Cut);
+        let output = frame(&ctx, &mut app, vec![key(Key::End, Modifiers::SHIFT), event]);
+        assert_eq!(copied_texts(&output), ["af\u{e9}"]);
+        assert!(app.line_clip.is_none());
+        if cut {
+            assert_eq!(app.active().page.text, "c\nnext\n");
+            app.execute(&ctx, Command::Undo);
+            finish_app_job(&mut app, &ctx);
+        }
+        assert_eq!(app.active().page.text, "caf\u{e9}\nnext\n");
+    }
+}
+
+#[test]
+fn batched_copy_keeps_source_tabs_instead_of_display_spaces() {
+    let (_directory, ctx, mut app) = app_with("a\tb");
+    app.set_selections(vec![hedit::advanced::Selection { anchor: 0, head: 3 }]);
+    frame(&ctx, &mut app, vec![]);
+    let output = frame(
+        &ctx,
+        &mut app,
+        vec![key(Key::A, Modifiers::COMMAND), egui::Event::Copy],
+    );
+    assert_eq!(copied_texts(&output), ["a\tb"]);
+}
+
+#[test]
+fn batched_cut_cannot_remove_read_only_text() {
+    let (_directory, ctx, mut app) = app_with("keep\n");
+    app.set_selections(vec![hedit::advanced::Selection { anchor: 0, head: 2 }]);
+    frame(&ctx, &mut app, vec![]);
+    app.workspace.open[0].follow = true;
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(Key::A, Modifiers::COMMAND), egui::Event::Cut],
+    );
+    assert_eq!(app.active().page.text, "keep\n");
 }
 
 #[test]

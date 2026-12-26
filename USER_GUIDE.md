@@ -119,6 +119,7 @@ Choose **Restart hedit** after installation or **Later** to keep working.
 | --- | --- |
 | Create or name a note | **Ctrl+N**; **File → Name unsaved file…** gives it a title |
 | Open | **Ctrl+O**, drag files/folders into the window, or `hedit .` |
+| Save the active file | Press **Ctrl+S** or use **Save** at the right of the menu bar when space allows. The button highlights unsaved changes. |
 | Switch files | **Ctrl+P** searches; **Ctrl+Tab** visits recent tabs; **Ctrl+PageUp/PageDown** steps through tabs |
 | Organize tabs | Drag to reorder; right-click to pin, copy a path, reveal, or close other tabs |
 | Preview a file | Single-click in the sidebar; double-click, pin, or edit to keep it |
@@ -132,11 +133,16 @@ Choose **Restart hedit** after installation or **Later** to keep working.
 | --- | --- |
 | Dot on a tab | The file has unsaved changes. |
 | **Cancel opening** | Cancels a background open. Esc also works after dismissing overlays. Typing or switching tabs while it loads keeps it from taking focus. |
-| **Save**, **Don't Save**, **Cancel** | Closing a modified tab asks what to do. Don't Save reopens a disk file from disk. Untitled text stays in **Closed Files**. |
-| **Closed Files** | Keeps about 50 entries and retains unsaved notes beyond that limit. Empty untitled notes are discarded. |
+| **Save**, **Discard**, **Cancel** | Closing the last view of a modified local file or a nonempty note asks what to do. **Save** writes the file. **Discard** drops the edits and closes the tab. **Cancel** keeps it open. |
+| **Closed files** | Lists the last 10 distinct local file paths. Reopening reads the current file from disk. You cannot reopen a discarded untitled note. |
 
-Quitting keeps tabs and edits in recovery. A failed checkpoint keeps the window
-open. Windows share settings, key bindings, snippets, macros, and themes.
+The close prompt starts on **Save**. Use **Tab** or **Shift+Tab** to move
+between actions, **Enter** to choose the focused action, or **Esc** to keep
+editing. In **Close all**, release the key before answering the next prompt.
+
+Leave a draft open when you quit to keep it for the next session. A failed
+checkpoint keeps the window open. Windows share settings, key bindings,
+snippets, macros, and themes.
 
 | Project or file setting | Where |
 | --- | --- |
@@ -145,6 +151,15 @@ open. Windows share settings, key bindings, snippets, macros, and themes.
 | Defaults and language overrides | **Project settings…** offers GUI and JSON views. **Save settings** applies a valid draft. `.editorconfig` can override project settings. |
 | Encoding | UTF-8 and BOM-marked UTF-16 open directly. **File → File encoding…** reopens or saves other supported encodings. Unrepresentable text and binary files are refused. |
 | Line endings | **Edit → Line endings** converts LF and CRLF. |
+
+When you switch projects, hedit keeps the outgoing project's drafts in that
+window's private session. If you open a project with no project active, your
+unsaved files and named notes stay open alongside the project's tabs.
+
+After an upgrade from an older session without a project path, the restored
+tabs open outside the project. The same applies if hedit had to use a backup
+or could only restore some drafts. Reopen the project in that window to see
+its private drafts. If you see two versions, compare them before closing either.
 
 Hedit can read older adjacent workspace files when the current session has no
 snapshot for the project. The next checkpoint writes to the local recovery
@@ -287,8 +302,8 @@ See the [developer guide](DEVELOPER_GUIDE.md#ssh-architecture-and-testing) for h
 
 ## Editing
 
-Use **Edit** or right-click the text for editing commands. Undo and redo survive
-restarts for fully loaded files.
+Use **Edit** or right-click the text for editing commands. Each local tab
+starts with an empty Undo and Redo history after a restart.
 
 | Task | Shortcut or menu |
 | --- | --- |
@@ -695,8 +710,8 @@ Mini Diff can read the stored HEAD version before trust is granted.
 | Branches | Select the branch name in the status bar to switch or create a branch. Use **More Actions > Branch** to create a branch from another reference or manage branches. Remove linked worktrees from **Worktrees**. Worktree management is available locally with Git 2.36 or later. |
 | Remotes | Use the status bar to publish or sync. Sync pulls with fast-forward only, then pushes. **More Actions** includes Fetch, Fetch (Prune), Pull from, Pull (Rebase), Push, and Add Remote. Use the graph to see incoming and outgoing commits. Open **Reconcile with upstream** to review divergent branches and choose merge or rebase. |
 | History | Select a commit in **Source Control Graph** to expand its changed files, then select a file to open its diff. Double-click the commit or choose **Open Commit Details** from its context menu for the full message and multi-file review. Hover over the commit to see its author, date, and references. Expand **Timeline** in Explorer for the active file's Git commits and local saved versions. Click an editor gutter change marker to preview a hunk. Right-click in the editor and select **Show Inline Git Blame** to see commit attribution on the current line. |
-| Stashes | **More Actions > Stash** can save tracked changes, include untracked files, or save only staged changes (Git 2.35 or later). Preview a stash before applying, popping, or dropping it. **Apply** keeps the stash. **Pop** removes it after a successful apply. |
-| Discard and undo | Click **Discard Changes** next to **Stage Changes** on a tracked working file, or select changed lines in its diff to discard only those lines. Hedit backs up the file before applying a confirmed discard. **Undo Last Commit** leaves the changes staged, including when undoing the first commit on a branch. |
+| Stashes | **Stash options** in the Stashes view and **More Actions > Stash** can save tracked changes, include untracked files, or save only staged changes (Git 2.35 or later). Preview a stash before applying, popping, or dropping it. **Apply** keeps the stash. **Pop** removes it after a successful apply. |
+| Discard and undo | Click **Discard Changes** next to **Stage Changes** on a tracked working file, or select changed lines in its diff to discard only those lines. The confirmation starts on **Cancel**. Hedit backs up the file before applying a confirmed discard. **Undo Last Commit** leaves the changes staged, including when undoing the first commit on a branch. |
 | Repositories | Use **More Actions** to open or clone a repository. Expand **Repositories** to see changes from open repositories and select a file to switch to its diff. Removing the last attached folder for a repository closes its repository view. Open files and commit drafts are kept. |
 
 <!-- docs-screenshot docs/images/git.png | Source Control with a syntax-colored file diff -->
@@ -795,8 +810,9 @@ jump to the source. Edits in the source update the table.
 | Activity bar | Open Files, Source Control, Find in files, Remote Explorer, or Settings. Click the active sidebar icon to hide that view. Turn off `show_activity_bar` for the text switcher. |
 
 The status bar shows position, selected characters and lines, indentation, line
-endings, encoding, syntax, and recovery. Open **Status** in narrow windows to
-reach secondary actions. Select the recovery indicator for recovery settings.
+endings, encoding, syntax, and recovery. In narrow windows the menus and
+status controls can wrap to a second row. Open **Status** to reach secondary
+actions. Select the recovery indicator for recovery settings.
 
 **View → Editor → Show sticky scope** keeps the enclosing declaration or
 Markdown heading above the visible source while you scroll. Click it to jump
@@ -818,13 +834,23 @@ tabs. Recovery keeps the documents and view positions.
 
 | Need | Use |
 | --- | --- |
-| Browse a file over 2 MiB | **Start**, **Previous**, **Next**, or **End**. Pages are about 256 KiB. |
-| Find text or go to a line | Find and **Go to line** can use the whole file. Regex, case-insensitive, and whole-word Find work in paged files. Advanced Find uses temporary disk space for a search snapshot. |
+| Browse a file over 2 MiB | Scroll with the mouse wheel or use **Page Up** and **Page Down** to cross page boundaries. **Start**, **Previous**, **Next**, and **End** move between pages of about 256 KiB. |
+| Find text or go to a line | Find and **Go to line** can use the whole file. Plain case-sensitive Find reads in blocks in either direction. Regex, case-insensitive, whole-word and selection-only Find use temporary disk space for a search snapshot. |
 | Follow a log | **View → Follow log (read only)** follows the end of a saved file. |
 | Handle an outside change | Clean files reload. For a modified file, **Compare changes…** keeps replaced editor text in Undo. |
 
-Paged files support a subset of editor commands. Multiple cursors, code
-folding, and Markdown preview require a fully loaded file.
+Automatic paging works with the text editor focused, no text selected, and
+the file open in only one editor group. Use the page buttons when viewing
+the same file in multiple groups. Multiple cursors, code folding, and
+Markdown preview require a fully loaded file.
+
+If an edit takes a file over 2 MiB, it stays in paged mode even after
+Undo. Undo and Redo return to the page containing the saved caret. Only
+the part of a selection on that page can be shown.
+
+After you save a paged file, hedit reopens it from disk on restart. Unsaved
+paged edits still need a private recovery copy, which can require as much
+disk space as the original file.
 
 ## Settings
 
@@ -924,8 +950,9 @@ clear the approval, then install the viewer again.
 
 **Preferences → Color theme…** previews built-in/custom themes; Enter keeps one,
 Esc restores the previous choice. **Settings → Appearance** has a gallery and
-system light/dark following with a separate theme for each. Hedit Ink and Hedit
-Paper are defaults; [palette credits](assets/licenses/theme-palettes.md) cover
+system light/dark following with a separate theme for each. The defaults pair
+amber accents with a dark espresso background in Hedit Ink and a light ivory
+background in Hedit Paper. The [palette credits](assets/licenses/theme-palettes.md) cover
 additional themes.
 
 <!-- docs-screenshot docs/images/themes.png | Appearance settings with built-in theme previews -->
@@ -1070,21 +1097,29 @@ edit and leaves saving to you. History holds up to 20 versions per file, with a
 If the history store stays busy, Hedit finishes saving the file and skips the
 history snapshot.
 
-Recovery checkpoints keep tabs, unsaved notes, and fully loaded undo history.
-They run every few seconds. A power loss can interrupt the latest checkpoint.
-Save important work to write the source file. Closing waits for a final
-checkpoint. [SSH recovery](#privacy-and-recovery) lives on the host.
+Recovery checkpoints keep open tabs and unsaved edits. While you work, hedit
+checks for changes every few seconds. Quitting waits for a completed
+checkpoint. After a crash or power loss, edits since the last completed
+checkpoint can be lost. Use **Save** to write changes to the source file.
+
+When you return, hedit opens clean local files from disk. Split views of the
+same document keep their own cursors, selections, folds and scroll positions.
+Local Undo starts fresh. If you upgrade from
+a version that kept unsaved notes in **Closed files**, those drafts open as
+tabs so you can save or discard them. [SSH recovery](#privacy-and-recovery)
+and remote Undo stay on the host.
+
 Explorer protects the active local recovery directory, its contents, and folders
 that contain it from rename, move, duplicate, trash, and delete actions.
 
 | Situation | What to do |
 | --- | --- |
-| Recovery dot says **Pending** or **Checkpointing** | Wait for **Up to date**. |
-| Checkpoint fails | Keep hedit open. Fix disk space or permissions, then choose **Retry checkpoint**. |
-| A tab is missing | Check open tabs, **Ctrl+P**, **Closed Files**, and the session you launched. |
-| The latest recovery is unreadable | hedit tries the previous copy and keeps `preserved-*` data. Damaged undo can be dropped with a warning while text survives. |
+| Check the last session write | Select **Recovery** in the status bar to see the last completed checkpoint. |
+| Local checkpoint fails | Keep hedit open. Select each modified tab and use **Save as...** in the alert to save it somewhere writable. After fixing disk space or permissions, choose **Retry checkpoint**. Both actions are also in **Notifications**. |
+| A tab is missing | Check open tabs, **Ctrl+P**, and the project and session you launched. For a saved file, try **File → Browse closed files…**. |
+| The latest recovery is unreadable | hedit tries the previous copy and keeps `preserved-*` data for manual recovery. |
 
-<!-- docs-screenshot docs/images/recovery.png | Closed Files with an unsaved note available to reopen -->
+<!-- docs-screenshot docs/images/recovery.png | Open Markdown draft restored after restarting hedit -->
 
 | Platform | Default local session |
 | --- | --- |
