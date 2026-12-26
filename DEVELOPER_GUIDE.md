@@ -1,93 +1,52 @@
 # hedit developer guide
 
-Build, test, and release hedit. Features and shortcuts live in the
-[user guide](USER_GUIDE.md), which is also bundled as offline help.
+[Build](#build-and-install) · [Test](#checks) · [Find code](#code-map) ·
+[Package and release](#packaging-and-releases) · [User guide](USER_GUIDE.md)
 
 ## Build and install
 
-Requirements: Rust 1.99+, C compiler, Git, GNU Make, Python 3.11+. CI pins
-Rust 1.99.1 and Python 3.12. Linux needs X11/Wayland and OpenGL at runtime,
-without their development headers. The UI is native Rust; no webview or Node.js.
+Use Rust 1.99+, a C compiler, Git, GNU Make, and Python 3.11+. CI pins
+Rust 1.99.1 and Python 3.12. Linux needs X11 or Wayland and OpenGL at runtime.
+Apple Silicon builds require Xcode tools.
 
-```sh
-make dev
-make run ARGS='--session-dir /tmp/hedit-dev'
-make build
-make install                         # Linux: ~/.local; override PREFIX or DESTDIR
-cargo build --locked --workspace --no-default-features  # omit terminal and Zig
-cargo build --release --locked -p hedit-remote
-```
+| Task | Command |
+| --- | --- |
+| Build and run locally | `make dev` or `make run ARGS='--session-dir /tmp/hedit-dev'` |
+| Optimized build | `make build` |
+| Install on Linux | `make install` to `~/.local` by default. Override `PREFIX` or `DESTDIR`. |
+| Omit the terminal and Zig | `cargo build --locked --workspace --no-default-features` |
+| Build only the SSH helper | `cargo build --locked --release -p hedit-remote` |
 
-`make dev` and `make build` include the PDF viewer worker. On macOS these
-commands run on Apple Silicon and require Xcode tools.
-Plain Cargo builds include the worker when `HEDIT_BUNDLED_PDF` points to a
-[staged worker and manifest](docs/extensions.md#package-the-pdf-viewer).
+| Build dependency | Setup |
+| --- | --- |
+| PDF worker | Included by `make dev` and `make build`. For plain Cargo set `HEDIT_BUNDLED_PDF` to the [staged worker and manifest](docs/extensions.md#package-the-pdf-viewer). |
+| Terminal | Default builds use Ghostty with Zig 0.15.2. Setup uses pip and `target/ghostty-toolchain` (`RUNNER_TEMP` in CI). Override `ZIG` or `PYTHON`. For offline builds use `GHOSTTY_SOURCE_DIR` and `GHOSTTY_ZIG_SYSTEM_DIR`. [Ghostty build options](https://github.com/Uzaaft/libghostty-rs#building) |
 
-Default builds include the opt-in terminal. Ghostty needs Zig 0.15.2; Cargo finds
-it or installs an isolated copy under `target/ghostty-toolchain` (`RUNNER_TEMP` in
-CI). Override with `ZIG` or select the setup interpreter with `PYTHON`. First setup
-needs network access and pip. Offline builds can supply `GHOSTTY_SOURCE_DIR` and
-`GHOSTTY_ZIG_SYSTEM_DIR`; see the [bindings build instructions](https://github.com/Uzaaft/libghostty-rs#building).
-
-The launcher returns once the window is ready. It opens the session's
-`hedit.log` as a regular file before reading stdin. The child writes diagnostics
-there. Isolate GUI tests with a fresh session and temporary XDG config, data,
-cache, and state roots.
+Use a fresh session and temporary XDG config, data, cache, and state roots
+for GUI tests. Launch failures go to `hedit.log` in the session directory.
+See [macOS builds](#macos-builds) for the temporary home variables.
 
 ## Build storage and cleanup
 
-Development and test builds keep file/line backtraces and disable incremental
-compilation to limit disk growth. Full variable/type debugging is opt-in:
+| Need | Use |
+| --- | --- |
+| Full debugger symbols | `make run PROFILE=debugging` |
+| Incremental builds | `CARGO_INCREMENTAL=1 make dev`. The default keeps file/line backtraces and limits disk use. |
+| Reuse intermediates across worktrees | `make dev SHARED_BUILD=1`. Keep the toolchain, profile, and features consistent. |
+| Reuse intermediates with direct Cargo | Set `CARGO_BUILD_BUILD_DIR` from `python3 scripts/build-storage.py shared-dir`. Leave final outputs and fixtures in each worktree. |
+| Inspect usage | `make build-space` |
+| Clean this worktree | `make clean-incremental`, `make clean-dev`, `make clean-release`, or `make clean`. |
+| Preview or clean multiple worktrees | `make clean-worktrees`. Add `CLEAN_KIND=incremental` to narrow the scope and `APPLY=1` to remove files. |
+| Clean shared intermediates | `make clean-shared APPLY=1` |
 
-```sh
-make dev
-make run PROFILE=debugging
-make dev SHARED_BUILD=1
-```
-
-`SHARED_BUILD=1` shares Cargo intermediates in the primary checkout's
-`target/cargo-build/` across worktrees. Final executables, signed helpers, test
-fixtures and reports stay in each worktree. Cargo serializes builds that use the
-same cache. Use the same toolchain, profile and feature set to maximize reuse.
-For direct Cargo commands, set `CARGO_BUILD_BUILD_DIR` to the path printed by
-`python3 scripts/build-storage.py shared-dir`; avoid sharing the entire target
-directory, which also contains worktree-specific fixtures and reports.
-
-```sh
-make build-space                              # All registered worktrees
-make clean-incremental                        # Keep compiled dependencies
-make clean-dev                                # Discard dev/test compiler output
-make clean-release                            # Discard release output
-make clean                                    # Both, in the current worktree
-make clean-worktrees                          # Preview all compiler output
-make clean-worktrees CLEAN_KIND=incremental APPLY=1
-make clean-worktrees APPLY=1                   # Discard all worktree compiler output
-make clean-shared APPLY=1                      # Discard shared intermediates
-```
-
-Cleanup retains downloaded toolchains, diagnostics/fuzz/recovery evidence, release
-validation downloads, source and installed files. It refuses busy Cargo profiles
-and symlinked cleanup directories. Broad cleanup defaults to a preview. Explicit
-external caches can be inspected/cleaned with `scripts/build-storage.py --target-dir`.
-Plain `cargo clean` still removes the entire target tree, including those retained
-tools and reports. Review retained validation directories separately when retiring
-an investigation; they are not automatically deleted.
-
-Disabling incremental compilation trades some edit/rebuild speed for disk space.
-Use `CARGO_INCREMENTAL=1 make dev` when that cache is worthwhile, then clear it
-afterwards. Routine editor builds use the host architecture. `make macos`
-builds the Apple Silicon release. Prefer focused crate tests while iterating,
-and run the full platform checks before submitting application changes.
+Make cleanup keeps toolchains and validation reports. `cargo clean` removes
+all of `target/`, including those files.
 
 ## Checks
 
-Run `make static`, `make clippy`, and the test target for your platform before
-submitting changes. On Linux, `make ci` also verifies release packaging and
-installation. Use `make test-macos` on macOS; the Windows workflow runs native
-MSVC tests and portable-package checks.
-CI runs for pull requests and pushes to `main`; use workflow dispatch to
-validate another branch before opening a PR. Release workflows retain their
-required platform checks.
+Run `make static`, `make clippy`, and the platform test target. Linux `make ci`
+also checks packaging and installation. The Windows workflow runs native MSVC
+and extracted-package tests.
 
 | Command | Scope |
 | --- | --- |
@@ -102,17 +61,13 @@ required platform checks.
 | `make workflow-lint` | Actions checks; requires `actionlint` |
 | `make help` | Targets and overrides |
 
-Ignored tests are profiles, native checks, or preview exports; read their ignore
-reasons. Keep timing runs separate from builds/heavy I/O. Headless frame timings
-are not display latency. To reproduce the CPU profiles for 1/100/1,000 tabs,
-40,000-line documents, long lines, selections, and split panes:
+Ignored tests state their requirements. Run CPU profiles with builds idle and
+record the hardware, OS, toolchain, and build. These warm frame measurements
+exclude display latency.
 
 ```sh
-cargo test --locked --release --bin hedit profile_workspace_interaction -- --ignored --nocapture --test-threads=1
+CARGO_BUILD_JOBS=4 cargo test --locked --release --bin hedit profile_workspace_interaction -- --ignored --nocapture --test-threads=1
 ```
-
-Record the date, hardware, OS, toolchain, and build alongside results. Report these as warm
-CPU frame measurements; use the native diagnostics below for CPU/GPU traces.
 
 ### Screenshots
 
@@ -122,18 +77,11 @@ On Linux/macOS, install OpenSSH server/client/keygen and FFmpeg, then run:
 python3 scripts/export-readme.py --work-dir /path/to/private/hedit-images
 ```
 
-Use a private fixture parent on a supported durable filesystem, as for the live
-SSH tests below; `HEDIT_REMOTE_LIVE_DIR` also selects it. `CARGO` can select a
-toolchain, and `--output-dir` previews outside `docs/images/`. The script builds
-the helper and terminal-enabled editor tests, starts a loopback-only SSH server
-with disposable keys, exports the gallery, and removes the SSH fixture.
-
-Images render real app frames from an Atlas sample project. The recovery demo
-checkpoints an open note, drops the app, and verifies its text and title after
-restoring the session from disk. SSH uses
-host durability receipts and ephemeral documents. Keep these assertions and
-inspect all exported images, the animation, and the README layout. Keep personal
-paths and workspace content out of fixtures.
+Use private durable storage as for the [live SSH tests](#ssh-architecture-and-testing).
+`HEDIT_REMOTE_LIVE_DIR` also selects it. `CARGO` selects a toolchain and
+`--output-dir` previews outside `docs/images/`. The script starts a disposable
+loopback SSH server, renders sample app frames, and verifies that the recovery
+demo restores its draft. Inspect the exported images and animation.
 
 ### Native frame diagnostics
 
@@ -145,118 +93,57 @@ and display latency. Keep collection/file I/O off the UI thread.
 
 ### Desktop accessibility
 
-The Linux and macOS builds use eframe's AccessKit bridge. Let the desktop
-request the accessibility tree. Only headless tests call `enable_accesskit`
-directly. The editor exposes the loaded page of a large file.
-
-Run the focus and naming checks with the native tree consumer.
+Linux and macOS use eframe's AccessKit bridge. A desktop consumer requests
+the tree. Headless tests call `enable_accesskit`. Paged files expose the loaded page.
 
 ```sh
 CARGO_BUILD_JOBS=4 cargo test --locked --no-default-features --bin hedit -- accessibility_tests:: regression_tests::
 ```
 
-For a Linux desktop check, use a temporary profile, a synthetic document
-and Orca on a private D-Bus session. Open Find, then Settings and Notifications.
-Check the names of all three inputs. Escape should return to the opener.
-Edit the file, press Ctrl+W and check that the dialog names the document.
-Tab from Save to Discard to Cancel. Cancel must return to the edited text.
-Repeat with accessibility enabled after launch. Keep screen reader logs
-private because they can include document contents.
+Use a temporary profile, synthetic text, and Orca on a private D-Bus session
+for Linux desktop checks. Keep screen-reader logs private.
 
-For speech checks, start Orca with speech enabled before launching hedit.
-Use a private PulseAudio null sink and monitor that sink for playback.
-Check both the words Orca sends to Speech Dispatcher and non-silent audio
-on first focus. With the terminal enabled, switch between two shells.
-Expect one title per switch. The Linux terminal exposes only the selected
-tab title as readable text. Never include shell input or output.
+| Check | Expected |
+| --- | --- |
+| Find → Settings → Notifications | Distinct names and focus returns to each opener on Escape. |
+| Close a modified file | The dialog names the file. Tab reaches Save, Discard, and Cancel. Cancel returns to the editor. |
+| Start Orca after hedit | The accessibility tree initializes on demand. |
+| First focus and shell tab switches | Orca announces the selected terminal title once. Use a private PulseAudio null sink and Speech Dispatcher logs to verify speech. |
 
 ### Linux input methods
 
-The source editor paints the input method's pending text separately from
-the document. Only the commit enters the regular editing path. A cancelled
-composition must leave the selection, Undo and saved draft unchanged.
-Run the headless checks with
+Only confirmed composition text enters the buffer. With IBus on isolated X11,
+set `XMODIFIERS=@im=ibus`. On native Wayland, use a compositor with
+text-input-v3. Test a file containing a literal tab and repeat on a paged file.
+
+| Exercise | Verify |
+| --- | --- |
+| Select text, press Ctrl+Shift+U, type `e9`, then Escape | Text and selection survive. |
+| Repeat with Enter, or commit a Wubi phrase | One Undo restores the original. Check Redo, clipboard, accessibility, and disk bytes. |
+| Type Arabic, a combining mark, and a supplementary character | Direct commits reach the buffer. The tab occupies one accessible character. |
+| Change focus, switch tabs, save, or quit during composition | Only committed edits survive restart. Local Undo starts fresh. |
 
 ```sh
 CARGO_BUILD_JOBS=4 cargo test --locked --no-default-features --bin hedit -- rtl_tests accessibility_tests
 ```
 
-In an isolated X11 session, start IBus with XIM enabled and launch the
-editor with `XMODIFIERS=@im=ibus`. Use a file containing a literal tab
-between `alpha` and `beta`. Repeat the editing check on a file over 2 MiB.
-
-1. Select the first two characters. Press Ctrl+Shift+U, type `e9` and
-   cancel with Escape. Check the original selection and text. Repeat with
-   Enter, then Undo and Redo once each. Verify the clipboard, AT-SPI text
-   and saved bytes. The tab occupies one accessible character.
-2. With Wubi, cancel a candidate and then commit a phrase. One Undo should
-   restore the original text. Check direct commits without preedit, Arabic,
-   a combining mark and a supplementary character.
-3. Type a normal character and start composing again. Use the pointer to
-   move the caret, change tabs, open Find, save or quit in separate trials.
-   Verify only committed edits survive a restart and Undo starts fresh.
-4. Repeat cancellation, commit, Undo, focus transfer and a clipboard check
-   on native Wayland. Verify the compositor uses text-input-v3 and that
-   the window is a native Wayland client. Use temporary profiles for the
-   compositor, input method and editor.
-
 ### Large-file opening
 
-The editor displays the active page. Opening a large file at the start
-reads a bounded part of the file.
+| Path | Contract |
+| --- | --- |
+| Opening | `Document::page_at_location` maps one-based lines and UTF-16 columns to a page and caret. `Page::cursor_at` converts absolute byte offsets. Source changes invalidate cached line offsets. |
+| Editing | Use `Workspace::commit_page_edit` so edits survive a changed local source. |
+| Paging | `src/app/page_turn.rs` reads neighbors on a worker. Discard results after changes to the document, revision, page, caret, scroll position, or group. |
+| Layout | Split blocks at paragraphs. Keep the bundled Hack ASCII fast path covered by shaping parity tests. Call `Row::materialize_mesh` before changing deferred vertices. |
+| Find | Plain case-sensitive Find uses block reads. Regex, case-insensitive, whole-word, and selection-only queries can need a temporary snapshot. |
 
-The editor splits large pages at paragraph boundaries. For runs of at
-least 4096 printable ASCII bytes in bundled Hack, epaint shapes the 95
-printable characters once per run and reuses their metrics. The renderer
-test compares every pair against full shaping, including fractional
-spacing and wrapping. Keep that test when updating the bundled fonts.
-Other fonts and scripts still use full shaping.
-
-Plain unwrapped ASCII blocks defer triangles for rows shorter than 512
-glyphs or at least 16,384 glyphs. Intermediate rows keep their spatial
-index. Materialize a deferred row before mutating its vertices. Keep
-deferred and ordinary layouts separate in the paragraph cache.
-
-The GUI passes a path and optional location to a bounded open worker.
-`Document::page_at_location` returns the page and its character cursor.
-Line and column are one-based, with UTF-16 columns. `Page::cursor_at`
-converts absolute document byte offsets. Keep these conversions in
-`hedit-core` so frontends can use the same paged engine. Apply widget
-edits through `Workspace::commit_page_edit` to preserve the edited page
-if a local disk source changes.
-
-`src/app/page_turn.rs` loads adjacent pages for wheel and Page Up/Down
-navigation at the edge of a focused editor. A selection or another group
-showing the same document disables automatic paging. Ignore stale results
-when the document, revision, page, cursor, scroll position, or group changes.
-For repeated line jumps, a paged document keeps 64 recent line starts
-and up to 1,024 evenly spaced checkpoints from blocks already read.
-It checks the source before and after each lookup and drops old offsets
-on a revision change. The first jump can still scan the whole prefix.
-
-Plain case-sensitive Find on a paged document uses the same block reader
-in both directions. Next stops at the requested match. Previous counts
-all matches and wraps to the last one if needed. Both check cancellation
-between blocks. Regex, whole-word, case-insensitive and selection-only
-queries still use a temporary snapshot for matches across boundaries.
-
-To time the engine separately from the desktop, run the following command
-with a file size in MiB. The example uses temporary files, verifies each
-jump and search, and times two draft snapshots. The first protects the
-original file. The second follows 256 adjacent single-character edits.
-It reports new recovery files and checks both drafts before saving and
-reopening the file. Allow three times the file size in free space.
-Snapshot timings exclude session manifest publication and the GUI.
+The engine example measures jumps, search, draft snapshots, and save in a
+temporary directory. The size is in MiB. Allow three times that size in free
+space. On Linux, use a reflink-capable `TMPDIR` and trace `FICLONE` and `fsync`
+in a separate run.
 
 ```sh
 CARGO_BUILD_JOBS=4 cargo run --locked --release -p hedit-core --example large_file -- 1024
-```
-
-To exercise Linux file cloning, set `TMPDIR` to a private directory on
-a filesystem with reflink support. Check for a successful `FICLONE` and
-`fsync` on the same recovery file in a separate traced run.
-
-```sh
 strace -y -e trace=ioctl,fsync target/release/examples/large_file 100
 ```
 
@@ -282,32 +169,22 @@ for consistent focus/Escape. Help resolves only explicitly bundled documents.
 
 ## Local session recovery
 
-`src/session.rs` checkpoints open tabs and unsaved content. Clean local files
-reopen from disk. Undo and redo live in the running document. Older closed
-drafts migrate to open tabs, and a legacy clean copy becomes a draft if its
-disk version changed or disappeared. Preserve the previous manifest and any
-unrestored recovery sources on failure. Save the split layout with the
-session and remap document IDs on restore. Single-group layouts use the
-open tab order and cursor positions directly. Read older layouts from
-GUI preferences only when a session has no layout.
+```text
+ open tabs and views ──▶ session manifest ──▶ restore tabs and remap view IDs
+ unsaved content ─────▶ private draft files ─▶ recover text
+ clean file path ───────────────────────────▶ reopen from disk
+```
 
-Restore project ownership from the same manifest as the tabs. The project
-path in window preferences only identifies which settings can be reused.
-Leave the project detached after a fallback or incomplete restore so the
-next checkpoint cannot overwrite a more complete private project snapshot.
+| Condition | Invariant |
+| --- | --- |
+| Checkpoint or restore fails | Keep the prior manifest and any unread recovery sources. Move older closed drafts into open tabs. |
+| Recover project tabs | The same manifest owns tabs and project identity. Detach after a fallback or incomplete restore to protect the private project snapshot. |
+| Discard a draft | Keep it live until both the private project snapshot and session checkpoint record the discard. |
+| Reuse a draft source | Verify file identity, size, and modification time. Keep data and directory syncs even when sharing immutable sources. |
+| Reopen a closed local file | Read current disk text. The last 10 distinct paths are navigation history. Undo and Redo live in the running document. |
 
-In `src/app/close.rs`, keep the live draft until the private project snapshot
-and session checkpoint have recorded an explicit discard. Local closed-file
-history holds the last 10 distinct paths. Reopen reads the existing file into
-a new document. Quitting checkpoints the open tabs. SSH workspaces use the
-host journal and their own closed documents.
-
-The piece table combines adjacent typing into runs of at most 4 KiB.
-Each edit still gets its own undo step. Checkpoints share immutable sources
-with the editor and can reuse private copies referenced by the previous
-manifest for tabs that remain open. Check the stored file identity, size
-and modification time before reusing those copies. Keep the original data
-sync and directory sync steps when changing how many files are written.
+`src/session.rs` checkpoints local tabs. `src/app/close.rs` handles close and
+discard. SSH recovery uses the host journal.
 
 ## Rules to keep
 
@@ -344,18 +221,15 @@ authority, platform enforcement, resource limits and residual risks.
 | `hedit-broker` | Reviewed workspace/network/native effects, recoverable edits and persistent LSP ownership |
 | Editor extension modules | Installation, consent, previews, save bindings, scheduling and native result UI |
 
-The parent establishes isolation before delivering text, and workers verify
-their confinement before reading a request. Each callback uses a fresh Lua VM.
-Scoped callbacks request typed broker operations; Lua has no ambient filesystem,
-network, process or editor-internal access. A native LSP process can persist
-within its approved source/document lifetime and finite budgets.
+```text
+editor consent → isolated worker → typed broker request → reviewed effect
+```
 
-Worker failures carry fixed status codes; arbitrary Lua errors and native
-stderr do not reach the editor. Authorization and command workers publish their
-results before waking the event loop. The UI never waits for plugin IPC,
-filesystem/network work or process termination. Consent is bound to reviewed
-source bytes and capabilities; publication and effects recheck current policy
-and document identity.
+Establish and verify confinement before sending input. Lua callbacks use fresh
+VMs, with no ambient filesystem, network, process, or editor access. Native LSP
+services can persist for an approved source and document lifetime. Keep IPC off
+the UI thread and recheck source identity and permissions before publishing.
+Workers return fixed failure codes.
 
 On macOS, `make dev`, `make build` and `make run` prepare the signed Lua helper.
 After a custom Cargo build, run:
@@ -388,74 +262,32 @@ smoke tests still cover presentation, clipboard, dialogs and accessibility.
 
 ## SSH architecture and testing
 
-Managed SSH connections use a bounded bootstrap before opening the RPC transport.
-The client probes UID, home, OS, and architecture with the same restricted OpenSSH
-options as RPC; root accounts are rejected before setup writes anything. Native
-packages include `hedit-remote`; cross-platform clients fetch an exact-version
-standalone helper and verify its signed release checksum before uploading. The
-client uses a compatible GitHub CLI when installed and can fetch a separately
-pinned verifier for supported platforms.
+| Path | Invariant |
+| --- | --- |
+| Bootstrap | Probe a non-root account via restricted OpenSSH. Upload the bundled or exact-version verified helper. Calls stay bounded. |
+| Install | Use private, descriptor-relative, no-symlink paths. Serialize installs and atomically publish the helper with mode 0700. Recovery stays under `~/.local/state/hedit/remote/<workspace-sha256>` across upgrades. |
+| User metadata | `ssh-workspaces.json` stores connection metadata. SSH text, Undo, and recovery belong to the host. See [user setup and limits](USER_GUIDE.md#ssh-remote-workspaces). |
+| Connection | Pin every host key. Reset execution trust on reconnect. Keep verified jump hosts and loopback forwarding opt-in on Linux and macOS. Interactive credentials travel through askpass and stay out of storage. |
+| Edit and reconnect | Writer epochs fence stale clients. Durable receipts bind session, sequence, and revision. Deduplicate replay before consuming queued edits. Keep edits on disconnect and never repeat an uncertain save or takeover. |
+| UI | Keep remote paths separate from local paths. Metadata checkpoints must stay responsive while SSH jobs hold document locks. |
 
-For cross-platform development before a tag is published, build the remote
-helper from the editor's checkout for the target host. Place it next to the
-editor in `ssh-helpers/hedit-remote-<version>-linux-<arch>` or
-`ssh-helpers/hedit-remote-<version>-macos-aarch64`. These local files have
-the same trust as the editor installation. The host checks both the package
-and setup protocol versions before installing a helper. Use a new version tag
-when shipping a protocol change so its signed assets can be fetched by that build.
-
-Published Linux helpers use static musl targets so remote hosts do not need
-a matching glibc. Release publication requires all three standalone helpers
-and their signed checksums in addition to the editor packages.
-
-The helper's `setup` command installs atomically under
-`~/.local/share/hedit/remote/<version>/<os>-<arch>/hedit-remote` with mode 0700.
-Descriptor-relative, no-symlink checks validate ownership and mutable ancestors;
-an install lock serializes concurrent setup. Recovery directories remain under
-`~/.local/state/hedit/remote/<workspace-sha256>` across helper upgrades. Temporary
-uploads use private directories under the same account's home and are removed
-on completion. No sudo, package manager, or remote download command is used.
-
-[User setup and limits](USER_GUIDE.md#ssh-remote-workspaces). Each connection owns
-a native window. Remote documents are memory-backed/ephemeral; local recovery
-rejects them and launch metadata excludes content/tool output. Recovery, undo,
-and workspace metadata belong to the host.
-
-Remote Explorer discovers concrete aliases with a bounded read-only parser in
-`crates/hedit-remote/src/ssh_config.rs`; OpenSSH resolves the selected alias at
-connection time. A zero internal port means inherit config; an explicit CLI port
-must be nonzero. Local `ssh-workspaces.json` holds connection metadata only.
-
-Keep pinned host keys at every hop, explicit execution trust and reconnect trust
-reset. Linux/macOS clients can opt into verified config jump hosts and
-connection-owned loopback TCP forwards. Ordinary helper/tool connections disable
-multiplexing; forwarding uses its own private control socket and is torn down
-with the connection. Arbitrary ProxyCommand, reverse/dynamic forwarding and
-workspace-provided SSH configuration remain forbidden. Interactive credentials
-travel through the GUI askpass pipe and are never persisted. Validate paths with
-descriptor-relative, no-symlink operations; remote identities never grant local
-filesystem access.
-
-Writer epochs fence old clients; receipts bind session, sequence, and revision.
-Replay deduplicates committed edits. Transport failures get at most five retries
-with exponential delays; explicit disconnect cancels retries. Replayed edits must
-be skipped when their original queued work is consumed. Validate durability
-receipts before removing pending edits. Reconnect never repeats takeover.
-Preserve pending edits across disconnects;
-fail closed on conflicts/quotas. Never blindly retry uncertain saves/mutations.
-UI metadata checkpoints must not wait on a document mutex held by an SSH job.
-
-The live harness uses disposable keys, private state, pinned loopback hosts, and
-`tests/support/remote_workspace_probe.rs`. Test drivers never ship. Fault helpers
-use a separate target directory and refuse release builds.
+For an unreleased cross-platform build, place a matching helper next to the
+editor under `ssh-helpers/` as `hedit-remote-<version>-linux-<arch>` or
+`hedit-remote-<version>-macos-aarch64`. Ship protocol changes with a new version
+and all standalone helper assets. Linux release helpers use static musl builds.
 
 ```sh
 make test-remote-live
 HEDIT_REMOTE_LIVE_DIR=/private/disk/hedit-tests make test-remote-live
 ```
 
-After building the live-test artifacts, run the candidate workload with a
-loopback profile before testing a real SSH host.
+The harness uses disposable keys and loopback SSH. Use a short path on private
+APFS or Linux durable storage. Keep ownership and permission checks enabled.
+Fault helpers use a separate target and refuse release builds. On a real host,
+use a non-root test account, pinned keys, a temporary workspace, and an agent.
+
+For the 100 ms RTT recovery and edit durability budget on loopback, build the
+live-test artifacts first, then run:
 
 ```sh
 python3 scripts/test-remote-live.py --fault-binary target/remote-fault-tests/debug/hedit-remote \
@@ -463,196 +295,99 @@ python3 scripts/test-remote-live.py --fault-binary target/remote-fault-tests/deb
   --require-latency-budget
 ```
 
-Omit the bandwidth limit for the unlimited profile. Use 0, 50, 100, or 150 ms
-to compare delays. The proxy binds only to loopback and needs no traffic-control
-privileges. The fixture measures warm restore through the first editable buffer,
-the portion after the helper's authenticated Hello, and edit durability while
-folder Search and a PTY use the workspace session. It also checks that five
-restores use five SSH authentications after the two fixture setup connections.
-Apply the budget switch at 100 ms RTT to check 1,500 ms for the restore after
-Hello and 350 ms from edit enqueue to the durable receipt, both at p95.
-
-Default fixtures use `target/rl`. Choose a short, durable filesystem path:
-ext-family/XFS/btrfs/ZFS on Linux, APFS on macOS; `/tmp` only if disk-backed.
-Mutable ancestors require safe ownership/permissions; writable shared ancestors
-need the sticky bit. A private child cannot fix an unsafe checkout. Do not weaken
-production checks or change shared permissions to make fixtures pass.
-
-Real-host tests use selected non-root accounts, private temporary workspaces,
-pinned keys, and agent authentication. Stop only test-owned jobs; remove their
-state/locks afterwards. Agent approval must complete within startup's 15 seconds.
-Durable-RPC timings include host commits and network trips, not display latency.
+At that profile the p95 limits are 1,500 ms to restore after the helper's Hello
+and 350 ms from edit enqueue to durable receipt. Those timings include host
+commits and network trips.
 
 ## Workbench navigation
 
-Sidebar selection is independent of the editor surface. A Git review is a
-reusable transient tab, not a document or recovery buffer. Folder search owns
-its query/options separately from in-document Find. Search result grouping is
-cached by result generation, context and collapsed files; only visible rows are
-painted. Hidden sidebars retain state and accept pending results, but do not
-schedule Git refreshes or render their contents.
+| Surface | Owns |
+| --- | --- |
+| Sidebar | Explorer, folder search, or Git view state. Hidden views keep state and skip new scans and layout. |
+| Editor group | Tabs and caret positions. The workspace owns document text. |
+| Bottom panel | Problems, Output, or Terminal view selection. Workers run independently of visibility. |
 
-The optional activity bar uses existing commands and workspace state. Hiding it
-restores the text workspace switcher. Distraction-free mode hides both without
-changing their saved preferences. Shared UI metrics scale status and terminal
-headers independently of document and terminal content. Refresh stored built-in
-palettes only when every color matches an old default; preserve custom colors.
+The activity bar and text switcher share commands. Distraction-free mode hides
+them without changing their preferences.
 
 ### Shared bottom panel
 
-`src/app/workbench_panel.rs` owns the shared bottom region; Problems, Output and
-Terminal select one content renderer. Visibility flags never own worker lifetimes.
-Build and PTY polling run independently of layout, so hidden tabs drain output
-and report completion. Only the selected tab performs layout. Output line ranges
-and formatted language diagnostics are cached until their source changes; rows
-are virtualized. Switching away clears terminal composition and shortcut prefixes
-without replacing the PTY or touching editor undo.
+`workbench_panel.rs` selects one renderer. Poll builds and PTYs even when
+hidden, cache formatted output, and lay out visible rows. Switching away
+clears terminal composition and shortcut prefixes while keeping the PTY.
+Load terminal fonts off the UI thread and preserve VT state on style changes.
 
 ### Panel focus state
 
-`workbench_panel::State` records the last visible tab and maximize flag.
-The resizable panel and maximized panel have separate egui sizes. Both
-use the same widget IDs so filters keep focus when resizing. Hiding a
-panel releases shell input without destroying sessions. Only explicit workbench
-focus/toggle bindings cross the terminal input boundary; editor editing commands
-remain shell input. Focusing the already selected group still returns keyboard
-focus from the terminal.
+Normal and maximized sizes are separate. Shared widget IDs retain focus.
+Explicit workbench focus commands can leave the terminal. Editing shortcuts
+stay with the focused shell.
 
 ### Group-local tabs
 
-`src/app/panes.rs` stores document IDs and per-tab cursor/revision snapshots for each
-stable group ID. `Workspace::open` remains the sole owner of document buffers;
-groups never clone text or undo journals. Shared-tab closure detaches a view,
-while the last reference uses the existing save/discard/recovery flow. Layout
-reduction merges unique references. Restored legacy layouts place existing tabs
-in the first group. Pending reads capture stable group identity as part of their
-focus guard, and background results attach without redirecting input. Tab strips
-reuse derived global title/location geometry and paint only visible tabs.
+`panes.rs` stores document IDs and per-tab views by stable group ID.
+`Workspace::open` owns text and Undo. Shared-tab closure detaches a view.
+Background reads attach to their original group without taking focus.
 
 ### Document navigation
 
-`src/app/document_navigation.rs` derives breadcrumbs from paths without filesystem
-queries and retains at most four groups of metadata. The optional Outline reuses
-the revision/path-checked native symbol cache. It requests no work while hidden,
-skips paged and >2 MiB snapshots, uses a worker above 64 KiB and virtualizes up to
-500 result rows. It starts no language server. Outline filter focus follows the
-same Escape handoff as persistent Search.
+`document_navigation.rs` derives breadcrumbs from paths. Outline uses the
+revision-checked symbol cache and lays out visible rows. Hidden Outline
+starts no work. Escape returns focus from its filter.
 
 ### Explorer selection and decorations
 
-`explorer` owns the roving tree focus, bounded type-ahead and tokened inline
-entry drafts. Filesystem actions use existing folder helpers and checkpoint
-before rename, then apply the existing path-retargeting event. Failures keep the
-name/error in the inline field. Tree cache keys include compaction and draft
-locations; incomplete, symlink and branching listings never compact. Rendering
-registers only viewport rows; row selection does not clone document contents.
+Explorer owns keyboard focus, type-ahead, and inline drafts. Checkpoint before
+renaming and route the result through path retargeting. Keep invalid drafts
+editable. Register visible rows only.
 
-Git decorations use a single cancellable background status query at a time and
-coalesce invalidations at a one-second minimum interval. Local status avoids
-history/branch/remotes queries; host queries reuse the bounded existing snapshot
-RPC. Root/file/path budgets bound the map. Known Git metadata directories join
-the existing native watcher; their writes invalidate badges without discarding
-working-tree filename caches. Diagnostic counts reuse an invalidated immutable
-summary of current diagnostics, including source removal and malformed-range
-checks. Hidden Files views do not start decoration work.
+Git decoration workers coalesce status queries. Metadata changes invalidate
+badges separately from filename caches. Diagnostic badges reuse a cached
+summary of existing results.
 
 ### Shortcut resolution
 
-`shortcut_preset` resolves personal bindings before the optional common-command
-preset, then suppresses defaults whose keys or chord prefixes are claimed. Its
-cache rebuilds only when the preset or personal bindings change. Menus, palette,
-settings, chords and terminal routing share that result. Context routing still
-restricts shell and settings input; `editor_only` applies to chords as well as
-single keys. Keep local-only availability in `Command::requires_local` so menus
-and execution agree for SSH workspaces.
+Personal bindings take priority over presets and defaults, including chord
+prefixes. Menus, palette, and input share the result. Apply `editor_only` to
+chords and single keys. `Command::requires_local` gates SSH availability.
 
 ### Native workspace watching
 
-`workspace_watch` owns one coalescing configuration mailbox and one worker. Native
-non-recursive watches are capped at 1,024 directories; breadth-first discovery
-also has time and path-memory limits and does not traverse symlinks. Root and
-open-file parents retain atomic-save and root-recreation events. The worker
-installs replacement watches before dropping the prior set, rejects old epochs
-and rescans topology at most once a second. Data events increment an atomic
-counter instead of queueing paths. UI invalidation settles for 180 ms with a
-one-second maximum delay; a stopped or limited watcher retains explicit/focus
-refresh. File contents use the existing conflict/reload/save guards.
+`workspace_watch` coalesces updates with one worker and at most 1,024 watches.
+Keep root and open-file parents watched for atomic saves and root recreation.
+Reject results from older configurations and keep manual refresh available.
 
 ### Notification history
 
-`src/app/notifications.rs` keeps up to 128 entries and 256 KiB of messages per
-window. The log archive holds up to eight snapshots and 8 MiB total.
-`notifications/ui.rs` renders the alert strip, current issues, and history.
-
-Publish worker results when they arrive, with the original operation or
-workspace scope. Check action scope again on click. Successful saves and
-checkpoints resolve their retries. Replaced work moves to history, where its
-captured output stays available until eviction.
+`notifications.rs` owns bounded window history and log snapshots. Publish
+worker results with their operation or workspace scope. Revalidate it on click.
+Success resolves retries and older work keeps its output until evicted.
 
 ## Settings UI
 
-`src/app/settings_browser.rs` contains searchable preference metadata and validated
-controls. Keep every persisted user preference discoverable by its JSON key;
-complex editors link to their category. Onboarding bookkeeping is excluded.
-Search and Modified filters share the same catalog, and reset uses the serialized
-default value so optional formatting rules retain their inherit/true/false states.
-Validate edits before applying them and preserve text drafts while focused or
-invalid; otherwise list separators disappear while users type. User settings and
-host-side server configuration have distinct scope and save behavior.
-Preference writes must fit each file's reload limit. Write only changed key
-binding, snippet and macro files, and preserve unreadable files until repaired;
-fallback defaults are not permission to replace corrupt data.
-
-Keep both category navigation and content scrollable inside the viewport, with
-search and the footer outside those scroll regions. Measure header controls and
-category widths using the current UI font, and reserve space for a wrapped footer.
-Category arrow keys belong to the focused navigation list, never a text field.
-Font choices share the asynchronous installed-family inventory and validate via
-the settings catalog. Keep invalid drafts and field focus when drawing flat rows.
-The minimum-window and
-pointer-reset tests cover geometry and interaction. The ignored
-`export_settings_browser` test exports previews to `HEDIT_PREVIEW_DIR`.
+| Area | Rule |
+| --- | --- |
+| Catalog | Expose preference JSON keys. Search, Modified, and Reset use the same validated catalog. |
+| Drafts | Keep focused and invalid input editable. Preserve unreadable files. Write only changed auxiliary files. |
+| Layout | Keep navigation and content scrollable with search and actions visible. Arrow keys belong to the focused control. |
+| Fonts | Share the asynchronous installed-family inventory. Use `export_settings_browser` with `HEDIT_PREVIEW_DIR` for previews. |
 
 ### Scoped settings and formatting sources
 
-`settings_scope` hosts the existing project GUI/JSON draft in Preferences. Scope
-switches retain the draft, and Save checks the original settings fingerprint and
-dirty project-file buffers before merging unknown JSON keys. Formatting provenance
-uses the same resolver as open/save, with source allocation enabled only for the
-inspector. A single background worker resolves the visible file; context keys reject
-stale results and an explicit refresh rereads external EditorConfig changes.
+Keep drafts across scope switches. Guard project writes against disk changes
+and unsaved project buffers. Format provenance shares the open/save resolver.
+Run it on a worker and drop stale results.
 
 ## Language-server architecture and tests
 
-`crates/hedit-core/src/language_server/` owns the server catalog, managed package
-receipts and locks, bounded stdio JSON-RPC client, position conversion, and
-workspace service. `src/app/language_servers.rs` connects the native manager,
-Problems panel, and guarded editor results; `auto_complete.rs` merges LSP choices.
-The manager is also used by the headless `--lsp` commands.
+| Entry point | Responsibility |
+| --- | --- |
+| `hedit-core/src/language_server/` | Catalog, installation receipts and leases, position conversion, bounded stdio, workspace worker. Shared by `--lsp`. |
+| `src/app/language_servers.rs` | Manager, diagnostics, and guarded result application. Route by eligible feature, priority, then server ID. |
+| SSH helper | Bind workers to connection, writer epoch, and execution trust. Scope paths to the host workspace. Stop workers on revocation or disconnect. |
 
-Every workspace has a bounded worker mailbox. Filesystem/process/network work
-runs there; it does not use the editor's blocking job flag. Shared installation
-leases prevent changes while another window owns a server. Installs verify
-upstream digests, stage/extract with path and size limits, then atomically publish
-an exact receipt. Keep external executable ownership separate from managed files.
-Multiple servers may own the same document. Route each request by supported and
-enabled feature, descending priority, then server ID. The eight-session cap first
-favors focused documents, then server priority, and starts selected sessions in
-that order. Keep diagnostics keyed by server/project as well as path, and clear only the affected source. Launch environment, arguments, root
-markers, initialization options, and runtime settings are separate persisted
-controls. Missing initialization options retain compatibility with older settings.
-Catalog presets include external-only servers; an empty repository forbids a
-managed install. PATH detection runs on the host worker and never executes a probe.
-
-SSH language workers live in the helper runtime and are tied to a bound connection,
-writer epoch, and execution trust. Commands/snapshots use the existing bounded
-upload/download protocol. Revocation and disconnect drop workers. Validate host
-paths before enqueueing, map navigation URIs explicitly, and never fall back to
-client filesystem access for remote results. Update both helper/client protocol
-versions and the live harness together when changing the wire contract.
-
-Normal tests use `crates/hedit-core/tests/support/fake_language_server.py` and
-synthetic archives, without network or installed language servers:
+Test with the fake server and synthetic archives by default. Use real packages
+only in the explicit live smoke test.
 
 ```sh
 cargo test --locked --workspace language_server
@@ -660,47 +395,24 @@ cargo test --locked -p hedit-remote language_
 cargo test --locked -p hedit-core live_managed_server -- --ignored --nocapture
 ```
 
-The last command is an explicit network smoke test: it installs verified upstream
-rust-analyzer and clangd into temporary storage, starts real stdio sessions,
-requests hover information, and removes the packages. It requires curl and the
-relevant toolchains. `live_cached_native_installs_start_and_serve_language_requests`
-also exercises real ty, Ruff, LuaLS and Tombi archives when `HEDIT_LSP_ASSET_DIR`
-contains the official archives and GitHub release JSON; it still verifies every
-archive against its upstream digest. Offline release snapshots cover native
-asset selection on Linux, macOS and Windows. The disposable SSH suite additionally checks language-server
-execution, Unicode navigation, large snapshots, registration ownership, and trust
-revocation through the production bridge. Use `HEDIT_PREVIEW_DIR` with the ignored
-`export_language_server_settings` test to inspect the native manager layout.
-Terminal appearance uses a separate egui font family and optional color overrides.
-Load terminal fonts off the UI thread with generation checks; preserve that family
-when editor/fallback fonts change. Live style changes resize the existing PTY and
-preserve its VT state, including application OSC color overrides. Reapply the
-configured palette when a session is restarted.
+The live test installs verified rust-analyzer and clangd in temporary storage.
+`HEDIT_LSP_ASSET_DIR` supplies official archives and release JSON for the cached
+native-install suite. Use `export_language_server_settings` with
+`HEDIT_PREVIEW_DIR` for manager previews.
 
 ### Problems catalogue
 
-`src/app/language_servers/problems.rs` shares a bounded catalogue between Problems
-and Explorer. Language publications and build parse generations invalidate the
-catalogue. Filtered indices, source options and group rows are cached until the
-catalogue, filters or active-file scope change. Layout virtualizes that row map;
-it performs no server startup or filesystem reads. Navigation validates the
-original language revision and negotiated position encoding before selecting an
-editor location. Build locations retain their existing line/column open path.
+Problems and Explorer share a bounded diagnostic catalogue. Cache filtered
+rows by publication, filter, and file scope. Check the original revision and
+position encoding before jumping to a language-server diagnostic.
 
 ### Reviewed language edits
 
-`language_server/workspace_edit.rs` prepares text-only workspace edits on the
-service worker. It resolves file identities inside the project root, validates
-versions, positions and budgets, and uses synchronized text for unsaved files.
-The SSH bridge maps prepared file paths through the existing workspace boundary.
-The client never executes code-action commands or accepts unsolicited applyEdit.
-
-`src/app/language_servers/refactor.rs` captures the originating editor group and
-revision for the review. Apply preflights all sources, edits document clones
-through normal Document history and then publishes buffers. Local preparation
-failure leaves all original documents unchanged. Remote edits use existing host
-journal transactions per file; completed edits remain visible if a later file
-fails. Recovery checkpoints surround application.
+Prepare bounded, versioned text edits on the worker. Validate identities,
+versions, offsets, and project paths. Exclude native commands and unsolicited
+workspace edits. Apply local edits to document clones after preflight. SSH uses
+per-file host transactions. Checkpoint around Apply and preserve completed
+remote edits if a later file fails.
 
 ## Linux release packages
 
@@ -764,19 +476,16 @@ dark/light names describe their intended background.
 
 ## Documentation website
 
-The [documentation site](https://melashri.net/hedit/) uses Nida with a local minimal
-theme. The build splits the user guide and plugin references into web
-pages without maintaining duplicate prose. Edit the original Markdown for shared
-content, or `website/content/` for web tutorials. **Edit this page** links to the
-canonical source. Release versions come from `Cargo.toml`.
+| Edit | Where |
+| --- | --- |
+| Shared guides and plugin reference | Canonical Markdown in the repository. `website/imports.toml` maps sections to routes. |
+| Web-only tutorials | `website/content/` |
+| Build and check | `make test-docs-site docs-site` with the pinned Nida release. |
+| Preview | `nida serve --site target/docs-site` after assembling the site. |
 
-Run `make test-docs-site docs-site` with the pinned Nida release installed. For a
-local preview, run `nida serve --site target/docs-site` and open
-`http://127.0.0.1:1702/hedit/`. Reassemble after source-guide changes. The Pages
-workflow checks relevant pull requests and publishes only from `main`.
-See [website maintenance](https://github.com/MohamedElashri/hedit/tree/main/website) for a checksum-pinned local generator,
-source locations, and deployment details. Browser JavaScript lives only under
-`website/static/js/`; the native editor has no frontend or Node build dependency.
+The Pages workflow publishes from `main`. See
+[website maintenance](https://github.com/MohamedElashri/hedit/tree/main/website)
+for the pinned generator and deployment details.
 
 ## Packaging and releases
 
