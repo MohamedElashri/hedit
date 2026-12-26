@@ -7,7 +7,6 @@ import shutil
 
 DOCUMENTATION_FILES = ['README.md', 'USER_GUIDE.md', 'DEVELOPER_GUIDE.md', 'CHANGELOG.md', 'LICENSE',
                      'vendor/egui_commonmark/PATCH.md', 'vendor/libghostty-vt-sys/PATCH.md',
-                     'docs/linux-gui-comparison.md', 'docs/macos-phase-7.md',
                      'docs/extensions.md', 'docs/extension-security.md', 'docs/plugin-sdk.md',
                      'schemas/plugin-manifest.schema.json', 'schemas/hedit-sdk.lua',
                      'examples/extensions/.luarc.json',

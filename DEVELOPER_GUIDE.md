@@ -202,14 +202,8 @@ between `alpha` and `beta`. Repeat the editing check on a file over 2 MiB.
 
 ### Large-file opening
 
-Keep egui as the desktop frontend and the paged document as the source
-of truth. A widget only needs the active page. Opening a large file at
-the start must not require decoding, indexing or copying the entire file.
-Test a replacement frontend against the same engine and editing workload
-before committing to a port.
-
-The [Linux GUI comparison](docs/linux-gui-comparison.md) records the
-editing checks, measurements and limits of the Slint experiment.
+The editor displays the active page. Opening a large file at the start
+reads a bounded part of the file.
 
 The editor splits large pages at paragraph boundaries. For runs of at
 least 4096 printable ASCII bytes in bundled Hack, epaint shapes the 95
@@ -265,58 +259,6 @@ a filesystem with reflink support. Check for a successful `FICLONE` and
 ```sh
 strace -y -e trace=ioctl,fsync target/release/examples/large_file 100
 ```
-
-On Linux, use Xvfb, xauth, dbus-run-session, xdotool and xclip for a
-repeatable comparison. Build without the optional terminal to avoid its
-first-launch prompt. Allow space for two temporary files of the largest
-size and for each editor's private data.
-
-```sh
-CARGO_BUILD_JOBS=4 cargo build --locked --release --no-default-features --bin hedit
-python3 scripts/bench-large-open.py --editor target/release/hedit --sizes 100 1024
-```
-
-Add a second `--editor /path/to/binary` to alternate two editors that
-accept a file path and use the same selection shortcuts. Each trial uses
-a new profile and private display. The first file starts the process.
-The second must open in the same process. `--launch-only` skips the second
-file. `--verify-edit` also replaces the first line and verifies Undo.
-`edit_copy_retries` counts how often the script had to repeat the selection
-and copy shortcuts before it saw the new first line.
-
-Use `--long-lines` for 1 MiB records after the marker. To measure typing
-in hedit, use `--launch-only --trace-typing` in a separate run. It sends
-24 characters, verifies the result via the clipboard and reports the median
-and 95th percentile CPU time from each input batch to paint. Linux
-`peak_mib` and `typing_peak_mib` are process high-water marks at first copy
-and after typing respectively. Both include startup. Check the
-frame count for batching. Display latency is outside this measurement.
-If inputs share a frame, repeat with `--typing-interval-ms 450` on both
-builds. Report the two workloads separately. A batch time cannot establish
-the 95th percentile for individual keys.
-Add `--inside-record` to type into the next line instead of the short marker.
-For example, to test typing inside a line larger than one page, run
-
-```sh
-python3 scripts/bench-large-open.py --editor target/release/hedit --launch-only --trace-typing --long-lines --inside-record --sizes 100
-```
-
-Add `--atspi` to activate Linux accessibility in the private D-Bus session.
-Use a Python interpreter with PyGObject and the Atspi 2.0 bindings, plus
-`gdbus`. After timing the first copy, the script checks the focused editor
-and compares its accessible text with the full fixture up to 2 MiB or the
-first loaded page for larger files. This measures the accessibility bridge
-without running a speech synthesizer.
-
-```sh
-/usr/bin/python3 scripts/bench-large-open.py --editor target/release/hedit --atspi --launch-only --trace-typing --sizes 2 100
-```
-
-Time runs from process launch through a successful keyboard copy of a
-unique first line, including polling and clipboard overhead. Fixtures are
-freshly written plain UTF-8 logs with a warm filesystem cache. Peak RSS
-is the window process high-water mark at first copy, cumulative across
-both opens. Measure full-file search, deep jumps and saving separately.
 
 ## Code map
 
@@ -786,8 +728,7 @@ make macos
 The Apple Silicon app targets macOS 11+. Packaging verifies the ARM64 binaries,
 signs the bundle, and checksums the ZIP. Default signing is ad hoc.
 `--identity` on `scripts/package-macos.py` selects a Developer ID. CI checks the
-shipped executable and signature. See the [macOS Phase 7 report](docs/macos-phase-7.md)
-for native checks, measurements and remaining desktop coverage.
+shipped executable and signature.
 
 For desktop checks, set `HEDIT_CONFIG_DIR` and `--session-dir` to private
 paths with mode 0700. Give the app process a temporary `HOME` and
