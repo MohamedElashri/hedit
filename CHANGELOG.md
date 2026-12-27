@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reject duplicate IDs when adding an external language server.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added
