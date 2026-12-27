@@ -13,6 +13,7 @@
 - Restore the previously assigned theme for the selected light or dark appearance when reverting.
 - Remove trailing line endings on save when EditorConfig sets insert_final_newline to false.
 - Associate Settings controls with their setting names for screen readers.
+- Make the visible system appearance label searchable in Settings.
 
 ## [0.9.0] - 2026-12-27
 

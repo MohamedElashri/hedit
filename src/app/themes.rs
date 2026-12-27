@@ -2,6 +2,8 @@
 use super::*;
 use hedit::theme::{self as catalog, Group, UserTheme};
 
+pub(super) const MATCH_SYSTEM_APPEARANCE_LABEL: &str = "Match the system light or dark appearance";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Slot {
     Dark,
@@ -426,7 +428,7 @@ impl HeditApp {
     fn theme_gallery(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut follow = self.appearance.follow_system;
         if ui
-            .checkbox(&mut follow, "Match the system light or dark appearance")
+            .checkbox(&mut follow, MATCH_SYSTEM_APPEARANCE_LABEL)
             .changed()
         {
             self.set_follow_system(ctx, follow);

@@ -559,10 +559,10 @@ fn matches(setting: &Setting, query: &str) -> bool {
         Kind::Group(keys) => keys.join(" "),
         _ => String::new(),
     };
-    let aliases = if setting.key == "language_servers" {
-        "rust-analyzer clangd python ty ruff lua lua-language-server toml tombi taplo go gopls typescript javascript typescript-language-server html css json vscode-html-language-server vscode-css-language-server vscode-json-language-server yaml yaml-language-server bash bash-language-server pylsp"
-    } else {
-        ""
+    let aliases = match setting.key {
+        "language_servers" => "rust-analyzer clangd python ty ruff lua lua-language-server toml tombi taplo go gopls typescript javascript typescript-language-server html css json vscode-html-language-server vscode-css-language-server vscode-json-language-server yaml yaml-language-server bash bash-language-server pylsp",
+        "color_theme" => themes::MATCH_SYSTEM_APPEARANCE_LABEL,
+        _ => "",
     };
     let normalize = |text: &str| text.to_lowercase().replace(['_', '.', '-'], " ");
     let haystack = normalize(&format!(
@@ -1104,6 +1104,15 @@ mod tests {
         ] {
             assert!(catalog().iter().any(|s| matches(s, query)), "{query}");
         }
+    }
+    #[test]
+    fn system_appearance_is_searchable_by_its_visible_label() {
+        let (_dir, _ctx, mut app) = app();
+        app.settings_browser.query = themes::MATCH_SYSTEM_APPEARANCE_LABEL.into();
+        assert_eq!(
+            app.settings_category_counts()[PreferencesPage::Appearance as usize],
+            1
+        );
     }
     #[test]
     fn edits_validate_reset_and_keep_documents_and_other_preferences_intact() {
