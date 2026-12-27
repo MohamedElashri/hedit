@@ -32,6 +32,14 @@ pub(super) struct SettingsSave {
     dirty_paths: Vec<PathBuf>,
 }
 
+pub(super) type IndentationUpdates = std::collections::HashMap<
+    u64,
+    (
+        quality::FormattingInput,
+        Result<projects::ResolvedFormatting, String>,
+    ),
+>;
+
 impl SettingsSave {
     fn persist(&self) -> Result<(), String> {
         if let Some(path) = &self.origin {
@@ -52,6 +60,20 @@ impl SettingsSave {
             )?;
         }
         Ok(())
+    }
+
+    fn save_and_resolve_indentation(
+        &self,
+        inputs: Vec<(u64, quality::FormattingInput)>,
+    ) -> Result<IndentationUpdates, String> {
+        self.persist()?;
+        Ok(inputs
+            .into_iter()
+            .map(|(id, input)| {
+                let result = input.resolve();
+                (id, (input, result))
+            })
+            .collect())
     }
 }
 
@@ -429,31 +451,40 @@ impl HeditApp {
                 return;
             }
         };
-        if save.origin.is_none() {
-            self.finish_project_settings_save(save, Ok(()));
-            return;
-        }
+        let inputs = self.project_indentation_inputs(&save.draft);
         self.job(ctx, move || {
-            let result = save.persist();
+            let result = save.save_and_resolve_indentation(inputs);
             Ok(Action::Quality(Box::new(
                 quality::Event::ProjectSettingsSaved(save, result),
             )))
         });
     }
 
+    fn project_indentation_inputs(&self, draft: &Defaults) -> Vec<(u64, quality::FormattingInput)> {
+        self.workspace
+            .open
+            .iter()
+            .filter(|b| !b.view.indent_overridden || !b.view.tab_size_overridden)
+            .map(|b| (b.view.id, self.formatting_input_for(b, None, draft)))
+            .collect()
+    }
+
     pub(super) fn finish_project_settings_save(
         &mut self,
         save: SettingsSave,
-        result: Result<(), String>,
+        result: Result<IndentationUpdates, String>,
     ) {
         if self.quality.project_path != save.origin {
             return;
         }
         let editor = &mut self.quality.project_editor;
-        if let Err(error) = result {
-            editor.error = Some(error);
-            return;
-        }
+        let mut updates = match result {
+            Ok(updates) => updates,
+            Err(error) => {
+                editor.error = Some(error);
+                return;
+            }
+        };
         self.quality.project_settings = save.draft.clone();
         if editor.origin == save.origin {
             editor.baseline = save.origin.as_ref().map(|_| save.settings);
@@ -464,16 +495,34 @@ impl HeditApp {
                 editor.saved = true;
             }
         }
+        for index in 0..self.workspace.open.len() {
+            let b = &self.workspace.open[index];
+            let Some((input, result)) = updates.remove(&b.view.id) else {
+                continue;
+            };
+            if self.formatting_input_for(b, None, &self.quality.project_settings) != input {
+                continue;
+            }
+            match result {
+                Ok(formatting) => quality::apply_indentation(
+                    &mut self.workspace.open[index],
+                    formatting,
+                    self.settings.detect_indentation,
+                ),
+                Err(error) if index == self.workspace.active => self.error = Some(error),
+                Err(_) => (),
+            }
+        }
         self.changed();
-        self.apply_format_preferences();
         self.notice = "Project settings saved.".into();
     }
 
     #[cfg(test)]
     pub(super) fn save_project_settings_draft(&mut self) -> Result<(), String> {
         let save = self.prepare_project_settings_save()?;
-        save.persist()?;
-        self.finish_project_settings_save(save, Ok(()));
+        let updates =
+            save.save_and_resolve_indentation(self.project_indentation_inputs(&save.draft))?;
+        self.finish_project_settings_save(save, Ok(updates));
         Ok(())
     }
 

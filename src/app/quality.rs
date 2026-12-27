@@ -21,6 +21,62 @@ impl FormattingInput {
     }
 }
 
+/// Apply resolved indentation while retaining choices made for this tab.
+pub(super) fn apply_indentation(
+    buffer: &mut Buffer,
+    resolved: projects::ResolvedFormatting,
+    detect_indentation: bool,
+) {
+    let projects::ResolvedFormatting {
+        mut formatting,
+        sources,
+    } = resolved;
+    let explicit = |key| {
+        use projects::FormattingSource::{EditorConfig, Project, ProjectLanguage};
+        matches!(
+            sources.get(key),
+            Some(Project | ProjectLanguage | EditorConfig { unset: false, .. })
+        )
+    };
+    let detect_style = !buffer.view.indent_overridden && !explicit("indent_style");
+    let detect_width = !buffer.view.tab_size_overridden && !explicit("indent_size");
+    if detect_indentation && (detect_style || detect_width) {
+        if let Some((tabs, width)) = hedit::advanced::found_indentation(&buffer.page.text) {
+            if detect_style {
+                formatting.indent_style = Some(if tabs { "tabs" } else { "spaces" }.into());
+            }
+            if detect_width && width.is_some() {
+                formatting.indent_size = width;
+            }
+        }
+    }
+    let indentation = formatting.indent_style.map(|style| {
+        if matches!(style.as_str(), "tab" | "tabs") {
+            "tabs"
+        } else {
+            "spaces"
+        }
+    });
+    if !buffer.view.indent_overridden
+        && (indentation.is_some()
+            || buffer
+                .format_indent
+                .is_some_and(|prior| buffer.view.indent.as_deref() == Some(prior)))
+    {
+        buffer.view.indent = indentation.map(str::to_owned);
+    }
+    if !buffer.view.tab_size_overridden
+        && (formatting.indent_size.is_some()
+            || buffer
+                .format_tab_size
+                .is_some_and(|prior| buffer.view.tab_size == Some(prior)))
+    {
+        buffer.view.tab_size = Some(formatting.indent_size.unwrap_or(4));
+    }
+    buffer.format_indent = indentation;
+    buffer.format_tab_size = formatting.indent_size;
+}
+
 pub(super) struct ProjectSnapshot {
     state: projects::State,
     drafts: Vec<(usize, Document)>,
@@ -390,7 +446,10 @@ pub(super) enum Event {
     FileRemovalFailed(String, Vec<(u64, hedit::document::RemovalState)>),
     ProjectSaved(PathBuf),
     ProjectSettingsLoaded(Option<PathBuf>, Result<serde_json::Value, String>),
-    ProjectSettingsSaved(project_settings::SettingsSave, Result<(), String>),
+    ProjectSettingsSaved(
+        project_settings::SettingsSave,
+        Result<project_settings::IndentationUpdates, String>,
+    ),
 }
 
 pub(super) struct LoadedProject {
@@ -936,7 +995,14 @@ impl HeditApp {
         self.formatting_input(target).formatting()
     }
     pub(super) fn formatting_input(&self, target: Option<&Path>) -> FormattingInput {
-        let b = self.active();
+        self.formatting_input_for(self.active(), target, &self.quality.project_settings)
+    }
+    pub(super) fn formatting_input_for(
+        &self,
+        b: &Buffer,
+        target: Option<&Path>,
+        project: &projects::Defaults,
+    ) -> FormattingInput {
         let path = target
             .map(PathBuf::from)
             .or_else(|| b.page.info.path.as_deref().map(PathBuf::from))
@@ -965,10 +1031,8 @@ impl HeditApp {
                 .collect(),
         };
         let project = projects::Defaults {
-            formatting: self.quality.project_settings.formatting.clone(),
-            languages: self
-                .quality
-                .project_settings
+            formatting: project.formatting.clone(),
+            languages: project
                 .languages
                 .get(language)
                 .map(|value| (language.to_owned(), value.clone()))
@@ -987,54 +1051,11 @@ impl HeditApp {
     /// .editorconfig rules, each overriding the previous.
     pub(super) fn apply_format_preferences(&mut self) {
         match self.formatting_input(None).resolve() {
-            Ok(projects::ResolvedFormatting {
-                mut formatting,
-                sources,
-            }) => {
-                let detected = self
-                    .settings
-                    .detect_indentation
-                    .then(|| hedit::advanced::found_indentation(&self.active().page.text))
-                    .flatten();
-                if let Some((tabs, width)) = detected {
-                    use projects::FormattingSource::{EditorConfig, Project, ProjectLanguage};
-                    let explicit = |key| {
-                        matches!(
-                            sources.get(key),
-                            Some(Project | ProjectLanguage | EditorConfig { unset: false, .. })
-                        )
-                    };
-                    if !explicit("indent_style") {
-                        formatting.indent_style = Some(if tabs { "tabs" } else { "spaces" }.into());
-                    }
-                    if !explicit("indent_size") && width.is_some() {
-                        formatting.indent_size = width;
-                    }
-                }
-                let format = formatting;
-                let b = &mut self.workspace.open[self.workspace.active];
-                let indentation = format.indent_style.map(|style| {
-                    if matches!(style.as_str(), "tab" | "tabs") {
-                        "tabs"
-                    } else {
-                        "spaces"
-                    }
-                });
-                if indentation.is_some()
-                    || b.format_indent
-                        .is_some_and(|prior| b.view.indent.as_deref() == Some(prior))
-                {
-                    b.view.indent = indentation.map(str::to_owned);
-                }
-                if format.indent_size.is_some()
-                    || b.format_tab_size
-                        .is_some_and(|prior| b.view.tab_size == Some(prior))
-                {
-                    b.view.tab_size = Some(format.indent_size.unwrap_or(4));
-                }
-                b.format_indent = indentation;
-                b.format_tab_size = format.indent_size;
-            }
+            Ok(formatting) => apply_indentation(
+                &mut self.workspace.open[self.workspace.active],
+                formatting,
+                self.settings.detect_indentation,
+            ),
             Err(e) => self.error = Some(e),
         }
     }

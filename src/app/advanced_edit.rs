@@ -118,6 +118,8 @@ impl HeditApp {
         let b = &mut self.workspace.open[self.workspace.active];
         b.view.indent = Some(if tabs { "tabs" } else { "spaces" }.into());
         b.view.tab_size = Some(width);
+        b.view.indent_overridden = true;
+        b.view.tab_size_overridden = true;
         self.changed();
     }
     pub(super) fn fold(&mut self, all: bool) {

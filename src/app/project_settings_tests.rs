@@ -86,6 +86,51 @@ fn gui_edits_and_json_round_trip_without_losing_overrides_or_metadata() {
 }
 
 #[test]
+fn saving_project_indentation_updates_open_tabs_without_resetting_manual_choices() {
+    let (directory, ctx, mut app, _) = fixture();
+    let root = directory.path();
+    std::fs::write(
+        root.join(".editorconfig"),
+        "root=true\n[configured.txt]\nindent_style=space\nindent_size=6\n",
+    )
+    .unwrap();
+    let mut ids = Vec::new();
+    for name in ["managed.txt", "manual.txt", "configured.txt", "active.txt"] {
+        let path = root.join(name);
+        std::fs::write(&path, "text\n").unwrap();
+        app.open(&ctx, Some(path));
+        tests::finish_app_job(&mut app, &ctx);
+        ids.push(app.active().view.id);
+        if name == "manual.txt" {
+            // These match the old project settings. They are still explicit.
+            app.execute(&ctx, Command::IndentSpaces);
+            app.execute(&ctx, Command::Indent4);
+        }
+    }
+
+    app.quality.project_editor.draft.formatting.indent_style = Some("tabs".into());
+    app.quality.project_editor.draft.formatting.indent_size = Some(2);
+    app.sync_project_settings_gui();
+    app.start_project_settings_save(&ctx);
+    tests::finish_app_job(&mut app, &ctx);
+
+    for (id, (style, width)) in
+        ids.into_iter()
+            .zip([("tabs", 2), ("spaces", 4), ("spaces", 6), ("tabs", 2)])
+    {
+        let index = app
+            .workspace
+            .open
+            .iter()
+            .position(|b| b.view.id == id)
+            .unwrap();
+        app.select_tab(index);
+        assert_eq!(app.active().view.indent.as_deref(), Some(style));
+        assert_eq!(app.active().view.tab_size, Some(width));
+    }
+}
+
+#[test]
 fn closing_preserves_an_unsaved_project_settings_draft_without_applying_it() {
     let (_directory, ctx, mut app, path) = fixture();
     let before = std::fs::read(&path).unwrap();

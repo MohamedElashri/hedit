@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Apply saved project indentation settings to open tabs while preserving per-tab overrides.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added
