@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-27
+
 ### Added
 
 - Linux screen readers can read editor text and selections, identify the active tab and dialog controls, and announce the active terminal shell through AT-SPI.
