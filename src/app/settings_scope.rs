@@ -110,6 +110,7 @@ impl HeditApp {
         );
     }
     pub(super) fn prepare_project_scope(&mut self, ctx: &egui::Context) {
+        self.key_capture = None;
         if !self.jobs.is_running()
             && (!self.settings_scope.ready
                 || self.settings_scope.origin != self.quality.project_path)

@@ -271,6 +271,7 @@ impl HeditApp {
             }
             Overlay::Preferences => {
                 self.preferences_open = false;
+                self.key_capture = None;
                 self.appearance.save_name = None;
             }
             Overlay::Find => {

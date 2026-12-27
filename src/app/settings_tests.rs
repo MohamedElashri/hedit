@@ -1,5 +1,5 @@
 //! settings.json: migration, saving, reloading, and broken files.
-use super::tests::{finish_app_job, frame, key, MemoryStorage};
+use super::tests::{click_at, click_label, finish_app_job, frame, key, text_rect, MemoryStorage};
 use super::*;
 use eframe::Storage;
 use std::path::Path;
@@ -23,6 +23,35 @@ fn refocus(ctx: &egui::Context, app: &mut HeditApp) {
     };
     let mut output = super::tests::run_app_frame(ctx, app, input);
     output.textures_delta.clear();
+}
+
+pub(super) fn click_key_recorder(
+    ctx: &egui::Context,
+    app: &mut HeditApp,
+    command: impl Into<quality::BindingCommand>,
+) {
+    let (filter, shortcut) = match command.into() {
+        quality::BindingCommand::Builtin(command) => {
+            (command.label().to_owned(), app.shortcut_text(command))
+        }
+        quality::BindingCommand::Extension(id) => {
+            let shortcut = app.extension_shortcut_text(&id);
+            (id, shortcut)
+        }
+    };
+    app.key_filter = filter;
+    frame(ctx, app, vec![]);
+    frame(ctx, app, vec![]);
+    click_label(
+        ctx,
+        app,
+        if shortcut.is_empty() {
+            "—"
+        } else {
+            &shortcut
+        },
+    );
+    assert!(app.key_capture.is_some());
 }
 
 #[test]
@@ -460,21 +489,18 @@ fn key_bindings_are_recorded_by_pressing_keys_and_saved() {
     let directory = tempfile::tempdir().unwrap();
     let (ctx, mut app) = app_in(directory.path(), None);
     app.open_preferences(PreferencesPage::Keys);
-    frame(&ctx, &mut app, vec![]);
     // Escape while recording cancels the recording, not the Settings window.
-    app.key_capture = Some(Command::Goto.into());
+    click_key_recorder(&ctx, &mut app, Command::Goto);
     frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
     assert_eq!(app.key_capture, None);
     assert!(app.preferences_open);
     assert!(!app.overridden(Command::Goto));
     // A shortcut that another command uses moves, and that command is unbound.
-    app.key_capture = Some(Command::Goto.into());
+    click_key_recorder(&ctx, &mut app, Command::Goto);
     frame(&ctx, &mut app, vec![key(Key::F, Modifiers::COMMAND)]);
     // With no second key, the single key is used once the chord wait ends.
-    app.capture_first = app
-        .capture_first
-        .take()
-        .map(|(first, _)| (first, Instant::now() - Duration::from_secs(5)));
+    app.key_capture.as_mut().unwrap().first.as_mut().unwrap().1 =
+        Instant::now() - Duration::from_secs(5);
     frame(&ctx, &mut app, vec![]);
     assert!(!app.find_open, "the recorded keys do not run Find");
     assert_eq!(app.shortcut_text(Command::Goto), Command::Find.shortcut());
@@ -498,6 +524,42 @@ fn key_bindings_are_recorded_by_pressing_keys_and_saved() {
     app.set_binding(Command::Goto, None);
     assert_eq!(app.shortcut_text(Command::Find), Command::Find.shortcut());
     settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+}
+
+#[test]
+fn shortcut_recording_cancels_when_leaving_its_control() {
+    for target in ["General", "Search settings by name or key…", "Project"] {
+        let directory = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = app_in(directory.path(), None);
+        app.open_preferences(PreferencesPage::Keys);
+        click_key_recorder(&ctx, &mut app, Command::FocusExplorer);
+        frame(&ctx, &mut app, vec![key(Key::F9, Modifiers::COMMAND)]);
+        assert!(app.key_capture.as_ref().unwrap().first.is_some());
+
+        let output = frame(&ctx, &mut app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .filter_map(|shape| text_rect(&shape.shape, target))
+            .find(|rect| rect.top() > 35.0)
+            .unwrap_or_else(|| panic!("missing visible settings control: {target}"))
+            .center();
+        click_at(&ctx, &mut app, pos, egui::vec2(1280.0, 820.0));
+        frame(&ctx, &mut app, vec![key(Key::F8, Modifiers::NONE)]);
+        assert!(
+            app.key_capture.is_none(),
+            "recording survived leaving for {target}"
+        );
+        assert!(
+            app.quality.config.keybindings.is_empty(),
+            "{target} changed a binding"
+        );
+        if target == "Search settings by name or key…" {
+            frame(&ctx, &mut app, vec![egui::Event::Text("editor".into())]);
+            assert_eq!(app.settings_browser.query, "editor");
+        }
+        settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+    }
 }
 
 #[test]

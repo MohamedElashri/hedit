@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancel shortcut recording when its control loses focus or leaves the active Settings view.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added
