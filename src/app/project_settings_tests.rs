@@ -102,6 +102,11 @@ fn saving_project_preserves_saved_settings_json() {
 
     let folder = directory.path().join("files");
     std::fs::create_dir(&folder).unwrap();
+    #[cfg(unix)]
+    {
+        // Make the destination parent noncanonical even under Linux /tmp.
+        app.quality.project_path = Some(folder.join("..").join(path.file_name().unwrap()));
+    }
     app.set_folder(hedit::folder::read_directory(folder).unwrap());
     app.execute(&ctx, Command::SaveProject);
     tests::finish_app_job(&mut app, &ctx);

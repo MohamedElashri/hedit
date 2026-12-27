@@ -1744,7 +1744,7 @@ impl HeditApp {
                 return;
             }
         };
-        let mut project = projects::Project {
+        let project = projects::Project {
             folders: self
                 .workspace
                 .folders
@@ -1775,19 +1775,12 @@ impl HeditApp {
                     .map_err(|e| e.to_string())?
                     .join(path)
             };
-            if let Some(parent) = path.parent() {
-                for folder in &mut project.folders {
-                    if let Ok(relative) = folder.strip_prefix(parent) {
-                        *folder = relative.to_path_buf();
-                    }
-                }
-            }
             if let Some(checkpoint) = checkpoint {
                 checkpoint.wait();
             }
             let path = projects::save_for_session(
                 &path,
-                &project,
+                project,
                 &state.read()?,
                 &project_store,
                 source.as_deref(),

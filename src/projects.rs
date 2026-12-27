@@ -342,7 +342,7 @@ pub fn save_workspace_for_session(
 
 pub fn save_for_session(
     path: &Path,
-    project: &Project,
+    mut project: Project,
     state: &State,
     store: &crate::session::SessionStore,
     source: Option<&Path>,
@@ -351,6 +351,16 @@ pub fn save_for_session(
         .canonicalize()
         .map_err(|error| error.to_string())?;
     let destination = parent.join(path.file_name().ok_or("Project needs a filename.")?);
+    // Explorer stores canonical folder paths. Compare them against the same
+    // canonical parent used to write the project file.
+    for folder in &mut project.folders {
+        if let Ok(relative) = folder
+            .strip_prefix(&parent)
+            .or_else(|_| folder.strip_prefix(parent_directory(path)))
+        {
+            *folder = relative.to_path_buf();
+        }
+    }
     let source = if source == Some(path) {
         Some(destination.as_path())
     } else {
@@ -358,7 +368,7 @@ pub fn save_for_session(
     };
     save_at(
         &destination,
-        project,
+        &project,
         state,
         &session_workspace_path(&destination, store),
         source,
