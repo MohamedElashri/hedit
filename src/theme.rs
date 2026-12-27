@@ -517,9 +517,18 @@ impl Theme {
     pub fn export(&self, path: &Path) -> Result<(), String> {
         crate::projects::write_durable(path, self.to_json()?.as_bytes())
     }
+    /// Keep the large sidebar surface close to the editor with a slight theme tint.
+    pub fn sidebar_background(&self) -> Rgb {
+        let [r, g, b, _] = self
+            .background
+            .color()
+            .lerp_to_gamma(self.elevated.color(), 0.2)
+            .to_array();
+        Rgb::new(r, g, b)
+    }
     /// Neutral control and menu hover surface, shared across the workbench.
     pub fn hover(&self) -> Rgb {
-        // Menus, the menu bar and the inset sidebar use different backgrounds.
+        let sidebar = self.sidebar_background();
         for step in 0..=20 {
             let t = step as f32 / 20.0;
             let hover = Rgb(std::array::from_fn(|i| {
@@ -528,6 +537,7 @@ impl Theme {
             if Self::contrast(hover, self.surface) >= 1.2
                 && Self::contrast(hover, self.panel) >= 1.2
                 && Self::contrast(hover, self.elevated) >= 1.2
+                && Self::contrast(hover, sidebar) >= 1.2
                 && Self::contrast(self.text, hover) >= 3.0
             {
                 return hover;

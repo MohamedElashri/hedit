@@ -978,7 +978,7 @@ fn theme_card(
             ne: 0,
             se: 0,
         },
-        theme.panel.color(),
+        theme.sidebar_background().color(),
     );
     let line = (height / 7.5).max(6.0);
     let bar = |x: f32, y: f32, w: f32, color: egui::Color32| {
