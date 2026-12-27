@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Associate Settings controls with their setting names for screen readers.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added
