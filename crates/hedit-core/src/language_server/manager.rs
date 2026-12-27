@@ -463,12 +463,28 @@ impl Manager {
         }
     }
     pub fn configure(&self, id: &str, registration: Registration) -> Result<(), String> {
+        self.configure_inner(id, registration, false)
+    }
+    pub(crate) fn register(&self, id: &str, registration: Registration) -> Result<(), String> {
+        self.configure_inner(id, registration, true)
+    }
+    fn configure_inner(
+        &self,
+        id: &str,
+        mut registration: Registration,
+        create_only: bool,
+    ) -> Result<(), String> {
         validate(&registration)?;
         validate_registration_id(id, &registration)?;
         let _lock = self.lock(id, false)?;
-        let mut registration = registration;
+        let existing = self.read(id)?;
+        if create_only && existing.is_some() {
+            return Err(format!(
+                "Language server '{id}' is already registered. Use Configure to edit it."
+            ));
+        }
         // Receipts can only be created by a verified managed installation.
-        registration.managed = self.read(id)?.and_then(|r| r.managed);
+        registration.managed = existing.and_then(|r| r.managed);
         self.write(id, &registration)
     }
     fn write(&self, id: &str, registration: &Registration) -> Result<(), String> {
