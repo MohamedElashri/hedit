@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Restore the previously assigned theme for the selected light or dark appearance when reverting.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added
