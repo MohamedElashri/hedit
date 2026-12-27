@@ -66,7 +66,10 @@ fn gui_edits_and_json_round_trip_without_losing_overrides_or_metadata() {
     );
     app.workspace.open[app.workspace.active].set_language(Some(syntax::Language::Rust));
     assert_eq!(
-        app.formatting_for(None).unwrap().trim_trailing_whitespace,
+        app.formatting_for(None)
+            .unwrap()
+            .formatting
+            .trim_trailing_whitespace,
         Some(false)
     );
     app.quality
@@ -79,7 +82,10 @@ fn gui_edits_and_json_round_trip_without_losing_overrides_or_metadata() {
     app.sync_project_settings_gui();
     app.save_project_settings_draft().unwrap();
     assert_eq!(
-        app.formatting_for(None).unwrap().trim_trailing_whitespace,
+        app.formatting_for(None)
+            .unwrap()
+            .formatting
+            .trim_trailing_whitespace,
         Some(true),
         "Inherit uses the project default"
     );
