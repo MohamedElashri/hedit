@@ -1754,11 +1754,8 @@ impl HeditApp {
             settings: self.quality.project_settings.clone(),
             tasks: self.quality.project_tasks.clone(),
         };
-        let path = if choose {
-            None
-        } else {
-            self.quality.project_path.clone()
-        };
+        let source = self.quality.project_path.clone();
+        let path = if choose { None } else { source.clone() };
         let checkpoint = self.checkpoint_worker.clone();
         let project_store = Arc::clone(&self.workspace.store);
         self.job(ctx, move || {
@@ -1788,7 +1785,13 @@ impl HeditApp {
             if let Some(checkpoint) = checkpoint {
                 checkpoint.wait();
             }
-            let path = projects::save_for_session(&path, &project, &state.read()?, &project_store)?;
+            let path = projects::save_for_session(
+                &path,
+                &project,
+                &state.read()?,
+                &project_store,
+                source.as_deref(),
+            )?;
             Ok(Action::Quality(Box::new(Event::ProjectSaved(path))))
         });
     }

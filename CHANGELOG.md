@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve custom project settings and JSON fields when saving a project.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added

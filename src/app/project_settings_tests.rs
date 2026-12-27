@@ -86,6 +86,33 @@ fn gui_edits_and_json_round_trip_without_losing_overrides_or_metadata() {
 }
 
 #[test]
+fn saving_project_preserves_saved_settings_json() {
+    let (directory, ctx, mut app, path) = fixture();
+    let mut draft: serde_json::Value = serde_json::from_str(&app.quality.settings_json).unwrap();
+    draft["formatting"]["vendor_formatter"] = "test-fmt".into();
+    app.quality.settings_json = draft.to_string();
+    app.save_project_settings_draft().unwrap();
+
+    // Saving the workspace layout must not overwrite settings saved by
+    // another editor after this project was loaded.
+    let mut before: serde_json::Value = hedit::projects::read_json(&path, 1024 * 1024).unwrap();
+    assert_eq!(before["settings"], draft);
+    before["settings"]["formatting"]["indent_size"] = 7.into();
+    hedit::projects::atomic_json(&path, &before).unwrap();
+
+    let folder = directory.path().join("files");
+    std::fs::create_dir(&folder).unwrap();
+    app.set_folder(hedit::folder::read_directory(folder).unwrap());
+    app.execute(&ctx, Command::SaveProject);
+    tests::finish_app_job(&mut app, &ctx);
+
+    let after: serde_json::Value = hedit::projects::read_json(&path, 1024 * 1024).unwrap();
+    assert_eq!(after["folders"], serde_json::json!(["files"]));
+    assert_eq!(after["settings"], before["settings"]);
+    assert_eq!(after["name"], before["name"]);
+}
+
+#[test]
 fn closing_preserves_an_unsaved_project_settings_draft_without_applying_it() {
     let (_directory, ctx, mut app, path) = fixture();
     let before = std::fs::read(&path).unwrap();
