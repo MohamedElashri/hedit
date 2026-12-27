@@ -107,6 +107,7 @@ pub(super) fn footer(
 
 impl HeditApp {
     pub(super) fn open_preferences(&mut self, page: PreferencesPage) {
+        self.key_capture = None;
         self.settings_scope.scope = settings_scope::Scope::User;
         if !self.preferences_open {
             self.settings_scope.invalidate();
@@ -225,6 +226,9 @@ impl HeditApp {
                         .on_hover_text(scope);
                     ui.separator();
                     let searching = self.settings_search_active();
+                    if searching {
+                        self.key_capture = None;
+                    }
                     let counts = if searching {
                         self.settings_category_counts()
                     } else {
@@ -358,6 +362,7 @@ impl HeditApp {
                 });
             self.preferences_open &= open;
             if !open {
+                self.key_capture = None;
                 self.restore_transient_focus(ctx, overlays::Overlay::Preferences);
             }
             if self.theme != before {

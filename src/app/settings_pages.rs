@@ -109,6 +109,14 @@ pub(super) fn binding_text(modifiers: Modifiers, key: Key) -> String {
     parts.join("+")
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) struct KeyCapture {
+    command: BindingCommand,
+    control: egui::Id,
+    bounds: egui::Rect,
+    pub(super) first: Option<(String, Instant)>,
+}
+
 impl HeditApp {
     pub(super) fn formatting_preferences(&mut self, ui: &mut egui::Ui) {
         self.effective_settings_ui(ui);
@@ -239,6 +247,7 @@ impl HeditApp {
             shortcuts.push((command, label, shortcut));
         }
         let mut change = None;
+        let mut capture_visible = false;
         egui::Grid::new("key-bindings")
             .num_columns(3)
             .striped(true)
@@ -256,9 +265,13 @@ impl HeditApp {
                     if let BindingCommand::Extension(id) = command {
                         name.on_hover_text(id);
                     }
-                    let capturing = self.key_capture.as_ref() == Some(command);
-                    let text = if capturing {
-                        match &self.capture_first {
+                    let capture = self
+                        .key_capture
+                        .as_mut()
+                        .filter(|capture| capture.command == *command);
+                    let capturing = capture.is_some();
+                    let text = if let Some(capture) = capture.as_ref() {
+                        match &capture.first {
                             Some((first, _)) => format!(
                                 "{}, …",
                                 first.replace(
@@ -299,9 +312,21 @@ impl HeditApp {
                         ));
                     });
                     controls::focus_outline(ui, &response);
+                    if let Some(capture) = capture {
+                        capture.bounds = response.interact_rect;
+                        capture_visible = ui.is_rect_visible(response.interact_rect);
+                    }
                     if response.clicked() {
-                        self.key_capture = (!capturing).then(|| command.clone());
-                        self.capture_first = None;
+                        if !capturing {
+                            response.request_focus();
+                            capture_visible = true;
+                        }
+                        self.key_capture = (!capturing).then(|| KeyCapture {
+                            command: command.clone(),
+                            control: response.id,
+                            bounds: response.interact_rect,
+                            first: None,
+                        });
                     }
                     ui.horizontal(|ui| {
                         if clash {
@@ -332,6 +357,9 @@ impl HeditApp {
                     ui.end_row();
                 }
             });
+        if !capture_visible {
+            self.key_capture = None;
+        }
         if let Some((command, shortcut)) = change {
             self.set_binding(command, shortcut);
         }
@@ -442,15 +470,35 @@ impl HeditApp {
     /// While a key binding is being recorded, the next key press becomes the
     /// shortcut and no other shortcut fires. Returns true while recording.
     pub(super) fn capture_binding(&mut self, ctx: &egui::Context) -> bool {
-        let Some(command) = self.key_capture.clone() else {
+        let Some(mut capture) = self.key_capture.take() else {
             return false;
         };
-        if !self.preferences_open {
-            self.key_capture = None;
-            self.capture_first = None;
+        let pressed = chords::pressed(ctx);
+        let escape = matches!(pressed, Some((Key::Escape, modifiers)) if modifiers.is_none());
+        let focused = ctx.memory(|memory| {
+            memory.has_focus(capture.control)
+                // egui drops focus before widgets see Escape. Give it to the recorder.
+                || escape && memory.focused().is_none() && memory.had_focus_last_frame(capture.control)
+        });
+        let left_control = ctx.input(|input| {
+            !input.focused
+                || input.pointer.any_pressed()
+                    && input
+                        .pointer
+                        .interact_pos()
+                        .is_some_and(|position| !capture.bounds.contains(position))
+        });
+        if !self.preferences_open
+            || self.preferences_page != PreferencesPage::Keys
+            || self.settings_scope.scope != settings_scope::Scope::User
+            || self.settings_search_active()
+            || !focused
+            || left_control
+        {
             return false;
         }
-        let pressed = chords::pressed(ctx);
+        // Tab and arrow keys are valid shortcuts, so keep them from moving focus.
+        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
         // Keep the keys away from menus, the editor, and other shortcuts.
         ctx.input_mut(|i| {
             i.events
@@ -458,37 +506,26 @@ impl HeditApp {
         });
         // A second key soon after the first records a two-key shortcut.
         const CHORD_WAIT: Duration = Duration::from_millis(900);
-        match pressed {
-            Some((Key::Escape, m)) if m.is_none() => {
-                self.key_capture = None;
-                self.capture_first = None;
-            }
-            Some((key, modifiers)) => {
-                let text = binding_text(modifiers, key);
-                match self.capture_first.take() {
-                    Some((first, _)) => {
-                        self.key_capture = None;
-                        self.set_binding(command, Some(format!("{first}, {text}")));
-                    }
-                    None => {
-                        self.capture_first = Some((text, Instant::now()));
-                        ctx.request_repaint_after(CHORD_WAIT);
-                    }
-                }
-            }
-            None => {
-                if let Some((first, at)) = &self.capture_first {
-                    if at.elapsed() >= CHORD_WAIT {
-                        let first = first.clone();
-                        self.capture_first = None;
-                        self.key_capture = None;
-                        self.set_binding(command, Some(first));
-                    } else {
-                        ctx.request_repaint_after(CHORD_WAIT - at.elapsed());
-                    }
-                }
-            }
+        if escape {
+            return true;
         }
+        if let Some((key, modifiers)) = pressed {
+            let text = binding_text(modifiers, key);
+            if let Some((first, _)) = capture.first.take() {
+                self.set_binding(capture.command, Some(format!("{first}, {text}")));
+                return true;
+            }
+            capture.first = Some((text, Instant::now()));
+        }
+        if let Some((first, at)) = capture.first.as_ref() {
+            let remaining = CHORD_WAIT.saturating_sub(at.elapsed());
+            if remaining.is_zero() {
+                self.set_binding(capture.command, Some(first.clone()));
+                return true;
+            }
+            ctx.request_repaint_after(remaining);
+        }
+        self.key_capture = Some(capture);
         true
     }
     pub(super) fn snippet_preferences(&mut self, ui: &mut egui::Ui) {

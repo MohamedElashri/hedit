@@ -496,7 +496,7 @@ mod tests {
         let command = BindingCommand::Extension("samples.first".into());
         app.set_binding(Command::Goto, Some("Alt+F7, F9".into()));
         app.open_preferences(PreferencesPage::Keys);
-        app.key_capture = Some(command.clone());
+        super::super::settings_tests::click_key_recorder(&ctx, &mut app, command.clone());
         frame(&ctx, &mut app, vec![key(Key::F7, Modifiers::ALT)]);
         frame(&ctx, &mut app, vec![key(Key::F9, Modifiers::NONE)]);
         assert!(app.key_capture.is_none());

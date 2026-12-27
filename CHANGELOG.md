@@ -16,6 +16,7 @@
 - Make the visible system appearance label searchable in Settings.
 - Reject duplicate IDs when adding an external language server.
 - Preserve external keybinding edits when saving an unrelated shortcut change.
+- Cancel shortcut recording when its control loses focus or leaves the active Settings view.
 
 ## [0.9.0] - 2026-12-27
 
