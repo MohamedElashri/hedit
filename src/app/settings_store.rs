@@ -1,8 +1,12 @@
 //! Loads, migrates, saves, and reloads the settings, key binding, and snippet files.
-use super::quality::Config;
+use super::quality::{Binding, BindingCommand, Config};
 use super::*;
 use hedit::{projects, settings::Settings};
-use std::{path::Path, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::SystemTime,
+};
 
 pub(super) const SETTINGS_FILE: &str = "settings.json";
 pub(super) const KEYBINDINGS_FILE: &str = "keybindings.json";
@@ -50,6 +54,73 @@ struct Legacy {
 
 fn stamp(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn read_config_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    limit: u64,
+) -> Result<Option<T>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => (),
+    }
+    projects::read_json(path, limit).map(Some).map_err(|error| {
+        format!(
+            "{} was preserved because it could not be read. Fix the file before saving changes to it: {error}",
+            path.display()
+        )
+    })
+}
+
+fn bindings_by_command(bindings: &[Binding]) -> HashMap<&BindingCommand, Vec<&Binding>> {
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for binding in bindings {
+        groups.entry(&binding.command).or_default().push(binding);
+    }
+    groups
+}
+
+/// Keep disk order for unchanged commands because the first shortcut wins.
+fn merge_keybindings(
+    saved: &[Binding],
+    edited: &[Binding],
+    disk: &[Binding],
+) -> Result<Vec<Binding>, String> {
+    if saved == disk {
+        return Ok(edited.to_vec());
+    }
+    let saved = bindings_by_command(saved);
+    let pending = bindings_by_command(edited);
+    let current = bindings_by_command(disk);
+    let mut changed = HashSet::new();
+    for &command in saved.keys().chain(pending.keys()) {
+        let before = saved.get(command);
+        let after = pending.get(command);
+        let on_disk = current.get(command);
+        if before == after || after == on_disk {
+            continue;
+        }
+        if before != on_disk {
+            let label = match command {
+                BindingCommand::Builtin(command) => command.label(),
+                BindingCommand::Extension(id) => id.as_str(),
+            };
+            return Err(format!(
+                "The shortcut for {label} also changed on disk. {KEYBINDINGS_FILE} was preserved. Resolve the conflict in the file or reopen hedit to load its bindings."
+            ));
+        }
+        changed.insert(command);
+    }
+    Ok(disk
+        .iter()
+        .filter(|binding| !changed.contains(&binding.command))
+        .chain(
+            edited
+                .iter()
+                .filter(|binding| changed.contains(&binding.command)),
+        )
+        .cloned()
+        .collect())
 }
 
 /// Settings from window.ron before they moved to settings.json.
@@ -321,12 +392,9 @@ impl HeditApp {
         }
         self.settings_files.config_changed_at = None;
         let config = self.quality.config.clone();
-        match self.save_config(config.clone()) {
-            Ok(()) => self.settings_files.config_saved = config,
-            Err(error) => {
-                self.settings_files.config_changed_at = Some(Instant::now());
-                self.error = Some(format!("Cannot save key bindings or snippets: {error}"));
-            }
+        if let Err(error) = self.save_config(config) {
+            self.settings_files.config_changed_at = Some(Instant::now());
+            self.error = Some(format!("Cannot save key bindings or snippets: {error}"));
         }
     }
     /// Apply settings that other parts of the app copy at startup.
@@ -386,7 +454,7 @@ impl HeditApp {
         self.open(ctx, Some(path));
     }
     /// Save key bindings and snippets to their files.
-    pub(super) fn save_config(&mut self, config: Config) -> Result<(), String> {
+    pub(super) fn save_config(&mut self, mut config: Config) -> Result<(), String> {
         // Validate all files before replacing any of them, including JSON
         // escaping and indentation in the exact format used by atomic_json.
         fn check_size(value: &impl serde::Serialize, limit: u64, name: &str) -> Result<(), String> {
@@ -409,37 +477,39 @@ impl HeditApp {
         let snippets_changed = config.snippets != self.settings_files.config_saved.snippets;
         let macros_changed = config.macros != self.settings_files.config_saved.macros;
         if let Some(dir) = &self.settings_files.dir {
-            fn preserve_invalid<T: serde::de::DeserializeOwned>(
-                path: &Path,
-                limit: u64,
-            ) -> Result<(), String> {
-                match std::fs::symlink_metadata(path) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                    _ => (),
-                }
-                projects::read_json::<T>(path, limit).map(|_| ()).map_err(|error| format!(
-                    "{} was preserved because it could not be read. Fix the file before saving changes to it: {error}", path.display()
-                ))
-            }
             // Only replace files this edit changes. In particular, defaults
             // shown after a parse error must never overwrite the corrupt file.
-            if bindings_changed {
-                preserve_invalid::<Vec<quality::Binding>>(
-                    &dir.join(KEYBINDINGS_FILE),
-                    KEYBINDINGS_LIMIT,
-                )?;
-            }
             if snippets_changed {
-                preserve_invalid::<Vec<hedit::intelligence::Snippet>>(
+                read_config_file::<Vec<hedit::intelligence::Snippet>>(
                     &dir.join(SNIPPETS_FILE),
                     SNIPPETS_LIMIT,
                 )?;
             }
             if macros_changed {
-                preserve_invalid::<Vec<macros::Macro>>(&dir.join(MACROS_FILE), MACROS_LIMIT)?;
+                read_config_file::<Vec<macros::Macro>>(&dir.join(MACROS_FILE), MACROS_LIMIT)?;
             }
             if bindings_changed {
-                projects::atomic_json(&dir.join(KEYBINDINGS_FILE), &config.keybindings)?;
+                let path = dir.join(KEYBINDINGS_FILE);
+                let disk = read_config_file::<Vec<Binding>>(&path, KEYBINDINGS_LIMIT)?;
+                config.keybindings = merge_keybindings(
+                    &self.settings_files.config_saved.keybindings,
+                    &config.keybindings,
+                    disk.as_deref().unwrap_or_default(),
+                )?;
+                if disk.as_deref() != Some(config.keybindings.as_slice()) {
+                    let stage =
+                        projects::prepare_json(&path, &config.keybindings, KEYBINDINGS_LIMIT)?;
+                    if disk.is_some() {
+                        if read_config_file::<Vec<Binding>>(&path, KEYBINDINGS_LIMIT)? != disk {
+                            return Err(format!("{KEYBINDINGS_FILE} changed while it was being saved. The file was preserved."));
+                        }
+                        stage.persist(&path).map_err(|error| error.to_string())?;
+                    } else {
+                        stage
+                            .persist_noclobber(&path)
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
             }
             if snippets_changed {
                 projects::atomic_json(&dir.join(SNIPPETS_FILE), &config.snippets)?;
@@ -448,6 +518,7 @@ impl HeditApp {
                 projects::atomic_json(&dir.join(MACROS_FILE), &config.macros)?;
             }
         }
+        self.settings_files.config_saved = config.clone();
         self.quality.config = config;
         Ok(())
     }

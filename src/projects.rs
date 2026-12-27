@@ -144,7 +144,8 @@ fn parent_directory(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn prepare_json(
+/// Write bounded JSON to a synced temporary file beside its destination.
+pub fn prepare_json(
     path: &Path,
     value: &impl Serialize,
     limit: u64,

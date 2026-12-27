@@ -257,6 +257,73 @@ fn failed_config_writes_remain_pending_and_retry_after_storage_recovers() {
 }
 
 #[test]
+fn resetting_a_shortcut_preserves_external_keybinding_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_ctx, mut app) = app_in(directory.path(), None);
+    let path = directory.path().join("config/keybindings.json");
+    app.set_binding(Command::FocusExplorer, Some("Primary+Alt+F9".into()));
+    app.set_binding(Command::Find, Some("Primary+Alt+F10".into()));
+    app.set_binding(Command::New, Some("Primary+Alt+F11".into()));
+    app.flush_settings();
+
+    let mut external = app.quality.config.keybindings.clone();
+    external.retain(|binding| binding.command != Command::Find);
+    external
+        .iter_mut()
+        .find(|binding| binding.command == Command::New)
+        .unwrap()
+        .shortcut = "Primary+Alt+F12".into();
+    external.push(quality::Binding {
+        command: Command::FocusSidebar.into(),
+        shortcut: "Primary+Alt+F8".into(),
+        editor_only: false,
+    });
+    hedit::projects::atomic_json(&path, &external).unwrap();
+    external.retain(|binding| binding.command != Command::FocusExplorer);
+
+    app.set_binding(Command::FocusExplorer, None);
+    app.flush_settings();
+    let saved: Vec<quality::Binding> = hedit::projects::read_json(&path, 1024 * 1024).unwrap();
+    assert_eq!(saved, external);
+    assert_eq!(app.quality.config.keybindings, external);
+    assert_eq!(app.settings_files.config_saved, app.quality.config);
+    assert!(app.settings_due().is_none());
+    settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+}
+
+#[test]
+fn conflicting_keybinding_edits_stay_pending_and_retry_after_reconciliation() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_ctx, mut app) = app_in(directory.path(), None);
+    let path = directory.path().join("config/keybindings.json");
+    app.set_binding(Command::FocusExplorer, Some("Primary+Alt+F9".into()));
+    app.flush_settings();
+    let original = app.quality.config.keybindings.clone();
+
+    let mut external = original.clone();
+    external[0].shortcut = "Primary+Alt+F8".into();
+    hedit::projects::atomic_json(&path, &external).unwrap();
+    app.set_binding(Command::FocusExplorer, None);
+    app.flush_settings();
+    let saved: Vec<quality::Binding> = hedit::projects::read_json(&path, 1024 * 1024).unwrap();
+    assert_eq!(saved, external);
+    assert!(app.quality.config.keybindings.is_empty());
+    assert_eq!(app.settings_files.config_saved.keybindings, original);
+    assert!(app
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("also changed on disk")));
+    assert!(app.settings_due().is_some());
+
+    hedit::projects::atomic_json(&path, &original).unwrap();
+    app.flush_settings();
+    let saved: Vec<quality::Binding> = hedit::projects::read_json(&path, 1024 * 1024).unwrap();
+    assert!(saved.is_empty());
+    assert!(app.settings_due().is_none());
+    settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+}
+
+#[test]
 fn oversized_config_files_are_rejected_before_any_preferences_are_replaced() {
     let directory = tempfile::tempdir().unwrap();
     let (_ctx, mut app) = app_in(directory.path(), None);

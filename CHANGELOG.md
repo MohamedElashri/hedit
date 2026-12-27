@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve external keybinding edits when saving an unrelated shortcut change.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added
