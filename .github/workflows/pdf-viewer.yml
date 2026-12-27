@@ -42,6 +42,7 @@ on:
       - 'scripts/generate-pdf-fixtures.py'
       - 'tests/fixtures/viewer/**'
       - '.github/workflows/pdf-viewer.yml'
+      - '!**/*.md'
   workflow_dispatch:
     inputs:
       validation_only:
@@ -51,6 +52,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: pdf-viewer-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   worker:
@@ -84,8 +89,13 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: extensions/pdf -> ../../target/pdf-worker-build
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository }}
       - name: Test worker geometry and protocol
-        run: cargo test --locked --manifest-path extensions/pdf/Cargo.toml
+        run: cargo test --locked --manifest-path extensions/pdf/Cargo.toml --target-dir target/pdf-worker-build
       - name: Test artifact validation
         run: python scripts/test-package-pdf-viewer.py
       - name: Build a separate renderer
@@ -93,8 +103,8 @@ jobs:
           BINARY: ${{ matrix.binary }}
         run: |
           mkdir -p dist/pdf-worker
-          cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml
-          cp "target/pdf-worker-ci/release/$BINARY" "dist/pdf-worker/$BINARY"
+          cargo build --locked --release --manifest-path extensions/pdf/Cargo.toml --target-dir target/pdf-worker-build
+          cp "target/pdf-worker-build/release/$BINARY" "dist/pdf-worker/$BINARY"
           if [[ "$RUNNER_OS" == macOS ]]; then
             test "$(lipo -archs "dist/pdf-worker/$BINARY")" = arm64
             codesign --force --sign - "dist/pdf-worker/$BINARY"

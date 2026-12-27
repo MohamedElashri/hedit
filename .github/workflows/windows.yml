@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 50
     env:
       CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 4
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -29,21 +30,42 @@ jobs:
       RUST_TEST_THREADS: 2
       # Ship the C runtime in the executable for portable installations.
       RUSTFLAGS: -C target-feature=+crt-static
+      # Use the same portable Zig build in dev, test, and release profiles.
+      LIBGHOSTTY_VT_SYS_CPU: baseline
+      LIBGHOSTTY_VT_SYS_OPTIMIZE: ReleaseFast
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-          components: clippy
+          components: ${{ !inputs.package_only && 'clippy' || '' }}
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
+      - name: Match release tag to package version
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python scripts/check-release.py --version-only
       - name: Build storage and cleanup tests
         if: ${{ !inputs.package_only }}
         run: python scripts/test-build-storage.py
-      - name: Install pinned Zig for Ghostty VT
-        run: python scripts/setup-zig.py
+      - name: Identify the hosted Windows image
+        id: windows-image
+        shell: pwsh
+        run: |
+          if ($env:ImageOS -and $env:ImageVersion) {
+            "identity=$($env:ImageOS)-$($env:ImageVersion)" >> $env:GITHUB_OUTPUT
+          }
+      - name: Restore Zig SDK paths for this image
+        id: zig-sdk
+        if: steps.windows-image.outputs.identity != ''
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/hedit-zig-msvc143.txt
+          key: zig-sdk-v1-${{ runner.arch }}-${{ steps.windows-image.outputs.identity }}-${{ hashFiles('.github/workflows/windows.yml', 'scripts/setup-zig.py') }}
       - name: Select compatible MSVC headers for pinned Zig
+        if: steps.zig-sdk.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           # Retain the current ConPTY runtime while building Zig's C++ code
@@ -61,19 +83,68 @@ jobs:
           if (!(Test-Path (Join-Path $include 'vcruntime.h')) -or !(Test-Path (Join-Path $libraries 'vcruntime.lib'))) {
             throw 'The selected MSVC compatibility toolset is incomplete.'
           }
-          $libc = & zig libc
+          $zig = python scripts/setup-zig.py --print-path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $libc = & $zig libc
           if ($LASTEXITCODE -ne 0) { throw 'Cannot detect the native Windows SDK for Zig.' }
           $libc = $libc -replace '^sys_include_dir=.*$', "sys_include_dir=$include"
           $libc = $libc -replace '^msvc_lib_dir=.*$', "msvc_lib_dir=$libraries"
           $configuration = Join-Path $env:RUNNER_TEMP 'hedit-zig-msvc143.txt'
           [System.IO.File]::WriteAllText($configuration, (($libc -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
-          "ZIG_LIBC=$configuration" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Pinned Zig MSVC toolset: $toolset"
-      - name: Match release tag to package version
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Save Zig SDK paths for this image
+        if: >-
+          steps.windows-image.outputs.identity != '' && steps.zig-sdk.outputs.cache-hit != 'true' &&
+          (github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/hedit-zig-msvc143.txt
+          key: ${{ steps.zig-sdk.outputs.cache-primary-key }}
+      - name: Fingerprint the selected SDK paths
+        id: zig-libc
+        shell: pwsh
+        run: |
+          $configuration = Join-Path $env:RUNNER_TEMP 'hedit-zig-msvc143.txt'
+          "digest=$((Get-FileHash $configuration).Hash)" >> $env:GITHUB_OUTPUT
+      - name: Restore Ghostty static archive and headers
+        id: ghostty
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/hedit-ghostty-install
+          key: >-
+            ghostty-vt-win-msvc-v1-${{ runner.arch }}-${{ env.LIBGHOSTTY_VT_SYS_CPU }}-${{ env.LIBGHOSTTY_VT_SYS_OPTIMIZE }}-${{ steps.zig-libc.outputs.digest }}-${{ hashFiles('vendor/libghostty-vt-sys/build.rs', 'vendor/libghostty-vt-sys/Cargo.toml', 'scripts/setup-zig.py') }}
+      - name: Prepare Ghostty once for all Cargo profiles
+        shell: pwsh
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: python scripts/check-release.py --version-only
+          GHOSTTY_CACHE_HIT: ${{ steps.ghostty.outputs.cache-hit }}
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'hedit-ghostty-install'
+          if ($env:GHOSTTY_CACHE_HIT -ne 'true') {
+            $env:ZIG = python scripts/setup-zig.py --print-path
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:ZIG_LIBC = Join-Path $env:RUNNER_TEMP 'hedit-zig-msvc143.txt'
+            $target = Join-Path $env:RUNNER_TEMP 'hedit-ghostty-build'
+            $messages = cargo build --locked -p libghostty-vt-sys --target-dir $target --message-format=json-render-diagnostics
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $build = @($messages | ConvertFrom-Json | Where-Object {
+              $_.reason -eq 'build-script-executed' -and $_.package_id -like '*/libghostty-vt-sys#*'
+            })
+            if ($build.Count -ne 1) { throw 'Expected one libghostty-vt-sys build output.' }
+            $install = Join-Path $build[0].out_dir 'ghostty-install'
+            $lib = New-Item -ItemType Directory -Force -Path (Join-Path $prefix 'lib')
+            Copy-Item (Join-Path $install 'lib/ghostty-vt-static.lib') $lib.FullName
+            Copy-Item (Join-Path $install 'include') $prefix -Recurse
+          }
+          "HEDIT_GHOSTTY_INSTALL_DIR=$prefix" >> $env:GITHUB_ENV
+      - name: Save Ghostty for other runs
+        # A PR cache can warm later runs of that PR. Tags restore from main.
+        if: >-
+          steps.ghostty.outputs.cache-hit != 'true' &&
+          (github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/hedit-ghostty-install
+          key: ${{ steps.ghostty.outputs.cache-primary-key }}
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           key: windows-x86_64

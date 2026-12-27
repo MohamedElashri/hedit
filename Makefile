@@ -133,7 +133,9 @@ package: build ## Create the Linux release archive and SHA-256 file in dist/
 smoke: build ## Verify Linux package extraction, installation, checksums, and the executable
 	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(PYTHON) scripts/smoke-package.py --native-broker --helper "$(REMOTE_HELPER)"
 
-linux-packages: build ## Build Linux tarball, DEB, RPM, and AppImage (requires packaging tools)
+linux-packages: bundled-pdf ## Build Linux tarball, DEB, RPM, and AppImage (requires packaging tools)
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) build --release --locked --workspace \
+		--bin hedit --bin hedit-json-tools $(if $(filter $(abspath target/release/hedit-remote),$(abspath $(REMOTE_HELPER))),--bin hedit-remote)
 	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(PYTHON) scripts/package-linux.py --helper "$(REMOTE_HELPER)" --formats tar.gz deb rpm appimage
 
 smoke-linux-packages: ## Verify Linux formats and distro installation (requires Docker)
@@ -178,5 +180,6 @@ clean-shared: ## Preview shared intermediate cleanup; APPLY=1 deletes it
 
 macos: export MACOSX_DEPLOYMENT_TARGET=11.0
 macos: bundled-pdf ## Build and package the Apple Silicon macOS app (requires macOS and Xcode)
-	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) build --release --locked --workspace --target aarch64-apple-darwin
+	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(CARGO) build --release --locked --workspace --target aarch64-apple-darwin \
+		--bin hedit --bin hedit-remote --bin hedit-json-tools
 	HEDIT_BUNDLED_PDF="$(BUNDLED_PDF)" $(PYTHON) scripts/package-macos.py

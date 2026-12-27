@@ -45,8 +45,16 @@ all of `target/`, including those files.
 ## Checks
 
 Run `make static`, `make clippy`, and the platform test target. Linux `make ci`
-also checks packaging and installation. The Windows workflow runs native MSVC
-and extracted-package tests.
+also checks packaging and installation.
+
+GitHub CI validates code pull requests and can be started manually. It checks
+the current tip of `main` each Tuesday, including direct pushes. Pull requests
+limited to Markdown, the guides, or the website skip app and platform CI.
+The Documentation workflow checks and publishes the site.
+Use **Windows build** in Actions to build and smoke-test a portable ZIP on demand.
+The PDF worker and Windows plugin workflows have their own PR path filters.
+Linux app checks and live SSH tests share a dependency cache. A package preview
+on `main` can warm package dependencies for future release tags.
 
 | Command | Scope |
 | --- | --- |
@@ -253,7 +261,9 @@ offline author resources are included in every platform package; see
 | Author fixtures and signed distribution | `cargo test --locked --test lua_plugin_runtime --test plugin_sdk --test plugin_distribution` |
 | Save conflicts and access restrictions | `cargo test --locked --test save_security` |
 
-CI runs native tool probes on macOS, Linux x86-64/ARM64 and Windows x64/ARM64.
+The native tool probes run on macOS, Linux x86-64/ARM64 and Windows x64/ARM64.
+Pull requests run the focused matrix when its crates, build inputs, or
+fixtures change. Scheduled, manual, and release CI run the full matrix.
 The Windows Lua workflow also executes the shipped example from an extracted
 package. `HEDIT_LUA_TEST_WORKER` selects a worker only in tests; production ignores
 it. Follow the [broker validation guide](docs/plugin-broker.md#external-tools-and-validation)
@@ -423,8 +433,10 @@ FUSE is required to build. `make package smoke` still checks the tarball alone.
 
 `make smoke-linux-packages` checks metadata, payloads, checksums, AppImage
 extraction/launch, and container install/upgrade/removal on Ubuntu and Fedora
-(requires Docker). Release CI runs this on both native Linux architectures before
-uploading any packages. AppImages bundle display clients and their license notices;
+(requires Docker). Release CI smoke-tests the exact release tarball and runs the
+other format checks on both native Linux architectures before uploading packages.
+The ARM64 workspace checks run on the native probe runner alongside packaging.
+AppImages bundle display clients and their license notices;
 glibc and GPU drivers come from the host. Managed packages disable in-app replacement.
 
 ## macOS builds
@@ -463,8 +475,9 @@ cargo build --release --locked --workspace
 python scripts/package-windows.py --smoke
 ```
 
-CI tests the workspace/renderers and extracted PE executable. Packages are
-unsigned portable folders. Windows is an SSH client, not a helper host. Validate
+CI tests the workspace and renderers. The Windows package workflow also tests
+the extracted PE executable. Packages are unsigned portable folders.
+Windows is an SSH client, not a helper host. Validate
 dialogs, clipboard, scaling, accessibility, and window recovery on a desktop.
 
 ## Themes and branding
@@ -508,10 +521,12 @@ offline documentation and extension examples shared by all three packagers and
 4. After review, commit and push the code, then create and push the version tag.
    When using draft notes, add the dated changelog entry after publication.
 
-Release validation and packaging run in parallel. Once both succeed, the tag
-workflow publishes Linux x86-64/ARM64 tarballs, DEB/RPM/AppImage packages,
-an Apple Silicon macOS ZIP, and a Windows x86-64 ZIP with checksums and changelog notes.
-Hyphenated tags are prereleases. Manual workflows build without publishing.
+The tag workflow runs validation and packaging in parallel from the tagged
+snapshot after checking the version and whether the release is already published.
+Once both succeed, it publishes Linux x86-64/ARM64 tarballs,
+DEB/RPM/AppImage packages, an Apple Silicon macOS ZIP, and a Windows x86-64 ZIP
+with checksums and changelog notes. Hyphenated tags are prereleases. Run
+**Release packages** manually on a branch to preview packages without publishing.
 
 The release workflow signs the asset digests with GitHub artifact attestations.
 The updater pins verification to that workflow and the exact release tag before
