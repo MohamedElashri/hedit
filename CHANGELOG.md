@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-27
+
 ### Changed
 
 - Soften the contrast between the sidebar and editor backgrounds across themes.
