@@ -47,6 +47,10 @@ enum Intent {
     List,
     Manage,
     Save(String),
+    CheckRemoteRegistration {
+        id: String,
+        registration: Box<Registration>,
+    },
     Detect(String),
     Sync,
     Feature(Guard),
@@ -240,6 +244,20 @@ impl LanguageServers {
         self.pending.insert(self.next, intent);
         Ok(())
     }
+    fn register_local(
+        &mut self,
+        id: String,
+        registration: Box<Registration>,
+    ) -> Result<(), String> {
+        let service = self
+            .service
+            .as_ref()
+            .ok_or("Language-server manager is not available.")?;
+        self.next += 1;
+        service.submit_local_registration(self.next, id.clone(), registration)?;
+        self.pending.insert(self.next, Intent::Save(id));
+        Ok(())
+    }
     pub(super) fn notification_session(&self) -> u64 {
         self.notification_session
     }
@@ -253,7 +271,11 @@ impl LanguageServers {
         self.pending.values().any(|i| {
             matches!(
                 i,
-                Intent::Manage | Intent::List | Intent::Save(_) | Intent::Detect(_)
+                Intent::Manage
+                    | Intent::List
+                    | Intent::Save(_)
+                    | Intent::CheckRemoteRegistration { .. }
+                    | Intent::Detect(_)
             )
         })
     }
@@ -318,6 +340,35 @@ impl HeditApp {
             );
         }
         Ok(())
+    }
+
+    fn save_language_configuration(&mut self, editor: &Configuration) -> Result<(), String> {
+        let id = editor.id.clone();
+        if editor.new && self.languages.installed.iter().any(|entry| entry.id == id) {
+            return Err(format!(
+                "Language server '{id}' is already registered. Use Configure to edit it."
+            ));
+        }
+        let registration = Box::new(editor.registration()?);
+        self.start_language_operation();
+        if !editor.new {
+            return self.submit_language_management(
+                Operation::Configure {
+                    id: id.clone(),
+                    registration,
+                },
+                Intent::Save(id),
+            );
+        }
+        if self.workspace.remote.is_none() {
+            self.languages.register_local(id, registration)
+        } else {
+            // Existing SSH helpers support List and Configure as separate requests.
+            self.languages.send(
+                Operation::List,
+                Intent::CheckRemoteRegistration { id, registration },
+            )
+        }
     }
 
     fn report_language_error(&mut self, message: String, context: Option<String>) {
@@ -899,6 +950,24 @@ impl HeditApp {
                                 }
                             }
                         }
+                        Intent::CheckRemoteRegistration { id, registration } => {
+                            let result = serde_json::from_value::<Vec<Installed>>(
+                                value["installed"].clone(),
+                            )
+                            .map_err(|error| error.to_string())
+                            .and_then(|installed| {
+                                if installed.iter().any(|entry| entry.id == id) {
+                                    return Err(format!("Language server '{id}' is already registered. Use Configure to edit it."));
+                                }
+                                self.submit_language_management(
+                                    Operation::Configure { id: id.clone(), registration },
+                                    Intent::Save(id.clone()),
+                                )
+                            });
+                            if let Err(error) = result {
+                                self.report_language_error(error, Some(id));
+                            }
+                        }
                         Intent::Manage | Intent::Save(_) => {
                             if let Intent::Save(id) = intent {
                                 if self.languages.editor.as_ref().is_some_and(|e| e.id == id) {
@@ -918,7 +987,9 @@ impl HeditApp {
                         self.languages.progress.clear();
                         let context = match intent {
                             Intent::List => Some("List language servers".into()),
-                            Intent::Detect(id) | Intent::Save(id) => Some(id),
+                            Intent::Detect(id)
+                            | Intent::Save(id)
+                            | Intent::CheckRemoteRegistration { id, .. } => Some(id),
                             Intent::Manage => Some("Manage language servers".into()),
                             _ => None,
                         };
@@ -1553,8 +1624,12 @@ impl HeditApp {
             });
         }
         ui.separator();
-        if controls::secondary_button(ui, "Add external server…", !self.languages.managing())
-            .clicked()
+        if controls::secondary_button(
+            ui,
+            "Add external server…",
+            self.languages.listed && !self.languages.managing(),
+        )
+        .clicked()
         {
             self.languages.editor = Some(Configuration::new(
                 String::new(),
@@ -1572,7 +1647,7 @@ impl HeditApp {
         };
         let mut keep = true;
         let mut save = false;
-        let busy = self.languages.managing();
+        let busy = self.languages.managing() || editor.new && !self.languages.listed;
         let mut actions = |ui: &mut egui::Ui, theme: &Theme| {
             ui.horizontal_wrapped(|ui| {
                 save |= controls::primary_button(ui, theme, "Save configuration", true).clicked();
@@ -1657,20 +1732,8 @@ impl HeditApp {
             });
         });
         if keep && save {
-            match editor.registration() {
-                Ok(registration) => {
-                    self.start_language_operation();
-                    if let Err(e) = self.submit_language_management(
-                        Operation::Configure {
-                            id: editor.id.clone(),
-                            registration: Box::new(registration),
-                        },
-                        Intent::Save(editor.id.clone()),
-                    ) {
-                        self.report_language_error(e, Some(editor.id.clone()));
-                    }
-                }
-                Err(e) => self.report_language_error(e, Some(editor.id.clone())),
+            if let Err(error) = self.save_language_configuration(&editor) {
+                self.report_language_error(error, Some(editor.id.clone()));
             }
         }
         if keep {
@@ -2731,6 +2794,44 @@ mod tests {
             .installed
             .iter()
             .any(|s| s.id == "fixture" && s.registration.external.is_some()));
+    }
+    #[test]
+    fn adding_external_server_rejects_duplicate_registration_even_with_stale_list() {
+        let (_dir, ctx, mut app) = fixture(false);
+        let manager = manager::Manager::new(app.languages.directory.clone().unwrap());
+        let original = manager.read("fixture").unwrap().unwrap();
+        let mut changed = original.clone();
+        changed.languages = vec!["python".into()];
+        // A server can be registered by another window after this list was loaded.
+        app.languages.installed.clear();
+
+        let duplicate = Configuration::new("fixture".into(), changed.clone(), true);
+        app.save_language_configuration(&duplicate).unwrap();
+        pump(&ctx, &mut app, |a| !a.languages.managing());
+        assert!(app
+            .languages
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("already registered"));
+        let saved = manager.read("fixture").unwrap().unwrap();
+        assert_eq!(saved.languages, original.languages);
+
+        let edit = Configuration::new("fixture".into(), changed.clone(), false);
+        app.save_language_configuration(&edit).unwrap();
+        pump(&ctx, &mut app, |a| !a.languages.managing());
+        assert!(app.languages.error.is_none());
+        let saved = manager.read("fixture").unwrap().unwrap();
+        assert_eq!(saved.languages, changed.languages);
+
+        let new = Configuration::new("second".into(), changed, true);
+        app.save_language_configuration(&new).unwrap();
+        pump(&ctx, &mut app, |a| !a.languages.managing());
+        assert!(app.languages.error.is_none());
+        assert_eq!(
+            manager.read("second").unwrap().unwrap().languages,
+            ["python"]
+        );
     }
     #[test]
     fn navigation_falls_back_to_source_indexing_when_the_server_lacks_the_capability() {

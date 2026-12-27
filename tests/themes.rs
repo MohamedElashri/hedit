@@ -32,6 +32,17 @@ fn builtin_themes_are_readable_and_drive_native_controls() {
             "{} secondary text",
             theme.name
         );
+        let sidebar = theme.sidebar_background();
+        assert!(
+            Theme::contrast(theme.background, sidebar) <= 1.1,
+            "{} sidebar background",
+            theme.name
+        );
+        assert!(
+            Theme::contrast(theme.text, sidebar) >= 4.5,
+            "{} sidebar text",
+            theme.name
+        );
         // The dark flag follows the editor background.
         assert_eq!(
             theme.dark,
@@ -46,6 +57,7 @@ fn builtin_themes_are_readable_and_drive_native_controls() {
             ("surface", theme.surface),
             ("panel", theme.panel),
             ("elevated", theme.elevated),
+            ("sidebar", sidebar),
         ] {
             assert!(
                 Theme::contrast(hover, fill) >= 1.2,

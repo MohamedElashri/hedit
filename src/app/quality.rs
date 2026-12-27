@@ -15,10 +15,62 @@ impl FormattingInput {
     pub(super) fn resolve(&self) -> Result<projects::ResolvedFormatting, String> {
         projects::resolved_formatting(&self.path, self.language, &self.user, Some(&self.project))
     }
+}
 
-    fn formatting(&self) -> Result<projects::Formatting, String> {
-        projects::formatting(&self.path, self.language, &self.user, Some(&self.project))
+/// Apply resolved indentation while retaining choices made for this tab.
+pub(super) fn apply_indentation(
+    buffer: &mut Buffer,
+    resolved: projects::ResolvedFormatting,
+    detect_indentation: bool,
+) {
+    let projects::ResolvedFormatting {
+        mut formatting,
+        sources,
+    } = resolved;
+    let explicit = |key| {
+        use projects::FormattingSource::{EditorConfig, Project, ProjectLanguage};
+        matches!(
+            sources.get(key),
+            Some(Project | ProjectLanguage | EditorConfig { unset: false, .. })
+        )
+    };
+    let detect_style = !buffer.view.indent_overridden && !explicit("indent_style");
+    let detect_width = !buffer.view.tab_size_overridden && !explicit("indent_size");
+    if detect_indentation && (detect_style || detect_width) {
+        if let Some((tabs, width)) = hedit::advanced::found_indentation(&buffer.page.text) {
+            if detect_style {
+                formatting.indent_style = Some(if tabs { "tabs" } else { "spaces" }.into());
+            }
+            if detect_width && width.is_some() {
+                formatting.indent_size = width;
+            }
+        }
     }
+    let indentation = formatting.indent_style.map(|style| {
+        if matches!(style.as_str(), "tab" | "tabs") {
+            "tabs"
+        } else {
+            "spaces"
+        }
+    });
+    if !buffer.view.indent_overridden
+        && (indentation.is_some()
+            || buffer
+                .format_indent
+                .is_some_and(|prior| buffer.view.indent.as_deref() == Some(prior)))
+    {
+        buffer.view.indent = indentation.map(str::to_owned);
+    }
+    if !buffer.view.tab_size_overridden
+        && (formatting.indent_size.is_some()
+            || buffer
+                .format_tab_size
+                .is_some_and(|prior| buffer.view.tab_size == Some(prior)))
+    {
+        buffer.view.tab_size = Some(formatting.indent_size.unwrap_or(4));
+    }
+    buffer.format_indent = indentation;
+    buffer.format_tab_size = formatting.indent_size;
 }
 
 pub(super) struct ProjectSnapshot {
@@ -390,7 +442,10 @@ pub(super) enum Event {
     FileRemovalFailed(String, Vec<(u64, hedit::document::RemovalState)>),
     ProjectSaved(PathBuf),
     ProjectSettingsLoaded(Option<PathBuf>, Result<serde_json::Value, String>),
-    ProjectSettingsSaved(project_settings::SettingsSave, Result<(), String>),
+    ProjectSettingsSaved(
+        project_settings::SettingsSave,
+        Result<project_settings::IndentationUpdates, String>,
+    ),
 }
 
 pub(super) struct LoadedProject {
@@ -932,11 +987,18 @@ impl HeditApp {
     pub(super) fn formatting_for(
         &self,
         target: Option<&Path>,
-    ) -> Result<projects::Formatting, String> {
-        self.formatting_input(target).formatting()
+    ) -> Result<projects::ResolvedFormatting, String> {
+        self.formatting_input(target).resolve()
     }
     pub(super) fn formatting_input(&self, target: Option<&Path>) -> FormattingInput {
-        let b = self.active();
+        self.formatting_input_for(self.active(), target, &self.quality.project_settings)
+    }
+    pub(super) fn formatting_input_for(
+        &self,
+        b: &Buffer,
+        target: Option<&Path>,
+        project: &projects::Defaults,
+    ) -> FormattingInput {
         let path = target
             .map(PathBuf::from)
             .or_else(|| b.page.info.path.as_deref().map(PathBuf::from))
@@ -965,10 +1027,8 @@ impl HeditApp {
                 .collect(),
         };
         let project = projects::Defaults {
-            formatting: self.quality.project_settings.formatting.clone(),
-            languages: self
-                .quality
-                .project_settings
+            formatting: project.formatting.clone(),
+            languages: project
                 .languages
                 .get(language)
                 .map(|value| (language.to_owned(), value.clone()))
@@ -987,54 +1047,11 @@ impl HeditApp {
     /// .editorconfig rules, each overriding the previous.
     pub(super) fn apply_format_preferences(&mut self) {
         match self.formatting_input(None).resolve() {
-            Ok(projects::ResolvedFormatting {
-                mut formatting,
-                sources,
-            }) => {
-                let detected = self
-                    .settings
-                    .detect_indentation
-                    .then(|| hedit::advanced::found_indentation(&self.active().page.text))
-                    .flatten();
-                if let Some((tabs, width)) = detected {
-                    use projects::FormattingSource::{EditorConfig, Project, ProjectLanguage};
-                    let explicit = |key| {
-                        matches!(
-                            sources.get(key),
-                            Some(Project | ProjectLanguage | EditorConfig { unset: false, .. })
-                        )
-                    };
-                    if !explicit("indent_style") {
-                        formatting.indent_style = Some(if tabs { "tabs" } else { "spaces" }.into());
-                    }
-                    if !explicit("indent_size") && width.is_some() {
-                        formatting.indent_size = width;
-                    }
-                }
-                let format = formatting;
-                let b = &mut self.workspace.open[self.workspace.active];
-                let indentation = format.indent_style.map(|style| {
-                    if matches!(style.as_str(), "tab" | "tabs") {
-                        "tabs"
-                    } else {
-                        "spaces"
-                    }
-                });
-                if indentation.is_some()
-                    || b.format_indent
-                        .is_some_and(|prior| b.view.indent.as_deref() == Some(prior))
-                {
-                    b.view.indent = indentation.map(str::to_owned);
-                }
-                if format.indent_size.is_some()
-                    || b.format_tab_size
-                        .is_some_and(|prior| b.view.tab_size == Some(prior))
-                {
-                    b.view.tab_size = Some(format.indent_size.unwrap_or(4));
-                }
-                b.format_indent = indentation;
-                b.format_tab_size = format.indent_size;
-            }
+            Ok(formatting) => apply_indentation(
+                &mut self.workspace.open[self.workspace.active],
+                formatting,
+                self.settings.detect_indentation,
+            ),
             Err(e) => self.error = Some(e),
         }
     }
@@ -1042,13 +1059,21 @@ impl HeditApp {
         if self.active().follow {
             return true;
         }
-        let format = match self.formatting_for(target) {
+        let projects::ResolvedFormatting {
+            formatting: format,
+            sources,
+        } = match self.formatting_for(target) {
             Ok(f) => f,
             Err(e) => {
                 self.error = Some(e);
                 return false;
             }
         };
+        let remove_final_newline = format.insert_final_newline == Some(false)
+            && matches!(
+                sources.get("insert_final_newline"),
+                Some(projects::FormattingSource::EditorConfig { .. })
+            );
         let charset = format
             .charset
             .as_deref()
@@ -1067,6 +1092,7 @@ impl HeditApp {
         };
         if self.active().page.info.paged {
             if format.insert_final_newline == Some(true)
+                || remove_final_newline
                 || format.trim_trailing_whitespace == Some(true)
                 || format
                     .end_of_line
@@ -1090,6 +1116,9 @@ impl HeditApp {
             &format,
             self.active().page.info.eol,
         );
+        if remove_final_newline {
+            text.truncate(text.trim_end_matches(['\r', '\n']).len());
+        }
         let crlf = format.end_of_line.as_ref().map(|s| s == "crlf");
         if let Some(crlf) = crlf {
             text = hedit::editing::apply(
@@ -1744,7 +1773,7 @@ impl HeditApp {
                 return;
             }
         };
-        let mut project = projects::Project {
+        let project = projects::Project {
             folders: self
                 .workspace
                 .folders
@@ -1754,11 +1783,8 @@ impl HeditApp {
             settings: self.quality.project_settings.clone(),
             tasks: self.quality.project_tasks.clone(),
         };
-        let path = if choose {
-            None
-        } else {
-            self.quality.project_path.clone()
-        };
+        let source = self.quality.project_path.clone();
+        let path = if choose { None } else { source.clone() };
         let checkpoint = self.checkpoint_worker.clone();
         let project_store = Arc::clone(&self.workspace.store);
         self.job(ctx, move || {
@@ -1778,17 +1804,16 @@ impl HeditApp {
                     .map_err(|e| e.to_string())?
                     .join(path)
             };
-            if let Some(parent) = path.parent() {
-                for folder in &mut project.folders {
-                    if let Ok(relative) = folder.strip_prefix(parent) {
-                        *folder = relative.to_path_buf();
-                    }
-                }
-            }
             if let Some(checkpoint) = checkpoint {
                 checkpoint.wait();
             }
-            let path = projects::save_for_session(&path, &project, &state.read()?, &project_store)?;
+            let path = projects::save_for_session(
+                &path,
+                project,
+                &state.read()?,
+                &project_store,
+                source.as_deref(),
+            )?;
             Ok(Action::Quality(Box::new(Event::ProjectSaved(path))))
         });
     }
@@ -2138,7 +2163,7 @@ impl HeditApp {
             .snippets
             .iter()
             .find(|s| {
-                !s.trigger.is_empty()
+                s.is_ready()
                     && before.ends_with(&s.trigger)
                     && s.language.as_deref().is_none_or(|l| l == b.language().id())
                     && before[..before.len() - s.trigger.len()]

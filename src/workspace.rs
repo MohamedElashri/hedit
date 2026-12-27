@@ -49,6 +49,8 @@ fn tab_view(id: u64, page_start: u64, name: String) -> TabView {
         language_override: None,
         indent: None,
         tab_size: Some(4),
+        indent_overridden: false,
+        tab_size_overridden: false,
         custom_name: None,
         bookmarks: vec![],
         markdown_view: Default::default(),

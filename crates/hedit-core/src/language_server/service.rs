@@ -258,6 +258,7 @@ struct Envelope {
     ticket: u64,
     operation: Operation,
     grants: Option<BTreeMap<PathBuf, WorkspaceLease>>,
+    create_only: bool,
 }
 /// Dropping a service cancels downloads/requests and tears down all owned
 /// children on its worker. No joins or filesystem operations run on the UI.
@@ -327,12 +328,15 @@ impl Service {
                             &envelope.operation,
                             Operation::Request { .. } | Operation::Rename { .. }
                         );
-                        if envelope.operation.configuration_target().is_some() {
+                        if !envelope.create_only
+                            && envelope.operation.configuration_target().is_some()
+                        {
                             configuration = ticket;
                         }
-                        let result = worker.run(envelope.operation, &stop, &|event| {
-                            emit(event, configuration)
-                        });
+                        let result =
+                            worker.run(envelope.operation, envelope.create_only, &stop, &|event| {
+                                emit(event, configuration)
+                            });
                         let event = if request {
                             Event::Response {
                                 ticket,
@@ -378,6 +382,16 @@ impl Service {
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let operation = match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(e) if e.create_only => {
+                        if tx.send(Event::Result {
+                            ticket: e.ticket,
+                            result: Err("Atomic language-server registration is available only locally.".into()),
+                        }).is_err() {
+                            break;
+                        }
+                        wake();
+                        continue;
+                    }
                     Ok(e) => Some((e.ticket, e.operation)),
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -408,6 +422,22 @@ impl Service {
         }
     }
     pub fn submit(&self, ticket: u64, operation: Operation) -> Result<(), String> {
+        self.submit_inner(ticket, operation, false)
+    }
+    pub fn submit_local_registration(
+        &self,
+        ticket: u64,
+        id: String,
+        registration: Box<Registration>,
+    ) -> Result<(), String> {
+        self.submit_inner(ticket, Operation::Configure { id, registration }, true)
+    }
+    fn submit_inner(
+        &self,
+        ticket: u64,
+        operation: Operation,
+        create_only: bool,
+    ) -> Result<(), String> {
         operation.validate()?;
         // Capture the active grant with the snapshot. A queued document cannot
         // inherit a new grant if its folder is revoked and then trusted again.
@@ -427,6 +457,7 @@ impl Service {
                 ticket,
                 operation,
                 grants,
+                create_only,
             })
             .map_err(|_| "Language-server worker is busy or disconnected.".into())
     }
@@ -647,6 +678,7 @@ impl Worker {
     fn run(
         &mut self,
         op: Operation,
+        create_only: bool,
         cancel: &AtomicBool,
         emit: &impl Fn(Event) -> bool,
     ) -> Result<Value, String> {
@@ -706,8 +738,12 @@ impl Worker {
                 Ok(json!(true))
             }
             Operation::Configure { id, registration } => {
-                self.stop(&id, emit);
-                self.manager.configure(&id, *registration)?;
+                if create_only {
+                    self.manager.register(&id, *registration)?;
+                } else {
+                    self.stop(&id, emit);
+                    self.manager.configure(&id, *registration)?;
+                }
                 self.stopped.remove(&id);
                 self.sync(self.documents.clone(), cancel, emit)?;
                 Ok(json!(true))

@@ -559,10 +559,10 @@ fn matches(setting: &Setting, query: &str) -> bool {
         Kind::Group(keys) => keys.join(" "),
         _ => String::new(),
     };
-    let aliases = if setting.key == "language_servers" {
-        "rust-analyzer clangd python ty ruff lua lua-language-server toml tombi taplo go gopls typescript javascript typescript-language-server html css json vscode-html-language-server vscode-css-language-server vscode-json-language-server yaml yaml-language-server bash bash-language-server pylsp"
-    } else {
-        ""
+    let aliases = match setting.key {
+        "language_servers" => "rust-analyzer clangd python ty ruff lua lua-language-server toml tombi taplo go gopls typescript javascript typescript-language-server html css json vscode-html-language-server vscode-css-language-server vscode-json-language-server yaml yaml-language-server bash bash-language-server pylsp",
+        "color_theme" => themes::MATCH_SYSTEM_APPEARANCE_LABEL,
+        _ => "",
     };
     let normalize = |text: &str| text.to_lowercase().replace(['_', '.', '-'], " ");
     let haystack = normalize(&format!(
@@ -736,8 +736,8 @@ impl HeditApp {
             .inner_margin(egui::Margin::symmetric(10, 10))
             .show(ui, |ui| {
                 ui.set_min_width((ui.available_width() - 8.0).max(0.0));
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(spec.title);
+                let header = ui.horizontal_wrapped(|ui| {
+                    let label = ui.strong(spec.title).id;
                     if modified {
                         ui.label(
                             RichText::new("Modified")
@@ -764,6 +764,7 @@ impl HeditApp {
                                 modified || self.settings_browser.drafts.contains_key(spec.key),
                                 egui::Button::new("Reset").small(),
                             )
+                            .accessible_name(format!("Reset {}", spec.title))
                             .on_hover_text(format!(
                                 "Default: {}",
                                 default_text(&defaults[spec.key])
@@ -772,7 +773,9 @@ impl HeditApp {
                     {
                         reset = true;
                     }
+                    label
                 });
+                let label = header.inner;
                 ui.label(spec.description);
                 ui.weak(RichText::new(spec.key).monospace().small());
                 ui.add_space(5.0);
@@ -805,6 +808,7 @@ impl HeditApp {
                                 spec.key != "terminal_enabled" || cfg!(feature = "terminal");
                             if ui
                                 .add_enabled(enabled, egui::Checkbox::new(&mut v, "Enabled"))
+                                .labelled_by(label)
                                 .changed()
                             {
                                 edited = Some(json!(v));
@@ -819,6 +823,7 @@ impl HeditApp {
                                         .speed(step)
                                         .max_decimals(if step < 1.0 { 1 } else { 0 }),
                                 )
+                                .labelled_by(label)
                                 .changed()
                             {
                                 edited = Some(
@@ -846,7 +851,9 @@ impl HeditApp {
                                     ui.selectable_value(&mut v, None, "Inherit file / project");
                                     ui.selectable_value(&mut v, Some(true), "Enabled");
                                     ui.selectable_value(&mut v, Some(false), "Disabled");
-                                });
+                                })
+                                .response
+                                .labelled_by(label);
                             if v != old {
                                 edited = Some(json!(v));
                             }
@@ -872,7 +879,9 @@ impl HeditApp {
                                     for (key, title) in choices {
                                         ui.selectable_value(&mut v, (*key).into(), *title);
                                     }
-                                });
+                                })
+                                .response
+                                .labelled_by(label);
                             if v != old {
                                 edited = Some(if v.is_empty() {
                                     Value::Null
@@ -930,7 +939,8 @@ impl HeditApp {
                                 bidi_view::prose_field(ui, &mut text, |edit| {
                                     edit.id(id).desired_width(f32::INFINITY).char_limit(4096)
                                 })
-                            };
+                            }
+                            .labelled_by(label);
                             if response.has_focus() {
                                 retain_draft = Some(text.clone());
                             } else if !self.settings_browser.errors.contains_key(spec.key) {
@@ -1026,6 +1036,34 @@ mod tests {
         (directory, ctx, app)
     }
     #[test]
+    fn settings_checkboxes_and_reset_buttons_have_distinct_accessible_names() {
+        let (_dir, ctx, mut app) = app();
+        ctx.enable_accesskit();
+        app.settings.show_tab_bar = false;
+        app.settings.show_status_bar = false;
+        app.open_preferences(PreferencesPage::General);
+        frame(&ctx, &mut app, vec![]);
+        let output = frame(&ctx, &mut app, vec![]);
+        let tree = output.platform_output.accesskit_update.unwrap();
+        for setting in ["Show tab bar", "Show status bar"] {
+            let label = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == egui::Role::Label && node.value() == Some(setting))
+                .unwrap()
+                .0;
+            assert!(tree.nodes.iter().any(|(_, node)| {
+                node.role() == egui::Role::CheckBox
+                    && node.label().is_none()
+                    && node.labelled_by() == [label]
+            }));
+            let reset = format!("Reset {setting}");
+            assert!(tree.nodes.iter().any(|(_, node)| {
+                node.role() == egui::Role::Button && node.label() == Some(reset.as_str())
+            }));
+        }
+    }
+    #[test]
     fn searchable_catalog_covers_persisted_preferences_and_has_unique_keys() {
         use hedit::settings::{FormatSettings, Settings, TerminalColors, TerminalFont};
         let settings = Settings {
@@ -1066,6 +1104,15 @@ mod tests {
         ] {
             assert!(catalog().iter().any(|s| matches(s, query)), "{query}");
         }
+    }
+    #[test]
+    fn system_appearance_is_searchable_by_its_visible_label() {
+        let (_dir, _ctx, mut app) = app();
+        app.settings_browser.query = themes::MATCH_SYSTEM_APPEARANCE_LABEL.into();
+        assert_eq!(
+            app.settings_category_counts()[PreferencesPage::Appearance as usize],
+            1
+        );
     }
     #[test]
     fn edits_validate_reset_and_keep_documents_and_other_preferences_intact() {

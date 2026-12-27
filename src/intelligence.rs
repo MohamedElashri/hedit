@@ -142,6 +142,12 @@ pub struct Snippet {
     pub body: String,
     pub language: Option<String>,
 }
+impl Snippet {
+    /// An incomplete settings entry stays editable without appearing as an action.
+    pub fn is_ready(&self) -> bool {
+        !self.trigger.trim().is_empty() && !self.body.is_empty()
+    }
+}
 /// A snippet body after expansion: its text, and its fields in the order Tab
 /// visits them. Each field lists every place it appears as character ranges;
 /// the last field is where the cursor ends (`$0`, or the end of the text).

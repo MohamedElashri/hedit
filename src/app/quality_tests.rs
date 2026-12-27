@@ -216,6 +216,34 @@ fn advanced_find_replace_all_and_editorconfig_save_keep_backend_and_undo_togethe
 }
 
 #[test]
+fn editorconfig_can_remove_final_newlines_on_save() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(".editorconfig"),
+        "root = true\n[*.txt]\ninsert_final_newline = false\n",
+    )
+    .unwrap();
+    for (name, text, expected) in [
+        ("lf.txt", "first\n\nlast\n\n", "first\n\nlast"),
+        ("crlf.txt", "first\r\n\r\nlast\r\n", "first\r\n\r\nlast"),
+        ("unmatched.md", "last\n", "last\n"),
+    ] {
+        let session = directory.path().join(format!("{name}-session"));
+        let (mut ws, _) = Workspace::restore(session).unwrap();
+        ws.open[0].page.text = text.into();
+        ws.edit(0, "").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, ws, vec![], vec![]);
+        app.settings.format.ensure_newline_at_eof_on_save = Some(false);
+        let target = directory.path().join(name);
+        app.save_to_path(&ctx, app.active().view.id, Some(target.clone()));
+        finish_app_job(&mut app, &ctx);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), expected);
+        assert_eq!(app.active().page.text, expected);
+    }
+}
+
+#[test]
 fn projects_restore_unsaved_text_pin_cursor_and_split_and_preserve_other_work() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("src");

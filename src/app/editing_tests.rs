@@ -364,13 +364,13 @@ fn two_key_shortcuts_run_commands_and_can_be_recorded() {
     frame(&ctx, &mut app, vec![release]);
     // Recording: a second key soon after the first makes a chord.
     app.open_preferences(PreferencesPage::Keys);
-    app.key_capture = Some(Command::Goto.into());
+    super::settings_tests::click_key_recorder(&ctx, &mut app, Command::Goto);
     frame(
         &ctx,
         &mut app,
         vec![key(Key::ControlRight, Modifiers::CTRL)],
     );
-    assert!(app.capture_first.is_none());
+    assert!(app.key_capture.as_ref().unwrap().first.is_none());
     frame(&ctx, &mut app, ctrl(Key::K));
     frame(&ctx, &mut app, ctrl(Key::G));
     assert_eq!(app.key_capture, None);

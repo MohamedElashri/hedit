@@ -1171,6 +1171,7 @@ impl HeditApp {
     }
     pub(super) fn git_folders_removed(&mut self, removed: impl IntoIterator<Item = PathBuf>) {
         let state = &mut self.source_control;
+        let had_diff_tabs = !state.diff_tabs.is_empty();
         for folder in removed {
             // Git reports canonical local roots, while a restored workspace can
             // still contain an alias (such as /var on macOS or a drive prefix).
@@ -1197,6 +1198,12 @@ impl HeditApp {
             {
                 state.trust_pending = None;
                 state.pending = false;
+            }
+            // A missing or retargeted alias can still have a discovered Git root.
+            if let Some(root) =
+                discovered.filter(|root| !root.starts_with(location) && !location.starts_with(root))
+            {
+                state.removed_folders.insert(root);
             }
             state.removed_folders.extend(canonical);
             state.removed_folders.insert(folder);
@@ -1229,6 +1236,8 @@ impl HeditApp {
             state.review_selected = false;
             state.review_group = None;
             state.reveal_review = false;
+        } else if had_diff_tabs && state.diff_tabs.is_empty() && !state.review_selected {
+            state.review_tab = false;
         }
     }
 

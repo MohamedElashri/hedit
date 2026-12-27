@@ -144,7 +144,8 @@ fn parent_directory(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn prepare_json(
+/// Write bounded JSON to a synced temporary file beside its destination.
+pub fn prepare_json(
     path: &Path,
     value: &impl Serialize,
     limit: u64,
@@ -342,23 +343,51 @@ pub fn save_workspace_for_session(
 
 pub fn save_for_session(
     path: &Path,
-    project: &Project,
+    mut project: Project,
     state: &State,
     store: &crate::session::SessionStore,
+    source: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let parent = parent_directory(path)
         .canonicalize()
         .map_err(|error| error.to_string())?;
-    let path = parent.join(path.file_name().ok_or("Project needs a filename.")?);
-    save_at(&path, project, state, &session_workspace_path(&path, store))?;
-    Ok(path)
+    let destination = parent.join(path.file_name().ok_or("Project needs a filename.")?);
+    // Explorer stores canonical folder paths. Compare them against the same
+    // canonical parent used to write the project file.
+    for folder in &mut project.folders {
+        if let Ok(relative) = folder
+            .strip_prefix(&parent)
+            .or_else(|_| folder.strip_prefix(parent_directory(path)))
+        {
+            *folder = relative.to_path_buf();
+        }
+    }
+    let source = if source == Some(path) {
+        Some(destination.as_path())
+    } else {
+        source
+    };
+    save_at(
+        &destination,
+        &project,
+        state,
+        &session_workspace_path(&destination, store),
+        source,
+    )?;
+    Ok(destination)
 }
 
 pub fn save(path: &Path, project: &Project, state: &State) -> Result<(), String> {
-    save_at(path, project, state, &workspace_path(path))
+    save_at(path, project, state, &workspace_path(path), None)
 }
 
-fn save_at(path: &Path, project: &Project, state: &State, state_path: &Path) -> Result<(), String> {
+fn save_at(
+    path: &Path,
+    project: &Project,
+    state: &State,
+    state_path: &Path,
+    source: Option<&Path>,
+) -> Result<(), String> {
     validate_project(project)?;
     let existing = lock_definition(path)?;
     if path.file_name().is_some_and(|name| {
@@ -378,12 +407,46 @@ fn save_at(path: &Path, project: &Project, state: &State, state_path: &Path) -> 
             }
         }
     }
-    let definition = prepare_definition(path, project)?;
+    let original = match source {
+        Some(source) if source == path => {
+            existing.as_ref().map(read_definition_bytes).transpose()?
+        }
+        Some(source) => open_workspace(source)?
+            .as_ref()
+            .map(read_definition_bytes)
+            .transpose()?,
+        None => None,
+    };
+    // The Settings editor has its own save path. Carry the entire saved
+    // settings object through a workspace save, including unrecognized keys.
+    let definition = if let Some(original) = &original {
+        let mut definition: serde_json::Value =
+            serde_json::from_slice(original).map_err(|error| error.to_string())?;
+        let object = definition
+            .as_object_mut()
+            .ok_or("The project must be a JSON object.")?;
+        let folders = serde_json::to_value(&project.folders).map_err(|error| error.to_string())?;
+        object.insert("folders".into(), folders);
+        if project.tasks.is_empty() {
+            object.remove("tasks");
+        } else {
+            let tasks = serde_json::to_value(&project.tasks).map_err(|error| error.to_string())?;
+            object.insert("tasks".into(), tasks);
+        }
+        prepare_definition(path, &definition)?
+    } else {
+        prepare_definition(path, project)?
+    };
     let workspace = stage_workspace(state_path, state)?;
     let replace = check_workspace_destination(state_path)?;
     // The companion is independently recoverable. Keep the previous one
     // until publishing the definition has succeeded.
     if let Some(file) = &existing {
+        if let Some(original) = original.as_ref().filter(|_| source == Some(path)) {
+            if read_definition_bytes(file)?.as_slice() != original {
+                return Err("The project file changed on disk while saving.".into());
+            }
+        }
         check_definition_identity(path, file)?;
         publish_definition(definition, path)?;
     } else {
@@ -456,18 +519,19 @@ fn lock_definition(path: &Path) -> Result<Option<File>, String> {
     Ok(Some(file))
 }
 
+fn read_definition_bytes(file: &File) -> Result<Vec<u8>, String> {
+    let mut reader = file.try_clone().map_err(|error| error.to_string())?;
+    reader.rewind().map_err(|error| error.to_string())?;
+    crate::file_io::read_bounded(reader, PROJECT_LIMIT).map_err(|error| error.to_string())
+}
+
 pub fn save_settings(
     path: &Path,
     expected: &serde_json::Value,
     settings: &serde_json::Value,
 ) -> Result<(), String> {
-    let mut file = lock_definition(path)?.ok_or("The project file no longer exists.")?;
-    let mut read = || {
-        file.rewind().map_err(|error| error.to_string())?;
-        let reader = file.try_clone().map_err(|error| error.to_string())?;
-        crate::file_io::read_bounded(reader, PROJECT_LIMIT).map_err(|error| error.to_string())
-    };
-    let original = read()?;
+    let file = lock_definition(path)?.ok_or("The project file no longer exists.")?;
+    let original = read_definition_bytes(&file)?;
     let mut definition: serde_json::Value =
         serde_json::from_slice(&original).map_err(|error| error.to_string())?;
     let changed = || {
@@ -489,7 +553,7 @@ pub fn save_settings(
         serde_json::from_value(definition.clone()).map_err(|error| error.to_string())?;
     validate_project(&project)?;
     let stage = prepare_definition(path, &definition)?;
-    if read()? != original {
+    if read_definition_bytes(&file)? != original {
         return Err(changed());
     }
     check_definition_identity(path, &file)?;

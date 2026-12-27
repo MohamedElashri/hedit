@@ -1,5 +1,5 @@
 //! settings.json: migration, saving, reloading, and broken files.
-use super::tests::{finish_app_job, frame, key, MemoryStorage};
+use super::tests::{click_at, click_label, finish_app_job, frame, key, text_rect, MemoryStorage};
 use super::*;
 use eframe::Storage;
 use std::path::Path;
@@ -23,6 +23,78 @@ fn refocus(ctx: &egui::Context, app: &mut HeditApp) {
     };
     let mut output = super::tests::run_app_frame(ctx, app, input);
     output.textures_delta.clear();
+}
+
+pub(super) fn click_key_recorder(
+    ctx: &egui::Context,
+    app: &mut HeditApp,
+    command: impl Into<quality::BindingCommand>,
+) {
+    let (filter, shortcut) = match command.into() {
+        quality::BindingCommand::Builtin(command) => {
+            (command.label().to_owned(), app.shortcut_text(command))
+        }
+        quality::BindingCommand::Extension(id) => {
+            let shortcut = app.extension_shortcut_text(&id);
+            (id, shortcut)
+        }
+    };
+    app.key_filter = filter;
+    frame(ctx, app, vec![]);
+    frame(ctx, app, vec![]);
+    click_label(
+        ctx,
+        app,
+        if shortcut.is_empty() {
+            "—"
+        } else {
+            &shortcut
+        },
+    );
+    assert!(app.key_capture.is_some());
+}
+
+#[test]
+fn new_snippet_stays_inactive_until_it_has_a_trigger_and_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(directory.path(), None);
+    app.open_preferences(PreferencesPage::Snippets);
+    frame(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "Add snippet");
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(output
+        .shapes
+        .iter()
+        .any(|shape| text_rect(&shape.shape, "New snippet").is_some()));
+    let draft = app.quality.config.snippets.last_mut().unwrap();
+    assert!(draft.trigger.is_empty());
+    assert!(draft.body.is_empty());
+    draft.trigger = "new".into();
+    draft.description = "Unfinished example".into();
+
+    app.preferences_open = false;
+    app.batch(hedit::advanced::Batch {
+        text: "new".into(),
+        selections: vec![hedit::advanced::Selection::caret(3)],
+    });
+    assert!(!app.expand_trigger());
+    assert_eq!(app.active().page.text, "new");
+
+    app.execute(&ctx, Command::Snippets);
+    frame(&ctx, &mut app, vec![]);
+    let output = frame(&ctx, &mut app, vec![egui::Event::Text("new".into())]);
+    assert!(!output
+        .shapes
+        .iter()
+        .any(|shape| text_rect(&shape.shape, "new — Unfinished example").is_some()));
+    frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(app.quality.snippets_open);
+    assert_eq!(app.active().page.text, "new");
+
+    app.quality.snippets_open = false;
+    app.quality.config.snippets.last_mut().unwrap().body = "$0".into();
+    assert!(app.expand_trigger());
+    assert!(app.active().page.text.is_empty());
 }
 
 #[test]
@@ -257,6 +329,73 @@ fn failed_config_writes_remain_pending_and_retry_after_storage_recovers() {
 }
 
 #[test]
+fn resetting_a_shortcut_preserves_external_keybinding_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_ctx, mut app) = app_in(directory.path(), None);
+    let path = directory.path().join("config/keybindings.json");
+    app.set_binding(Command::FocusExplorer, Some("Primary+Alt+F9".into()));
+    app.set_binding(Command::Find, Some("Primary+Alt+F10".into()));
+    app.set_binding(Command::New, Some("Primary+Alt+F11".into()));
+    app.flush_settings();
+
+    let mut external = app.quality.config.keybindings.clone();
+    external.retain(|binding| binding.command != Command::Find);
+    external
+        .iter_mut()
+        .find(|binding| binding.command == Command::New)
+        .unwrap()
+        .shortcut = "Primary+Alt+F12".into();
+    external.push(quality::Binding {
+        command: Command::FocusSidebar.into(),
+        shortcut: "Primary+Alt+F8".into(),
+        editor_only: false,
+    });
+    hedit::projects::atomic_json(&path, &external).unwrap();
+    external.retain(|binding| binding.command != Command::FocusExplorer);
+
+    app.set_binding(Command::FocusExplorer, None);
+    app.flush_settings();
+    let saved: Vec<quality::Binding> = hedit::projects::read_json(&path, 1024 * 1024).unwrap();
+    assert_eq!(saved, external);
+    assert_eq!(app.quality.config.keybindings, external);
+    assert_eq!(app.settings_files.config_saved, app.quality.config);
+    assert!(app.settings_due().is_none());
+    settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+}
+
+#[test]
+fn conflicting_keybinding_edits_stay_pending_and_retry_after_reconciliation() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_ctx, mut app) = app_in(directory.path(), None);
+    let path = directory.path().join("config/keybindings.json");
+    app.set_binding(Command::FocusExplorer, Some("Primary+Alt+F9".into()));
+    app.flush_settings();
+    let original = app.quality.config.keybindings.clone();
+
+    let mut external = original.clone();
+    external[0].shortcut = "Primary+Alt+F8".into();
+    hedit::projects::atomic_json(&path, &external).unwrap();
+    app.set_binding(Command::FocusExplorer, None);
+    app.flush_settings();
+    let saved: Vec<quality::Binding> = hedit::projects::read_json(&path, 1024 * 1024).unwrap();
+    assert_eq!(saved, external);
+    assert!(app.quality.config.keybindings.is_empty());
+    assert_eq!(app.settings_files.config_saved.keybindings, original);
+    assert!(app
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("also changed on disk")));
+    assert!(app.settings_due().is_some());
+
+    hedit::projects::atomic_json(&path, &original).unwrap();
+    app.flush_settings();
+    let saved: Vec<quality::Binding> = hedit::projects::read_json(&path, 1024 * 1024).unwrap();
+    assert!(saved.is_empty());
+    assert!(app.settings_due().is_none());
+    settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+}
+
+#[test]
 fn oversized_config_files_are_rejected_before_any_preferences_are_replaced() {
     let directory = tempfile::tempdir().unwrap();
     let (_ctx, mut app) = app_in(directory.path(), None);
@@ -460,21 +599,18 @@ fn key_bindings_are_recorded_by_pressing_keys_and_saved() {
     let directory = tempfile::tempdir().unwrap();
     let (ctx, mut app) = app_in(directory.path(), None);
     app.open_preferences(PreferencesPage::Keys);
-    frame(&ctx, &mut app, vec![]);
     // Escape while recording cancels the recording, not the Settings window.
-    app.key_capture = Some(Command::Goto.into());
+    click_key_recorder(&ctx, &mut app, Command::Goto);
     frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
     assert_eq!(app.key_capture, None);
     assert!(app.preferences_open);
     assert!(!app.overridden(Command::Goto));
     // A shortcut that another command uses moves, and that command is unbound.
-    app.key_capture = Some(Command::Goto.into());
+    click_key_recorder(&ctx, &mut app, Command::Goto);
     frame(&ctx, &mut app, vec![key(Key::F, Modifiers::COMMAND)]);
     // With no second key, the single key is used once the chord wait ends.
-    app.capture_first = app
-        .capture_first
-        .take()
-        .map(|(first, _)| (first, Instant::now() - Duration::from_secs(5)));
+    app.key_capture.as_mut().unwrap().first.as_mut().unwrap().1 =
+        Instant::now() - Duration::from_secs(5);
     frame(&ctx, &mut app, vec![]);
     assert!(!app.find_open, "the recorded keys do not run Find");
     assert_eq!(app.shortcut_text(Command::Goto), Command::Find.shortcut());
@@ -498,6 +634,42 @@ fn key_bindings_are_recorded_by_pressing_keys_and_saved() {
     app.set_binding(Command::Goto, None);
     assert_eq!(app.shortcut_text(Command::Find), Command::Find.shortcut());
     settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+}
+
+#[test]
+fn shortcut_recording_cancels_when_leaving_its_control() {
+    for target in ["General", "Search settings by name or key…", "Project"] {
+        let directory = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = app_in(directory.path(), None);
+        app.open_preferences(PreferencesPage::Keys);
+        click_key_recorder(&ctx, &mut app, Command::FocusExplorer);
+        frame(&ctx, &mut app, vec![key(Key::F9, Modifiers::COMMAND)]);
+        assert!(app.key_capture.as_ref().unwrap().first.is_some());
+
+        let output = frame(&ctx, &mut app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .filter_map(|shape| text_rect(&shape.shape, target))
+            .find(|rect| rect.top() > 35.0)
+            .unwrap_or_else(|| panic!("missing visible settings control: {target}"))
+            .center();
+        click_at(&ctx, &mut app, pos, egui::vec2(1280.0, 820.0));
+        frame(&ctx, &mut app, vec![key(Key::F8, Modifiers::NONE)]);
+        assert!(
+            app.key_capture.is_none(),
+            "recording survived leaving for {target}"
+        );
+        assert!(
+            app.quality.config.keybindings.is_empty(),
+            "{target} changed a binding"
+        );
+        if target == "Search settings by name or key…" {
+            frame(&ctx, &mut app, vec![egui::Event::Text("editor".into())]);
+            assert_eq!(app.settings_browser.query, "editor");
+        }
+        settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+    }
 }
 
 #[test]

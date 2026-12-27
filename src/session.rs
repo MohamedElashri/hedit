@@ -47,6 +47,10 @@ pub struct TabView {
     #[serde(default)]
     pub tab_size: Option<u8>,
     #[serde(default)]
+    pub indent_overridden: bool,
+    #[serde(default)]
+    pub tab_size_overridden: bool,
+    #[serde(default)]
     pub custom_name: Option<String>,
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,

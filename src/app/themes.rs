@@ -2,6 +2,8 @@
 use super::*;
 use hedit::theme::{self as catalog, Group, UserTheme};
 
+pub(super) const MATCH_SYSTEM_APPEARANCE_LABEL: &str = "Match the system light or dark appearance";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Slot {
     Dark,
@@ -15,8 +17,10 @@ pub(super) struct Appearance {
     pub(super) light: Theme,
     /// The slot shown and edited while the Appearance page is open in follow-system mode.
     pub(super) slot: Slot,
-    /// The theme when Preferences opened, for Revert.
-    pub(super) original: Theme,
+    /// The single theme and system slots when Preferences opened, for Revert.
+    original: Theme,
+    original_dark: Theme,
+    original_light: Theme,
     pub(super) hex: Vec<String>,
     pub(super) query: String,
     pub(super) dir: Option<PathBuf>,
@@ -87,12 +91,16 @@ impl Appearance {
                 .map(PathBuf::from)
                 .or_else(|| hedit::settings::config_dir().map(|d| d.join("themes")))
         };
+        let dark = stored("theme_dark", Theme::default());
+        let light = stored("theme_light", Theme::paper());
         let mut appearance = Self {
             follow_system: storage
                 .and_then(|s| eframe::get_value(s, "theme_follow_system"))
                 .unwrap_or(false),
-            dark: stored("theme_dark", Theme::default()),
-            light: stored("theme_light", Theme::paper()),
+            original_dark: dark.clone(),
+            original_light: light.clone(),
+            dark,
+            light,
             slot: if theme.dark { Slot::Dark } else { Slot::Light },
             original: theme.clone(),
             hex: hex(theme),
@@ -120,6 +128,11 @@ impl Appearance {
             Some(dir) => catalog::load_library(dir),
             None => (Vec::new(), Vec::new()),
         };
+    }
+    pub(super) fn remember_original(&mut self, theme: &Theme) {
+        self.original = theme.clone();
+        self.original_dark = self.dark.clone();
+        self.original_light = self.light.clone();
     }
     /// A built-in or saved theme by name.
     pub(super) fn known(&self, name: &str) -> Option<Theme> {
@@ -398,24 +411,24 @@ impl HeditApp {
             self.theme_gallery(ui, ctx);
         }
         ui.add_space(6.0);
-        if self.theme != self.appearance.original
-            && controls::secondary_button(
-                ui,
-                &format!("Revert to {}", self.appearance.original.name),
-                true,
-            )
-            .on_hover_text("Restore the theme you had when Preferences opened")
-            .clicked()
+        let original = match (self.appearance.follow_system, self.appearance.slot) {
+            (false, _) => &self.appearance.original,
+            (true, Slot::Dark) => &self.appearance.original_dark,
+            (true, Slot::Light) => &self.appearance.original_light,
+        };
+        if self.theme != *original
+            && controls::secondary_button(ui, &format!("Revert to {}", original.name), true)
+                .on_hover_text("Restore the theme for this appearance from when Settings opened")
+                .clicked()
         {
-            let original = self.appearance.original.clone();
-            self.choose_theme(ctx, original);
+            self.choose_theme(ctx, original.clone());
         }
     }
 
     fn theme_gallery(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut follow = self.appearance.follow_system;
         if ui
-            .checkbox(&mut follow, "Match the system light or dark appearance")
+            .checkbox(&mut follow, MATCH_SYSTEM_APPEARANCE_LABEL)
             .changed()
         {
             self.set_follow_system(ctx, follow);
@@ -978,7 +991,7 @@ fn theme_card(
             ne: 0,
             se: 0,
         },
-        theme.panel.color(),
+        theme.sidebar_background().color(),
     );
     let line = (height / 7.5).max(6.0);
     let bar = |x: f32, y: f32, w: f32, color: egui::Color32| {
@@ -1064,6 +1077,26 @@ fn theme_card(
 #[cfg(test)]
 mod card_tests {
     use super::*;
+
+    #[test]
+    fn revert_restores_the_original_theme_for_the_edited_system_slot() {
+        use crate::app::tests::{click_label, frame};
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.open_preferences(PreferencesPage::Appearance);
+        app.set_follow_system(&ctx, true);
+        app.appearance.slot = Slot::Light;
+        app.appearance.query = "GitHub Light".into();
+        app.choose_theme(&ctx, catalog::builtin("GitHub Light").unwrap());
+
+        frame(&ctx, &mut app, vec![]);
+        click_label(&ctx, &mut app, "Revert to Hedit Paper");
+        assert_eq!(app.appearance.light, Theme::paper());
+        assert_eq!(app.appearance.dark, Theme::default());
+        assert_eq!(app.theme, Theme::paper());
+    }
 
     #[test]
     fn theme_card_scales_and_reports_selection_during_keyboard_activation() {

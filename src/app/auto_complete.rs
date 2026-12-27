@@ -286,7 +286,7 @@ impl HeditApp {
             .snippets
             .iter()
             .filter(|s| {
-                !s.trigger.is_empty()
+                s.is_ready()
                     && s.trigger.to_lowercase().starts_with(&lower)
                     && s.language.as_deref().is_none_or(|l| l == language)
             })

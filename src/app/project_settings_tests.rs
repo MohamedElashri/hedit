@@ -66,7 +66,10 @@ fn gui_edits_and_json_round_trip_without_losing_overrides_or_metadata() {
     );
     app.workspace.open[app.workspace.active].set_language(Some(syntax::Language::Rust));
     assert_eq!(
-        app.formatting_for(None).unwrap().trim_trailing_whitespace,
+        app.formatting_for(None)
+            .unwrap()
+            .formatting
+            .trim_trailing_whitespace,
         Some(false)
     );
     app.quality
@@ -79,10 +82,90 @@ fn gui_edits_and_json_round_trip_without_losing_overrides_or_metadata() {
     app.sync_project_settings_gui();
     app.save_project_settings_draft().unwrap();
     assert_eq!(
-        app.formatting_for(None).unwrap().trim_trailing_whitespace,
+        app.formatting_for(None)
+            .unwrap()
+            .formatting
+            .trim_trailing_whitespace,
         Some(true),
         "Inherit uses the project default"
     );
+}
+
+#[test]
+fn saving_project_preserves_saved_settings_json() {
+    let (directory, ctx, mut app, path) = fixture();
+    let mut draft: serde_json::Value = serde_json::from_str(&app.quality.settings_json).unwrap();
+    draft["formatting"]["vendor_formatter"] = "test-fmt".into();
+    app.quality.settings_json = draft.to_string();
+    app.save_project_settings_draft().unwrap();
+
+    // Saving the workspace layout must not overwrite settings saved by
+    // another editor after this project was loaded.
+    let mut before: serde_json::Value = hedit::projects::read_json(&path, 1024 * 1024).unwrap();
+    assert_eq!(before["settings"], draft);
+    before["settings"]["formatting"]["indent_size"] = 7.into();
+    hedit::projects::atomic_json(&path, &before).unwrap();
+
+    let folder = directory.path().join("files");
+    std::fs::create_dir(&folder).unwrap();
+    #[cfg(unix)]
+    {
+        // Make the destination parent noncanonical even under Linux /tmp.
+        app.quality.project_path = Some(folder.join("..").join(path.file_name().unwrap()));
+    }
+    app.set_folder(hedit::folder::read_directory(folder).unwrap());
+    app.execute(&ctx, Command::SaveProject);
+    tests::finish_app_job(&mut app, &ctx);
+
+    let after: serde_json::Value = hedit::projects::read_json(&path, 1024 * 1024).unwrap();
+    assert_eq!(after["folders"], serde_json::json!(["files"]));
+    assert_eq!(after["settings"], before["settings"]);
+    assert_eq!(after["name"], before["name"]);
+}
+
+#[test]
+fn saving_project_indentation_updates_open_tabs_without_resetting_manual_choices() {
+    let (directory, ctx, mut app, _) = fixture();
+    let root = directory.path();
+    std::fs::write(
+        root.join(".editorconfig"),
+        "root=true\n[configured.txt]\nindent_style=space\nindent_size=6\n",
+    )
+    .unwrap();
+    let mut ids = Vec::new();
+    for name in ["managed.txt", "manual.txt", "configured.txt", "active.txt"] {
+        let path = root.join(name);
+        std::fs::write(&path, "text\n").unwrap();
+        app.open(&ctx, Some(path));
+        tests::finish_app_job(&mut app, &ctx);
+        ids.push(app.active().view.id);
+        if name == "manual.txt" {
+            // These match the old project settings. They are still explicit.
+            app.execute(&ctx, Command::IndentSpaces);
+            app.execute(&ctx, Command::Indent4);
+        }
+    }
+
+    app.quality.project_editor.draft.formatting.indent_style = Some("tabs".into());
+    app.quality.project_editor.draft.formatting.indent_size = Some(2);
+    app.sync_project_settings_gui();
+    app.start_project_settings_save(&ctx);
+    tests::finish_app_job(&mut app, &ctx);
+
+    for (id, (style, width)) in
+        ids.into_iter()
+            .zip([("tabs", 2), ("spaces", 4), ("spaces", 6), ("tabs", 2)])
+    {
+        let index = app
+            .workspace
+            .open
+            .iter()
+            .position(|b| b.view.id == id)
+            .unwrap();
+        app.select_tab(index);
+        assert_eq!(app.active().view.indent.as_deref(), Some(style));
+        assert_eq!(app.active().view.tab_size, Some(width));
+    }
 }
 
 #[test]

@@ -150,6 +150,7 @@ impl HeditApp {
             });
     }
     fn select_settings_category(&mut self, page: Option<PreferencesPage>, searching: bool) {
+        self.key_capture = None;
         if let Some(page) = page {
             self.preferences_page = page;
         }

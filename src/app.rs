@@ -347,15 +347,13 @@ pub struct HeditApp {
     settings: hedit::settings::Settings,
     settings_files: settings_store::SettingsFiles,
     /// The command whose shortcut is being recorded on the Key Bindings page.
-    key_capture: Option<quality::BindingCommand>,
+    key_capture: Option<settings_pages::KeyCapture>,
     /// `hedit -w` requests waiting for their files to close.
     waits: Vec<wait::Wait>,
     build: build_panel::BuildState,
     panel_state: workbench_panel::State,
     notifications: notifications::State,
     terminal: terminal_panel::TerminalState,
-    /// The first key of a shortcut being recorded, and when it was pressed.
-    capture_first: Option<(String, Instant)>,
     /// The first key of a two-key shortcut that is waiting for its second.
     chord: Option<egui::KeyboardShortcut>,
     /// Selection history for Undo/Redo selection change: (view, cursors).
@@ -636,7 +634,6 @@ impl HeditApp {
             panel_state: Default::default(),
             notifications: Default::default(),
             terminal: Default::default(),
-            capture_first: None,
             chord: None,
             soft_history: Default::default(),
             tab_cycle: Default::default(),
@@ -4264,9 +4261,6 @@ impl HeditApp {
         });
     }
     fn open_appearance(&mut self) {
-        if !self.preferences_open {
-            self.appearance.original = self.theme.clone();
-        }
         self.open_preferences(PreferencesPage::Appearance);
     }
     fn import_theme(&mut self, ctx: &egui::Context) {

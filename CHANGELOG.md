@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-27
+
+### Changed
+
+- Soften the contrast between the sidebar and editor backgrounds across themes.
+
+### Fixed
+
+- Removing a folder from Explorer closes its Git review tabs and detaches the repository when no other open folder uses it, including when a folder alias no longer resolves.
+- Preserve custom project settings and JSON fields when saving a project.
+- Restore the previously assigned theme for the selected light or dark appearance when reverting.
+- Remove trailing line endings on save when EditorConfig sets insert_final_newline to false.
+- Associate Settings controls with their setting names for screen readers.
+- Make the visible system appearance label searchable in Settings.
+- Reject duplicate IDs when adding an external language server.
+- Preserve external keybinding edits when saving an unrelated shortcut change.
+- Cancel shortcut recording when its control loses focus or leaves the active Settings view.
+- Apply saved project indentation settings to open tabs while preserving per-tab overrides.
+- Keep new snippets inactive until they have a trigger and a body.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added

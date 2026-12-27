@@ -421,7 +421,7 @@ impl HeditApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::{frame, key};
+    use crate::app::tests::{finish_app_job, frame, key};
     fn fixture() -> (tempfile::TempDir, egui::Context, HeditApp) {
         let dir = tempfile::tempdir().unwrap();
         settings_store::TEST_CONFIG_DIR.with(|p| *p.borrow_mut() = Some(dir.path().join("config")));
@@ -496,7 +496,7 @@ mod tests {
         let command = BindingCommand::Extension("samples.first".into());
         app.set_binding(Command::Goto, Some("Alt+F7, F9".into()));
         app.open_preferences(PreferencesPage::Keys);
-        app.key_capture = Some(command.clone());
+        super::super::settings_tests::click_key_recorder(&ctx, &mut app, command.clone());
         frame(&ctx, &mut app, vec![key(Key::F7, Modifiers::ALT)]);
         frame(&ctx, &mut app, vec![key(Key::F9, Modifiers::NONE)]);
         assert!(app.key_capture.is_none());
@@ -703,6 +703,7 @@ mod tests {
         for pressed in [Key::K, Key::S] {
             frame(&ctx, &mut app, vec![key(pressed, Modifiers::COMMAND)]);
         }
+        finish_app_job(&mut app, &ctx);
         assert!(!app.quality.project_editor.dirty);
         assert_eq!(app.quality.project_settings.formatting.indent_size, Some(6));
         assert!(app.preferences_open);
