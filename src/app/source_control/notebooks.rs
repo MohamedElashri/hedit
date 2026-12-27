@@ -143,42 +143,13 @@ impl HeditApp {
             if let Some(review) = &page {
                 ui.label(format!("{} cell changes", review.page.total));
             }
-            if ui.small_button("Refresh notebook diff").clicked() {
+            if controls::compact_button(ui, "Refresh notebook diff").clicked() {
                 self.source_control.notebook_review.invalidate();
                 ctx.request_repaint();
             }
             ui.add_enabled_ui(
                 !pending && !busy && page.is_some() && !selection.kind.read_only(),
-                |ui| {
-                    let staged = selection.kind == DiffKind::Staged;
-                    if ui
-                        .small_button(if staged { "Unstage file" } else { "Stage file" })
-                        .clicked()
-                    {
-                        let paths = self
-                            .source_control
-                            .snapshot
-                            .as_ref()
-                            .and_then(|snapshot| {
-                                snapshot
-                                    .files
-                                    .iter()
-                                    .find(|file| file.path == selection.path)
-                            })
-                            .map_or_else(
-                                || vec![selection.path.clone()],
-                                |file| staging_paths(file, &selection.kind),
-                            );
-                        self.git_action(
-                            ctx,
-                            if staged {
-                                Operation::Unstage(paths)
-                            } else {
-                                Operation::Stage(paths)
-                            },
-                        );
-                    }
-                },
+                |ui| self.git_stage_file_button(ui, ctx, selection),
             );
         });
         if let Some(error) = &self.source_control.notebook_review.error {
@@ -204,15 +175,11 @@ impl HeditApp {
             });
         }
         if review.page.total > hedit::notebook::DIFF_PAGE_SIZE {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let page = &review.page;
                 let limit = hedit::notebook::DIFF_PAGE_SIZE;
                 let next = page.offset + page.changes.len();
-                if ui
-                    .add_enabled(
-                        !busy && page.offset > 0,
-                        egui::Button::new("Previous changes"),
-                    )
+                if controls::secondary_button(ui, "Previous changes", !busy && page.offset > 0)
                     .clicked()
                 {
                     self.source_control.notebook_review.request =
@@ -220,11 +187,7 @@ impl HeditApp {
                     ctx.request_repaint();
                 }
                 ui.label(format!("{}–{} of {}", page.offset + 1, next, page.total));
-                if ui
-                    .add_enabled(
-                        !busy && next < page.total,
-                        egui::Button::new("Next changes"),
-                    )
+                if controls::secondary_button(ui, "Next changes", !busy && next < page.total)
                     .clicked()
                 {
                     self.source_control.notebook_review.request = Some((next, Some(page.identity)));

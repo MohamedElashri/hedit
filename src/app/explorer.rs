@@ -175,7 +175,15 @@ impl HeditApp {
         let mut cancel = false;
         ui.horizontal(|ui| {
             ui.add_space((depth.min(2) * 12) as f32);
-            let width = (ui.available_width() - 98.0).max(48.0);
+            let label = if draft.rename.is_some() {
+                "Rename"
+            } else {
+                "Create"
+            };
+            let reserve = controls::action_width(ui, label)
+                + ui.spacing().interact_size.y
+                + 2.0 * ui.spacing().item_spacing.x;
+            let width = (ui.available_width() - reserve).max(48.0);
             let name = ui
                 .add_enabled_ui(!draft.pending, |ui| {
                     if draft.error.is_some() {
@@ -198,15 +206,8 @@ impl HeditApp {
                 name.clone().on_hover_text(error);
             }
             let enter = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let label = if draft.rename.is_some() {
-                "Rename"
-            } else {
-                "Create"
-            };
-            submit = ui
-                .add_enabled(!draft.pending, egui::Button::new(label))
-                .clicked()
-                || enter;
+            submit =
+                controls::primary_button(ui, &self.theme, label, !draft.pending).clicked() || enter;
             if ui.available_width() > 20.0 {
                 cancel = ui
                     .add_enabled_ui(!draft.pending, |ui| {
@@ -250,15 +251,10 @@ impl HeditApp {
             draft.directory,
             draft.rename.clone(),
         );
-        if rename.is_some() {
+        let checkpoint = rename.as_ref().map(|_| {
             self.cancel_open_reads();
-            if let Err(error) = self.workspace.checkpoint() {
-                let d = self.project.create.as_mut().unwrap();
-                d.error = Some(error);
-                d.focus = true;
-                return;
-            }
-        }
+            self.preflight_checkpoint()
+        });
         self.project.create.as_mut().unwrap().pending = true;
         let session = self
             .workspace
@@ -267,7 +263,8 @@ impl HeditApp {
             .then(|| self.workspace.store.directory().to_owned());
         self.job(ctx, move || {
             let result = (|| {
-                if let Some(path) = rename {
+                if let (Some(path), Some(save)) = (rename, checkpoint) {
+                    save()?;
                     let source = hedit::folder::entry_path(&path)?;
                     if let Some(session) = &session {
                         quality::check_recovery_path(&source, session)?;

@@ -99,6 +99,15 @@ impl Paragraph {
 pub(crate) fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<LayoutJob>) -> Galley {
     profiling::function_scope!();
 
+    layout_impl(fonts, pixels_per_point, job, false)
+}
+
+pub(super) fn layout_impl(
+    fonts: &mut FontsImpl,
+    pixels_per_point: f32,
+    job: Arc<LayoutJob>,
+    defer: bool,
+) -> Galley {
     job.debug_sanity_check();
 
     if job.wrap.max_rows == 0 {
@@ -169,7 +178,7 @@ pub(crate) fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<Layo
     }
 
     // Calculate the Y positions and tessellate the text:
-    galley_from_rows(point_scale, job, rows, elided, intrinsic_size)
+    galley_from_rows(point_scale, job, rows, elided, intrinsic_size, defer)
 }
 
 /// Shared context for emitting shaped glyphs into a [`Paragraph`].
@@ -230,6 +239,25 @@ struct TextRun {
     raster: Option<RasterGlyphAllocation>,
 }
 
+// The bundled Hack face has no kerning or contextual substitutions for
+// printable ASCII with the default shaping features. Shape this alphabet
+// once per long run instead of allocating two full-length shaping arrays.
+#[cfg(all(feature = "default_fonts", not(feature = "color_fonts")))]
+const PRINTABLE_ASCII: &str = concat!(
+    r##" !"#$%&'()*+,-./0123456789:;<=>?@"##,
+    r"ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+);
+
+#[cfg(not(feature = "color_fonts"))]
+fn one_glyph_per_byte(buffer: &harfrust::Buffer, len: usize) -> bool {
+    buffer.glyph_infos().len() == len
+        && buffer
+            .glyph_infos()
+            .iter()
+            .enumerate()
+            .all(|(index, info)| info.cluster as usize == index && info.glyph_id != 0)
+}
+
 /// Emit shaped glyphs from a [`harfrust::Buffer`] into a [`Paragraph`].
 ///
 /// When a cluster maps multiple characters to fewer glyphs (e.g. flag emojis,
@@ -250,18 +278,15 @@ fn layout_shaped_run(
     #[cfg(not(feature = "color_fonts"))]
     if run_text.len() >= 4096
         && is_printable_ascii(run_text)
-        && glyph_buffer.glyph_infos().len() == run_text.len()
-        && glyph_buffer
-            .glyph_infos()
-            .iter()
-            .enumerate()
-            .all(|(index, info)| info.cluster as usize == index && info.glyph_id != 0)
+        && one_glyph_per_byte(glyph_buffer, run_text.len())
     {
         layout_ascii_glyphs(
             fonts,
             run,
-            run_text,
-            glyph_buffer,
+            run_text
+                .bytes()
+                .zip(glyph_buffer.glyph_infos())
+                .zip(glyph_buffer.glyph_positions()),
             face_metrics,
             ctx,
             paragraph,
@@ -503,11 +528,10 @@ fn layout_shaped_run(
 // A long one-to-one run still uses HarfRust's advances, substitutions and
 // kerning. Its repeated outline lookups share the same face and metrics.
 #[cfg(not(feature = "color_fonts"))]
-fn layout_ascii_glyphs(
+fn layout_ascii_glyphs<'a>(
     fonts: &mut FontsImpl,
     run: &TextRun,
-    text: &str,
-    buffer: &harfrust::Buffer,
+    glyphs: impl Iterator<Item = ((u8, &'a harfrust::GlyphInfo), &'a harfrust::GlyphPosition)>,
     metrics: &StyledMetrics,
     ctx: &mut ShapingContext,
     paragraph: &mut Paragraph,
@@ -519,11 +543,7 @@ fn layout_ascii_glyphs(
         .is_some_and(FontFace::subpixel_binning);
     let mut outlines = [None; 512];
     let spacing = ctx.extra_letter_spacing * ctx.pixels_per_point;
-    for ((chr, info), pos) in text
-        .bytes()
-        .zip(buffer.glyph_infos())
-        .zip(buffer.glyph_positions())
-    {
+    for ((chr, info), pos) in glyphs {
         if !ctx.is_first_glyph_in_section {
             paragraph.cursor_x_px += spacing;
         }
@@ -770,6 +790,28 @@ fn layout_section(
                 flags |= harfrust::BufferFlags::END_OF_TEXT;
             }
 
+            #[cfg(all(feature = "default_fonts", not(feature = "color_fonts")))]
+            if run_text.len() >= 4096 && font_face.bundled_hack && is_printable_ascii(run_text) {
+                shape_text(
+                    font_face,
+                    PRINTABLE_ASCII,
+                    &format.coords,
+                    shape_buffer,
+                    flags,
+                );
+                if one_glyph_per_byte(shape_buffer, PRINTABLE_ASCII.len()) {
+                    let infos = shape_buffer.glyph_infos();
+                    let positions = shape_buffer.glyph_positions();
+                    let glyphs = run_text.bytes().map(|byte| {
+                        let index = usize::from(byte - b' ');
+                        ((byte, &infos[index]), &positions[index])
+                    });
+                    layout_ascii_glyphs(fonts, run, glyphs, &face_metrics, &mut ctx, paragraph);
+                    shape_buffer.clear();
+                    continue;
+                }
+                shape_buffer.clear();
+            }
             shape_text(font_face, run_text, &format.coords, shape_buffer, flags);
 
             layout_shaped_run(
@@ -1263,6 +1305,7 @@ fn galley_from_rows(
     mut rows: Vec<PlacedRow>,
     elided: bool,
     intrinsic_size: Vec2,
+    defer: bool,
 ) -> Galley {
     let mut first_row_min_height = job.first_row_min_height;
     let mut cursor_y = 0.0;
@@ -1320,7 +1363,20 @@ fn galley_from_rows(
         rect |= placed_row.rect();
 
         let row = Arc::make_mut(&mut placed_row.row);
-        row.visuals = tessellate_row(point_scale, &job, &format_summary, &mut scratch, row);
+        row.visuals = if defer
+            && !row.glyphs.is_empty()
+            // Short rows have no spatial mesh index. Drop their offscreen
+            // triangles, but retain indexed meshes for medium-width rows.
+            && (row.glyphs.len() < 4 * GLYPHS_PER_BLOCK || row.glyphs.len() >= 16 * 1024)
+            && !format_summary.any_background
+            && !format_summary.any_underline
+            && !format_summary.any_strikethrough
+            && !row.glyphs.iter().any(|g| g.is_color)
+        {
+            deferred_row(point_scale, job.sections[0].format.color, row)
+        } else {
+            tessellate_row(point_scale, &job, &format_summary, &mut scratch, row)
+        };
 
         mesh_bounds |= row.visuals.mesh_bounds.translate(placed_row.pos.to_vec2());
         num_vertices += row.visuals.mesh.vertices.len();
@@ -1422,6 +1478,7 @@ fn tessellate_row(
     let mesh_bounds = mesh.calc_bounds();
 
     RowVisuals {
+        deferred: None,
         mesh_cache: Default::default(),
         mesh,
         mesh_bounds,
@@ -1519,20 +1576,96 @@ fn add_row_backgrounds(
     end_run(run_start.take(), last_rect.right());
 }
 
+fn glyph_rect(scale: PointScale, glyph: &Glyph) -> Rect {
+    let pos = glyph.pos + glyph.uv_rect.offset;
+    let min = pos2(scale.round_to_pixel(pos.x), scale.round_to_pixel(pos.y));
+    Rect::from_min_max(min, min + glyph.uv_rect.size)
+}
+
+fn glyph_uv(glyph: &Glyph) -> Rect {
+    let uv = glyph.uv_rect;
+    Rect::from_min_max(
+        pos2(uv.min[0] as f32, uv.min[1] as f32),
+        pos2(uv.max[0] as f32, uv.max[1] as f32),
+    )
+}
+
+// Use actual ink bounds, including overhangs. Glyph positions need not be monotone.
+const GLYPHS_PER_BLOCK: usize = 128;
+
+fn deferred_row(scale: PointScale, color: Color32, row: &mut Row) -> RowVisuals {
+    let mut bounds = Vec::with_capacity(row.glyphs.len().div_ceil(GLYPHS_PER_BLOCK));
+    let mut mesh_bounds = Rect::NOTHING;
+    let mut vertices = 0;
+    for chunk in row.glyphs.chunks_mut(GLYPHS_PER_BLOCK) {
+        let mut rect = Rect::NOTHING;
+        for glyph in chunk {
+            glyph.first_vertex = vertices;
+            if !glyph.uv_rect.is_nothing() {
+                rect |= glyph_rect(scale, glyph);
+                vertices += 4;
+            }
+        }
+        bounds.push(rect);
+        mesh_bounds |= rect;
+    }
+    if vertices == 0 {
+        return RowVisuals::default();
+    }
+    RowVisuals {
+        deferred: Some(Box::new(super::DeferredGlyphs { color, bounds })),
+        glyph_vertex_range: 0..vertices as usize,
+        mesh_bounds,
+        ..Default::default()
+    }
+}
+
+impl Row {
+    pub(crate) fn deferred_mesh(
+        &self,
+        pixels_per_point: f32,
+        clip: Option<(Rect, Vec2)>,
+    ) -> Option<Mesh> {
+        let deferred = self.visuals.deferred.as_ref()?;
+        let scale = PointScale::new(pixels_per_point);
+        let mut mesh = Mesh::default();
+        for (bounds, chunk) in deferred
+            .bounds
+            .iter()
+            .zip(self.glyphs.chunks(GLYPHS_PER_BLOCK))
+        {
+            if clip.is_some_and(|(clip, offset)| !clip.intersects(bounds.translate(offset))) {
+                continue;
+            }
+            for glyph in chunk {
+                if !glyph.uv_rect.is_nothing() {
+                    mesh.add_rect_with_uv(
+                        glyph_rect(scale, glyph),
+                        glyph_uv(glyph),
+                        deferred.color,
+                    );
+                }
+            }
+        }
+        Some(mesh)
+    }
+
+    /// Build the complete mesh before modifying vertices (e.g. selection or scaling).
+    pub fn materialize_mesh(&mut self, pixels_per_point: f32) {
+        if let Some(mesh) = self.deferred_mesh(pixels_per_point, None) {
+            self.visuals.mesh = mesh;
+            self.visuals.deferred = None;
+        }
+    }
+}
+
 fn tessellate_glyphs(point_scale: PointScale, job: &LayoutJob, row: &mut Row, mesh: &mut Mesh) {
     for glyph in &mut row.glyphs {
         glyph.first_vertex = mesh.vertices.len() as u32;
         let uv_rect = glyph.uv_rect;
         if !uv_rect.is_nothing() {
-            let mut left_top = glyph.pos + uv_rect.offset;
-            left_top.x = point_scale.round_to_pixel(left_top.x);
-            left_top.y = point_scale.round_to_pixel(left_top.y);
-
-            let rect = Rect::from_min_max(left_top, left_top + uv_rect.size);
-            let uv = Rect::from_min_max(
-                pos2(uv_rect.min[0] as f32, uv_rect.min[1] as f32),
-                pos2(uv_rect.max[0] as f32, uv_rect.max[1] as f32),
-            );
+            let rect = glyph_rect(point_scale, glyph);
+            let uv = glyph_uv(glyph);
 
             let format = &job.sections[glyph.section_index as usize].format;
 
@@ -1883,6 +2016,48 @@ mod tests {
 
     fn test_fonts() -> FontsImpl {
         FontsImpl::new(TextOptions::default(), FontDefinitions::default())
+    }
+
+    #[cfg(all(feature = "default_fonts", not(feature = "color_fonts")))]
+    #[test]
+    fn bundled_hack_matches_full_shaping_for_every_printable_pair() {
+        assert!(PRINTABLE_ASCII.bytes().eq(b' '..=b'~'));
+        let mut text = String::new();
+        for a in PRINTABLE_ASCII.chars() {
+            for b in PRINTABLE_ASCII.chars() {
+                text.push(a);
+                text.push(b);
+            }
+        }
+        let mut fast = test_fonts();
+        // Padding after the font tables leaves the outlines and shaping
+        // unchanged but forces a same-name user font down the full path.
+        let mut bytes = epaint_default_fonts::HACK_REGULAR.to_vec();
+        bytes.push(0);
+        let mut definitions = FontDefinitions::default();
+        definitions
+            .font_data
+            .insert("Hack".into(), Arc::new(FontData::from_owned(bytes)));
+        let mut full = FontsImpl::new(TextOptions::default(), definitions);
+        for (fonts, expected) in [(&mut fast, true), (&mut full, false)] {
+            let family = fonts.family_key(&FontFamily::Monospace);
+            let key = fonts.resolve_face(family, 'A');
+            assert_eq!(fonts.face(key).unwrap().bundled_hack, expected);
+        }
+        for width in [f32::INFINITY, 379.0] {
+            let mut job =
+                LayoutJob::simple(text.clone(), FontId::monospace(13.5), Color32::WHITE, width);
+            job.sections[0].format.extra_letter_spacing = 0.125;
+            let job = Arc::new(job);
+            let actual = layout(&mut fast, 1.25, job.clone());
+            let reference = layout(&mut full, 1.25, job);
+            assert_eq!(actual.end(), reference.end());
+            assert_eq!(actual.rect, reference.rect);
+            assert_eq!(actual.rows.len(), reference.rows.len());
+            for (row, other) in actual.rows.iter().zip(&reference.rows) {
+                assert!(row == other, "layout differs at {:?}", row.pos);
+            }
+        }
     }
 
     fn layout_without_fonts(text: &str, policy: MissingGlyphPolicy) -> Arc<Galley> {

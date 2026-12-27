@@ -1,5 +1,6 @@
 //! SDK 3 provider transport and lifecycle. Scope and approval remain host-owned.
 use super::*;
+use crate::app::controls;
 use crate::app::extensions::{authority::Receipt, broker, lua};
 use hedit_broker::{
     declaration::Capability,
@@ -585,17 +586,18 @@ pub(super) fn show(
             let (text, count) = file.after_page(preview.after);
             super::super::presentation::indexed_page(ui, text, &mut preview.after, count);
             let mut decision = None;
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        preview.plan.live() && !app.jobs.is_running(),
-                        egui::Button::new("Apply workspace edit"),
-                    )
-                    .clicked()
+            ui.horizontal_wrapped(|ui| {
+                if controls::primary_button(
+                    ui,
+                    &app.theme,
+                    "Apply workspace edit",
+                    preview.plan.live() && !app.jobs.is_running(),
+                )
+                .clicked()
                 {
                     decision = Some(true);
                 }
-                if ui.button("Discard workspace edit").clicked() {
+                if controls::secondary_button(ui, "Discard workspace edit", true).clicked() {
                     decision = Some(false);
                 }
             });

@@ -39,6 +39,63 @@ fn recovery_settings_restore_focus_to_the_button_that_opened_them() {
 }
 
 #[test]
+fn nested_notifications_restore_settings_then_find_without_editing_the_document() {
+    let (_directory, ctx, mut app) = app_with("notes");
+    app.execute(&ctx, Command::Find);
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.find_input_focused(&ctx));
+    app.execute(&ctx, Command::Settings);
+    frame(&ctx, &mut app, vec![]);
+    let settings = egui::Id::unique("settings-search");
+    assert!(ctx.memory(|m| m.has_focus(settings)));
+
+    for toggle in [false, true] {
+        app.execute(&ctx, Command::Notifications);
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.notifications.open);
+        assert!(!ctx.memory(|m| m.has_focus(settings)));
+        if toggle {
+            app.execute(&ctx, Command::Notifications);
+            frame(&ctx, &mut app, vec![]);
+        } else {
+            escape(&ctx, &mut app);
+        }
+        assert!(!app.notifications.open);
+        assert!(app.preferences_open && app.find_open);
+        assert!(ctx.memory(|m| m.has_focus(settings)));
+    }
+    frame(&ctx, &mut app, vec![egui::Event::Text("font".into())]);
+    assert_eq!(app.settings_browser.query, "font");
+    assert!(app.query.is_empty());
+    escape(&ctx, &mut app);
+    assert!(!app.preferences_open);
+    assert!(app.find_input_focused(&ctx));
+    frame(&ctx, &mut app, vec![egui::Event::Text("note".into())]);
+    assert_eq!(app.query, "note");
+    assert_eq!(app.active().page.text, "notes");
+}
+
+#[test]
+fn replacing_settings_with_the_palette_preserves_the_replace_field_opener() {
+    let (_directory, ctx, mut app) = app_with("notes");
+    app.execute(&ctx, Command::Replace);
+    frame(&ctx, &mut app, vec![]);
+    let replace = egui::Id::unique(chrome::REPLACE_INPUT);
+    ctx.memory_mut(|m| m.request_focus(replace));
+    frame(&ctx, &mut app, vec![]);
+    app.execute(&ctx, Command::Settings);
+    frame(&ctx, &mut app, vec![]);
+    app.execute(&ctx, Command::Palette);
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.palette && !app.preferences_open);
+    escape(&ctx, &mut app);
+    assert!(ctx.memory(|m| m.has_focus(replace)));
+    frame(&ctx, &mut app, vec![egui::Event::Text("new".into())]);
+    assert_eq!(app.replacement, "new");
+    assert_eq!(app.active().page.text, "notes");
+}
+
+#[test]
 fn quick_pickers_close_when_clicking_elsewhere_but_survive_the_opening_click() {
     let (_directory, ctx, mut app) = app_with("notes");
     let away = egui::pos2(900.0, 600.0);

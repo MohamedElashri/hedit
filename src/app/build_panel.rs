@@ -803,11 +803,17 @@ impl HeditApp {
         let command = review.command_text();
         let modal =
             controls::command_review(ctx, &review.plan.name, Some(&location), &command, |ui| {
-                let run = ui.add_enabled(
+                // The key opening a task review must never also run it.
+                let run = controls::primary_button(
+                    ui,
+                    &self.theme,
+                    review.plan.action,
                     !self.jobs.is_running(),
-                    egui::Button::new(review.plan.action),
                 );
-                (run.clicked(), ui.button("Cancel").clicked())
+                (
+                    run.clicked(),
+                    controls::secondary_button(ui, "Cancel", true).clicked(),
+                )
             });
         let (run, cancel) = modal.inner;
         if run {
@@ -1085,21 +1091,34 @@ impl HeditApp {
     /// Only the selected output tab is laid out; jobs are polled separately.
     pub(super) fn build_contents(&mut self, ui: &mut egui::Ui) {
         let mut jump = None;
-        let mut cancel = false;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&self.build.name).strong());
-            if self.build.running() {
-                ui.spinner();
-            }
-            ui.label(RichText::new(&self.build.status).color(self.theme.muted.color()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // Reserve Cancel first. A long task name or path must not push it
+        // outside the panel or grow the header over the output.
+        let (_, cancel) = egui::containers::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
                 if self.build.running() {
-                    cancel = ui
-                        .add_enabled(self.build.can_cancel(), egui::Button::new("Cancel"))
-                        .clicked();
+                    ui.spinner();
                 }
-            });
-        });
+                let mut header = egui::text::LayoutJob::default();
+                for text in [
+                    RichText::new(&self.build.name).strong(),
+                    RichText::new(format!("  {}", self.build.status))
+                        .color(self.theme.muted.color()),
+                ] {
+                    text.append_to(
+                        &mut header,
+                        ui.style(),
+                        egui::FontSelection::Default,
+                        egui::Align::Center,
+                    );
+                }
+                ui.add(egui::Label::new(header).truncate());
+            },
+            |ui| {
+                self.build.running()
+                    && controls::secondary_button(ui, "Cancel", self.build.can_cancel()).clicked()
+            },
+        );
         self.build.index_output();
         let rows = &self.build.output_rows;
         let current_line = self
@@ -1210,6 +1229,53 @@ mod nested_root_tests {
         assert!(app.error.take().unwrap().contains("changed on disk"));
         assert!(!app.build.running());
         assert_eq!(app.active().page.text, "pass\n");
+    }
+
+    #[test]
+    fn long_build_headers_keep_cancel_visible_and_disable_it_after_one_click() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.settings.ui_font_size = 20.0;
+        app.settings.show_sidebar = false;
+        let (_send, events) = mpsc::channel();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        app.present_build(
+            Running::from_remote(hedit_core::backend::RemoteBuild {
+                events,
+                cancel: Arc::new(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+            }),
+            &"Project task ".repeat(30),
+            "",
+            directory.path().into(),
+            "Running a long command".repeat(30),
+        );
+        let size = egui::vec2(440.0, 480.0);
+        tests::frame_size(&ctx, &mut app, vec![], size);
+        let output = tests::frame_size(&ctx, &mut app, vec![], size);
+        let cancel = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                tests::text_rect(&shape.shape, "Cancel")
+                    .filter(|&rect| shape.clip_rect.contains_rect(rect))
+            })
+            .expect("visible Cancel button");
+        tests::click_at(&ctx, &mut app, cancel.center(), size);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let output = tests::frame_size(&ctx, &mut app, vec![], size);
+        let tree = output.platform_output.accesskit_update.unwrap();
+        assert!(tree
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Cancel") && node.is_disabled() }));
+        tests::click_at(&ctx, &mut app, cancel.center(), size);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

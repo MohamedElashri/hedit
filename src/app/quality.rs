@@ -458,10 +458,14 @@ impl HeditApp {
         self.quality.recent = storage
             .and_then(|s| eframe::get_value(s, "recent_projects"))
             .unwrap_or_default();
-        self.quality.project_path = storage.and_then(|s| eframe::get_value(s, "project_path"));
-        self.quality.project_settings = storage
-            .and_then(|s| eframe::get_value(s, "project_settings"))
-            .unwrap_or_default();
+        // The window path only scopes cached settings. The session owns the tabs.
+        if let Some(storage) = storage {
+            let owner = eframe::get_value::<Option<PathBuf>>(storage, "project_path");
+            if owner.as_ref() == Some(&self.quality.project_path) {
+                self.quality.project_settings =
+                    eframe::get_value(storage, "project_settings").unwrap_or_default();
+            }
+        }
         if let Some(path) = &self.quality.project_path {
             if let Ok(project) = projects::load_definition(path) {
                 self.quality.project_tasks = project.tasks;
@@ -714,6 +718,18 @@ impl HeditApp {
                             }
                         }
                     }
+                    let paths = std::mem::take(&mut self.workspace.recently_closed);
+                    for path in paths {
+                        let renamed = match path.strip_prefix(&from) {
+                            Ok(rel) if rel.as_os_str().is_empty() => to.clone(),
+                            Ok(rel) => to.join(rel),
+                            Err(_) => path,
+                        };
+                        hedit::session::remember_closed(
+                            &mut self.workspace.recently_closed,
+                            renamed,
+                        );
+                    }
                     for view in &mut self.workspace.closed {
                         if let Ok(shared) = self.workspace.editor.get(view.id) {
                             let mut doc = shared.lock().unwrap();
@@ -745,6 +761,9 @@ impl HeditApp {
                     }
                 } else {
                     self.workspace
+                        .recently_closed
+                        .retain(|p| !p.starts_with(&from));
+                    self.workspace
                         .folders
                         .retain(|f| !Path::new(&f.path).starts_with(&from));
                     for b in &mut self.workspace.open {
@@ -765,6 +784,7 @@ impl HeditApp {
             Event::ProjectSaved(path) => {
                 if self.quality.project_path.as_ref() != Some(&path) {
                     self.quality.last_project_task = None;
+                    self.changed();
                 }
                 self.quality.project_path = Some(path.clone());
                 self.recent_project(path);
@@ -805,29 +825,21 @@ impl HeditApp {
         self.quality.undo_buffers.clear();
         self.quality.replace_undo.clear();
         self.quality.undo_review = None;
-        let count = self.workspace.open.len();
-        for _ in 0..count {
-            if self.workspace.open[0].page.info.dirty
-                || self.workspace.open[0].page.info.path.is_none()
-                    && !self.workspace.open[0].page.text.is_empty()
+        // The worker has saved the outgoing project. Keep loose drafts
+        // alongside the incoming tabs, even if they share a disk path.
+        for i in (0..self.workspace.open.len()).rev() {
+            let buffer = &self.workspace.open[i];
+            if source.project.is_none()
+                && (buffer.page.info.dirty
+                    || buffer.page.info.path.is_none()
+                        && (!buffer.page.text.is_empty() || buffer.view.custom_name.is_some()))
             {
-                self.workspace.close(0)?;
-            } else {
-                self.workspace
-                    .editor
-                    .remove(self.workspace.open[0].view.id)?;
-                self.workspace.open.remove(0);
+                continue;
             }
+            self.workspace.editor.remove(buffer.view.id)?;
+            self.workspace.open.remove(i);
         }
-        if self.workspace.open.is_empty() {
-            self.workspace.new_buffer()?;
-        }
-        if !tabs.is_empty() {
-            if let Some(buffer) = self.workspace.open.last() {
-                self.workspace.editor.remove(buffer.view.id)?;
-                self.workspace.open.pop();
-            }
-        }
+        let loose = std::mem::take(&mut self.workspace.open);
         let mut ids = std::collections::HashMap::new();
         for (doc, page, mut view) in tabs {
             ids.insert(view.id, (doc.id, doc.info().revision));
@@ -839,6 +851,17 @@ impl HeditApp {
         self.workspace.active = state
             .active
             .min(self.workspace.open.len().saturating_sub(1));
+        self.workspace.open.extend(loose);
+        if self.workspace.open.is_empty() {
+            self.workspace.new_buffer()?;
+        }
+        self.workspace.recently_closed.retain(|p| {
+            !self
+                .workspace
+                .open
+                .iter()
+                .any(|b| b.page.info.path.as_deref().map(Path::new) == Some(p.as_path()))
+        });
         self.workspace.folders = project
             .folders
             .iter()
@@ -869,7 +892,7 @@ impl HeditApp {
         }
         if let Some(views) = state.pane_views {
             if let Ok(mut panes) = serde_json::from_value::<panes::Panes>(views) {
-                panes.remap(&ids);
+                panes.remap(&ids, &self.workspace.open);
                 self.panes = panes;
             }
         }
@@ -1118,6 +1141,9 @@ impl HeditApp {
         true
     }
     pub(super) fn find_advanced(&mut self, ctx: &egui::Context, previous: bool) {
+        if self.query.is_empty() {
+            return;
+        }
         if !self.active().page.info.paged {
             self.navigate_find(ctx, previous);
             return;
@@ -1154,25 +1180,35 @@ impl HeditApp {
         self.job_with_cancel(ctx, move |cancel| {
             let shared = editor.get(id)?;
             let mut doc = shared.lock().map_err(|e| e.to_string())?;
-            let pattern = options.compile(&query)?;
-            let (selected, count) = doc
-                .find_pattern(
-                    &pattern,
-                    scope,
-                    if previous { old_anchor } else { anchor },
-                    previous,
-                    skip_zero,
-                    || cancel.load(Ordering::Relaxed),
-                )?
-                .ok_or("No matches found.")?;
-            let page = doc.page((selected.start as u64).saturating_sub(4096))?;
-            if selected.end as u64 > page.end {
+            let anchor = if previous { old_anchor } else { anchor };
+            let cancelled = || cancel.load(Ordering::Relaxed);
+            let (start, end, count) = if scope.is_none() && options == search::Options::default() {
+                let (offset, visited) = doc
+                    .find_literal(&query, anchor, previous, cancelled)?
+                    .ok_or("No matches found.")?;
+                (
+                    offset,
+                    offset + query.len() as u64,
+                    previous.then_some(visited),
+                )
+            } else {
+                let pattern = options.compile(&query)?;
+                let (hit, count) = doc
+                    .find_pattern(&pattern, scope, anchor, previous, skip_zero, cancelled)?
+                    .ok_or("No matches found.")?;
+                (hit.start as u64, hit.end as u64, Some(count))
+            };
+            let page = doc.page(start.saturating_sub(4096))?;
+            if end > page.end {
                 return Err(
                     "The match extends beyond the editable page; narrow the pattern.".into(),
                 );
             }
-            let a = opening::page_cursor(&page, selected.start as u64)?;
-            let z = opening::page_cursor(&page, selected.end as u64)?;
+            let a = page.cursor_at(start)?;
+            let z = page.cursor_at(end)?;
+            let Some(count) = count else {
+                return Ok(Action::Page(id, page, Some((a, z))));
+            };
             Ok(Action::Quality(Box::new(Event::Found(
                 id, page, a, z, count, query, options,
             ))))
@@ -1645,12 +1681,25 @@ impl HeditApp {
         });
     }
     pub(super) fn project_snapshot(&self) -> Result<ProjectSnapshot, String> {
-        if self.workspace.open.len() > 200 {
+        self.project_snapshot_except(None)
+    }
+    pub(super) fn project_snapshot_except(
+        &self,
+        omit: Option<u64>,
+    ) -> Result<ProjectSnapshot, String> {
+        if self.workspace.open.len() > 200 + usize::from(omit.is_some()) {
             return Err("Project workspace snapshots support up to 200 tabs.".into());
         }
         let mut tabs = Vec::new();
         let mut drafts = Vec::new();
-        for b in &self.workspace.open {
+        let mut active = 0;
+        for (index, b) in self.workspace.open.iter().enumerate() {
+            if omit == Some(b.view.id) {
+                continue;
+            }
+            if index <= self.workspace.active {
+                active = tabs.len();
+            }
             if b.page.info.dirty || b.page.info.path.is_none() {
                 let doc = self.workspace.editor.get(b.view.id)?;
                 let draft = doc.lock().map_err(|e| e.to_string())?.workspace_snapshot();
@@ -1673,16 +1722,16 @@ impl HeditApp {
         }
         Ok(ProjectSnapshot {
             state: projects::State {
-                tabs,
-                active: self.workspace.active,
+                active,
                 pane_mode: self.panes.mode,
                 secondary: self
                     .panes
                     .secondary_id()
-                    .and_then(|id| self.workspace.open.iter().position(|b| b.view.id == id)),
+                    .and_then(|id| tabs.iter().position(|b| b.view.id == id)),
+                tabs,
                 wrap: self.settings.word_wrap,
                 font_size: self.settings.font_size,
-                pane_views: serde_json::to_value(&self.panes).ok(),
+                pane_views: self.panes.snapshot(&self.workspace, omit),
             },
             drafts,
         })
@@ -1773,7 +1822,7 @@ impl HeditApp {
             closed: self.workspace.closed.iter().map(|tab| tab.id).collect(),
         };
         let recovery =
-            hedit::session::SessionSnapshot::capture(&source.editor, self.workspace.view())?;
+            hedit::session::SessionSnapshot::capture(&source.editor, self.session_view())?;
         let checkpoint = self.checkpoint_worker.clone();
         self.job(ctx, move || {
             let path = match path.or_else(|| {
@@ -2232,7 +2281,7 @@ impl HeditApp {
                         preserved.push((view.id, source, doc.prepare_removal()?));
                     }
                 }
-                self.workspace.checkpoint()
+                Ok::<_, String>(())
             })();
             if let Err(error) = checkpoint {
                 self.rollback_file_removal(preserved.into_iter().map(|(id, _, state)| (id, state)));
@@ -2240,7 +2289,25 @@ impl HeditApp {
                 return;
             }
             self.refresh_removal_buffer_info();
+            let checkpoint = self.preflight_checkpoint();
             self.job(ctx, move || {
+                let ready = checkpoint().and_then(|()| {
+                    let current = hedit::folder::entry_path(&path)?;
+                    check_recovery_path(&current, &session)?;
+                    if current != path {
+                        return Err("The folder changed before removal. Try again.".into());
+                    }
+                    Ok(())
+                });
+                if let Err(error) = ready {
+                    let states = preserved
+                        .into_iter()
+                        .map(|(id, _, state)| (id, state))
+                        .collect();
+                    return Ok(Action::Quality(Box::new(Event::FileRemovalFailed(
+                        error, states,
+                    ))));
+                }
                 let result = if operation == FileOperation::Trash {
                     hedit::folder::trash_path(&path)
                 } else {
@@ -2265,12 +2332,9 @@ impl HeditApp {
             });
             return;
         }
-        // Snapshot first so moving a source preserves recoverable buffers.
-        if let Err(e) = self.workspace.checkpoint() {
-            self.error = Some(e);
-            return;
-        }
+        let checkpoint = self.preflight_checkpoint();
         self.job(ctx, move || {
+            checkpoint()?;
             // Resolve ancestors before the operation changes them, so document
             // paths and the resulting change event refer to the same entry.
             let path = hedit::folder::entry_path(&path)?;

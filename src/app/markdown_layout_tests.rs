@@ -429,7 +429,7 @@ fn markdown_wide_tables_scroll_without_widening_following_prose() {
     );
 }
 
-const LAYOUT_SAMPLE: &str = r#"# Markdown layout audit
+const LAYOUT_SAMPLE: &str = r#"# Markdown layout sample
 
 Before `inline code` after, with **bold**, _italic_ and [a link](https://example.com).
 Same letters: Hgjy `Hgjy` Hgjy. Adjacent `one` `two` and punctuation `three`, done.
@@ -454,7 +454,7 @@ Last paragraph stays separate.
 "#;
 
 #[test]
-#[ignore = "writes Markdown layout audit screenshots to HEDIT_PREVIEW_DIR"]
+#[ignore = "writes Markdown layout screenshots to HEDIT_PREVIEW_DIR"]
 fn export_markdown_layout_previews() {
     let output = PathBuf::from(std::env::var_os("HEDIT_PREVIEW_DIR").unwrap());
     std::fs::create_dir_all(&output).unwrap();

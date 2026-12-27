@@ -1,5 +1,28 @@
 use super::*;
 
+impl Action {
+    fn buttons(&self, ui: &mut egui::Ui, app: &HeditApp) -> Option<Self> {
+        let clicked = self.button(ui, app).clicked();
+        if matches!(self, Self::Checkpoint) && app.workspace.remote.is_none() {
+            // A checkpoint covers the whole session. Bind Save As to the
+            // visible tab so switching tabs during a press cancels the click.
+            let view = app.active().view.id;
+            let save = Self::SaveDraftAs { view };
+            if ui.available_size_before_wrap().x < controls::ACTION_WIDTH {
+                ui.end_row();
+            }
+            if ui
+                .push_id(("save-draft-as", view), |ui| save.button(ui, app))
+                .inner
+                .clicked()
+            {
+                return Some(save);
+            }
+        }
+        clicked.then(|| self.clone())
+    }
+}
+
 impl SeverityFilter {
     fn label(self) -> &'static str {
         match self {
@@ -16,7 +39,7 @@ impl State {
         let Some((id, page)) = self.shown_log else {
             return;
         };
-        let back = ui.small_button("Back to notifications");
+        let back = controls::compact_button(ui, "Back to notifications");
         if std::mem::take(&mut self.focus_requested) {
             back.request_focus();
         }
@@ -41,21 +64,15 @@ impl State {
         let pages = text.len().max(1).div_ceil(MAX_LOG_VIEW_BYTES);
         let mut next = page;
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Copy log").clicked() {
+            if controls::compact_button(ui, "Copy log").clicked() {
                 ui.ctx().copy_text(text.to_owned());
             }
             if pages > 1 {
-                if ui
-                    .add_enabled(page > 0, egui::Button::new("Previous page").small())
-                    .clicked()
-                {
+                if controls::compact_button_enabled(ui, "Previous page", page > 0).clicked() {
                     next = page - 1;
                 }
                 ui.weak(format!("Page {} of {pages}", page + 1));
-                if ui
-                    .add_enabled(page + 1 < pages, egui::Button::new("Next page").small())
-                    .clicked()
-                {
+                if controls::compact_button_enabled(ui, "Next page", page + 1 < pages).clicked() {
                     next = page + 1;
                 }
             }
@@ -115,6 +132,7 @@ impl HeditApp {
                     .selected(self.notifications.open),
             )
             .on_hover_text("Show notification history and running work");
+        controls::focus_outline(ui, &response);
         if response.clicked() {
             if !self.notifications.open {
                 overlays::record_opener(&response, overlays::Overlay::Notifications);
@@ -143,7 +161,12 @@ impl HeditApp {
             .unwrap_or(preview);
         let theme = &self.theme;
         let mut dismiss = false;
-        let mut activate = false;
+        let mut activate = None;
+        let local_failure =
+            matches!(action, Some(Action::Checkpoint)) && self.workspace.remote.is_none();
+        let available = root
+            .available_rect_before_wrap()
+            .intersect(root.clip_rect());
         egui::Panel::top("editor-alert")
             .frame(
                 egui::Frame::new()
@@ -152,6 +175,9 @@ impl HeditApp {
                     .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(root, |ui| {
+                // The panel reserves its measured height, but egui initially
+                // clips to the previous height, often just one row.
+                ui.set_clip_rect(available);
                 let compact = ui.available_width() < 450.0;
                 ui.horizontal_wrapped(|ui| {
                     Kind::Error.marker(ui, theme);
@@ -174,8 +200,8 @@ impl HeditApp {
                                 ui.ctx().copy_text(error.to_owned());
                             }
                         });
-                        if let Some(action) = &action {
-                            activate = action.button(ui, self).clicked();
+                        if let Some(action) = action.as_ref().filter(|_| !local_failure) {
+                            activate = action.buttons(ui, self);
                         }
                     };
                     if compact {
@@ -184,12 +210,16 @@ impl HeditApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), tools);
                     }
                 });
+                if local_failure {
+                    ui.label("Recent edits may be lost. Save each modified tab to disk.");
+                    ui.horizontal_wrapped(|ui| activate = Action::Checkpoint.buttons(ui, self));
+                }
                 ui.add(egui::Label::new(brief).truncate());
             });
         let ctx = root.ctx();
         if dismiss {
             self.dismiss_error();
-        } else if let Some(action) = action.filter(|_| activate) {
+        } else if let Some(action) = activate {
             self.notification_action(ctx, action);
         }
     }
@@ -253,9 +283,9 @@ impl HeditApp {
                             "Cancelling build"
                         };
                         ui.label(format!("{activity} · {}", self.build.name));
-                        cancel_build = ui
-                            .add_enabled(can_cancel, egui::Button::new("Cancel build").small())
-                            .clicked();
+                        cancel_build =
+                            controls::compact_button_enabled(ui, "Cancel build", can_cancel)
+                                .clicked();
                     });
                 }
                 if let Some(task) = &self.quality.folder_task {
@@ -267,9 +297,9 @@ impl HeditApp {
                         } else {
                             "Searching files…"
                         });
-                        cancel_search = ui
-                            .add_enabled(!cancelling, egui::Button::new("Cancel search").small())
-                            .clicked();
+                        cancel_search =
+                            controls::compact_button_enabled(ui, "Cancel search", !cancelling)
+                                .clicked();
                     });
                 }
                 if language_active {
@@ -280,7 +310,8 @@ impl HeditApp {
                         } else {
                             &language
                         });
-                        cancel_language = ui.small_button("Cancel server operation").clicked();
+                        cancel_language =
+                            controls::compact_button(ui, "Cancel server operation").clicked();
                     });
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -301,7 +332,7 @@ impl HeditApp {
                         "Needs attention",
                     );
                     ui.selectable_value(&mut self.notifications.tab, Tab::History, history);
-                    problems = ui.small_button("Open Problems").clicked();
+                    problems = controls::compact_button(ui, "Open Problems").clicked();
                 });
                 ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt("notification-severity")
@@ -329,20 +360,21 @@ impl HeditApp {
                                 .char_limit(256)
                                 .desired_width(176.0)
                         },
-                    );
+                    )
+                    .accessible_name("Filter notifications");
                     if std::mem::take(&mut self.notifications.focus_requested) {
                         search.request_focus();
                     }
                     if self.notifications.tab == Tab::History {
-                        clear = ui
-                            .add_enabled(
-                                self.notifications
-                                    .entries
-                                    .iter()
-                                    .any(|entry| entry.lifecycle != Lifecycle::Open),
-                                egui::Button::new("Clear history").small(),
-                            )
-                            .clicked();
+                        clear = controls::compact_button_enabled(
+                            ui,
+                            "Clear history",
+                            self.notifications
+                                .entries
+                                .iter()
+                                .any(|entry| entry.lifecycle != Lifecycle::Open),
+                        )
+                        .clicked();
                     }
                 });
                 ui.separator();
@@ -404,19 +436,19 @@ impl HeditApp {
                                         let expanded =
                                             self.notifications.expanded == Some(entry.id);
                                         ui.horizontal_wrapped(|ui| {
-                                            if ui
-                                                .small_button(if expanded {
-                                                    "Hide details"
-                                                } else {
-                                                    "Details"
-                                                })
-                                                .clicked()
+                                            if controls::compact_button(
+                                                ui,
+                                                if expanded { "Hide details" } else { "Details" },
+                                            )
+                                            .clicked()
                                             {
                                                 expand = Some((entry.id, expanded));
                                             }
                                             if entry.has_log {
                                                 if self.notifications.log(entry.id).is_some() {
-                                                    if ui.small_button("Open log").clicked() {
+                                                    if controls::compact_button(ui, "Open log")
+                                                        .clicked()
+                                                    {
                                                         open_log = Some(entry.id);
                                                     }
                                                 } else {
@@ -432,8 +464,8 @@ impl HeditApp {
                                                                 | Action::GitLog { .. }
                                                         ))
                                             }) {
-                                                if a.button(ui, self).clicked() {
-                                                    action = Some(a.clone());
+                                                if let Some(clicked) = a.buttons(ui, self) {
+                                                    action = Some(clicked);
                                                 }
                                             }
                                             if entry.count > 1 {
@@ -444,13 +476,15 @@ impl HeditApp {
                                                 let has_alert = self.notifications.active_entry
                                                     == Some(entry.id);
                                                 if (!keeps_retry || has_alert)
-                                                    && ui
-                                                        .small_button(if keeps_retry {
+                                                    && controls::compact_button(
+                                                        ui,
+                                                        if keeps_retry {
                                                             "Dismiss alert"
                                                         } else {
                                                             "Dismiss"
-                                                        })
-                                                        .clicked()
+                                                        },
+                                                    )
+                                                    .clicked()
                                                 {
                                                     dismiss = Some(entry.id);
                                                 }
@@ -472,7 +506,9 @@ impl HeditApp {
                                             if entry.truncated {
                                                 ui.weak("Message truncated.");
                                             }
-                                            if ui.small_button("Copy message").clicked() {
+                                            if controls::compact_button(ui, "Copy message")
+                                                .clicked()
+                                            {
                                                 ctx.copy_text(entry.message.clone());
                                             }
                                         }

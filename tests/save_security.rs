@@ -395,3 +395,31 @@ fn saving_does_not_add_the_parent_directories_default_acl() {
         Err(Errno::NODATA)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn saved_replacement_keeps_old_open_handles_on_the_original_inode() {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    let original = "old contents\n";
+    fs::write(&path, original).unwrap();
+    let mut existing_reader = fs::File::open(&path).unwrap();
+    let previous = existing_reader.metadata().unwrap();
+
+    save_edit(&path);
+
+    let published = path.metadata().unwrap();
+    assert_ne!(published.ino(), previous.ino());
+    assert_eq!(published.mode(), previous.mode());
+    assert_eq!(published.uid(), previous.uid());
+    assert_eq!(published.gid(), previous.gid());
+    let mut old_text = String::new();
+    existing_reader.read_to_string(&mut old_text).unwrap();
+    assert_eq!(old_text, original);
+    assert_eq!(
+        Document::open(2, &path).unwrap().text(1024).unwrap(),
+        "edited secret\n"
+    );
+}

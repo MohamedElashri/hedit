@@ -75,11 +75,11 @@ impl WorkspacePicker {
             && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
         let shown = egui::Modal::new(egui::Id::unique("ssh-choose-workspace")).show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 480.0));
-            ui.heading("Choose remote folder");
+            controls::dialog_heading(ui, "Choose remote folder");
             ui.label(&self.profile.target.host);
             let mut action = None;
             ui.horizontal(|ui| {
-                let width = (ui.available_width() - 85.0).max(0.0);
+                let width = path_width(ui);
                 let input = ui
                     .add_enabled_ui(ready, |ui| {
                         crate::app::bidi_view::field(ui, &mut self.input, |edit| {
@@ -93,7 +93,7 @@ impl WorkspacePicker {
                     input.request_focus();
                     self.focus = ui.is_sizing_pass();
                 }
-                let browse = ui.add_enabled(ready, egui::Button::new("Browse"));
+                let browse = controls::secondary_button(ui, "Browse", ready);
                 if browse.clicked() || enter {
                     action = Some(Action::Browse(self.input.clone()));
                 }
@@ -107,29 +107,30 @@ impl WorkspacePicker {
             if let Some(directory) = &self.directory {
                 ui.horizontal(|ui| {
                     if let Some(parent) = parent(&directory.path) {
-                        if ui.add_enabled(ready, egui::Button::new("Up")).clicked() {
+                        if controls::secondary_button(ui, "Up", ready).clicked() {
                             action = Some(Action::Browse(parent.into()));
                         }
                     }
-                    ui.label(&directory.path);
+                    ui.add(egui::Label::new(&directory.path).truncate())
+                        .on_hover_text(&directory.path);
                 });
                 if directory.directories.is_empty() {
                     ui.weak("No subfolders.");
                 } else {
+                    let (height, list_height) = directory_rows(ui);
                     egui::ScrollArea::vertical()
-                        .max_height(230.0_f32.min(ctx.viewport_rect().height() * 0.4))
-                        .show_rows(ui, 25.0, directory.directories.len(), |ui, rows| {
+                        .max_height(list_height)
+                        .show_rows(ui, height, directory.directories.len(), |ui, rows| {
                             for row in rows {
                                 let name = &directory.directories[row];
-                                if ui
-                                    .add_enabled(
-                                        ready,
-                                        egui::Button::new(name)
-                                            .truncate()
-                                            .min_size(egui::vec2(ui.available_width(), 25.0)),
-                                    )
-                                    .clicked()
-                                {
+                                let response = ui.add_enabled(
+                                    ready,
+                                    egui::Button::new(name)
+                                        .truncate()
+                                        .min_size(egui::vec2(ui.available_width(), height)),
+                                );
+                                controls::focus_outline(ui, &response);
+                                if response.clicked() {
                                     action = Some(Action::Browse(format!(
                                         "{}/{name}",
                                         directory.path.trim_end_matches('/')
@@ -146,21 +147,17 @@ impl WorkspacePicker {
                 ui.label(error);
             }
             let mut cancel = false;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let matching_preview = self
                     .directory
                     .as_ref()
                     .is_some_and(|directory| directory.path == self.input);
-                if ui
-                    .add_enabled(
-                        ready && matching_preview,
-                        egui::Button::new("Open workspace"),
-                    )
+                if controls::secondary_button(ui, "Open workspace", ready && matching_preview)
                     .clicked()
                 {
                     action = Some(Action::Open);
                 }
-                cancel = ui.button("Cancel").clicked();
+                cancel = controls::secondary_button(ui, "Cancel", true).clicked();
             });
             (action, cancel)
         });

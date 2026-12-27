@@ -13,7 +13,7 @@ use super::{
     services::policy::Monitor,
 };
 use crate::{
-    app::HeditApp,
+    app::{controls, HeditApp},
     plugin_runtime::{self, sdk, service},
 };
 pub(in crate::app) use commit::Refresh;
@@ -224,7 +224,12 @@ impl HeditApp {
         let result = (|| -> Result<(), String> {
             match &mut command.phase {
                 Phase::Arguments => {
-                    match lua::show_arguments(ctx, &context.plugin, &mut command.arguments) {
+                    match lua::show_arguments(
+                        ctx,
+                        &context.plugin,
+                        &mut command.arguments,
+                        &self.theme,
+                    ) {
                         Some(true) => command.launch(self, ctx, Default::default(), None)?,
                         Some(false) => stop = true,
                         None => {}
@@ -285,7 +290,7 @@ impl HeditApp {
                     }
                     let mut open = true;
                     let mut decision = None;
-                    egui::Window::new("Extension command").id(egui::Id::unique("scoped-extension-command")).open(&mut open).default_width(650.0).show(ctx, |ui| {
+                    egui::Window::new("Extension command").id(egui::Id::unique("scoped-extension-command")).open(&mut open).default_width(650.0).vscroll(true).show(ctx, |ui| {
                         ui.heading(&context.command);
                         if let Some(plan) = review {
                             ui.label("Review every affected file before applying this workspace edit.");
@@ -294,19 +299,19 @@ impl HeditApp {
                                 ui.add(egui::Label::new(format!("Selected directory: {path}")).truncate()).on_hover_text(path);
                             }
                             *file = (*file).min(plan.files().len() - 1);
-                            egui::ComboBox::from_id_salt("workspace-preview-file").width(560.0).selected_text(display_path(plan.files()[*file].relative())).show_ui(ui, |ui| {
+                            egui::ComboBox::from_id_salt("workspace-preview-file").width(ui.available_width().min(560.0)).selected_text(display_path(plan.files()[*file].relative())).show_ui(ui, |ui| {
                                 for (index, proposed) in plan.files().iter().enumerate() { if ui.selectable_value(file, index, display_path(proposed.relative())).clicked() { *before = 0; *after = 0; } }
                             });
                             let (text, pages) = plan.files()[*file].before_page(*before);
                             ui.label("Before"); presentation::indexed_page(ui, text, before, pages);
                             let (text, pages) = plan.files()[*file].after_page(*after);
                             ui.separator(); ui.label("After"); presentation::indexed_page(ui, text, after, pages);
-                            ui.horizontal(|ui| {
-                                if ui.add_enabled(plan.live() && !self.jobs.is_running(), egui::Button::new("Apply workspace edit")).clicked() { decision = Some(true); }
-                                if ui.button("Discard").clicked() { decision = Some(false); }
+                            ui.horizontal_wrapped(|ui| {
+                                if controls::primary_button(ui, &self.theme, "Apply workspace edit", plan.live() && !self.jobs.is_running()).clicked() { decision = Some(true); }
+                                if controls::secondary_button(ui, "Discard", true).clicked() { decision = Some(false); }
                             });
                         } else { ui.horizontal(|ui| { ui.spinner(); ui.label("Running in the scoped extension host…"); }); }
-                        if ui.button("Stop command").clicked() { stop = true; }
+                        if controls::secondary_button(ui, "Stop command", true).clicked() { stop = true; }
                     });
                     if !open {
                         stop = true;

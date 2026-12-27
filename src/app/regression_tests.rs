@@ -9,7 +9,7 @@ fn app(text: &str, tabs: usize) -> (tempfile::TempDir, egui::Context, HeditApp) 
     for n in 1..tabs {
         workspace.new_buffer().unwrap();
         workspace
-            .name_scratchpad(n, &format!("audit-{n:04}.txt"))
+            .name_scratchpad(n, &format!("sample-{n:04}.txt"))
             .unwrap();
     }
     workspace.active = 0;
@@ -35,7 +35,7 @@ fn keyboard_tab_selection_reveals_the_active_tab_in_a_large_workspace() {
     assert!(
         out.shapes
             .iter()
-            .any(|shape| text_rect(&shape.shape, "audit-0099.txt")
+            .any(|shape| text_rect(&shape.shape, "sample-0099.txt")
                 .is_some_and(|rect| rect.intersects(shape.clip_rect))),
         "the active tab must be visible after keyboard navigation"
     );
@@ -131,14 +131,14 @@ fn closing_tabs_and_splits_releases_derived_layouts() {
 
     app.select_tab(1);
     frame(&ctx, &mut app, vec![]);
-    app.workspace.close(0).unwrap();
+    app.workspace.forget(0).unwrap();
     app.sync_groups();
     assert!(!app.quality.git_base.contains_key(&id));
     app.editor_layout.activate((id, 0));
     assert!(app.editor_layout.last().is_none());
 }
 #[test]
-#[ignore = "manual release CPU audit of tabs, selections, split panes, and long lines"]
+#[ignore = "manual release CPU profile of tabs, selections, split panes, and long lines"]
 fn profile_workspace_interaction() {
     for count in [1, 100, 1000] {
         let (_dir, ctx, mut app) = app("", count);
@@ -147,7 +147,7 @@ fn profile_workspace_interaction() {
             frame(&ctx, &mut app, vec![]);
         }
         eprintln!(
-            "Audit tabs {count}: {:.3} ms/warm frame",
+            "Profile tabs {count}: {:.3} ms/warm frame",
             start.elapsed().as_secs_f64() * 1000.0 / 30.0
         );
         let start = Instant::now();
@@ -155,7 +155,7 @@ fn profile_workspace_interaction() {
             app.track_recent_tabs(&ctx);
         }
         eprintln!(
-            "Audit MRU {count}: {:.3} ms/call",
+            "Profile MRU {count}: {:.3} ms/call",
             start.elapsed().as_secs_f64() * 10.0
         );
     }
@@ -180,7 +180,7 @@ fn profile_workspace_interaction() {
                 frame(&ctx, &mut app, vec![]);
             }
             eprintln!(
-                "Audit {label} selected={selection}: {:.3} ms/warm frame",
+                "Profile {label} selected={selection}: {:.3} ms/warm frame",
                 start.elapsed().as_secs_f64() * 1000.0 / 15.0
             );
         }
@@ -194,7 +194,7 @@ fn profile_workspace_interaction() {
             frame(&ctx, &mut app, vec![]);
         }
         eprintln!(
-            "Audit {label} four panes: {:.3} ms/warm frame",
+            "Profile {label} four panes: {:.3} ms/warm frame",
             start.elapsed().as_secs_f64() * 1000.0 / 15.0
         );
     }
@@ -271,7 +271,6 @@ fn visible_selection_rectangles_match_eguis_original_mesh_rectangles() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn accessible_tabs_keep_full_names_selected_state_and_bounded_visible_nodes() {
     let (_dir, ctx, mut app) = app("", 100);
     let name = "A long accessible filename containing שלום and αβγ.txt";
@@ -309,7 +308,7 @@ fn virtual_tab_geometry_tracks_reordering_renames_pin_changes_and_window_resizes
         (egui::vec2(640.0, 480.0), 0),
     ] {
         app.select_tab(index);
-        let name = format!("Renamed audit tab {index}");
+        let name = format!("Renamed tab {index}");
         app.workspace.name_scratchpad(index, &name).unwrap();
         app.workspace.open[index].view.pinned = true;
         for _ in 0..4 {
@@ -331,11 +330,12 @@ fn virtual_tab_geometry_tracks_reordering_renames_pin_changes_and_window_resizes
     }
     assert_eq!(app.active().view.id, active);
     let out = frame(&ctx, &mut app, vec![]);
-    assert!(out
-        .shapes
-        .iter()
-        .any(|s| text_rect(&s.shape, "◆ Renamed audit tab 0")
-            .is_some_and(|r| r.intersects(s.clip_rect))));
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| text_rect(&s.shape, "◆ Renamed tab 0")
+                .is_some_and(|r| r.intersects(s.clip_rect)))
+    );
 }
 #[test]
 fn select_all_replace_and_undo_preserve_unicode_crlf_and_shared_pane_cursors() {
@@ -393,10 +393,10 @@ fn a_large_workspace_restores_names_active_tab_and_unsaved_unicode() {
     assert_eq!(workspace.open.len(), 100);
     assert_eq!(workspace.active, 99);
     assert_eq!(workspace.open[0].page.text, "unsaved α🦀\r\n");
-    assert_eq!(workspace.open[99].view.name, "audit-0099.txt");
+    assert_eq!(workspace.open[99].view.name, "sample-0099.txt");
 }
 #[test]
-#[ignore = "manual release audit of typing within a single long paragraph"]
+#[ignore = "manual release profile of typing within a single long paragraph"]
 fn profile_long_line_typing() {
     let source = "abcdefghij ".repeat(15_000);
     for position in [0, source.len()] {
@@ -413,14 +413,13 @@ fn profile_long_line_typing() {
         }
         times.sort_by(f64::total_cmp);
         eprintln!(
-            "Audit long-line typing at {position}: p50={:.2} p95={:.2} ms/CPU frame",
+            "Profile long-line typing at {position}: p50={:.2} p95={:.2} ms/CPU frame",
             times[4], times[7]
         );
     }
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn accessible_word_boundaries_cover_long_identifiers_and_unicode_without_overflow() {
     for text in [
         "x".repeat(600),
@@ -453,7 +452,6 @@ fn accessible_word_boundaries_cover_long_identifiers_and_unicode_without_overflo
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn pure_rtl_accessibility_reports_direction_and_positions_from_the_right_edge() {
     let text = "שלום";
     let (_dir, ctx, mut app) = app(text, 1);
@@ -478,7 +476,6 @@ fn pure_rtl_accessibility_reports_direction_and_positions_from_the_right_edge() 
     assert!(positions.windows(2).all(|p| p[0] <= p[1]));
 }
 
-#[cfg(target_os = "macos")]
 fn assert_accessible_focus_is_reachable(out: egui::FullOutput) {
     let tree = out.platform_output.accesskit_update.unwrap();
     let root = tree.tree.unwrap().root;
@@ -511,7 +508,6 @@ fn assert_accessible_focus_is_reachable(out: egui::FullOutput) {
     );
 }
 #[test]
-#[cfg(target_os = "macos")]
 fn a_focus_request_for_a_future_widget_cannot_export_a_dangling_accessibility_id() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
@@ -532,7 +528,6 @@ fn a_focus_request_for_a_future_widget_cannot_export_a_dangling_accessibility_id
     assert_accessible_focus_is_reachable(out);
 }
 #[test]
-#[cfg(target_os = "macos")]
 fn accessibility_focus_stays_reachable_through_split_undo_busy_and_hidden_editor_states() {
     let (_dir, ctx, mut app) = app("α🦀 one\r\nשלום two\r\n", 100);
     ctx.enable_accesskit();
@@ -583,7 +578,6 @@ fn plain_arrows_collapse_rtl_selections_to_the_visual_edge_before_moving() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn native_accessibility_consumer_accepts_successive_split_undo_trees() {
     use accesskit_consumer::{NodeRef, TreeChangeHandler};
 
@@ -638,7 +632,6 @@ fn native_accessibility_consumer_accepts_successive_split_undo_trees() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn split_editor_ids_cannot_alias_the_primary_editors_accessibility_rows() {
     let (_dir, ctx, mut app) = app("first\nsecond\nthird\n", 1);
     ctx.enable_accesskit();
@@ -704,7 +697,6 @@ fn duplicate_tab_locations_refresh_on_save_as_close_and_reopen() {
     assert_eq!(app.tab_strip.label(1), "config.json · tools");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn duplicate_tabs_expose_locations_in_accessibility_and_close_labels() {
     let (_dir, ctx, mut app) = app("", 2);

@@ -32,7 +32,7 @@ fn edit(workspace: &mut Workspace, text: &str) {
 }
 
 #[test]
-fn an_encoding_save_failure_keeps_edits_and_history_through_recovery() {
+fn an_encoding_save_failure_recovers_edits_with_fresh_undo() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("legacy.txt");
     let original = hedit::text_encoding::encode("café\r\n", "windows-1252", false).unwrap();
@@ -66,12 +66,13 @@ fn an_encoding_save_failure_keeps_edits_and_history_through_recovery() {
     document.save(None).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "café λ\r\n");
     let revision = document.info().revision;
-    document.history(false, 0, revision).unwrap(); // undo the encoding change
+    let page = document.history(false, 0, revision).unwrap();
+    assert_eq!(page.info.encoding, "windows-1252");
+    assert!(page.info.dirty);
     let revision = document.info().revision;
-    assert_eq!(
-        document.history(false, 0, revision).unwrap().text,
-        "café\r\n"
-    );
+    let page = document.history(false, 0, revision).unwrap();
+    assert_eq!(page.text, "café λ\r\n");
+    assert_eq!(page.info.revision, revision);
 }
 
 #[test]
@@ -83,14 +84,16 @@ fn untitled_and_closed_buffers_survive_restarts_and_keep_selection() {
     ws.open[0].view.head = 7;
     ws.new_buffer().unwrap();
     edit(&mut ws, "second unsaved snippet");
-    ws.close(0).unwrap();
-    ws.checkpoint().unwrap();
+    let mut legacy = ws.view();
+    legacy.closed.push(legacy.open.remove(0));
+    ws.store.save(&ws.editor, legacy).unwrap();
     drop(ws);
     let (mut ws, errors) = Workspace::restore(directory.path().into()).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(ws.open[0].page.text, "second unsaved snippet");
     assert!(ws.open[0].page.info.path.is_none());
-    ws.reopen().unwrap();
+    assert!(ws.closed.is_empty());
+    ws.active = 1;
     assert_eq!(ws.open[ws.active].page.text, "notes kept for days\nαβγ\n");
     assert_eq!(
         (ws.open[ws.active].view.anchor, ws.open[ws.active].view.head),
@@ -151,7 +154,16 @@ fn discarding_restored_edits_does_not_reuse_old_checkpoint_history() {
 
     let (mut ws, errors) = Workspace::restore(session.clone()).unwrap();
     assert!(errors.is_empty());
-    // A restored document starts at revision zero with saved undo history.
+    // The clean checkpoint must not retain an undo copy of the saved text.
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(session.join("session.json")).unwrap()).unwrap();
+    let saved = &manifest["open"][ws.active]["document"];
+    assert_eq!(
+        saved["path"],
+        path.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert!(saved["buffer"].is_null() && saved["pieces"].is_null());
+    assert!(saved.get("history").is_none());
     ws.checkpoint().unwrap();
     edit(&mut ws, "discard these edits\n");
     let shared = ws.editor.get(ws.open[ws.active].view.id).unwrap();
@@ -171,6 +183,67 @@ fn discarding_restored_edits_does_not_reuse_old_checkpoint_history() {
         "saved edits\n"
     );
     assert_eq!(fs::read_to_string(path).unwrap(), "saved edits\n");
+}
+
+#[test]
+fn legacy_clean_copies_only_become_drafts_when_the_original_is_unavailable_or_changed() {
+    for change in ["unchanged", "changed", "missing"] {
+        let directory = tempfile::tempdir().unwrap();
+        let session = directory.path().join("session");
+        let path = directory.path().join("saved.txt");
+        fs::write(&path, "original text").unwrap();
+        let (mut ws, _) = Workspace::restore(session.clone()).unwrap();
+        let mut doc = Document::open(ws.editor.id(), &path).unwrap();
+        // Produce an independent recovery source with the original disk stamp.
+        doc.preserve_as_unsaved().unwrap();
+        let page = doc.page(0).unwrap();
+        ws.add(doc, page).unwrap();
+        ws.checkpoint().unwrap();
+        let index = ws.active;
+        drop(ws);
+        let manifest = session.join("session.json");
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        let record = &mut saved["open"][index]["document"];
+        assert!(record["buffer"].is_string());
+        record["dirty"] = false.into();
+        record["history"] = serde_json::json!({
+            "undo": [], "redo": [], "version": 1, "saved_version": 1
+        });
+        fs::write(&manifest, serde_json::to_vec(&saved).unwrap()).unwrap();
+        match change {
+            "changed" => fs::write(&path, "newer disk text").unwrap(),
+            "missing" => fs::remove_file(&path).unwrap(),
+            _ => {}
+        }
+
+        let dirty = change != "unchanged";
+        for _ in 0..2 {
+            let (ws, errors) = Workspace::restore(session.clone()).unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+            let page = &ws.open[ws.active].page;
+            assert_eq!(page.text, "original text");
+            assert_eq!(page.info.dirty, dirty);
+            if dirty {
+                let shared = ws.editor.get(page.info.id).unwrap();
+                let mut doc = shared.lock().unwrap();
+                assert!(doc.save(None).is_err());
+                assert_eq!(doc.text(1024).unwrap(), "original text");
+            }
+            ws.checkpoint().unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            let record = &saved["open"][ws.active]["document"];
+            assert_eq!(record["dirty"], dirty);
+            assert_eq!(record["buffer"].is_string(), dirty);
+            assert!(record.get("history").is_none());
+        }
+        match change {
+            "changed" => assert_eq!(fs::read_to_string(path).unwrap(), "newer disk text"),
+            "missing" => assert!(!path.exists()),
+            _ => assert_eq!(fs::read_to_string(path).unwrap(), "original text"),
+        }
+    }
 }
 
 #[test]
@@ -419,50 +492,51 @@ fn damaged_undo_history_does_not_hide_intact_open_or_closed_notes() {
             let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
             edit(&mut ws, "earlier text");
             edit(&mut ws, "latest notes λ\n");
+            let mut view = ws.view();
             if closed {
-                ws.close(ws.active).unwrap();
+                view.closed.push(view.open.remove(ws.active));
             }
-            ws.checkpoint().unwrap();
+            ws.store.save(&ws.editor, view).unwrap();
             drop(ws);
             let manifest = directory.path().join("session.json");
             let mut saved: serde_json::Value =
                 serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
             let tab = &mut saved[if closed { "closed" } else { "open" }][0];
-            let history = &mut tab["document"]["history"];
-            if damage == "metadata" {
-                history["undo"][0]["size"] = (33 * 1024 * 1024).into();
-                fs::write(&manifest, serde_json::to_vec(&saved).unwrap()).unwrap();
+            let buffer = tab["document"]["buffer"].as_str().unwrap();
+            let source = std::path::Path::new(buffer).with_file_name("earlier.txt");
+            let size = if damage == "metadata" {
+                33 * 1024 * 1024
             } else {
-                let source = history["undo"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find_map(|state| state["pieces"][0]["buffer"].as_str())
-                    .unwrap();
-                let source = directory.path().join(source);
-                if damage == "missing" {
-                    fs::remove_file(source).unwrap();
-                } else {
-                    fs::write(source, "").unwrap();
-                }
+                12
+            };
+            if damage != "missing" {
+                fs::write(
+                    directory.path().join(&source),
+                    if damage == "truncated" {
+                        ""
+                    } else {
+                        "earlier text"
+                    },
+                )
+                .unwrap();
             }
-            let (mut ws, errors) = Workspace::restore(directory.path().into()).unwrap();
-            assert!(
-                errors.iter().any(|error| error.contains("undo history")),
-                "{errors:?}"
-            );
-            if closed {
-                assert_eq!(
-                    ws.closed.len(),
-                    1,
-                    "{damage}: the note must remain on the shelf"
-                );
-                ws.reopen().unwrap();
-            }
+            tab["document"]["history"] = serde_json::json!({
+                "undo":[{"pieces":[{"buffer":source,"start":0,"len":12}],
+                    "size":size,"version":1,"offset":0,"eol":"LF","encoding":"UTF-8","bom":false}],
+                "redo":[],"version":2,"saved_version":0
+            });
+            fs::write(&manifest, serde_json::to_vec(&saved).unwrap()).unwrap();
+            let (ws, errors) = Workspace::restore(directory.path().into()).unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(ws.closed.is_empty());
+            assert_eq!(ws.open.len(), 1);
             assert_eq!(ws.open[ws.active].page.text, "latest notes λ\n", "{damage}");
             assert!(ws.open[ws.active].page.info.dirty);
             // Future checkpoints must not reattach the damaged history.
             ws.checkpoint().unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            assert!(saved["open"][0]["document"].get("history").is_none());
             drop(ws);
             let (ws, errors) = Workspace::restore(directory.path().into()).unwrap();
             assert!(errors.is_empty(), "{errors:?}");
@@ -472,29 +546,29 @@ fn damaged_undo_history_does_not_hide_intact_open_or_closed_notes() {
 }
 
 #[test]
-fn closed_history_never_evicts_unsaved_snippets_or_blocks_closing() {
+fn legacy_closed_history_restores_all_snippets_once_as_open_tabs() {
     let directory = tempfile::tempdir().unwrap();
     let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
-    let mut ids = Vec::new();
     for n in 0..75 {
-        edit(&mut ws, &format!("snippet {n} λ"));
-        ids.push(ws.open[ws.active].view.id);
-        ws.close(ws.active).unwrap();
+        edit(&mut ws, &format!("snippet {n} \u{03bb}"));
+        ws.new_buffer().unwrap();
     }
-    assert_eq!(ws.closed.len(), 75);
-    assert_eq!(ws.open.len(), 1);
-    assert!(ws.open[ws.active].page.text.is_empty());
-    assert_eq!(ws.closed.iter().map(|v| v.id).collect::<Vec<_>>(), ids);
-    ws.checkpoint().unwrap();
+    let mut view = ws.view();
+    view.closed.extend(view.open.drain(..75));
+    ws.store.save(&ws.editor, view).unwrap();
     drop(ws);
-    let (mut ws, errors) = Workspace::restore(directory.path().into()).unwrap();
-    assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(ws.closed.len(), 75);
-    for n in 0..75 {
-        ws.reopen_at(0).unwrap();
-        assert_eq!(ws.open[ws.active].page.text, format!("snippet {n} λ"));
+    for _ in 0..2 {
+        let (ws, errors) = Workspace::restore(directory.path().into()).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(ws.open.len(), 76);
+        assert!(ws.open[ws.active].page.text.is_empty());
+        for n in 0..75 {
+            assert_eq!(ws.open[n + 1].page.text, format!("snippet {n} \u{03bb}"));
+        }
+        assert!(ws.closed.is_empty());
+        assert!(ws.recently_closed.is_empty());
+        ws.checkpoint().unwrap();
     }
-    assert!(ws.closed.is_empty());
 }
 
 #[test]
@@ -601,6 +675,214 @@ fn multi_gigabyte_open_uses_bounded_pages() {
     assert_eq!(page.info.size, 3 * 1024 * 1024 * 1024);
     assert_eq!(page.text.len(), PAGE_SIZE as usize);
     assert!(page.text.bytes().all(|byte| byte == b'a'));
+    let (first, cursor) = doc.page_at_location(1, 1).unwrap();
+    assert_eq!((first.start, cursor), (0, 0));
+    assert_eq!(first.text, page.text);
+}
+
+#[test]
+fn opening_a_deep_location_maps_utf16_to_a_bounded_page_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.txt");
+    let mut file = fs::File::create(&path).unwrap();
+    let prefix = "log line\r\n".repeat(300_000);
+    file.write_all(prefix.as_bytes()).unwrap();
+    file.write_all("a\u{1d11e}b\r\n".as_bytes()).unwrap();
+    let mut doc = Document::open(1, &path).unwrap();
+    let (page, cursor) = doc.page_at_location(300_001, 4).unwrap();
+    assert!(page.start > 0);
+    assert!(page.text.len() as u64 <= PAGE_SIZE);
+    assert_eq!(page.text.chars().nth(cursor), Some('b'));
+    assert_eq!(page.cursor_at(prefix.len() as u64 + 5).unwrap(), cursor);
+    assert!(page.cursor_at(prefix.len() as u64 + 2).is_err());
+    assert!(page.cursor_at(page.start - 1).is_err());
+    assert!(page.cursor_at(page.end + 1).is_err());
+    assert!(doc.page_at_location(0, 1).is_err());
+}
+
+#[test]
+fn failed_read_while_locating_an_undo_cursor_keeps_the_edit_and_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad-tail.txt");
+    let mut bytes = vec![b'a'; SMALL_LIMIT as usize + 1];
+    bytes[PAGE_SIZE as usize + 8] = 0xff;
+    fs::write(&path, bytes).unwrap();
+    let mut doc = Document::open(1, &path).unwrap();
+    let revision = doc
+        .replace(0, 0, "edit".into(), doc.revision())
+        .unwrap()
+        .revision;
+    let error = doc
+        .history_at_cursor(false, 0, revision, PAGE_SIZE as usize + 1)
+        .err()
+        .expect("bad second page");
+    assert!(error.contains("UTF-8"), "{error}");
+    assert_eq!(doc.revision(), revision);
+    assert!(doc.page(0).unwrap().text.starts_with("edit"));
+    let undo = doc.history(false, 0, revision).unwrap();
+    assert!(!undo.info.dirty);
+    assert!(undo.text.starts_with("aaaa"));
+}
+
+#[test]
+fn paged_undo_restores_the_page_that_owns_the_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.log");
+    fs::write(&path, "0123456789abcdef".repeat(200_000)).unwrap();
+    let (mut ws, _) = Workspace::restore(dir.path().join("session")).unwrap();
+    let mut doc = Document::open(ws.editor.id(), &path).unwrap();
+    let page = doc.page(PAGE_SIZE).unwrap();
+    assert!(page.info.paged);
+    let original = page.text.clone();
+    let id = doc.id;
+    ws.add(doc, page).unwrap();
+    let mut edited = original.clone();
+    edited.replace_range(edited.len() - 8.., "x");
+    edit(&mut ws, &edited);
+
+    let shared = ws.editor.get(id).unwrap();
+    let mut doc = shared.lock().unwrap();
+    let revision = doc.revision();
+    assert_eq!(doc.history_splice(false).unwrap().start, 2 * PAGE_SIZE - 8);
+    let undo = doc.history(false, PAGE_SIZE, revision).unwrap();
+    assert_eq!(undo.start, PAGE_SIZE);
+    assert_eq!(undo.text, original);
+    assert!(!undo.info.dirty);
+    let redo = doc.history(true, undo.start, undo.info.revision).unwrap();
+    assert_eq!(redo.start, PAGE_SIZE);
+    assert!(redo.text.starts_with(&edited));
+    assert_eq!(redo.info.size, undo.info.size - 7);
+    assert!(redo.info.dirty);
+}
+
+#[test]
+fn paged_redo_reuses_the_backup_source_but_only_while_it_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session");
+    let path = dir.path().join("large.log");
+    let original = "test\n".repeat(500_000);
+    fs::write(&path, &original).unwrap();
+    let (mut ws, _) = Workspace::restore(session.clone()).unwrap();
+    let mut doc = Document::open(ws.editor.id(), &path).unwrap();
+    let page = doc.page(0).unwrap();
+    let id = doc.id;
+    ws.add(doc, page).unwrap();
+    let mut edited = ws.open[ws.active].page.text.clone();
+    edited.insert_str(0, "added\n");
+    edit(&mut ws, &edited);
+    let disk_buffer = || {
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(session.join("session.json")).unwrap()).unwrap();
+        let pieces = &manifest["open"][1]["document"]["pieces"];
+        assert_eq!(pieces[1]["len"], original.len());
+        session.join(pieces[1]["buffer"].as_str().unwrap())
+    };
+    let history = |ws: &mut Workspace, redo| {
+        let shared = ws.editor.get(id).unwrap();
+        let mut doc = shared.lock().unwrap();
+        let revision = doc.revision();
+        let page = doc.history(redo, 0, revision).unwrap();
+        drop(doc);
+        assert_eq!(page.info.dirty, redo);
+        ws.open[ws.active].set_page(page);
+        ws.checkpoint().unwrap();
+    };
+    ws.checkpoint().unwrap();
+    let first = disk_buffer();
+    history(&mut ws, false);
+    assert!(first.exists());
+    history(&mut ws, true);
+    assert_eq!(disk_buffer(), first);
+
+    // Two clean checkpoints rotate the private source out of both manifests.
+    history(&mut ws, false);
+    ws.checkpoint().unwrap();
+    history(&mut ws, true);
+    assert_ne!(disk_buffer(), first);
+    // The open handle can still read the right bytes even if the private
+    // path is replaced by a different file of the same size.
+    #[cfg(unix)]
+    {
+        let cached = disk_buffer();
+        history(&mut ws, false);
+        fs::rename(&cached, dir.path().join("moved")).unwrap();
+        fs::write(&cached, "x".repeat(original.len())).unwrap();
+        history(&mut ws, true);
+        assert_ne!(disk_buffer(), cached);
+    }
+    drop(ws);
+    fs::write(&path, "changed externally").unwrap();
+    let (ws, errors) = Workspace::restore(session).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let doc = ws.editor.get(ws.open[ws.active].view.id).unwrap();
+    let restored = doc.lock().unwrap().text(original.len() as u64 + 6).unwrap();
+    assert!(restored.strip_prefix("added\n") == Some(original.as_str()));
+}
+
+#[test]
+fn saved_paged_file_reopens_from_disk_without_copying_live_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.log");
+    let session = dir.path().join("session");
+    fs::write(&path, "original\n".repeat(300_000)).unwrap();
+    let (mut ws, _) = Workspace::restore(session.clone()).unwrap();
+    let mut doc = Document::open(ws.editor.id(), &path).unwrap();
+    doc.replace(0, 8, "edited".into(), 0).unwrap();
+    doc.save(None).unwrap();
+    let page = doc.page(0).unwrap();
+    assert!(page.info.paged && !page.info.dirty);
+    let id = doc.id;
+    ws.add(doc, page).unwrap();
+    ws.checkpoint().unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(session.join("session.json")).unwrap()).unwrap();
+    let saved = &manifest["open"][1]["document"];
+    assert_eq!(saved["paged"], true);
+    assert!(saved["buffer"].is_null() && saved["pieces"].is_null() && saved["history"].is_null());
+    {
+        let shared = ws.editor.get(id).unwrap();
+        let mut doc = shared.lock().unwrap();
+        let revision = doc.revision();
+        assert!(doc
+            .history(false, 0, revision)
+            .unwrap()
+            .text
+            .starts_with("original\n"));
+    }
+    drop(ws);
+    fs::write(&path, "changed after exit\n").unwrap();
+    let (ws, errors) = Workspace::restore(session).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ws.open[ws.active].page.text, "changed after exit\n");
+}
+
+#[test]
+fn invalidated_page_edit_is_rescued_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session");
+    let path = dir.path().join("large.log");
+    fs::write(&path, "record\n".repeat(400_000)).unwrap();
+    let (mut ws, _) = Workspace::restore(session.clone()).unwrap();
+    let mut doc = Document::open(ws.editor.id(), &path).unwrap();
+    let page = doc.page(PAGE_SIZE).unwrap();
+    let old = page.text.clone();
+    ws.add(doc, page).unwrap();
+    let index = ws.active;
+    ws.open[index].page.text.insert_str(0, "my edit\n");
+    ws.open[index].pending_selection = Some(vec![]);
+    fs::write(&path, "external change").unwrap();
+    let warning = ws.commit_page_edit(index, old.clone(), None).unwrap();
+    assert!(warning.is_some());
+    assert_eq!(ws.open[index].page.text, old);
+    assert!(ws.open[index].pending_selection.is_none());
+    assert_ne!(ws.active, index);
+    assert!(ws.open[ws.active].page.info.path.is_none());
+    ws.checkpoint().unwrap();
+    drop(ws);
+    let (ws, errors) = Workspace::restore(session).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ws.open[ws.active].page.text, format!("my edit\n{old}"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "external change");
 }
 
 #[test]
@@ -686,6 +968,9 @@ fn save_before_restore_is_rejected() {
         .save(
             &editor,
             SessionView {
+                pane_views: None,
+                project_path: None,
+                recently_closed: vec![],
                 open: vec![],
                 closed: vec![],
                 active: None,
@@ -768,6 +1053,36 @@ fn checkpoint_survives_actual_process_kill() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn failed_display_start_does_not_rotate_an_unchanged_local_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ws, _) = Workspace::restore(dir.path().into()).unwrap();
+    edit(&mut ws, "previous");
+    ws.checkpoint().unwrap();
+    edit(&mut ws, "latest");
+    ws.checkpoint().unwrap();
+    drop(ws);
+    let previous = fs::read(dir.path().join("session.previous.json")).unwrap();
+    let latest = fs::read(dir.path().join("session.json")).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hedit"))
+        .arg("--session-dir")
+        .arg(dir.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(fs::read(dir.path().join("session.json")).unwrap(), latest);
+    assert_eq!(
+        fs::read(dir.path().join("session.previous.json")).unwrap(),
+        previous
+    );
+    let (ws, errors) = Workspace::restore(dir.path().into()).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ws.open[ws.active].page.text, "latest");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn stdin_is_preserved_when_native_window_startup_fails() {
     use std::process::{Command, Stdio};
     let directory = tempfile::tempdir().unwrap();
@@ -814,7 +1129,7 @@ fn closing_blank_untitled_tabs_skips_the_shelf_but_preserves_whitespace_and_disk
         assert!(ws.editor.get(id).is_err());
     }
     edit(&mut ws, " \n\t");
-    ws.close(ws.active).unwrap();
+    assert!(ws.close(ws.active).is_err());
     let path = directory.path().join("empty.txt");
     fs::write(&path, "").unwrap();
     let path = path.canonicalize().unwrap();
@@ -822,16 +1137,18 @@ fn closing_blank_untitled_tabs_skips_the_shelf_but_preserves_whitespace_and_disk
     let page = doc.page(0).unwrap();
     ws.add(doc, page).unwrap();
     ws.close(ws.active).unwrap();
-    assert_eq!(ws.closed.len(), 2);
+    assert!(ws.closed.is_empty());
+    assert_eq!(ws.recently_closed, std::slice::from_ref(&path));
     ws.checkpoint().unwrap();
     drop(ws);
     let (mut ws, errors) = Workspace::restore(directory.path().join("session")).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(ws.closed.len(), 2);
+    assert!(ws.closed.is_empty());
+    assert_eq!(ws.recently_closed, std::slice::from_ref(&path));
     ws.reopen().unwrap();
     assert_eq!(ws.open[ws.active].page.info.path.as_deref(), path.to_str());
-    ws.reopen().unwrap();
-    assert_eq!(ws.open[ws.active].page.text, " \n\t");
+    assert!(ws.recently_closed.is_empty());
+    assert_eq!(ws.open[0].page.text, " \n\t");
 }
 
 #[test]

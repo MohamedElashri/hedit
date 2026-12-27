@@ -121,14 +121,21 @@ fn rasterize(svg: &[u8], pixels: u32) -> Result<egui::ColorImage, String> {
 
 /// Flat toolbar action with a predictable hit target and visible keyboard focus.
 pub fn button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
-    control(ui, icon, label, None, None)
+    control(ui, icon, label, None, None, None)
+}
+/// Preserve keyboard focus when a toolbar's other controls change.
+pub fn button_with_id(ui: &mut egui::Ui, id: egui::Id, icon: Icon, label: &str) -> egui::Response {
+    control(ui, icon, label, None, None, Some(id))
 }
 pub fn toggle(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
-    control(ui, icon, label, Some(selected), None)
+    control(ui, icon, label, Some(selected), None, None)
+}
+pub fn navigation_size(ui: &egui::Ui) -> f32 {
+    crate::ui_style::Metrics::for_ui(ui).control.max(36.0)
 }
 pub fn navigation(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
-    let side = crate::ui_style::Metrics::for_ui(ui).control.max(36.0);
-    control(ui, icon, label, Some(selected), Some((side, 24.0)))
+    let side = navigation_size(ui);
+    control(ui, icon, label, Some(selected), Some((side, 24.0)), None)
 }
 fn control(
     ui: &mut egui::Ui,
@@ -136,11 +143,13 @@ fn control(
     label: &str,
     state: Option<bool>,
     size: Option<(f32, f32)>,
+    id: Option<egui::Id>,
 ) -> egui::Response {
     let selected = state.unwrap_or(false);
     let m = crate::ui_style::Metrics::for_ui(ui);
     let (side, glyph) = size.unwrap_or((m.control, m.icon));
-    let (_, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+    let (auto_id, rect) = ui.allocate_space(egui::vec2(side, side));
+    let response = ui.interact(rect, id.unwrap_or(auto_id), egui::Sense::click());
     response.widget_info(|| match state {
         Some(selected) => {
             egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
@@ -150,12 +159,12 @@ fn control(
     let visuals = ui.style().interact_selectable(&response, selected);
     if selected || response.hovered() || response.has_focus() {
         ui.painter()
-            .rect_filled(response.rect, 2.0, visuals.weak_bg_fill);
+            .rect_filled(response.rect, visuals.corner_radius, visuals.weak_bg_fill);
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
             response.rect.shrink(0.5),
-            2.0,
+            visuals.corner_radius,
             egui::Stroke::new(1.0_f32, ui.visuals().widgets.active.bg_stroke.color),
             egui::StrokeKind::Inside,
         );

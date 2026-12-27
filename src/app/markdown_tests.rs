@@ -157,7 +157,7 @@ fn markdown_math_and_mermaid_render_refresh_and_release_without_editing_source()
     app.workspace.edit(index, &old).unwrap();
     app.changed();
     finish_media(&ctx, &mut app, 1);
-    app.workspace.close(index).unwrap();
+    app.workspace.forget(index).unwrap();
     frame(&ctx, &mut app, vec![]);
     assert!(app.markdown.media.textures().is_empty());
 }

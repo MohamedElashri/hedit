@@ -522,10 +522,13 @@ impl HeditApp {
         self.markdown_available() && self.active().view.markdown_view == MarkdownView::Preview
     }
     pub(super) fn markdown_available(&self) -> bool {
+        self.markdown_available_for(self.workspace.active)
+    }
+    pub(super) fn markdown_available_for(&self, index: usize) -> bool {
         if self.workspace.remote.is_some() {
             return false;
         }
-        let b = self.active();
+        let b = &self.workspace.open[index];
         b.language() == syntax::Language::Markdown
             && !b.page.info.paged
             && b.page.text.len() <= PREVIEW_LIMIT
@@ -559,22 +562,34 @@ impl HeditApp {
         self.changed();
     }
 
-    pub(super) fn markdown_pane(&mut self, ui: &mut egui::Ui, pane: usize) {
-        if self.workspace.remote.is_some() {
-            self.editor_source_pane(ui, pane);
+    pub(super) fn markdown_pane(&mut self, ui: &mut egui::Ui, pane: usize, index: usize) {
+        let buffer = &self.workspace.open[index];
+        if self.workspace.remote.is_some() || buffer.language() != syntax::Language::Markdown {
+            self.editor_source_for(ui, pane, index);
             return;
         }
-        if self.active().language() != syntax::Language::Markdown {
-            self.editor_source_pane(ui, pane);
-            return;
-        }
-        let available = self.markdown_available();
-        let mode = self.active().view.markdown_view;
+        let focused = pane == self.panes.focused;
+        let available = self.markdown_available_for(index);
+        let mode = buffer.view.markdown_view;
+        let id = buffer.view.id;
+        let enabled = |action| {
+            if focused {
+                self.command_enabled(action)
+            } else {
+                !self.closing
+                    && !self.jobs.is_running()
+                    && match action {
+                        Command::MarkdownSource => true,
+                        Command::MarkdownRefresh => available && mode != MarkdownView::Source,
+                        _ => available,
+                    }
+            }
+        };
         let mut command = None;
         let contents = self
             .markdown
             .links
-            .get(&self.active().view.id)
+            .get(&id)
             .and_then(|links| links.prepared.clone());
         let mut jump = None;
         ui.horizontal_wrapped(|ui| {
@@ -585,7 +600,7 @@ impl HeditApp {
             ] {
                 if ui
                     .add_enabled(
-                        self.command_enabled(action),
+                        enabled(action),
                         egui::Button::selectable(mode == view, label),
                     )
                     .clicked()
@@ -630,46 +645,39 @@ impl HeditApp {
                     },
                 );
             }
-            if ui
-                .add_enabled(
-                    self.command_enabled(Command::MarkdownRefresh),
-                    egui::Button::new("Refresh"),
-                )
+            if controls::secondary_button(ui, "Refresh", enabled(Command::MarkdownRefresh))
                 .on_hover_text("Reload the preview and local images")
                 .clicked()
             {
                 command = Some(Command::MarkdownRefresh);
             }
         });
-        if let Some(command) = command {
+        if let Some(command) = command.filter(|_| focused) {
             self.execute(ui.ctx(), command);
         }
         if let Some(fragment) = jump {
-            self.markdown.anchor = Some((self.active().view.id, fragment));
+            self.markdown.anchor = Some((id, fragment));
             ui.ctx().request_repaint();
         }
         ui.separator();
         if !available {
             ui.weak("Preview is available for fully loaded Markdown documents up to 2 MiB.");
-            self.editor_source_pane(ui, pane);
+            self.editor_source_for(ui, pane, index);
             return;
         }
-        match self.active().view.markdown_view {
-            MarkdownView::Source => self.editor_source_pane(ui, pane),
+        match self.workspace.open[index].view.markdown_view {
+            MarkdownView::Source => self.editor_source_for(ui, pane, index),
             MarkdownView::Preview => {
-                self.focus_editor = false;
-                self.markdown_preview(ui, pane);
+                if focused {
+                    self.focus_editor = false;
+                }
+                self.markdown_preview(ui, pane, index);
             }
             MarkdownView::Split => {
                 let area = ui.available_rect_before_wrap();
                 let stacked = area.width() < 680.0;
-                let id = ui.make_persistent_id((
-                    "markdown-divider",
-                    self.active().view.id,
-                    pane,
-                    stacked,
-                ));
-                let mut ratio = ui.data(|data| data.get_temp::<f32>(id).unwrap_or(0.5));
+                let divider_id = ui.make_persistent_id(("markdown-divider", id, pane, stacked));
+                let mut ratio = ui.data(|data| data.get_temp::<f32>(divider_id).unwrap_or(0.5));
                 let length = if stacked { area.height() } else { area.width() };
                 let start = if stacked { area.top() } else { area.left() };
                 let minimum =
@@ -685,7 +693,7 @@ impl HeditApp {
                     divider.max.x = position + 4.0;
                 }
                 let response = ui
-                    .interact(divider, id, egui::Sense::click_and_drag())
+                    .interact(divider, divider_id, egui::Sense::click_and_drag())
                     .on_hover_cursor(if stacked {
                         egui::CursorIcon::ResizeVertical
                     } else {
@@ -732,7 +740,7 @@ impl HeditApp {
                         "Source pane percentage",
                     )
                 });
-                ui.data_mut(|data| data.insert_temp(id, ratio));
+                ui.data_mut(|data| data.insert_temp(divider_id, ratio));
                 let position = start + length * ratio;
                 let mut source = area;
                 let mut preview = area;
@@ -763,15 +771,18 @@ impl HeditApp {
                     .line_segment(line, egui::Stroke::new(1.0_f32, color));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(source), |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(source));
-                    self.editor_source_pane(ui, pane);
+                    self.editor_source_for(ui, pane, index);
                 });
                 ui.scope_builder(egui::UiBuilder::new().max_rect(preview), |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(preview));
-                    self.markdown_preview(ui, pane);
+                    self.markdown_preview(ui, pane, index);
                 });
-                let id = self.active().view.id;
                 if let Some(top) = self.markdown.scroll.synchronize(ui.ctx(), id, pane) {
-                    self.workspace.open[self.workspace.active].view.scroll_top = f64::from(top);
+                    if focused {
+                        self.workspace.open[index].view.scroll_top = f64::from(top);
+                    } else {
+                        self.panes.set_background_scroll_top(pane, f64::from(top));
+                    }
                     self.generation = self.generation.wrapping_add(1);
                 }
                 ui.allocate_rect(area, egui::Sense::hover());
@@ -779,12 +790,12 @@ impl HeditApp {
         }
     }
 
-    fn markdown_preview(&mut self, ui: &mut egui::Ui, pane: usize) {
+    fn markdown_preview(&mut self, ui: &mut egui::Ui, pane: usize, index: usize) {
         // The preview is a full editor surface, even for short documents.
         let viewport = ui.available_rect_before_wrap();
         ui.painter()
             .rect_filled(viewport, 0.0, self.theme.surface.color());
-        let b = self.active();
+        let b = &self.workspace.open[index];
         let (id, revision, path) = (b.view.id, b.page.info.revision, b.page.info.path.clone());
         self.markdown.media.set_appearance(
             self.settings.font_size,
@@ -803,7 +814,7 @@ impl HeditApp {
         self.markdown
             .links
             .retain(|id, _| self.workspace.open.iter().any(|b| b.view.id == *id));
-        let text = &self.workspace.open[self.workspace.active].page.text;
+        let text = &self.workspace.open[index].page.text;
         let links = self.markdown.links.entry(id).or_insert_with(|| Links {
             revision: u64::MAX,
             path: None,
@@ -937,7 +948,7 @@ impl HeditApp {
                 seen.store(true, Ordering::Relaxed);
             }
         };
-        let split = self.active().view.markdown_view == MarkdownView::Split;
+        let split = self.workspace.open[index].view.markdown_view == MarkdownView::Split;
         let synchronized_offset = if split {
             self.markdown.scroll.preview_offset(id, pane)
         } else {
@@ -1019,7 +1030,7 @@ impl HeditApp {
         if found.load(Ordering::Relaxed) {
             self.markdown.anchor = None;
         }
-        if let Some(target) = clicked {
+        if let Some(target) = clicked.filter(|_| pane == self.panes.focused) {
             self.markdown_link(ui.ctx(), &root, &target);
         }
     }
@@ -1115,17 +1126,24 @@ impl HeditApp {
         }
         let modal = egui::Modal::new(egui::Id::unique("markdown-link-review")).show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 480.0));
-            ui.heading("Open a file outside this folder?");
-            ui.add(
-                egui::Label::new(format!("{:?}", review.file.path))
-                    .wrap()
-                    .selectable(true),
-            );
-            ui.horizontal(|ui| {
-                let open = ui
-                    .add_enabled(!self.jobs.is_running(), egui::Button::new("Open file"))
-                    .clicked();
-                (open, ui.button("Cancel").clicked())
+            controls::dialog_heading(ui, "Open a file outside this folder?");
+            egui::ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.45)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(format!("{:?}", review.file.path))
+                            .wrap()
+                            .selectable(true),
+                    );
+                });
+            ui.horizontal_wrapped(|ui| {
+                let open =
+                    controls::primary_button(ui, &self.theme, "Open file", !self.jobs.is_running())
+                        .clicked();
+                (
+                    open,
+                    controls::secondary_button(ui, "Cancel", true).clicked(),
+                )
             })
             .inner
         });

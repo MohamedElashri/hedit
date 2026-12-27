@@ -33,6 +33,28 @@ fn a_pdf_finishing_after_its_split_is_removed_opens_in_the_remaining_group() {
 }
 
 #[test]
+fn background_pdf_keeps_the_shared_text_editor_focused() {
+    let directory = tempfile::tempdir().unwrap();
+    let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    app.split(1);
+    let group = app.panes.group_id(1);
+    app.pdf_tabs
+        .open(group, directory.path().join("paper.pdf"), true)
+        .unwrap();
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(output
+        .shapes
+        .iter()
+        .any(|shape| { crate::app::tests::text_rect(&shape.shape, "Fit width").is_some() }));
+    assert_ne!(app.panes.focused_id(), group);
+    assert!(!app.showing_pdf());
+    assert!(!app.active().restore_cursor);
+    assert!(app.pdf_tabs.active(group).is_some());
+}
+
+#[test]
 fn merging_a_removed_group_keeps_selection_in_the_receiving_tab_strip() {
     let mut tabs = Tabs::default();
     tabs.open(33, "paper.pdf".into(), true).unwrap();

@@ -287,17 +287,21 @@ pub(super) struct LiveFind {
 }
 
 impl HeditApp {
-    fn find_scope_available(&self) -> bool {
+    fn find_scope_available(&self, buffer: &Buffer) -> bool {
         !self.quality.selection_only
             || self
                 .quality
                 .scope
                 .as_ref()
-                .is_some_and(|scope| scope.for_buffer(self.active()).is_some())
+                .is_some_and(|scope| scope.for_buffer(buffer).is_some())
     }
 
+    #[cfg(test)]
     fn live_key(&self, query: &str, options: Options) -> Key {
-        let b = self.active();
+        Self::live_key_for(self.active(), query, options)
+    }
+
+    fn live_key_for(b: &Buffer, query: &str, options: Options) -> Key {
         Key {
             doc: DocumentKey {
                 view: b.view.id,
@@ -312,15 +316,18 @@ impl HeditApp {
         }
     }
     fn find_key(&self) -> Key {
-        let mut key = self.live_key(&self.query, self.quality.options.clone());
+        self.find_key_for(self.active())
+    }
+    fn find_key_for(&self, buffer: &Buffer) -> Key {
+        let mut key = Self::live_key_for(buffer, &self.query, self.quality.options.clone());
         if let Some(scope) = self
             .quality
             .scope
             .as_ref()
             .filter(|_| self.quality.selection_only)
-            .and_then(|scope| scope.for_buffer(self.active()))
+            .and_then(|scope| scope.for_buffer(buffer))
         {
-            let page = &self.active().page;
+            let page = &buffer.page;
             key.scope = scope
                 .start
                 .saturating_sub(page.start as usize)
@@ -336,56 +343,69 @@ impl HeditApp {
         &mut self,
         ctx: &egui::Context,
         pane: usize,
+        index: usize,
         nav: Option<Navigation>,
     ) -> Option<Result<Arc<Found>, String>> {
-        let key = self.find_key();
-        let text = &self.workspace.open[self.workspace.active].page.text;
+        let buffer = &self.workspace.open[index];
+        let key = self.find_key_for(buffer);
+        let text = &buffer.page.text;
         self.live_find.caches[pane].get(ctx, key, text, false, nav)
     }
     #[cfg(test)]
     pub(super) fn find_highlights(&mut self, ctx: &egui::Context) -> Option<Ranges> {
         self.find_highlights_in(ctx, self.panes.focused)
     }
-    pub(super) fn find_highlights_in(
+    #[cfg(test)]
+    fn find_highlights_in(&mut self, ctx: &egui::Context, pane: usize) -> Option<Ranges> {
+        self.find_highlights_for(ctx, pane, self.workspace.active)
+    }
+    pub(super) fn find_highlights_for(
         &mut self,
         ctx: &egui::Context,
         pane: usize,
+        index: usize,
     ) -> Option<Ranges> {
-        if !self.find_open || self.query.is_empty() || !self.find_scope_available() {
+        if !self.find_open
+            || self.query.is_empty()
+            || !self.find_scope_available(&self.workspace.open[index])
+        {
             return None;
         }
-        self.find_set(ctx, pane, None)?
+        self.find_set(ctx, pane, index, None)?
             .ok()
             .map(|found| found.ranges.clone())
     }
     #[cfg(test)]
     pub(super) fn selection_highlights(&mut self, ctx: &egui::Context) -> Option<Ranges> {
-        self.selection_highlights_in(ctx, self.panes.focused)
+        let cursor = panes::CursorView::get(self.active());
+        self.selection_highlights_in(ctx, self.panes.focused, self.workspace.active, &cursor)
     }
     pub(super) fn selection_highlights_in(
         &mut self,
         ctx: &egui::Context,
         pane: usize,
+        index: usize,
+        cursor: &panes::CursorView,
     ) -> Option<Ranges> {
         if !self.settings.match_selection || self.find_open || self.live_find.pending.is_some() {
             return None;
         }
-        let b = self.active();
         let (a, z) = (
-            b.view.anchor.min(b.view.head),
-            b.view.anchor.max(b.view.head),
+            cursor.anchor.min(cursor.head),
+            cursor.anchor.max(cursor.head),
         );
-        if a == z || z - a > 100 || !b.view.selections.is_empty() {
+        if a == z || z - a > 100 || !cursor.selections.is_empty() {
             return None;
         }
-        let text = &self.workspace.open[self.workspace.active].page.text;
-        let index = self.projections[pane].source_index(text);
-        let b = self.active();
-        let word = &b.page.text[index.byte(&b.page.text, a)..index.byte(&b.page.text, z)];
+        let buffer = &self.workspace.open[index];
+        let text = &buffer.page.text;
+        let source = self.projections[pane].source_index(text);
+        let word = &text[source.byte(text, a)..source.byte(text, z)];
         if !word.chars().all(|c| c.is_alphanumeric() || c == '_') {
             return None;
         }
-        let key = self.live_key(
+        let key = Self::live_key_for(
+            buffer,
             word,
             Options {
                 regex: false,
@@ -393,7 +413,6 @@ impl HeditApp {
                 whole_word: true,
             },
         );
-        let text = &self.workspace.open[self.workspace.active].page.text;
         let found = self.live_find.caches[pane]
             .get(ctx, key, text, true, None)?
             .ok()?;
@@ -510,7 +529,9 @@ impl HeditApp {
         }
     }
     pub(super) fn poll_live_find(&mut self, ctx: &egui::Context) {
-        if (self.find_open || self.live_find.pending.is_some()) && !self.find_scope_available() {
+        if (self.find_open || self.live_find.pending.is_some())
+            && !self.find_scope_available(self.active())
+        {
             if let Some(pending) = self.live_find.pending.take() {
                 self.live_find.caches[pending.pane].cancel();
             }
@@ -545,7 +566,8 @@ impl HeditApp {
             return;
         }
         let nav = self.live_find.pending.as_ref().map(|p| p.navigation);
-        let Some(result) = self.find_set(ctx, self.panes.focused, nav) else {
+        let Some(result) = self.find_set(ctx, self.panes.focused, self.workspace.active, nav)
+        else {
             self.quality.match_status = "Searching…".into();
             self.live_find.error = None;
             return;

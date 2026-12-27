@@ -255,10 +255,7 @@ impl HeditApp {
             self.notice = "The editor changed. Request a fresh preview.".into();
             return;
         }
-        if let Err(e) = self.workspace.checkpoint() {
-            self.error = Some(e);
-            return;
-        }
+        let checkpoint = self.preflight_checkpoint();
         let root = review.origin.root;
         let editor = self.workspace.editor.clone();
         let remote = self.workspace.remote.clone();
@@ -280,6 +277,7 @@ impl HeditApp {
         }
         self.cancel_opens();
         self.job(ctx, move || {
+            checkpoint()?;
             let mut prepared = Vec::new();
             // Preflight every source before making the first edit.
             for file in review.preview.files {

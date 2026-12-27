@@ -133,11 +133,18 @@ impl HeditApp {
         let focused = ctx.memory(|memory| memory.focused());
         ctx.data_mut(|data| {
             let state = data.get_temp_mut_or_default::<TransientFocus>(transient_focus_id());
+            // A nested tool returns to the last focused control in its parent.
+            // A replacement inherits the opener of the tool it displaced.
+            let mut fallback = state.previous_focus;
+            for &(overlay, opener) in state.stack.iter().rev() {
+                if open.contains(&overlay) {
+                    break;
+                }
+                fallback = opener;
+            }
+            state.previous_focus = focused;
             state.stack.retain(|(overlay, _)| open.contains(overlay));
             let explicit = state.requested.take();
-            if open.is_empty() {
-                state.previous_focus = focused;
-            }
             for overlay in open.into_iter().rev() {
                 let opener = explicit
                     .filter(|(target, _)| *target == overlay)
@@ -148,7 +155,7 @@ impl HeditApp {
                         state.stack.push((overlay, Some(opener)));
                     }
                 } else {
-                    state.stack.push((overlay, opener.or(state.previous_focus)));
+                    state.stack.push((overlay, opener.or(fallback)));
                 }
             }
         });

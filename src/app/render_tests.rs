@@ -546,3 +546,122 @@ fn block_culling_keeps_a_physical_pixel_guard_for_backend_scissor_rounding() {
         );
     }
 }
+
+#[test]
+fn long_editor_rows_match_eager_glyphs_and_visible_triangles() {
+    let source = "0123 4567 example   ".repeat(1000);
+    for scale in [1.0, 1.25, 2.0] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        crate::app::tests::run_pass(&ctx, Default::default(), |ctx| {
+            let (ordinary, editor) = ctx.fonts_mut(|fonts| {
+                let job = egui::text::LayoutJob::simple(
+                    source.clone(),
+                    egui::FontId::monospace(14.0),
+                    egui::Color32::PLACEHOLDER,
+                    f32::INFINITY,
+                );
+                (
+                    fonts.layout_job(job.clone()),
+                    fonts.layout_editor_block(job),
+                )
+            });
+            assert!(editor.rows[0].visuals.mesh.is_empty());
+            assert!(editor.rows[0].visuals.geometry_index_bytes() > 0);
+            assert!(!ordinary.rows[0].visuals.mesh.is_empty());
+            assert_eq!(ordinary.rows[0].glyphs, editor.rows[0].glyphs);
+            assert_eq!(ordinary.mesh_bounds, editor.mesh_bounds);
+            assert_eq!(ordinary.rect, editor.rect);
+            assert_eq!(ordinary.end(), editor.end());
+            let clip = egui::Rect::from_min_size(egui::pos2(0.25, 0.25), egui::vec2(631.25, 62.0));
+            for fraction in [0.0, 0.5, 1.0, 0.25] {
+                let pos = egui::pos2(
+                    (clip.width() - editor.rect.width()) * fraction + 0.375,
+                    0.625,
+                );
+                let shape = |g| {
+                    let mut s = TextShape::new(pos, g, egui::Color32::WHITE);
+                    s.override_text_color = Some(egui::Color32::YELLOW);
+                    s.opacity_factor = 0.6;
+                    s
+                };
+                let expected = shape(ordinary.clone());
+                let actual = shape(editor.clone());
+                for round in [true, false] {
+                    let reference = visible_triangles(&mesh(&expected, clip, false, round), clip);
+                    let rendered = mesh(&actual, clip, true, round);
+                    assert!(!reference.is_empty());
+                    assert!(rendered.vertices.len() < 2048);
+                    assert_eq!(visible_triangles(&rendered, clip), reference);
+                }
+            }
+
+            let transform = |galley| {
+                let mut shape = egui::Shape::Text(TextShape::new(
+                    egui::Pos2::ZERO,
+                    galley,
+                    egui::Color32::WHITE,
+                ));
+                shape.scale(1.5);
+                egui::epaint::shape_transform::adjust_colors(&mut shape, |c| {
+                    *c = egui::Color32::RED;
+                });
+                let egui::Shape::Text(mut text) = shape else {
+                    unreachable!()
+                };
+                text.angle = 0.1;
+                mesh(&text, clip, true, true)
+            };
+            assert_eq!(transform(editor.clone()), transform(ordinary.clone()));
+            // Vertex mutations must still see the complete row.
+            let selected = |mut galley: Arc<Galley>| {
+                let range = egui::text::CCursorRange::two(galley.begin(), galley.end());
+                egui::text_selection::visuals::paint_text_selection(
+                    &mut galley,
+                    &egui::Visuals::dark(),
+                    &range,
+                    None,
+                );
+                galley
+            };
+            assert_eq!(
+                selected(editor.clone()).rows[0].visuals,
+                selected(ordinary).rows[0].visuals
+            );
+            assert!(editor.rows[0].visuals.mesh.is_empty());
+        });
+    }
+}
+
+#[test]
+fn wrapped_unicode_and_decorated_editor_lines_keep_full_meshes() {
+    let ctx = egui::Context::default();
+    crate::app::tests::run_pass(&ctx, Default::default(), |ctx| {
+        ctx.fonts_mut(|fonts| {
+            let base = egui::text::LayoutJob::simple(
+                "log ".repeat(5000),
+                egui::FontId::monospace(14.0),
+                egui::Color32::WHITE,
+                f32::INFINITY,
+            );
+            let mut wrapped = base.clone();
+            wrapped.wrap.max_width = 400.0;
+            let unicode = egui::text::LayoutJob::simple(
+                format!("{}\u{0639}", base.text),
+                egui::FontId::monospace(14.0),
+                egui::Color32::WHITE,
+                f32::INFINITY,
+            );
+            let mut decorated = base.clone();
+            decorated.sections[0].format.underline = egui::Stroke::new(1.0, egui::Color32::RED);
+            let mut italic = base;
+            italic.sections[0].format.italics = true;
+            for job in [wrapped, unicode, decorated, italic] {
+                let expected = fonts.layout_job(job.clone());
+                let actual = fonts.layout_editor_block(job);
+                assert!(!actual.rows[0].visuals.mesh.is_empty());
+                assert_eq!(actual.rows, expected.rows);
+            }
+        });
+    });
+}

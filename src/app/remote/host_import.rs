@@ -1,3 +1,4 @@
+use crate::app::controls;
 use eframe::egui;
 use hedit::remote::explorer::HostImports;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,7 +31,7 @@ impl ImportHosts {
     ) -> (bool, Option<HostImports>) {
         let shown = egui::Modal::new(egui::Id::unique("ssh-host-import")).show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 420.0));
-            ui.heading("Visible SSH hosts");
+            controls::dialog_heading(ui, "Visible SSH hosts");
             crate::app::bidi_view::field(ui, &mut self.query, |edit| {
                 edit.hint_text("Filter SSH aliases")
                     .desired_width(f32::INFINITY)
@@ -45,7 +46,12 @@ impl ImportHosts {
             }
             let query = self.query.trim().to_ascii_lowercase();
             egui::ScrollArea::vertical()
-                .max_height((ctx.viewport_rect().height() - 220.0).clamp(50.0, 280.0))
+                .max_height(
+                    (ctx.viewport_rect().height()
+                        - 5.0 * (ui.spacing().interact_size.y + ui.spacing().item_spacing.y)
+                        - 48.0)
+                        .clamp(36.0, 280.0),
+                )
                 .show(ui, |ui| {
                     for (key, alias) in &hosts {
                         if !key.contains(&query) {
@@ -70,20 +76,17 @@ impl ImportHosts {
                 });
             ui.horizontal(|ui| {
                 ui.weak(format!("{} selected", self.selected.len()));
-                if ui.button("Clear selection").clicked() {
+                if controls::secondary_button(ui, "Clear selection", true).clicked() {
                     self.selected.clear();
                 }
             });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                let selected = ui
-                    .add_enabled(ready, egui::Button::new("Show selected"))
-                    .clicked();
-                let all = ui
-                    .add_enabled(ready, egui::Button::new("Show all hosts"))
+                let selected = controls::secondary_button(ui, "Show selected", ready).clicked();
+                let all = controls::secondary_button(ui, "Show all hosts", ready)
                     .on_hover_text("Include SSH aliases added to your configuration later.")
                     .clicked();
-                let cancel = ui.button("Cancel").clicked();
+                let cancel = controls::secondary_button(ui, "Cancel", true).clicked();
                 let imports = if selected {
                     Some(HostImports::Selected(self.selected.clone()))
                 } else {

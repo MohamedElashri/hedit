@@ -406,12 +406,13 @@ impl HeditApp {
                                 );
                             });
                     }
-                    restore = ui
-                        .add_enabled(
-                            ready && !diff.is_empty(),
-                            egui::Button::new("Restore into Editor"),
-                        )
-                        .clicked();
+                    restore = controls::primary_button(
+                        ui,
+                        &self.theme,
+                        "Restore into Editor",
+                        ready && !diff.is_empty(),
+                    )
+                    .clicked();
                 }
             });
         if !open {

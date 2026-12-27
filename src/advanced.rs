@@ -844,6 +844,44 @@ impl Projection {
             .iter()
             .all(|s| matches!(s.kind, SegmentKind::Text))
     }
+
+    /// Display cells occupied by each tab, including any shift from the edit
+    /// TextEdit just drew before the next projection is built.
+    pub fn displayed_tabs(
+        &self,
+        display: &str,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let (start, end, added) = if self.text == display {
+            (self.length, self.length, 0)
+        } else {
+            let (a, b, inserted) = splice(&self.text, display);
+            (
+                self.text[..a].chars().count(),
+                self.text[..b].chars().count(),
+                inserted.chars().count(),
+            )
+        };
+        self.segments
+            .iter()
+            .filter_map(|s| match s.kind {
+                SegmentKind::Tab(width) => Some((s, width)),
+                _ => None,
+            })
+            .flat_map(move |(s, width)| {
+                (s.display..s.display + s.length)
+                    .step_by(width)
+                    .filter_map(move |i| {
+                        if i + width <= start {
+                            Some(i..i + width)
+                        } else if i >= end {
+                            let at = i - end + start + added;
+                            Some(at..at + width)
+                        } else {
+                            None
+                        }
+                    })
+            })
+    }
     pub fn edited(&self, source: &str, display: &str, selection: Selection) -> Batch {
         if self.is_identity() {
             let count = display.chars().count();

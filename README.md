@@ -30,81 +30,52 @@
   </picture>
 </p>
 
-hedit is a native text editor for developers and researchers moving between code,
-technical notes, logs, and SSH servers. Open files and unsaved notes return when
-you reopen the app. Experimental SSH workspaces keep recovery on the remote host.
+Open files and unsaved notes return when you reopen hedit. SSH workspaces
+keep recovery on the remote host.
 
 ## Install
 
-Choose your platform's archive from the release's **Assets**, together with its
-matching `.sha256` checksum. No compiler is needed for a stable download.
-
 | Platform | Stable download | Requirements |
 | --- | --- | --- |
-| Linux | [DEB, RPM, AppImage, or tarball](https://github.com/MohamedElashri/hedit/releases/latest) | x86-64 or ARM64; X11/Wayland and OpenGL |
+| Linux | [DEB, RPM, AppImage, or tarball](https://github.com/MohamedElashri/hedit/releases/latest) | x86-64 or ARM64, X11 or Wayland, OpenGL |
 | macOS | [Apple Silicon app ZIP](https://github.com/MohamedElashri/hedit/releases/latest) | macOS 11+ on Apple Silicon |
-| Windows | [Portable x86-64 ZIP](https://github.com/MohamedElashri/hedit/releases/latest) | Windows 10+; OpenGL-capable driver |
+| Windows | [Portable x86-64 ZIP](https://github.com/MohamedElashri/hedit/releases/latest) | Windows 10+, OpenGL |
 
-For DEB/RPM/AppImage instructions, see [Linux packages](USER_GUIDE.md#linux-packages).
-
-On Linux and macOS, the installer can choose and authenticate a package.
-It pins the final release from before provenance was published. Signed releases
-need a GitHub CLI that supports `gh attestation verify`.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/MohamedElashri/hedit/main/install.sh | sh
-```
-
-It installs under `~/.local` on Linux or `~/Applications` on macOS. Add
-`~/.local/bin` to `PATH` for the command. On Windows, verify and extract the ZIP,
-then run **hedit.exe**. macOS builds are not notarized; Windows builds are unsigned.
-See [installation and verification](USER_GUIDE.md#installation) for details.
+See the [installation guide](USER_GUIDE.md#installation) for the installer,
+checksum verification, and platform-specific steps.
 
 ## Quick start
 
-Open a project, jump to a source location, or keep a note from the terminal:
-
-```sh
-hedit .
-hedit src/main.rs:12:5
-printf 'keep this note\n' | hedit -
-```
-
-**Ctrl+P** finds files; **Ctrl+Shift+P** runs commands (**Cmd** on macOS).
-**F1** opens the offline guide. Enable **Settings → Terminal** for an integrated shell.
+| To | Use |
+| --- | --- |
+| Open the current project | `hedit .` |
+| Jump to a line and column | `hedit src/main.rs:12:5` |
+| Find a file or run a command | **Ctrl+P** or **Ctrl+Shift+P**. Use **Cmd** on macOS. |
+| Read the guide offline | **F1** |
 
 ## Looks
 
-Real Hedit views from a small sample project. Open a screenshot for the full-size view.
-
-**Edit remotely, with recovery on the host.** This view uses a disposable OpenSSH
-server, with execution restricted and an edited file awaiting a separate Save.
-
-[![An SSH workspace showing a remote Rust project and host recovery status](docs/images/ssh.png)](docs/images/ssh.png)
-
-**Pick up an unfinished note.** Type a note without saving a file, close its tab,
-reopen the session, and recover it from Closed Files. This demo uses a completed
-recovery checkpoint. [Recovery behavior](USER_GUIDE.md#recovery).
-
-[![An unsaved note recovered from Closed Files after reopening the session](docs/images/recovery.gif)](docs/images/recovery.png)
-
-| Review only the changes you want | Keep notes beside their rendered document |
+| Edit over SSH | Resume an unsaved note |
 | :---: | :---: |
-| [![Git workspace with a syntax-colored diff](docs/images/git.png)](docs/images/git.png) | [![Markdown source beside rendered tables, a diagram, and an equation](docs/images/markdown.png)](docs/images/markdown.png) |
-| [File, hunk, and line staging](USER_GUIDE.md#source-control) | [Synchronized Markdown preview](USER_GUIDE.md#markdown-preview) |
+| [![Remote Explorer and an SSH recovery status](docs/images/ssh.png)](docs/images/ssh.png) | [![Unsaved Markdown note restored after restart](docs/images/recovery.gif)](docs/images/recovery.png) |
+| [Host-side recovery](USER_GUIDE.md#ssh-remote-workspaces) | [Local session recovery](USER_GUIDE.md#recovery) |
 
-| Find a change across the project | Keep related files in view |
+| Stage selected changes | Preview Markdown |
 | :---: | :---: |
-| [![Project-wide search with grouped source matches](docs/images/search.png)](docs/images/search.png) | [![Two Rust files open in independent editor panes](docs/images/split-panes.png)](docs/images/split-panes.png) |
-| [Project search and replacement](USER_GUIDE.md#finding-and-navigating) | [Independent editor panes](USER_GUIDE.md#views-and-layout) |
+| [![Git workspace with a syntax-colored diff](docs/images/git.png)](docs/images/git.png) | [![Markdown source and rendered tables, equation, and diagram](docs/images/markdown.png)](docs/images/markdown.png) |
+| [File, hunk, and line staging](USER_GUIDE.md#source-control) | [Synchronized preview](USER_GUIDE.md#markdown-preview) |
 
-| Run a shell without leaving your project | Choose colors that suit your work |
+| Search a project | Arrange editor groups |
 | :---: | :---: |
-| [![Integrated terminal running the sample Rust project](docs/images/terminal.png)](docs/images/terminal.png) | [![Appearance settings with built-in theme previews](docs/images/themes.png)](docs/images/themes.png) |
-| [Opt-in terminal](USER_GUIDE.md#integrated-terminal) | [Built-in and custom themes](USER_GUIDE.md#appearance) |
+| [![Project search with grouped matches](docs/images/search.png)](docs/images/search.png) | [![Two Rust files open in separate editor panes](docs/images/split-panes.png)](docs/images/split-panes.png) |
+| [Search and replace](USER_GUIDE.md#finding-and-navigating) | [Split views and tabs](USER_GUIDE.md#views-and-layout) |
 
-[Documentation](https://melashri.net/hedit/) · [Offline user guide](USER_GUIDE.md) ·
-[Plugin development](https://melashri.net/hedit/plugins/) · [Build and contribute](DEVELOPER_GUIDE.md) ·
+| Use an integrated shell | Choose a theme |
+| :---: | :---: |
+| [![Integrated terminal running a Rust project](docs/images/terminal.png)](docs/images/terminal.png) | [![Appearance settings with built-in theme previews](docs/images/themes.png)](docs/images/themes.png) |
+| [Optional terminal](USER_GUIDE.md#integrated-terminal) | [Built-in and custom themes](USER_GUIDE.md#appearance) |
+
+[User guide](USER_GUIDE.md) · [Build and contribute](DEVELOPER_GUIDE.md) ·
 [Report an issue](https://github.com/MohamedElashri/hedit/issues)
 
 ## Support

@@ -2279,7 +2279,7 @@ impl Tessellator {
         let rotator = Rot2::from_angle(*angle);
 
         for row in &galley.rows {
-            if row.visuals.mesh.is_empty() {
+            if row.visuals.mesh.is_empty() && row.visuals.deferred.is_none() {
                 continue;
             }
 
@@ -2297,11 +2297,19 @@ impl Tessellator {
                 continue;
             }
 
-            let mesh = &row.visuals.mesh;
+            let clip = (self.options.coarse_tessellation_culling && *angle == 0.0).then(|| {
+                (
+                    self.clip_rect.expand(1.0 / self.pixels_per_point),
+                    final_row_pos.to_vec2(),
+                )
+            });
+            let visible = row.deferred_mesh(galley.pixels_per_point, clip);
+            let mesh = visible.as_ref().unwrap_or(&row.visuals.mesh);
 
             // Color glyphs (e.g. color emoji) must keep their own color.
             // Rows rarely have any, so check once per row before searching per vertex.
-            let row_has_color_glyphs = row.visuals.mesh_cache.has_color_glyphs(&row.glyphs);
+            let row_has_color_glyphs =
+                visible.is_none() && row.visuals.mesh_cache.has_color_glyphs(&row.glyphs);
             let is_color_glyph_vertex = |vertex_index: usize| {
                 if !row_has_color_glyphs || !row.visuals.glyph_vertex_range.contains(&vertex_index)
                 {
@@ -2376,6 +2384,7 @@ impl Tessellator {
             };
             if self.options.coarse_tessellation_culling
                 && *angle == 0.0
+                && visible.is_none()
                 && !self.clip_rect.contains_rect(row_rect)
                 && let Some(index) = row.visuals.mesh_cache.get(mesh)
             {

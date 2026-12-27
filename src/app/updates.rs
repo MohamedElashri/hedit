@@ -355,33 +355,23 @@ impl HeditApp {
                         } else if !active {
                             close =
                                 controls::primary_button(ui, &self.theme, "Done", true).clicked();
-                            check = ui
-                                .add(
-                                    egui::Button::new("Check again")
-                                        .frame(false)
-                                        .min_size(egui::vec2(80.0, 28.0)),
-                                )
-                                .clicked();
+                            check = controls::secondary_button(ui, "Check again", true).clicked();
                         }
                         if installed || active || newer || failed || self.updates.release.is_none()
                         {
-                            close = ui
-                                .add_sized(
-                                    [64.0, 28.0],
-                                    egui::Button::new(if installed || newer && !active {
-                                        "Later"
-                                    } else {
-                                        "Close"
-                                    }),
-                                )
-                                .clicked();
+                            let label = if installed || newer && !active {
+                                "Later"
+                            } else {
+                                "Close"
+                            };
+                            close = controls::secondary_button(ui, label, true).clicked();
                         }
                     });
                 });
             });
         self.updates.open = open && !close;
         if !self.updates.open {
-            self.focus_editor = true;
+            self.restore_transient_focus(ctx, overlays::Overlay::Updates);
         }
         if check {
             self.updates.check(ctx);
@@ -732,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn redesign_expanded_update_errors_keep_retry_and_close_visible() {
+    fn expanded_update_errors_keep_retry_and_close_visible() {
         use super::super::tests::text_rect;
         for size in [egui::vec2(720.0, 480.0), egui::vec2(480.0, 360.0)] {
             let directory = tempfile::tempdir().unwrap();
@@ -798,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn redesign_update_close_buttons_preserve_installation_and_return_editor_focus() {
+    fn update_close_buttons_preserve_installation_and_return_editor_focus() {
         use super::super::tests::text_rect;
         for (state, button) in [
             ("installing", "Close"),

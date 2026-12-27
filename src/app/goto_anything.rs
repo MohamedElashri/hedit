@@ -243,11 +243,7 @@ impl HeditApp {
                 let read = || {
                     let shared = editor.get(id)?;
                     let mut doc = shared.lock().map_err(|e| e.to_string())?;
-                    opening::page_at_location(
-                        &mut doc,
-                        file_line as u64,
-                        column.unwrap_or(1) as u64,
-                    )
+                    doc.page_at_location(file_line as u64, column.unwrap_or(1) as u64)
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
                     .unwrap_or_else(|_| Err("The line preview could not be loaded.".into()));
@@ -385,7 +381,7 @@ impl HeditApp {
             let (line, column) = resolve(&text, &file, &target).unwrap_or((1, None));
             let line = line as u64;
             let column = column.unwrap_or(1) as u64;
-            let (page, cursor) = opening::page_at_location(&mut doc, line, column)?;
+            let (page, cursor) = doc.page_at_location(line, column)?;
             Ok(Action::Add(
                 Box::new(doc),
                 page,

@@ -213,8 +213,7 @@ impl HeditApp {
                 match &draft.blocks {
                     Ok(blocks) if !blocks.is_empty() => {
                         ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add_enabled(draft.selected > 0, egui::Button::new("Previous"))
+                            if controls::secondary_button(ui, "Previous", draft.selected > 0)
                                 .clicked()
                             {
                                 draft.selected -= 1;
@@ -224,12 +223,12 @@ impl HeditApp {
                                 draft.selected + 1,
                                 blocks.len()
                             ));
-                            if ui
-                                .add_enabled(
-                                    draft.selected + 1 < blocks.len(),
-                                    egui::Button::new("Next"),
-                                )
-                                .clicked()
+                            if controls::secondary_button(
+                                ui,
+                                "Next",
+                                draft.selected + 1 < blocks.len(),
+                            )
+                            .clicked()
                             {
                                 draft.selected += 1;
                             }
@@ -238,7 +237,7 @@ impl HeditApp {
                                 ("Accept Incoming", false, true),
                                 ("Accept Both", true, true),
                             ] {
-                                if ui.button(label).clicked() {
+                                if controls::secondary_button(ui, label, true).clicked() {
                                     choice = Some((first, second));
                                 }
                             }
@@ -252,7 +251,7 @@ impl HeditApp {
                                 columns[column].strong(label);
                                 egui::ScrollArea::both()
                                     .id_salt(label)
-                                    .max_height(140.0)
+                                    .max_height((ctx.viewport_rect().height() * 0.18).min(140.0))
                                     .show(&mut columns[column], |ui| {
                                         ui.monospace(&draft.text[range.clone()]);
                                     });
@@ -272,7 +271,7 @@ impl HeditApp {
                 ui.separator();
                 ui.strong("Result");
                 let changed = egui::ScrollArea::both()
-                    .max_height(230.0)
+                    .max_height((ctx.viewport_rect().height() * 0.28).min(230.0))
                     .show(ui, |ui| {
                         let id = ui.make_persistent_id("conflict-result");
                         bidi_view::code_field(ui, &mut draft.text, id, |edit| {
@@ -288,17 +287,19 @@ impl HeditApp {
                     ui.label("The editor changed. Reopen the conflict to apply a new result.");
                 }
                 let ready = valid && editable && draft.blocks.as_ref().is_ok_and(Vec::is_empty);
-                ui.horizontal(|ui| {
-                    apply = ui
-                        .add_enabled(ready, egui::Button::new("Apply to Editor"))
+                ui.horizontal_wrapped(|ui| {
+                    apply = controls::primary_button(ui, &self.theme, "Apply to Editor", ready)
                         .clicked();
-                    complete = ui
-                        .add_enabled(ready && can_complete, egui::Button::new("Complete Merge"))
-                        .on_hover_text("Save the result and stage this file")
-                        .on_disabled_hover_text(
-                            "Complete Merge requires a saved file and an available Git repository.",
-                        )
-                        .clicked();
+                    complete = controls::secondary_button(
+                        ui,
+                        "Complete Merge",
+                        ready && can_complete,
+                    )
+                    .on_hover_text("Save the result and stage this file")
+                    .on_disabled_hover_text(
+                        "Complete Merge requires a saved file and an available Git repository.",
+                    )
+                    .clicked();
                 });
             });
         if apply || complete {

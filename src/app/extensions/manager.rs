@@ -9,7 +9,7 @@ use super::{
     },
     manifest::{Contribution, ExtensionAction},
 };
-use crate::app::{preferences::PreferencesPage, settings_scope::Scope, HeditApp};
+use crate::app::{controls, preferences::PreferencesPage, settings_scope::Scope, HeditApp, Theme};
 use eframe::egui;
 use std::{
     borrow::Cow,
@@ -240,7 +240,7 @@ impl Manager {
         });
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, config: &Path) -> Option<Request> {
+    fn show(&mut self, ui: &mut egui::Ui, config: &Path, theme: &Theme) -> Option<Request> {
         if self.view.is_none() && self.pending.is_none() && self.feedback.is_none() {
             self.reload(ui.ctx(), config.to_owned(), false);
         }
@@ -249,16 +249,10 @@ impl Manager {
         let can_act = !pending && self.review.is_none() && self.recovery.is_none();
         let mut request = None;
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(can_act, egui::Button::new("Reload"))
-                .clicked()
-            {
+            if controls::secondary_button(ui, "Reload", can_act).clicked() {
                 request = Some(Request::Reload);
             }
-            if ui
-                .add_enabled(can_act, egui::Button::new("Workspace recovery…"))
-                .clicked()
-            {
+            if controls::secondary_button(ui, "Workspace recovery…", can_act).clicked() {
                 request = Some(Request::Recovery(recovery::Request::List));
             }
             if pending {
@@ -282,16 +276,12 @@ impl Manager {
                 ui.colored_label(ui.visuals().error_fg_color, notice);
             }
             if view.resources_unreadable
-                && ui
-                    .add_enabled(can_act, egui::Button::new("Reset resource approvals…"))
-                    .clicked()
+                && controls::secondary_button(ui, "Reset resource approvals…", can_act).clicked()
             {
                 request = Some(Request::Review(Review::ResetResourceApprovals));
             }
             if view.grants_unreadable
-                && ui
-                    .add_enabled(can_act, egui::Button::new("Reset Lua approvals…"))
-                    .clicked()
+                && controls::secondary_button(ui, "Reset Lua approvals…", can_act).clicked()
             {
                 request = Some(Request::Review(Review::ResetApprovals));
             }
@@ -306,16 +296,10 @@ impl Manager {
         ui.separator();
         ui.heading("Custom extensions");
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(can_act, egui::Button::new("Install from file…"))
-                .clicked()
-            {
+            if controls::secondary_button(ui, "Install from file…", can_act).clicked() {
                 request = Some(Request::ChooseFile(None));
             }
-            if ui
-                .add_enabled(can_act, egui::Button::new("Open extensions folder"))
-                .clicked()
-            {
+            if controls::secondary_button(ui, "Open extensions folder", can_act).clicked() {
                 request = Some(Request::OpenFolder);
             }
         });
@@ -340,13 +324,13 @@ impl Manager {
                 Some(Feedback::Error(error)) => Some(error.as_str()),
                 _ => None,
             };
-            if let Some(action) = review.show(ui, !pending, error) {
+            if let Some(action) = review.show(ui, !pending, error, theme) {
                 return Some(Request::Recovery(action));
             }
         }
         if let Some(review) = &mut self.review {
             let shown = egui::Modal::new(egui::Id::unique(("review-extension", review.label())))
-                .show(ui.ctx(), |ui| review.show(ui, !pending));
+                .show(ui.ctx(), |ui| review.show(ui, !pending, theme));
             if shown.should_close() || shown.inner == Some(ReviewChoice::Cancel) {
                 self.review = None;
             } else {
@@ -446,11 +430,7 @@ fn viewer_listing(
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&entry.title);
                 ui.weak("Not installed");
-                if ui
-                    .add_enabled(
-                        can_act && listing.available.is_ok(),
-                        egui::Button::new("Install…"),
-                    )
+                if controls::secondary_button(ui, "Install…", can_act && listing.available.is_ok())
                     .clicked()
                 {
                     request = Some(Request::ReviewBundledViewer);
@@ -465,7 +445,7 @@ fn viewer_listing(
         Err(error) => {
             ui.strong(&entry.title);
             ui.colored_label(ui.visuals().error_fg_color, error);
-            ui.add_enabled(can_act, egui::Button::new("Reset installation..."))
+            controls::secondary_button(ui, "Reset installation...", can_act)
                 .clicked()
                 .then_some(Request::Review(Review::ResetViewer))
         }
@@ -494,19 +474,12 @@ fn viewer_row(
             request = Some(Request::SetViewerEnabled(viewer.generation, enabled));
         }
         if !viewer.bundled
-            && ui
-                .add_enabled(
-                    can_act && viewer.release.is_some(),
-                    egui::Button::new("Update…"),
-                )
+            && controls::secondary_button(ui, "Update…", can_act && viewer.release.is_some())
                 .clicked()
         {
             request = Some(Request::ChooseFile(Some(super::viewer::PACKAGE.into())));
         }
-        if ui
-            .add_enabled(can_act, egui::Button::new("Uninstall…"))
-            .clicked()
-        {
+        if controls::secondary_button(ui, "Uninstall…", can_act).clicked() {
             request = Some(Request::Review(Review::UninstallViewer(viewer.generation)));
         }
     });
@@ -522,26 +495,18 @@ fn viewer_row(
     if viewer.bundled
         && viewer.target.is_none()
         && bundled_available
-        && ui
-            .add_enabled(can_act, egui::Button::new("Update…"))
-            .clicked()
+        && controls::secondary_button(ui, "Update…", can_act).clicked()
     {
         request = Some(Request::ReviewBundledViewer);
     }
     if let Some(image) = viewer.approved_image() {
         ui.label(format!("Approved executable {}", image.origin));
-        if ui
-            .add_enabled(can_act, egui::Button::new("Revoke approval"))
-            .clicked()
-        {
+        if controls::secondary_button(ui, "Revoke approval", can_act).clicked() {
             request = Some(Request::RevokeViewer(viewer.generation));
         }
     } else if viewer.target.is_some() {
         ui.weak("Executable approval required.");
-        if ui
-            .add_enabled(can_act, egui::Button::new("Review executable…"))
-            .clicked()
-        {
+        if controls::secondary_button(ui, "Review executable…", can_act).clicked() {
             request = Some(if viewer.bundled {
                 Request::ReviewBundledViewer
             } else {
@@ -583,21 +548,14 @@ fn installed_row(
             if checkbox.changed() {
                 request = Some(Request::SetEnabled(details.id.clone(), enabled));
             }
-            if ui
-                .add_enabled(
-                    can_act && entry.installed.is_some(),
-                    egui::Button::new("Update…"),
-                )
+            if controls::secondary_button(ui, "Update…", can_act && entry.installed.is_some())
                 .clicked()
             {
                 request = Some(Request::ChooseFile(Some(details.id.clone())));
             }
         }
         if let Some(installed) = &entry.installed {
-            if ui
-                .add_enabled(can_act, egui::Button::new("Uninstall…"))
-                .clicked()
-            {
+            if controls::secondary_button(ui, "Uninstall…", can_act).clicked() {
                 request = Some(Request::Review(Review::Uninstall(installed.clone())));
             }
         }
@@ -635,10 +593,7 @@ fn installed_row(
                         };
                         if once == Some(id.as_str()) {
                             ui.weak("Allowed once");
-                            if ui
-                                .add_enabled(can_act, egui::Button::new("Cancel once"))
-                                .clicked()
-                            {
+                            if controls::secondary_button(ui, "Cancel once", can_act).clicked() {
                                 request = Some(Request::CancelOnce);
                             }
                             return;
@@ -655,7 +610,7 @@ fn installed_row(
                         } else {
                             "Review permissions…"
                         };
-                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                        if controls::secondary_button(ui, label, enabled).clicked() {
                             let approval =
                                 Approval::for_command(&entry.path, &details.id, command, lua);
                             request = Some(if command.approved {
@@ -665,8 +620,7 @@ fn installed_row(
                             });
                         }
                         if let Some(token) = command.token.filter(|_| command.broker.is_some()) {
-                            if ui
-                                .add_enabled(can_act, egui::Button::new("Review resources…"))
+                            if controls::secondary_button(ui, "Review resources…", can_act)
                                 .clicked()
                             {
                                 request = Some(Request::Review(Review::Resources(Box::new(
@@ -683,11 +637,7 @@ fn installed_row(
                                 ))));
                             }
                             if command.resources.is_some()
-                                && ui
-                                    .add_enabled(
-                                        can_act,
-                                        egui::Button::new("Revoke resource access"),
-                                    )
+                                && controls::secondary_button(ui, "Revoke resource access", can_act)
                                     .clicked()
                             {
                                 request = Some(Request::RevokeResources(command.id.clone()));
@@ -735,10 +685,12 @@ impl Review {
         }
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, ready: bool) -> Option<ReviewChoice> {
+    fn show(&mut self, ui: &mut egui::Ui, ready: bool, theme: &Theme) -> Option<ReviewChoice> {
         ui.set_width((ui.ctx().viewport_rect().width() - 56.0).clamp(200.0, 520.0));
-        ui.heading(self.label());
-        let body_height = (ui.ctx().viewport_rect().height() - 132.0).clamp(72.0, 390.0);
+        controls::dialog_heading(ui, self.label());
+        // Reserve a second action row for narrow windows and large interface text.
+        let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        let body_height = (ui.ctx().viewport_rect().height() - 4.0 * row - 32.0).clamp(48.0, 390.0);
         let confirm = egui::ScrollArea::vertical()
             .max_height(body_height)
             .show(ui, |ui| self.details(ui))
@@ -751,37 +703,59 @@ impl Review {
                 _ => true,
             };
         ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(if confirm.is_some() { "Cancel" } else { "Close" })
-                .clicked()
-            {
-                return Some(ReviewChoice::Cancel);
-            }
-            if matches!(self, Self::Approve(_))
-                && ui
-                    .add_enabled(
-                        ready && !matches!(self,Self::Approve(approval) if approval.storage || approval.provider.is_some() || approval.broker.is_some()),
-                        egui::Button::new("Allow once"),
-                    )
-                    .clicked()
-            {
-                return Some(ReviewChoice::Once);
-            }
-            if let Some(confirm) = confirm {
-                if ui.add_enabled(ready, egui::Button::new(confirm)).clicked() {
-                    return Some(if matches!(self, Self::Viewer(review) if review.update && !review.is_bundled()) {
-                        ReviewChoice::ChooseViewerImage
-                    } else {
-                        ReviewChoice::Confirm
-                    });
+        let choice = ui
+            .horizontal_wrapped(|ui| {
+                let dismiss = if confirm.is_some() { "Cancel" } else { "Close" };
+                let cancel = controls::secondary_button(ui, dismiss, true);
+                if !ui.memory(|m| m.areas().visible_last_frame(&ui.layer_id())) {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
+                    return Some(ReviewChoice::Cancel);
+                }
+                if let Self::Approve(approval) = self {
+                    let once = ready
+                        && !approval.storage
+                        && approval.provider.is_none()
+                        && approval.broker.is_none();
+                    if controls::secondary_button(ui, "Allow once", once).clicked() {
+                        return Some(ReviewChoice::Once);
+                    }
+                }
+                if let Some(confirm) = confirm {
+                    let action = match self {
+                        Self::Uninstall(_)
+                        | Self::UninstallViewer(_)
+                        | Self::ResetApprovals
+                        | Self::ResetResourceApprovals
+                        | Self::ResetViewer => {
+                            controls::destructive_button(ui, theme, confirm, ready)
+                        }
+                        _ => controls::primary_button(ui, theme, confirm, ready),
+                    };
+                    if action.clicked() {
+                        let choose_image = matches!(self,
+                            Self::Viewer(review) if review.update && !review.is_bundled()
+                        );
+                        return Some(if choose_image {
+                            ReviewChoice::ChooseViewerImage
+                        } else {
+                            ReviewChoice::Confirm
+                        });
+                    }
+                }
+                None
+            })
+            .inner;
+        choice.or_else(|| match self {
+            Self::Resources(review) => {
+                if std::mem::take(&mut review.choose_scope) {
+                    Some(ReviewChoice::ChooseScope)
+                } else {
+                    review.tool_action.take().map(ReviewChoice::Tool)
                 }
             }
-            None
-        })
-        .inner.or_else(|| match self {
-            Self::Resources(review) => if review.choose_scope { review.choose_scope = false; Some(ReviewChoice::ChooseScope) } else { review.tool_action.take().map(ReviewChoice::Tool) },
-            _ => None
+            _ => None,
         })
     }
     fn details(&mut self, ui: &mut egui::Ui) -> Option<&'static str> {
@@ -1145,7 +1119,7 @@ impl HeditApp {
             return;
         };
         let manager = &mut self.extension_manager;
-        let request = manager.show(ui, &config);
+        let request = manager.show(ui, &config, &self.theme);
         let ctx = ui.ctx();
         if request.is_some() {
             manager.feedback = None;

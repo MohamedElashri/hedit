@@ -35,11 +35,13 @@ impl OutputChannel {
     }
 }
 
+const PANEL_ID: &str = "workbench-panel";
+const MAXIMIZED_PANEL_ID: &str = "workbench-panel-maximized";
+
 pub(super) struct State {
     active: Option<Panel>,
     pub last: Panel,
     pub maximized: bool,
-    pub normal_height: f32,
     output: OutputChannel,
 }
 impl Default for State {
@@ -48,7 +50,6 @@ impl Default for State {
             active: None,
             last: Panel::Problems,
             maximized: false,
-            normal_height: 230.0,
             output: OutputChannel::Build,
         }
     }
@@ -130,13 +131,6 @@ impl HeditApp {
             self.toggle_last_panel(ctx);
         }
         self.panel_state.maximized = !self.panel_state.maximized;
-        if !self.panel_state.maximized {
-            let id = ctx.viewport_id().root_ui_id().with("workbench-panel");
-            if let Some(mut state) = egui::containers::panel::PanelState::load(ctx, id) {
-                state.outer_rect.min.y = state.outer_rect.max.y - self.panel_state.normal_height;
-                ctx.data_mut(|d| d.insert_persisted(id, state));
-            }
-        }
     }
     pub(super) fn focus_editor_command(&mut self, ctx: &egui::Context) {
         self.terminal.release_input();
@@ -156,7 +150,7 @@ impl HeditApp {
         {
             self.terminal.focus = true;
             self.focus_editor = false;
-            ctx.memory_mut(|m| m.request_focus(terminal_panel::input_id()));
+            ctx.memory_mut(|m| m.request_focus(self.terminal.input_id()));
         }
     }
     pub(super) fn workbench_panel(&mut self, root: &mut egui::Ui) {
@@ -164,7 +158,7 @@ impl HeditApp {
         let ctx = &context;
         let Some(panel) = self.visible_panel() else {
             self.terminal.release_input();
-            let terminal = terminal_panel::input_id();
+            let terminal = self.terminal.input_id();
             ctx.memory_mut(|memory| {
                 if memory.has_focus(terminal) {
                     memory.surrender_focus(terminal);
@@ -178,18 +172,20 @@ impl HeditApp {
         let mut maximize = false;
         let mut output = self.panel_state.output;
         let maximized = self.panel_state.maximized;
-        let builder = egui::Panel::bottom("workbench-panel");
+        // Keep the user's resizable height in egui's normal panel. The fixed
+        // size gets a separate ID, while the widgets share focus and scroll state.
+        let contents = root.scope_id().with("workbench-panel-contents");
         let builder = if maximized {
-            builder
+            egui::Panel::bottom(MAXIMIZED_PANEL_ID)
                 .resizable(false)
                 .exact_size((root.available_rect_before_wrap().height() - 40.0).max(90.0))
         } else {
-            builder
+            egui::Panel::bottom(PANEL_ID)
                 .resizable(true)
-                .default_size(self.panel_state.normal_height)
+                .default_size(230.0)
                 .size_range(90.0..=(ctx.viewport_rect().height() * 0.6).max(100.0))
         };
-        let shown = builder
+        builder
             .frame(
                 egui::Frame::new()
                     .fill(self.theme.surface.color())
@@ -197,6 +193,7 @@ impl HeditApp {
             )
             .show(root, |ui| {
                 ui.set_min_height(ui.available_height());
+                let ui = &mut ui.new_child(egui::UiBuilder::new().scope_id(contents));
                 let metrics = hedit::ui_style::Metrics::for_ui(ui);
                 let compact = ui.available_width() < 36.0 * metrics.font;
                 let wrap_toolbar = compact
@@ -217,6 +214,7 @@ impl HeditApp {
                             tab != Panel::Terminal || terminal_available,
                             egui::Button::selectable(panel == tab, tab.label()),
                         );
+                        controls::focus_outline(ui, &response);
                         if response.clicked() {
                             selected =
                                 Some((tab, response.clicked_by(egui::PointerButton::Primary)));
@@ -251,6 +249,9 @@ impl HeditApp {
                         if matches!(select, Some((_, false))) {
                             choices.response.request_focus();
                         }
+                        ctx.accesskit_node_builder(choices.response.id, |node| {
+                            node.set_label("Workbench panel");
+                        });
                         choices.response.on_hover_text("Workbench panel");
                     } else {
                         select = choose_tab(ui);
@@ -274,13 +275,16 @@ impl HeditApp {
                         });
                         return;
                     }
-                    maximize = ui.small_button(maximize_label).clicked();
+                    maximize = controls::secondary_button(ui, maximize_label, true).clicked();
                     if panel == Panel::Output {
-                        egui::ComboBox::from_id_salt("output-channel")
+                        let channel = egui::ComboBox::from_id_salt("output-channel")
                             .selected_text(output.label())
                             .show_ui(ui, |ui| choose_channel(ui, &mut output))
-                            .response
-                            .on_hover_text("Output channel");
+                            .response;
+                        ctx.accesskit_node_builder(channel.id, |node| {
+                            node.set_label("Output channel");
+                        });
+                        channel.on_hover_text("Output channel");
                     }
                 };
                 if wrap_toolbar {
@@ -311,9 +315,6 @@ impl HeditApp {
                     Panel::Terminal => self.terminal_contents(ui),
                 }
             });
-        if !maximized {
-            self.panel_state.normal_height = shown.response.rect.height();
-        }
         if maximize {
             self.maximize_panel(ctx);
         }
@@ -331,7 +332,7 @@ impl HeditApp {
             }
         }
         if self.visible_panel() != Some(Panel::Terminal) {
-            ctx.memory_mut(|m| m.surrender_focus(terminal_panel::input_id()));
+            ctx.memory_mut(|m| m.surrender_focus(self.terminal.input_id()));
         }
     }
 }
@@ -404,6 +405,12 @@ mod interaction_tests {
         app.choose_terminal(false);
         (dir, ctx, app)
     }
+    fn panel_rect(ctx: &egui::Context, panel: &str) -> egui::Rect {
+        egui::containers::panel::PanelState::load(ctx, ctx.viewport_id().root_ui_id().with(panel))
+            .unwrap()
+            .outer_rect
+    }
+
     #[test]
     fn last_panel_toggle_preserves_output_and_uses_problems_when_terminal_is_disabled() {
         let (_dir, ctx, mut app) = fixture();
@@ -471,6 +478,32 @@ mod interaction_tests {
     }
 
     #[test]
+    fn panel_pickers_announce_their_purpose_and_current_value() {
+        let (_dir, ctx, mut app) = fixture();
+        ctx.enable_accesskit();
+        app.settings.ui_font_size = 20.0;
+        app.settings.show_sidebar = false;
+        app.show_build_output();
+        for (width, name, value) in [
+            (1280.0, "Output channel", "Build"),
+            (480.0, "Workbench panel", "Output"),
+        ] {
+            let size = egui::vec2(width, 540.0);
+            frame_size(&ctx, &mut app, vec![], size);
+            let output = frame_size(&ctx, &mut app, vec![], size);
+            let tree = output.platform_output.accesskit_update.unwrap();
+            assert!(
+                tree.nodes.iter().any(|(_, node)| {
+                    node.role() == egui::Role::ComboBox
+                        && node.label() == Some(name)
+                        && node.value() == Some(value)
+                }),
+                "{name} should expose {value}"
+            );
+        }
+    }
+
+    #[test]
     fn narrow_panel_keeps_options_visible_and_activatable_at_large_font_size() {
         let (_dir, ctx, mut app) = fixture();
         let size = egui::vec2(720.0, 480.0);
@@ -483,12 +516,7 @@ mod interaction_tests {
         sidebar.outer_rect.max.x = sidebar.outer_rect.min.x + 360.0;
         ctx.data_mut(|d| d.insert_persisted(sidebar_id, sidebar));
         let output = frame_size(&ctx, &mut app, vec![], size);
-        let panel = egui::containers::panel::PanelState::load(
-            &ctx,
-            ctx.viewport_id().root_ui_id().with("workbench-panel"),
-        )
-        .unwrap()
-        .outer_rect;
+        let panel = panel_rect(&ctx, PANEL_ID);
         assert!(
             panel.width() <= 100.0,
             "expected a very narrow panel: {panel:?}"
@@ -554,18 +582,12 @@ mod interaction_tests {
         for _ in 0..3 {
             frame(&ctx, &mut app, vec![]);
         }
-        let height = app.panel_state.normal_height;
+        let height = panel_rect(&ctx, PANEL_ID).height();
         app.maximize_panel(&ctx);
         frame(&ctx, &mut app, vec![]);
         assert!(app.panel_state.maximized);
-        assert_eq!(app.panel_state.normal_height, height);
-        let maximized = egui::containers::panel::PanelState::load(
-            &ctx,
-            ctx.viewport_id().root_ui_id().with("workbench-panel"),
-        )
-        .unwrap()
-        .size()
-        .y;
+        assert_eq!(panel_rect(&ctx, PANEL_ID).height(), height);
+        let maximized = panel_rect(&ctx, MAXIMIZED_PANEL_ID).height();
         assert!(maximized > height);
         app.hide_panel();
         app.toggle_last_panel(&ctx);
@@ -575,13 +597,62 @@ mod interaction_tests {
             frame(&ctx, &mut app, vec![]);
         }
         assert!(!app.panel_state.maximized);
-        assert!(
-            (app.panel_state.normal_height - height).abs() < 3.0,
-            "{} vs {height}",
-            app.panel_state.normal_height
-        );
+        let restored = panel_rect(&ctx, PANEL_ID).height();
+        assert!((restored - height).abs() < 3.0, "{restored} vs {height}");
         assert_eq!(app.active().view.id, id);
     }
+
+    #[test]
+    fn maximizing_before_first_show_preserves_the_saved_panel_height() {
+        let (_dir, ctx, mut app) = fixture();
+        // Simulate a previous session whose user resized the panel. This app
+        // has not yet rendered the normal panel or measured its height.
+        let _ = crate::app::tests::run_pass(&ctx, Default::default(), |ctx| {
+            ctx.root_ui(|root| {
+                egui::Panel::bottom(PANEL_ID)
+                    .exact_size(315.0)
+                    .show(root, |_| {});
+            });
+        });
+        let saved = panel_rect(&ctx, PANEL_ID).height();
+        assert!((saved - 315.0).abs() < 1.0);
+        app.show_build_output();
+        app.maximize_panel(&ctx);
+        frame(&ctx, &mut app, vec![]);
+        assert!(panel_rect(&ctx, MAXIMIZED_PANEL_ID).height() > saved);
+        app.maximize_panel(&ctx);
+        frame(&ctx, &mut app, vec![]);
+        assert!((panel_rect(&ctx, PANEL_ID).height() - saved).abs() < 1.0);
+    }
+
+    #[test]
+    fn maximize_and_restore_keep_the_problems_filter_focused() {
+        let (_dir, ctx, mut app) = fixture();
+        app.set_panel(Panel::Problems);
+        frame(&ctx, &mut app, vec![]);
+        crate::app::tests::click_label(&ctx, &mut app, "Filter message, file or source");
+        let filter = ctx.memory(|m| m.focused()).expect("focused filter");
+        assert_ne!(filter, app.editor_id());
+        // TextEdit still paints its hint on the first keystroke. Start a query
+        // before resizing and check both its contents and focus at each size.
+        frame(&ctx, &mut app, vec![egui::Event::Text("nee".into())]);
+        for _ in 0..2 {
+            app.maximize_panel(&ctx);
+            let output = frame(&ctx, &mut app, vec![]);
+            assert!(ctx.memory(|m| m.has_focus(filter)));
+            assert!(output
+                .shapes
+                .iter()
+                .any(|s| text_rect(&s.shape, "nee").is_some()));
+        }
+        let output = frame(&ctx, &mut app, vec![egui::Event::Text("dle".into())]);
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| text_rect(&s.shape, "needle").is_some()));
+        assert!(app.active().page.text.is_empty());
+    }
+
     #[test]
     fn focus_commands_preserve_search_inputs_panel_and_editor_text() {
         let (_dir, ctx, mut app) = fixture();

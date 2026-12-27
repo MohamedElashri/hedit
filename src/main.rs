@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
+#[cfg(test)]
+mod checkpoint_test;
 mod launcher;
+#[cfg(target_os = "macos")]
+mod macos_menu;
 #[cfg(target_os = "macos")]
 mod macos_privacy;
 #[cfg(test)]
@@ -129,6 +133,9 @@ fn run(
         startup.ready()?;
         return Ok(());
     }
+    // Give font discovery the window and GPU setup time. A late font change
+    // invalidates every shaped row of the first page.
+    app::preload_fonts();
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 820.0])
@@ -181,9 +188,14 @@ fn run(
         let page = doc.page(0)?;
         workspace.add(doc, page)?;
     }
-    // Stdin has already been consumed and its spool removed. Preserve it even
-    // if creating the native window fails (for example, no graphical display).
-    workspace.checkpoint()?;
+    // Local restore already holds the session lock. Let the first frame queue
+    // its normal background checkpoint instead of rewriting the same session
+    // before showing the window. Consumed stdin must survive a display failure.
+    if remote_window {
+        workspace.checkpoint()?;
+    } else if options.stdin {
+        app::checkpoint_stdin(&workspace)?;
+    }
     if !remote_window {
         if let Err(error) = hedit::windows::forget_empty_close(&directory) {
             eprintln!("hedit: could not update the window restore marker: {error}");
@@ -218,6 +230,8 @@ fn run(
         "hedit",
         native_options,
         Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            macos_menu::route_quit_through_window(cc);
             let mut app = app::HeditApp::new(cc, workspace, errors, paths, restart_requested);
             app.request_activation(&cc.egui_ctx, activation);
             if let Some(marker) = wait_marker {

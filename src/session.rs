@@ -69,6 +69,12 @@ pub struct Bookmark {
 pub struct SessionView {
     pub open: Vec<TabView>,
     pub closed: Vec<TabView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recently_closed: Vec<PathBuf>,
+    #[serde(skip)]
+    pub pane_views: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub project_path: Option<PathBuf>,
     pub active: Option<u64>,
     #[serde(default)]
     pub secondary: Option<u64>,
@@ -91,11 +97,22 @@ pub struct RestoredTab {
     pub info: Info,
     pub view: TabView,
 }
+/// Pane metadata belongs to the desktop UI. Only document identities change on restore.
+#[derive(Default)]
+pub struct RestoredLayout {
+    pub project_path: Option<PathBuf>,
+    pub panes: Option<serde_json::Value>,
+    pub ids: std::collections::HashMap<u64, (u64, u64)>,
+}
+
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoredSession {
     pub open: Vec<RestoredTab>,
     pub closed: Vec<RestoredTab>,
+    pub recently_closed: Vec<PathBuf>,
+    #[serde(skip)]
+    pub layout: RestoredLayout,
     pub active_index: usize,
     pub secondary_index: Option<usize>,
     pub folder: Option<FolderView>,
@@ -113,6 +130,13 @@ struct SavedSession {
     version: u32,
     open: Vec<SavedTab>,
     closed: Vec<SavedTab>,
+    #[serde(default)]
+    recently_closed: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pane_views: Option<serde_json::Value>,
+    // Only the checkpoint that owns the tabs can identify their project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_path: Option<PathBuf>,
     active_index: usize,
     #[serde(default)]
     secondary_index: Option<usize>,
@@ -148,6 +172,18 @@ pub struct SessionSnapshot {
     view: SessionView,
     documents: std::collections::HashMap<u64, SharedDocument>,
 }
+/// Oldest first. This list never owns documents, undo, or private draft data.
+pub fn remember_closed(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !path.is_absolute() || hedit_core::backend::is_remote(&path) {
+        return;
+    }
+    paths.retain(|p| p != &path);
+    paths.push(path);
+    if paths.len() > 10 {
+        paths.remove(0);
+    }
+}
+
 impl SessionSnapshot {
     pub fn capture(editor: &Editor, view: SessionView) -> Result<Self, String> {
         let documents: std::collections::HashMap<u64, SharedDocument> = view
@@ -249,7 +285,7 @@ fn read_manifest_file(file: &File) -> Result<SavedSession, String> {
     Ok(saved)
 }
 
-fn backup_manifest(directory: &Path) -> Result<Option<SavedSession>, String> {
+fn backup_manifest(directory: &Path, stage: &Path) -> Result<Option<SavedSession>, String> {
     let Ok(source) = crate::file_io::open_regular_nofollow(&directory.join("session.json")) else {
         return Ok(None);
     };
@@ -258,7 +294,7 @@ fn backup_manifest(directory: &Path) -> Result<Option<SavedSession>, String> {
     }
 
     // Validate the copy to be published and retain its original bytes.
-    let mut backup = NamedTempFile::new_in(directory).map_err(err)?;
+    let mut backup = NamedTempFile::new_in(stage).map_err(err)?;
     let copied = io::copy(&mut source.take(MANIFEST_LIMIT + 1), &mut backup).map_err(err)?;
     if copied > MANIFEST_LIMIT {
         return Ok(None);
@@ -435,6 +471,9 @@ impl SessionStore {
                         version: 2,
                         open: vec![],
                         closed: vec![],
+                        recently_closed: vec![],
+                        pane_views: None,
+                        project_path: None,
                         active_index: 0,
                         secondary_index: None,
                         folder: None,
@@ -451,55 +490,58 @@ impl SessionStore {
             folder: saved.folder,
             folders: saved.folders,
             errors: warnings,
+            layout: RestoredLayout {
+                panes: saved.pane_views,
+                project_path: saved.project_path,
+                ..Default::default()
+            },
             ..RestoredSession::default()
         };
+        for path in saved.recently_closed {
+            remember_closed(&mut restored.recently_closed, path);
+        }
         for (closed, entries) in [(false, saved.open), (true, saved.closed)] {
             for (index, mut entry) in entries.into_iter().enumerate() {
                 let id = editor.id();
-                let recovered =
-                    Document::recover(id, &entry.document, &self.directory).or_else(|error| {
-                        // Undo data is optional: a damaged history file must
-                        // not hide a note whose current text is still intact.
-                        let Some(content) = entry.document.without_history() else {
-                            return Err(error);
-                        };
-                        let doc = Document::recover(id, &content, &self.directory)?;
-                        restored.errors.push(format!(
-                            "Recovered {} without undo history: {error}",
-                            entry.view.name
-                        ));
-                        entry.document = content;
-                        Ok(doc)
-                    });
-                match recovered {
+                match Document::recover(id, &entry.document, &self.directory) {
                     Ok(doc) => {
                         let info = doc.info();
-                        if entry.document.buffer.is_some() || entry.document.pieces.is_some() {
+                        // Legacy closed drafts can be the only surviving copy.
+                        // Restore them once as open tabs, even for whitespace.
+                        if closed && !info.dirty {
+                            if let Some(path) = doc.local_path() {
+                                remember_closed(&mut restored.recently_closed, path.to_owned());
+                                continue;
+                            }
+                        }
+                        if closed && info.path.is_none() && info.size == 0 {
+                            continue;
+                        }
+                        if entry.document.has_unsaved_content() {
                             state.sources.register_recovery(&doc, &entry.document);
                             state.snapshots.insert(
                                 info.id,
                                 ((info.revision, info.dirty), entry.document.clone()),
                             );
                         }
+                        if !closed {
+                            restored
+                                .layout
+                                .ids
+                                .insert(entry.view.id, (info.id, info.revision));
+                        }
                         entry.view.id = info.id;
                         editor.insert(doc)?;
-                        if closed {
-                            restored.closed.push(RestoredTab {
-                                info,
-                                view: entry.view,
-                            });
-                        } else {
-                            if index == saved.active_index {
-                                restored.active_index = restored.open.len();
-                            }
-                            if Some(index) == saved.secondary_index {
-                                restored.secondary_index = Some(restored.open.len());
-                            }
-                            restored.open.push(RestoredTab {
-                                info,
-                                view: entry.view,
-                            });
+                        if !closed && index == saved.active_index {
+                            restored.active_index = restored.open.len();
                         }
+                        if !closed && Some(index) == saved.secondary_index {
+                            restored.secondary_index = Some(restored.open.len());
+                        }
+                        restored.open.push(RestoredTab {
+                            info,
+                            view: entry.view,
+                        });
                     }
                     // Clean files may have been moved or deleted between sessions.
                     // Drop stale entries, but preserve failures involving recovery data.
@@ -517,6 +559,12 @@ impl SessionStore {
                 }
             }
         }
+        restored.recently_closed.retain(|path| {
+            !restored
+                .open
+                .iter()
+                .any(|tab| tab.info.path.as_deref().map(Path::new) == Some(path.as_path()))
+        });
         Ok(restored)
     }
     pub fn save(&self, editor: &Editor, view: SessionView) -> Result<(), String> {
@@ -550,6 +598,12 @@ impl SessionStore {
         }
         let stage =
             hedit_core::private_io::temp_directory(&self.directory, BUFFER_PREFIX).map_err(err)?;
+        // A killed writer can leave a partially populated generation. Mark it
+        // before writing any content so a later successful save can reclaim it.
+        File::create(stage.path().join(BUFFER_MARKER))
+            .map_err(err)?
+            .sync_all()
+            .map_err(err)?;
         let relative = Path::new(
             stage
                 .path()
@@ -569,12 +623,16 @@ impl SessionStore {
             version: 2,
             open: vec![],
             closed: vec![],
+            recently_closed: view.recently_closed,
+            pane_views: view.pane_views,
+            project_path: view.project_path,
             active_index,
             secondary_index,
             folder: view.folder,
             folders: view.folders,
         };
         let mut sources = state.sources.clone();
+        let sources_intact = sources.revalidate(&self.directory);
         let mut snapshots = std::collections::HashMap::new();
         let mut failures = Vec::new();
         let mut documents = Vec::new();
@@ -585,11 +643,13 @@ impl SessionStore {
                     .cloned()
                     .ok_or("The checkpoint is missing a document.")?;
                 // Capture immutable pieces briefly; disk streaming must not block editing.
-                let doc = shared.lock().map_err(err)?.clone();
+                let doc = shared.lock().map_err(err)?.workspace_snapshot();
                 let result = (|| {
                     let key = doc.checkpoint_key()?;
                     let document = match state.snapshots.get(&tab.id) {
-                        Some((prior_key, saved)) if *prior_key == key => saved.clone(),
+                        Some((prior_key, saved)) if *prior_key == key && sources_intact => {
+                            saved.clone()
+                        }
                         _ => doc.snapshot(stage.path(), relative, &mut sources)?,
                     };
                     Ok::<_, String>((key, document))
@@ -604,6 +664,8 @@ impl SessionStore {
                         previous.clone()
                     }
                 };
+                #[cfg(test)]
+                crate::checkpoint_test::pause(&self.directory, "first-buffer");
                 documents.push(shared);
                 snapshots.insert(tab.id, (key, document.clone()));
                 let entry = SavedTab {
@@ -621,33 +683,41 @@ impl SessionStore {
         // when a later session is saved successfully.
         saved.open.extend(state.unrestored_open.iter().cloned());
         saved.closed.extend(state.unrestored_closed.iter().cloned());
-        let mut index = NamedTempFile::new_in(&self.directory).map_err(err)?;
+        // Keep unpublished manifests with their generation so interruption
+        // never leaves a loose temporary index in the session directory.
+        let mut index = NamedTempFile::new_in(stage.path()).map_err(err)?;
         serde_json::to_writer(&mut index, &saved).map_err(err)?;
         index.flush().map_err(err)?;
         if index.as_file().metadata().map_err(err)?.len() > MANIFEST_LIMIT {
             return Err("The session manifest exceeds 16 MiB. The previous checkpoint was retained; save buffers to files and reduce open/closed history.".into());
         }
         index.as_file().sync_all().map_err(err)?;
-        File::create(stage.path().join(BUFFER_MARKER))
-            .map_err(err)?
-            .sync_all()
-            .map_err(err)?;
         sync_directory(stage.path())?;
         // Preserve a complete previous manifest before replacing the current one.
         // Its buffer generations participate in reclamation below.
-        let previous = backup_manifest(&self.directory)?;
+        let previous = backup_manifest(&self.directory, stage.path())?;
         let backup_path = self.directory.join("session.previous.json");
         let _kept = stage.keep();
         sync_directory(&self.directory)?;
+        #[cfg(test)]
+        crate::checkpoint_test::pause(&self.directory, "before-publish");
         index
             .persist(self.directory.join("session.json"))
             .map_err(err)?;
         sync_directory(&self.directory)?;
         state.snapshots = snapshots;
+        // Undo can leave a clean tab whose redo still uses the previous
+        // checkpoint's private copy. Reuse it until that manifest rotates.
         let paths = saved
             .open
             .iter()
             .chain(&saved.closed)
+            .chain(
+                previous
+                    .iter()
+                    .flat_map(|backup| &backup.open)
+                    .filter(|tab| state.snapshots.contains_key(&tab.view.id)),
+            )
             .flat_map(|tab| tab.document.buffers().cloned())
             .collect();
         sources.retain(&paths);
@@ -705,5 +775,88 @@ impl SessionStore {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{checkpoint_test, workspace::Workspace};
+
+    fn restore(path: &Path) -> Workspace {
+        let (ws, errors) = Workspace::restore(path.into()).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        ws
+    }
+
+    fn edit(ws: &mut Workspace, index: usize, text: &str) {
+        let old = std::mem::replace(&mut ws.open[index].page.text, text.into());
+        ws.edit(index, &old).unwrap();
+    }
+
+    #[test]
+    fn interrupted_checkpoint_or_migration_keeps_only_committed_tabs() {
+        if let Some(session) = checkpoint_test::child_session() {
+            let mut ws = restore(&session);
+            assert_eq!(ws.open.len(), 2);
+            edit(&mut ws, 0, "unfinished first edit");
+            edit(&mut ws, 1, "unfinished second edit");
+            ws.checkpoint().unwrap();
+            panic!("writer passed the interruption point");
+        }
+
+        for (point, legacy) in [("first-buffer", false), ("before-publish", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let session = dir.path();
+            let mut ws = restore(session);
+            edit(&mut ws, 0, "saved draft");
+            ws.new_buffer().unwrap();
+            edit(&mut ws, 1, "second draft");
+            ws.open[1].view.head = 3;
+            let mut view = ws.view();
+            if legacy {
+                view.closed.push(view.open.pop().unwrap());
+            }
+            ws.store.save(&ws.editor, view).unwrap();
+            drop(ws);
+            let manifest = session.join("session.json");
+            if legacy {
+                let mut old: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+                old["version"] = 1.into();
+                old["closed"][0]["document"]["history"] = serde_json::json!({"undo":[], "redo":[]});
+                fs::write(&manifest, serde_json::to_vec(&old).unwrap()).unwrap();
+            }
+            let committed = fs::read(&manifest).unwrap();
+            let generations = || {
+                fs::read_dir(session)
+                    .unwrap()
+                    .flatten()
+                    .filter(owns_buffer_generation)
+                    .count()
+            };
+            let before = generations();
+            checkpoint_test::interrupt(session, point);
+            assert_eq!(fs::read(&manifest).unwrap(), committed);
+            assert_eq!(generations(), before + 1);
+            for _ in 0..3 {
+                let ws = restore(session);
+                assert!(ws.closed.is_empty());
+                assert_eq!(ws.open.len(), 2);
+                assert_eq!(ws.open[0].page.text, "saved draft");
+                assert_eq!(ws.open[1].page.text, "second draft");
+                assert_eq!(ws.open[1].view.head, 3);
+                assert!(ws
+                    .open
+                    .iter()
+                    .all(|b| b.page.info.dirty && b.cursor_undo.is_empty()));
+                ws.checkpoint().unwrap();
+                assert_eq!(generations(), before);
+            }
+            let migrated = read_manifest(&manifest).unwrap();
+            assert_eq!(migrated.version, 2);
+            assert!(migrated.closed.is_empty());
+            assert_eq!(migrated.open.len(), 2);
+        }
     }
 }

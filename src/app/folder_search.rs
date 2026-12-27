@@ -91,7 +91,11 @@ fn file_row(
     } else {
         theme.panel
     };
-    ui.painter().rect_filled(rect, 2.0, fill.color());
+    ui.painter().rect_filled(
+        rect,
+        ui.visuals().widgets.inactive.corner_radius,
+        fill.color(),
+    );
     if let Some(icon) = icon {
         icon.paint(
             ui,
@@ -248,12 +252,12 @@ impl HeditApp {
                 .to_string_lossy();
             let clear = ui
                 .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let clear = ui
-                        .add_enabled(
-                            !self.jobs.is_running() && !self.closing,
-                            egui::Button::new("Clear scope"),
-                        )
-                        .clicked();
+                    let clear = controls::secondary_button(
+                        ui,
+                        "Clear scope",
+                        !self.jobs.is_running() && !self.closing,
+                    )
+                    .clicked();
                     ui.add(egui::Label::new(format!("In {name}")).truncate())
                         .on_hover_text(path);
                     clear
@@ -265,10 +269,67 @@ impl HeditApp {
         }
     }
 
+    fn search_action_label(&self) -> &'static str {
+        if self.quality.folder_task.is_some() {
+            "Cancel search"
+        } else if self.quality.folder_replace {
+            "Preview"
+        } else {
+            "Find all"
+        }
+    }
+
+    fn search_action(&self, ui: &mut egui::Ui, has_roots: bool) -> bool {
+        let label = self.search_action_label();
+        // A release over a completed search must not start another search.
+        ui.push_id(label, |ui| {
+            if let Some(task) = &self.quality.folder_task {
+                if controls::secondary_button(ui, label, !task.cancel.load(Ordering::Relaxed))
+                    .clicked()
+                {
+                    task.cancel.store(true, Ordering::Relaxed);
+                }
+                return false;
+            }
+            controls::primary_button(
+                ui,
+                &self.theme,
+                label,
+                !self.jobs.is_running()
+                    && !self.closing
+                    && !self.quality.folder_query.is_empty()
+                    && has_roots,
+            )
+            .clicked()
+        })
+        .inner
+    }
+
+    fn apply_replacements_button(&self, ui: &mut egui::Ui) -> bool {
+        let results = &self.quality.results;
+        if !self.quality.folder_replace || results.plans.is_empty() {
+            return false;
+        }
+        let count = results.plans.iter().filter(|p| p.selected).count();
+        let noun = if count == 1 { "file" } else { "files" };
+        controls::primary_button(
+            ui,
+            &self.theme,
+            &format!("Apply to {count} {noun}"),
+            count > 0
+                && !results.truncated
+                && !self.jobs.is_running()
+                && !self.closing
+                && self.folder_preview_valid(),
+        )
+        .clicked()
+    }
+
     pub(super) fn folder_search_sidebar(&mut self, root: &mut egui::Ui) {
         let context = root.ctx().clone();
         let ctx = &context;
         egui::Panel::left("search-sidebar")
+            .show_separator_line(false)
             .default_size(310.0)
             .min_size(230.0)
             .max_size((ctx.viewport_rect().width() * 0.45).max(230.0))
@@ -280,7 +341,6 @@ impl HeditApp {
         let metrics = hedit::ui_style::Metrics::for_ui(ui);
         let compact = ui.available_width() < 17.0 * metrics.font;
         let roots = self.folder_search_roots();
-        let searching = self.quality.folder_task.is_some();
         let mut run = false;
         let mut apply = false;
         controls::sidebar_header(ui, Some("Search"), |ui| {
@@ -361,55 +421,21 @@ impl HeditApp {
                 if !compact {
                     ui.horizontal_wrapped(|ui| match_options(ui, &mut self.quality.folder_options));
                 }
-                if searching {
-                    if ui.button("Cancel search").clicked() {
-                        self.quality
-                            .folder_task
-                            .as_ref()
-                            .unwrap()
-                            .cancel
-                            .store(true, Ordering::Relaxed);
-                    }
-                } else {
-                    run |= controls::primary_button(
+                run |= self.search_action(ui, !roots.is_empty());
+                apply = self.apply_replacements_button(ui);
+                if self.can_undo_workspace_edit()
+                    && controls::secondary_button(
                         ui,
-                        &self.theme,
-                        if self.quality.folder_replace {
-                            "Preview"
-                        } else {
-                            "Find all"
-                        },
-                        !self.jobs.is_running()
-                            && !self.closing
-                            && !self.quality.folder_query.is_empty()
-                            && !roots.is_empty(),
+                        "Undo replacements",
+                        !self.jobs.is_running() && !self.closing,
                     )
-                    .clicked();
-                }
-                if self.quality.folder_replace && !self.quality.results.plans.is_empty() {
-                    let count = self
-                        .quality
-                        .results
-                        .plans
-                        .iter()
-                        .filter(|p| p.selected)
-                        .count();
-                    apply = controls::primary_button(
-                        ui,
-                        &self.theme,
-                        &format!("Apply to {count} files"),
-                        !self.jobs.is_running()
-                            && !self.closing
-                            && self.folder_preview_valid()
-                            && !self.quality.results.truncated
-                            && count > 0,
-                    )
-                    .clicked();
-                }
-                if self.can_undo_workspace_edit() && ui.button("Undo replacements").clicked() {
+                    .clicked()
+                {
                     self.review_workspace_undo(ctx);
                 }
-                if roots.is_empty() && ui.button("Open folder…").clicked() {
+                if roots.is_empty()
+                    && controls::secondary_button(ui, "Open folder…", true).clicked()
+                {
                     self.open_folder(ctx);
                 }
                 match &self.quality.folder_state {
@@ -562,38 +588,36 @@ impl HeditApp {
             .default_pos(ctx.viewport_rect().center() - size * 0.5)
             .frame(egui::Frame::window(&ctx.global_style()).inner_margin(12.0).corner_radius(8))
             .show(ctx, |ui| {
-                run |= self.saved_search_menu(ui);
-                self.folder_search_scope(ui);
+                let m = hedit::ui_style::Metrics::for_ui(ui);
                 ui.horizontal(|ui| {
-                    ui.add_sized([48.0, 26.0], egui::Label::new("Find").halign(egui::Align::LEFT));
-                    let response = sized_field(ui, [(ui.available_width() - 106.0).max(120.0), 26.0],
-                        FIELDS[0], &mut self.quality.folder_query, "Search text or regular expression");
-                    if self.quality.folder_focus {
+                    let width = controls::action_width(ui, self.search_action_label());
+                    ui.add_sized([4.5 * m.font, m.control], egui::Label::new("Find").halign(egui::Align::LEFT));
+                    let field_width = (ui.available_width() - width - ui.spacing().item_spacing.x).max(m.control);
+                    let response = sized_field(ui, [field_width, m.control], FIELDS[0], &mut self.quality.folder_query, "Search text or regular expression");
+                    if std::mem::take(&mut self.quality.folder_focus) {
                         response.request_focus();
-                        self.quality.folder_focus = false;
                     }
-                    if searching {
-                        if ui.add_sized([98.0, 28.0], egui::Button::new("Cancel search")).clicked() {
-                            if let Some(task) = &self.quality.folder_task { task.cancel.store(true, Ordering::Relaxed); }
+                    run |= self.search_action(ui, !roots.is_empty());
+                });
+                // Leave room for navigation, a preview and the action row even
+                // when the user has large workbench text and a short window.
+                let reserve = (m.control + m.gap) * if self.quality.folder_replace { 6.0 } else { 4.0 };
+                egui::ScrollArea::vertical().id_salt("folder-fields")
+                    .min_scrolled_height(m.control)
+                    .max_height((ui.available_height() - reserve).max(m.control + m.gap))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if self.quality.folder_replace {
+                            field(ui, "Replace", FIELDS[1], &mut self.quality.folder_replacement, "Replacement text (empty deletes matches)");
                         }
-                    } else {
-                        run |= controls::primary_button(ui, &self.theme,
-                            if self.quality.folder_replace { "Preview" } else { "Find all" },
-                            !self.jobs.is_running() && !self.closing && !self.quality.folder_query.is_empty() && !roots.is_empty()).clicked();
-                    }
-                });
-                if self.quality.folder_replace {
-                    field(ui, "Replace", FIELDS[1], &mut self.quality.folder_replacement, "Replacement text (empty deletes matches)");
-                }
-                field(ui, "Files", FIELDS[2], &mut self.quality.filter, "All files, or patterns such as *.rs, *.cu");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.quality.folder_options.regex, "Regex");
-                    ui.checkbox(&mut self.quality.folder_options.case_sensitive, "Match case");
-                    ui.checkbox(&mut self.quality.folder_options.whole_word, "Whole words");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.toggle_value(&mut self.quality.folder_replace, "Replace");
+                        field(ui, "Files", FIELDS[2], &mut self.quality.filter, "All files, or patterns such as *.rs, *.cu");
+                        ui.horizontal_wrapped(|ui| {
+                            match_options(ui, &mut self.quality.folder_options);
+                            ui.toggle_value(&mut self.quality.folder_replace, "Replace");
+                        });
+                        run |= self.saved_search_menu(ui);
+                        self.folder_search_scope(ui);
                     });
-                });
                 ui.add_space(4.0);
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -612,15 +636,15 @@ impl HeditApp {
                         ui.strong("Results");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(self.command_enabled(Command::PinSearchResults), egui::Button::new("Pin results")).clicked() {
+                        if controls::secondary_button(ui, "Pin results", self.command_enabled(Command::PinSearchResults)).clicked() {
                             self.pin_search(ctx);
                             pinned = true;
                         }
                         let has_hits = !self.quality.results.hits.is_empty() && !self.jobs.is_running();
-                        if ui.add_enabled(has_hits, egui::Button::new("Next")).on_hover_text("F4").clicked() {
+                        if controls::secondary_button(ui, "Next", has_hits).on_hover_text("F4").clicked() {
                             navigate = Some(true);
                         }
-                        if ui.add_enabled(has_hits, egui::Button::new("Previous")).on_hover_text("Shift+F4").clicked() {
+                        if controls::secondary_button(ui, "Previous", has_hits).on_hover_text("Shift+F4").clicked() {
                             navigate = Some(false);
                         }
                         if !self.quality.folder_replace
@@ -634,7 +658,7 @@ impl HeditApp {
                     ui.colored_label(self.theme.warning.color(), "Search changed. Find all to refresh results.");
                 }
                 // The footer never scrolls out of view, even with long results.
-                let height = (ui.available_height() - 43.0).max(80.0);
+                let height = (ui.available_height() - m.control - 2.0 * m.gap - 6.0).max(2.0 * m.row);
                 egui::Frame::new().fill(self.theme.background.color())
                     .stroke(egui::Stroke::new(1.0_f32, self.theme.border.color()))
                     .corner_radius(4).inner_margin(6.0).show(ui, |ui| {
@@ -660,13 +684,13 @@ impl HeditApp {
                                 ui.add(egui::Label::new(RichText::new(detail).color(self.theme.muted.color())).wrap());
                                 if roots.is_empty() && !searching {
                                     ui.add_space(8.0);
-                                    choose_folder = ui.button("Open folder…").clicked();
+                                    choose_folder = controls::secondary_button(ui, "Open folder…", true).clicked();
                                 }
                             });
                         }
                     });
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                egui::containers::Sides::new().shrink_left().truncate().show(ui, |ui| {
                     let scope = match roots.as_slice() {
                         [] => "No folders open".into(),
                         [root] => root.file_name().unwrap_or(root.as_os_str()).to_string_lossy().into_owned(),
@@ -676,21 +700,16 @@ impl HeditApp {
                     ui.add(egui::Label::new(RichText::new(scope).small().color(self.theme.muted.color())).truncate())
                         .on_hover_text(format!("{}\n\nRespects .gitignore. Includes unsaved text in open files. Binary files and files over 16 MiB are skipped.",
                             roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n")));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.quality.folder_replace && !self.quality.results.plans.is_empty() {
-                            let count = self.quality.results.plans.iter().filter(|p| p.selected).count();
-                            apply = controls::primary_button(ui, &self.theme, &format!("Apply to {count} {}", if count == 1 { "file" } else { "files" }),
-                                !self.jobs.is_running() && !self.closing && self.folder_preview_valid() && !self.quality.results.truncated && count > 0).clicked();
-                        }
-                        if self.can_undo_workspace_edit() {
-                            undo = ui.add_enabled(!self.jobs.is_running() && !self.closing, egui::Button::new("Undo replacements")).clicked();
-                        }
-                    });
+                }, |ui| {
+                    apply = self.apply_replacements_button(ui);
+                    if self.can_undo_workspace_edit() {
+                        undo = controls::secondary_button(ui, "Undo replacements", !self.jobs.is_running() && !self.closing).clicked();
+                    }
                 });
             });
         self.quality.folders_open = open && !pinned;
         if !open {
-            self.focus_editor = true;
+            self.restore_transient_focus(ctx, overlays::Overlay::Folders);
         }
         if run {
             self.folder_search(ctx, self.quality.folder_replace);
@@ -837,7 +856,11 @@ impl HeditApp {
                         } else {
                             self.theme.panel
                         };
-                        ui.painter().rect_filled(rect, 2.0, background.color());
+                        ui.painter().rect_filled(
+                            rect,
+                            ui.visuals().widgets.inactive.corner_radius,
+                            background.color(),
+                        );
                         let number = egui::Rect::from_min_max(
                             rect.min,
                             egui::pos2(rect.left() + 4.0 * metrics.small, rect.bottom()),
@@ -944,7 +967,7 @@ impl HeditApp {
             self.quality.result_shown = self.quality.result_current;
         }
         let valid = self.folder_preview_valid();
-        let mut header_height = 24.0;
+        let top = ui.cursor().top();
         if !valid || self.quality.results.truncated {
             ui.colored_label(
                 self.theme.warning.color(),
@@ -954,7 +977,6 @@ impl HeditApp {
                     "Preview is incomplete. Narrow the search before applying."
                 },
             );
-            header_height += 24.0;
         }
         ui.horizontal(|ui| {
             let mut all = self.quality.results.plans.iter().all(|p| p.selected);
@@ -967,7 +989,7 @@ impl HeditApp {
                 "Other files are updated on disk. Undo replacements reviews both kinds of change.",
             );
         });
-        let height = (height - header_height).max(60.0);
+        let height = (height - (ui.cursor().top() - top)).max(ui.spacing().interact_size.y);
         let width = ui.available_width();
         let left = (width * 0.34).clamp(170.0, 280.0);
         ui.horizontal_top(|ui| {
@@ -978,6 +1000,7 @@ impl HeditApp {
                     ui.set_width(left);
                     egui::ScrollArea::vertical()
                         .id_salt("replacement-files")
+                        .min_scrolled_height(0.0)
                         .max_height(height)
                         .max_width(left)
                         .auto_shrink([false, false])
@@ -1020,6 +1043,7 @@ impl HeditApp {
                 ui.set_width((width - left - 20.0).max(100.0));
                 let index = *self.quality.preview_diff.get_or_insert(0);
                 if let Some(plan) = self.quality.results.plans.get(index) {
+                    let top = ui.cursor().top();
                     ui.add(
                         egui::Label::new(
                             RichText::new(hedit::folder::display_path(roots, &plan.path)).strong(),
@@ -1040,7 +1064,8 @@ impl HeditApp {
                     egui::ScrollArea::both()
                         .id_salt("replacement-diff")
                         .max_width((width - left - 20.0).max(100.0))
-                        .max_height((height - 24.0).max(40.0))
+                        .min_scrolled_height(0.0)
+                        .max_height((height - (ui.cursor().top() - top)).max(0.0))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.add(

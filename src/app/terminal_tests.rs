@@ -68,6 +68,81 @@ fn existing_installations_do_not_get_first_install_setup() {
     settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
 }
 
+#[cfg(feature = "terminal")]
+#[test]
+fn terminal_setup_keeps_both_choices_visible_at_large_ui_sizes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(directory.path());
+    ctx.enable_accesskit();
+    app.settings.ui_font_size = 20.0;
+    app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+    let size = egui::vec2(440.0, 360.0);
+    for _ in 0..3 {
+        terminal_frame_size(&ctx, &mut app, vec![], Modifiers::NONE, size);
+    }
+    let output = terminal_frame_size(&ctx, &mut app, vec![], Modifiers::NONE, size);
+    for label in ["Keep disabled", "Enable terminal"] {
+        assert!(
+            output.shapes.iter().any(|shape| {
+                super::tests::text_rect(&shape.shape, label).is_some_and(|rect| {
+                    shape.clip_rect.contains_rect(rect)
+                        && rect.right() <= size.x
+                        && rect.bottom() <= size.y
+                })
+            }),
+            "{label} must fit the first-run window"
+        );
+    }
+    let tree = output.platform_output.accesskit_update.unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.is_modal() && node.label() == Some("An optional terminal for your projects")
+    }));
+    terminal_frame_size(
+        &ctx,
+        &mut app,
+        vec![key(Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+        size,
+    );
+    assert!(!app.terminal_onboarding_due());
+    assert!(!app.settings.terminal_enabled);
+    assert!(app.terminal.tabs.is_empty());
+    settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+}
+
+#[cfg(feature = "terminal")]
+#[test]
+fn inactive_terminal_close_stays_available_after_keyboard_focus_moves_to_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(directory.path());
+    app.choose_terminal(true);
+    app.new_terminal(&ctx);
+    app.new_terminal(&ctx);
+    let first = app.terminal.tabs[0].id;
+    let second = app.terminal.tabs[1].id;
+    terminal_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    let tab = egui::Id::unique(("terminal-tab", first));
+    let close = egui::Id::unique(("terminal-tab-close", first));
+    ctx.memory_mut(|m| m.request_focus(tab));
+    terminal_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    assert!(ctx.read_response(close).is_some());
+    ctx.memory_mut(|m| m.request_focus(close));
+    for _ in 0..2 {
+        terminal_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        assert!(ctx.read_response(close).unwrap().has_focus());
+        assert_eq!(app.terminal.tabs[app.terminal.active].id, second);
+    }
+    terminal_frame(
+        &ctx,
+        &mut app,
+        vec![key(Key::Enter, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert_eq!(app.terminal.tabs.len(), 1);
+    assert_eq!(app.terminal.tabs[0].id, second);
+    settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+}
+
 #[test]
 fn terminal_settings_are_available_and_render_in_all_builds() {
     let directory = tempfile::tempdir().unwrap();
@@ -240,7 +315,7 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
                 ..Default::default()
             },
             |ctx| {
-                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("integrated-terminal-input")));
+                ctx.memory_mut(|m| m.request_focus(app.terminal.input_id()));
                 app.shortcuts(ctx);
             },
         );
@@ -326,7 +401,7 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
             ..Default::default()
         },
         |ctx| {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("integrated-terminal-input")));
+            ctx.memory_mut(|m| m.request_focus(app.terminal.input_id()));
             app.shortcuts(ctx);
         },
     );
@@ -341,7 +416,7 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
             ..Default::default()
         },
         |ctx| {
-            ctx.memory_mut(|m| m.request_focus(terminal_panel::input_id()));
+            ctx.memory_mut(|m| m.request_focus(app.terminal.input_id()));
             app.shortcuts(ctx);
         },
     );
@@ -359,7 +434,7 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
             ..Default::default()
         },
         |ctx| {
-            ctx.memory_mut(|m| m.request_focus(terminal_panel::input_id()));
+            ctx.memory_mut(|m| m.request_focus(app.terminal.input_id()));
             app.shortcuts(ctx);
         },
     );
@@ -385,7 +460,7 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
                 ..Default::default()
             },
             |ctx| {
-                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("integrated-terminal-input")));
+                ctx.memory_mut(|m| m.request_focus(app.terminal.input_id()));
                 app.shortcuts(ctx);
             },
         );
@@ -719,10 +794,7 @@ fn arabic_terminal_selection_copies_logical_unicode_after_visual_drag() {
     for _ in 0..2 {
         terminal_frame(&ctx, &mut app, vec![], Modifiers::NONE);
     }
-    let rect = ctx
-        .read_response(egui::Id::unique("integrated-terminal-input"))
-        .unwrap()
-        .rect;
+    let rect = ctx.read_response(app.terminal.input_id()).unwrap().rect;
     let cell = ctx.fonts_mut(|f| {
         egui::vec2(
             f.glyph_width(&FontId::monospace(app.settings.font_size), ' '),
@@ -864,7 +936,7 @@ fn compact_terminal_tabs_support_pointer_creation_reordering_and_middle_close() 
     app.choose_terminal(true);
     app.new_terminal(&ctx);
     terminal_frame(&ctx, &mut app, vec![], Modifiers::NONE);
-    let input = egui::Id::unique("integrated-terminal-input");
+    let input = app.terminal.input_id();
     let bar = ctx
         .read_response(egui::Id::unique("terminal-tab-bar"))
         .unwrap()

@@ -3,17 +3,39 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct CursorView {
-    anchor: usize,
-    head: usize,
-    scroll_top: f64,
-    scroll_left: f64,
-    selections: Vec<hedit::advanced::Selection>,
-    folds: Vec<hedit::advanced::Fold>,
+    pub(super) anchor: usize,
+    pub(super) head: usize,
+    pub(super) scroll_top: f64,
+    pub(super) scroll_left: f64,
+    pub(super) selections: Vec<hedit::advanced::Selection>,
+    pub(super) folds: Vec<hedit::advanced::Fold>,
     notebook_cell: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     notebook_cell_id: Option<String>,
 }
 impl CursorView {
+    /// Move the potentially large vectors for one editor pass without copying them.
+    pub(super) fn take_source(b: &mut Buffer) -> Self {
+        Self {
+            anchor: b.view.anchor,
+            head: b.view.head,
+            scroll_top: b.view.scroll_top,
+            scroll_left: b.view.scroll_left,
+            selections: std::mem::take(&mut b.view.selections),
+            folds: std::mem::take(&mut b.view.folds),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn apply_source(self, b: &mut Buffer) {
+        b.view.anchor = self.anchor;
+        b.view.head = self.head;
+        b.view.scroll_top = self.scroll_top;
+        b.view.scroll_left = self.scroll_left;
+        b.view.selections = self.selections;
+        b.view.folds = self.folds;
+    }
+
     pub(super) fn get(b: &Buffer) -> Self {
         Self {
             anchor: b.view.anchor,
@@ -26,8 +48,19 @@ impl CursorView {
             notebook_cell_id: b.view.notebook_cell_id.clone(),
         }
     }
+    fn matches(&self, b: &Buffer) -> bool {
+        self.anchor == b.view.anchor
+            && self.head == b.view.head
+            && self.scroll_top == b.view.scroll_top
+            && self.scroll_left == b.view.scroll_left
+            && self.selections == b.view.selections
+            && self.folds == b.view.folds
+            && self.notebook_cell == b.view.notebook_cell
+            && self.notebook_cell_id == b.view.notebook_cell_id
+    }
+
     pub(super) fn put(&self, b: &mut Buffer) {
-        // Split views restore every frame; scan only up to the furthest offset.
+        // Clamp the restored cursor without scanning beyond the furthest offset.
         let farthest = self.anchor.max(self.head);
         let characters = if b.source_pending() {
             farthest
@@ -50,22 +83,34 @@ impl CursorView {
 pub(super) struct Pane {
     group_id: u64,
     id: u64,
-    cursor: CursorView,
-    revision: u64,
     tabs: Vec<TabView>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct TabView {
     id: u64,
-    cursor: CursorView,
+    // A missing cursor inherits the document view at restore time. Older
+    // JSON and RON layouts stored a bare CursorView for every tab.
+    #[serde(
+        default,
+        deserialize_with = "read_cursor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    cursor: Option<CursorView>,
+    #[serde(skip)]
     revision: u64,
 }
+fn read_cursor<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<CursorView>, D::Error> {
+    CursorView::deserialize(d).map(Some)
+}
 impl TabView {
+    fn matches(&self, b: &Buffer) -> bool {
+        self.revision == b.page.info.revision && self.cursor.as_ref().is_some_and(|c| c.matches(b))
+    }
     fn get(b: &Buffer) -> Self {
         Self {
             id: b.view.id,
-            cursor: CursorView::get(b),
+            cursor: Some(CursorView::get(b)),
             revision: b.page.info.revision,
         }
     }
@@ -75,40 +120,31 @@ impl Pane {
         Self {
             group_id: 0,
             id: tab.id,
-            cursor: tab.cursor.clone(),
-            revision: tab.revision,
             tabs: vec![tab],
         }
     }
+    fn active_tab(&self) -> Option<&TabView> {
+        self.tabs.iter().find(|t| t.id == self.id)
+    }
+    fn active_cursor(&self) -> Option<&CursorView> {
+        self.active_tab()?.cursor.as_ref()
+    }
     fn save(&mut self, b: &Buffer) {
-        if self.id == b.view.id
-            && self.revision == b.page.info.revision
-            && self.cursor.anchor == b.view.anchor
-            && self.cursor.head == b.view.head
-            && self.cursor.scroll_top == b.view.scroll_top
-            && self.cursor.scroll_left == b.view.scroll_left
-            && self.cursor.selections == b.view.selections
-            && self.cursor.folds == b.view.folds
-            && self.cursor.notebook_cell == b.view.notebook_cell
-            && self.cursor.notebook_cell_id == b.view.notebook_cell_id
-            && self.tabs.iter().any(|t| t.id == b.view.id)
-        {
-            return;
-        }
-        let tab = TabView::get(b);
-        self.id = tab.id;
-        self.cursor = tab.cursor.clone();
-        self.revision = tab.revision;
-        if let Some(saved) = self.tabs.iter_mut().find(|t| t.id == tab.id) {
-            *saved = tab;
+        self.id = b.view.id;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == self.id) {
+            if !tab.matches(b) {
+                *tab = TabView::get(b);
+            }
         } else {
-            self.tabs.push(tab);
+            self.tabs.push(TabView::get(b));
         }
     }
     fn restore(&mut self, b: &mut Buffer) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == b.view.id) {
             tab.refresh(b);
-            tab.cursor.put(b);
+            if let Some(cursor) = &tab.cursor {
+                cursor.put(b);
+            }
         }
         self.save(b);
     }
@@ -136,6 +172,43 @@ pub(super) struct Panes {
     known_ids: Vec<u64>,
 }
 impl Panes {
+    /// Background editors own their cursor even when another group shows the same document.
+    pub(super) fn take_background_cursor(&mut self, group: usize, buffer: &Buffer) -> CursorView {
+        let pane = &mut self.views[group];
+        let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == buffer.view.id) else {
+            return CursorView::get(buffer);
+        };
+        tab.refresh(buffer);
+        tab.cursor.take().unwrap_or_else(|| CursorView::get(buffer))
+    }
+
+    pub(super) fn save_background_cursor(&mut self, group: usize, cursor: CursorView) {
+        let pane = &mut self.views[group];
+        let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == pane.id) else {
+            return;
+        };
+        tab.cursor = Some(cursor);
+    }
+
+    pub(super) fn background_notebook_selection(&self, group: usize) -> (usize, Option<&str>) {
+        let Some(cursor) = self.views[group].active_cursor() else {
+            return (0, None);
+        };
+        (cursor.notebook_cell, cursor.notebook_cell_id.as_deref())
+    }
+
+    pub(super) fn set_background_scroll_top(&mut self, group: usize, top: f64) {
+        let pane = &mut self.views[group];
+        if let Some(cursor) = pane
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == pane.id)
+            .and_then(|tab| tab.cursor.as_mut())
+        {
+            cursor.scroll_top = top;
+        }
+    }
+
     /// How many editor groups a layout shows.
     pub(super) fn count(mode: u8) -> usize {
         let (columns, rows) = Self::grid(mode);
@@ -166,11 +239,8 @@ impl Panes {
             let tab = self
                 .views
                 .first()
-                .map(|p| TabView {
-                    id: p.id,
-                    cursor: p.cursor.clone(),
-                    revision: p.revision,
-                })
+                .and_then(Pane::active_tab)
+                .cloned()
                 .unwrap_or_default();
             self.views.push(Pane::from_tab(tab));
         }
@@ -208,24 +278,93 @@ impl Panes {
     pub(super) fn group_id(&self, index: usize) -> u64 {
         self.views.get(index).map_or(0, |pane| pane.group_id)
     }
-    pub(super) fn remap(&mut self, ids: &std::collections::HashMap<u64, (u64, u64)>) {
+    /// The document already carries its most recent view. Only independent
+    /// positions in other groups need another copy in the checkpoint.
+    pub(super) fn snapshot(
+        &self,
+        workspace: &Workspace,
+        omit: Option<u64>,
+    ) -> Option<serde_json::Value> {
+        if self.mode == 0 {
+            return Some(serde_json::json!({"mode": 0}));
+        }
+        let buffers: std::collections::HashMap<_, _> = workspace
+            .open
+            .iter()
+            .filter(|b| Some(b.view.id) != omit)
+            .map(|b| (b.view.id, b))
+            .collect();
+        let active = workspace.open.get(workspace.active).map(|b| b.view.id);
+        let views = self
+            .views
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| {
+                let tabs = pane
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| {
+                        let b = *buffers.get(&tab.id)?;
+                        let focused = index == self.focused && Some(tab.id) == active;
+                        if focused || tab.matches(b) {
+                            return Some(TabView {
+                                id: tab.id,
+                                ..Default::default()
+                            });
+                        }
+                        let mut saved = tab.clone();
+                        saved.refresh(b);
+                        saved.cursor = saved.cursor.filter(|c| !c.matches(b));
+                        Some(saved)
+                    })
+                    .collect::<Vec<_>>();
+                let id = if buffers.contains_key(&pane.id) {
+                    pane.id
+                } else {
+                    tabs.first().map_or(0, |tab| tab.id)
+                };
+                Pane {
+                    group_id: pane.group_id,
+                    id,
+                    tabs,
+                }
+            })
+            .collect();
+        serde_json::to_value(Self {
+            mode: self.mode,
+            focused: self.focused,
+            initialized: self.initialized,
+            next_group: self.next_group,
+            views,
+            column_split: self.column_split,
+            row_split: self.row_split,
+            ..Default::default()
+        })
+        .ok()
+    }
+
+    pub(super) fn remap(
+        &mut self,
+        ids: &std::collections::HashMap<u64, (u64, u64)>,
+        open: &[Buffer],
+    ) {
         self.normalize();
         self.known_ids.clear();
+        let buffers: std::collections::HashMap<_, _> =
+            open.iter().map(|b| (b.view.id, b)).collect();
         for pane in &mut self.views {
-            if let Some(&(id, revision)) = ids.get(&pane.id) {
-                pane.id = id;
-                pane.revision = revision;
-            } else {
-                pane.id = 0;
-            }
+            pane.id = ids.get(&pane.id).map_or(0, |&(id, _)| id);
             pane.tabs.retain_mut(|tab| {
-                if let Some(&(id, revision)) = ids.get(&tab.id) {
-                    tab.id = id;
-                    tab.revision = revision;
-                    true
-                } else {
-                    false
-                }
+                let Some(&(id, revision)) = ids.get(&tab.id) else {
+                    return false;
+                };
+                let Some(b) = buffers.get(&id) else {
+                    return false;
+                };
+                tab.id = id;
+                tab.revision = revision;
+                tab.cursor.get_or_insert_with(|| CursorView::get(b));
+                true
             });
         }
     }
@@ -285,6 +424,9 @@ impl TabView {
         if self.revision == b.page.info.revision {
             return;
         }
+        let Some(cursor) = &mut self.cursor else {
+            return;
+        };
         for change in b
             .changes
             .iter()
@@ -299,11 +441,11 @@ impl TabView {
                     n
                 }
             };
-            self.cursor.anchor = map(self.cursor.anchor);
-            self.cursor.head = map(self.cursor.head);
+            cursor.anchor = map(cursor.anchor);
+            cursor.head = map(cursor.head);
         }
-        self.cursor.folds.clear();
-        self.cursor.selections.clear();
+        cursor.folds.clear();
+        cursor.selections.clear();
         self.revision = b.page.info.revision;
     }
 }
@@ -466,14 +608,10 @@ impl HeditApp {
         self.focus_editor = false;
     }
     pub(super) fn save_view_in_group(&mut self, group: u64, index: usize) {
-        let tab = TabView::get(&self.workspace.open[index]);
+        let b = &self.workspace.open[index];
         if let Some(pane) = self.panes.views.iter_mut().find(|p| p.group_id == group) {
-            if let Some(saved) = pane.tabs.iter_mut().find(|t| t.id == tab.id) {
-                *saved = tab.clone();
-            }
-            if pane.id == tab.id {
-                pane.cursor = tab.cursor;
-                pane.revision = tab.revision;
+            if let Some(saved) = pane.tabs.iter_mut().find(|t| t.id == b.view.id) {
+                *saved = TabView::get(b);
             }
         }
     }
@@ -555,6 +693,7 @@ impl HeditApp {
     pub(super) fn detach_shared_tabs(&mut self, ids: Vec<u64>) -> Vec<u64> {
         self.sync_groups();
         let group = self.panes.focused;
+        let requested = ids.len();
         let mut last = Vec::new();
         for id in ids {
             let shared = self
@@ -573,6 +712,9 @@ impl HeditApp {
             self.remove_editor_group(group);
         }
         self.restore_focused_group();
+        if last.len() < requested {
+            self.changed();
+        }
         last
     }
 
@@ -681,6 +823,7 @@ impl HeditApp {
                 .position(|b| b.view.id == current.id)
                 .unwrap_or(0);
         }
+        self.changed();
         self.focus_editor = true;
     }
 
@@ -714,6 +857,7 @@ impl HeditApp {
         self.save_group_cursor();
         self.panes.focused = next;
         self.restore_focused_group();
+        self.changed();
     }
 
     pub(super) fn move_group_tab(
@@ -755,16 +899,12 @@ impl HeditApp {
         self.pinned_search
             .retain_groups(|id| self.panes.views.iter().any(|pane| pane.group_id == id));
         if self.panes.mode == 0 {
-            if !self.pdf_pane(ui) && !self.pinned_search_pane(ui) {
-                self.document_breadcrumbs(ui);
-                self.editor_pane(ui, 0);
-            }
+            self.editor_pane(ui, 0, self.workspace.active);
             self.save_group_cursor();
             return;
         }
         self.save_group_cursor();
         let current = self.panes.focused;
-        let request = self.focus_editor;
         let area = ui.available_rect_before_wrap();
         let (columns, rows) = Panes::grid(self.panes.mode);
         let rects = if matches!(self.panes.mode, 1 | 2) {
@@ -834,8 +974,6 @@ impl HeditApp {
             ui.painter()
                 .hline(area.x_range(), rect.top() - GROUP_GAP / 2.0, divider);
         }
-        let mut focused = current;
-        let mut structure = false;
         for (number, &rect) in rects.iter().enumerate() {
             if number >= self.panes.views.len() {
                 break;
@@ -847,12 +985,6 @@ impl HeditApp {
                 .iter()
                 .position(|b| b.view.id == id)
                 .unwrap_or(self.workspace.active);
-            self.workspace.active = index;
-            let canonical = CursorView::get(self.active());
-            self.panes.views[number].restore(&mut self.workspace.open[index]);
-            self.panes.focused = number;
-            self.source_control.open = self.review_in_group(number);
-            self.focus_editor = request && number == current;
             let before_groups = self.panes.views.len();
             ui.scope_builder(
                 egui::UiBuilder::new()
@@ -860,52 +992,44 @@ impl HeditApp {
                     .max_rect(rect),
                 |ui| {
                     ui.set_clip_rect(rect);
-                    if self.group_tabs(ui, number, current) {
-                        focused = number;
-                    }
+                    let mut activate = self.group_tabs(ui, number, current, index);
                     if self.panes.views.len() != before_groups {
-                        structure = true;
                         return;
                     }
                     let before = ui.available_rect_before_wrap();
+                    activate |= ui.input(|i| i.pointer.any_pressed())
+                        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| {
+                            before.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
+                        });
+                    if activate && self.panes.focused != number {
+                        self.focus_group(number, false);
+                    }
                     if self.review_in_group(number) {
                         self.source_control_contents(ui);
-                    } else if !self.pdf_pane(ui) && !self.pinned_search_pane(ui) {
-                        self.document_breadcrumbs(ui);
-                        self.editor_pane(ui, number);
+                    } else {
+                        // A tab action can change the group's document during this pass.
+                        let index = if self.panes.focused == number {
+                            self.workspace.active
+                        } else {
+                            index
+                        };
+                        self.editor_pane(ui, number, index);
                     }
                     if ui.input(|i| i.pointer.any_released()) && ui.rect_contains_pointer(before) {
                         if let Some(id) = self.quality.tab_drag.take() {
                             let source = self.quality.tab_drag_group.take().unwrap_or(number);
                             self.move_group_tab(source, number, id, usize::MAX);
-                            focused = self.panes.focused;
-                            structure = self.panes.views.len() != before_groups;
                         }
-                    }
-                    if ui.input(|i| i.pointer.any_pressed())
-                        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| {
-                            before.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
-                        })
-                    {
-                        focused = number;
                     }
                 },
             );
-            if structure {
+            if self.panes.views.len() != before_groups {
                 break;
             }
             self.save_group_cursor();
-            if self.workspace.active == index {
-                canonical.put(&mut self.workspace.open[index]);
-            }
         }
-        if !structure {
-            self.panes.focused = focused.min(self.panes.views.len() - 1);
-        }
-        self.restore_focused_group();
         self.sync_review_group();
-        self.focus_editor =
-            !self.source_control.open && (structure || self.panes.focused != current);
+        self.focus_editor = !self.source_control.open && self.panes.focused != current;
         ui.allocate_rect(area, egui::Sense::hover());
     }
 }
@@ -943,6 +1067,118 @@ mod group_tests {
         }
         (dir, ctx, app)
     }
+    #[test]
+    fn painting_a_background_source_keeps_the_focused_document_and_reveal_request() {
+        let (_dir, ctx, mut app) = app();
+        app.split(1);
+        app.select_tab(1);
+        app.workspace.open[0].view.anchor = 4;
+        app.workspace.open[0].view.head = 4;
+        app.workspace.open[0].reveal_cursor = true;
+        app.workspace.open[0].restore_cursor = false;
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.panes.focused, 0);
+        assert_eq!(app.workspace.active, 1);
+        assert_eq!(app.workspace.open[0].view.head, 4);
+        assert!(app.workspace.open[0].reveal_cursor);
+        assert!(!app.workspace.open[0].restore_cursor);
+        assert_eq!(app.panes.views[1].active_cursor().unwrap().head, 0);
+    }
+
+    #[test]
+    fn background_markdown_split_keeps_its_cursor_and_routes_preview_to_its_group() {
+        use hedit::session::MarkdownView;
+        let (_dir, ctx, mut app) = app();
+        app.workspace.open[0].set_language(Some(syntax::Language::Markdown));
+        app.set_markdown_view(&ctx, MarkdownView::Split);
+        app.split(1);
+        app.select_tab(1);
+        app.workspace.open[0].view.head = 4;
+        app.workspace.open[0].reveal_cursor = true;
+        app.workspace.open[0].restore_cursor = false;
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!((app.panes.focused, app.workspace.active), (0, 1));
+        assert_eq!(app.workspace.open[0].view.head, 4);
+        assert!(app.workspace.open[0].reveal_cursor);
+        assert!(!app.workspace.open[0].restore_cursor);
+        assert_eq!(app.panes.views[1].active_cursor().unwrap().head, 0);
+
+        crate::app::tests::click_label(&ctx, &mut app, "Preview");
+        assert_eq!((app.panes.focused, app.workspace.active), (1, 0));
+        assert_eq!(app.active().view.markdown_view, MarkdownView::Preview);
+        assert_eq!(
+            app.workspace.open[1].view.markdown_view,
+            MarkdownView::Source
+        );
+    }
+
+    #[test]
+    fn background_table_and_external_banner_do_not_consume_a_reveal_request() {
+        let (_dir, ctx, mut app) = app();
+        app.workspace.open[0].page.info.path = Some("sheet.csv".into());
+        app.workspace.open[0].external = true;
+        app.toggle_table_preview();
+        app.split(1);
+        app.select_tab(1);
+        app.workspace.open[0].reveal_cursor = true;
+        app.workspace.open[0].restore_cursor = false;
+        let output = frame(&ctx, &mut app, vec![]);
+        for label in ["Table Preview", "Reload file"] {
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|shape| { crate::app::tests::text_rect(&shape.shape, label).is_some() }),
+                "missing {label}"
+            );
+        }
+        assert_eq!((app.panes.focused, app.workspace.active), (0, 1));
+        assert!(app.workspace.open[0].reveal_cursor);
+        assert!(!app.workspace.open[0].restore_cursor);
+    }
+
+    #[test]
+    fn first_click_in_a_shared_split_places_the_caret_and_edits_only_once() {
+        let (_dir, ctx, mut app) = app();
+        app.split(1);
+        frame(&ctx, &mut app, vec![]);
+        let output = frame(&ctx, &mut app, vec![]);
+        // The scratchpad's title is also "abcdef". Click the text inside the
+        // second editor, not its tab.
+        let editor = ctx
+            .read_response(app.editor_id().with(("pane", 1_usize)))
+            .unwrap();
+        let right = output
+            .shapes
+            .iter()
+            .filter_map(|s| crate::app::tests::text_rect(&s.shape, "abcdef"))
+            .find(|rect| editor.interact_rect.contains(rect.center()))
+            .unwrap();
+        let pos = right.center();
+        for pressed in [true, false] {
+            frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.panes.focused, 1);
+        assert_eq!(app.active().view.head, 3);
+        frame(&ctx, &mut app, vec![egui::Event::Text("x".into())]);
+        assert_eq!(app.active().page.text, "abcxdef");
+        assert_eq!(app.active().view.head, 4);
+        app.focus_group(0, false);
+        assert_eq!(app.active().view.head, 0);
+    }
+
     #[test]
     fn groups_own_tab_order_and_navigation_without_cloning_documents() {
         let (_dir, ctx, mut app) = app();
@@ -1101,21 +1337,186 @@ mod group_tests {
             .any(|b| b.view.id == ids[1] && b.page.text == "two.txt"));
     }
     #[test]
+    fn split_checkpoints_only_store_distinct_positions_and_restore_both_views() {
+        let (dir, ctx, mut app) = app();
+        let id = app.active().view.id;
+        app.split(1);
+        let initial = app.session_view().pane_views.unwrap();
+        for pane in initial["views"].as_array().unwrap() {
+            assert!(pane.get("cursor").is_none() && pane.get("revision").is_none());
+            assert_eq!(pane["tabs"][0], serde_json::json!({"id": id}));
+        }
+        let left = CursorView {
+            anchor: 1,
+            head: 3,
+            scroll_top: 40.0,
+            scroll_left: 6.0,
+            selections: vec![hedit::advanced::Selection::caret(4)],
+            folds: vec![hedit::advanced::Fold { start: 1, end: 2 }],
+            notebook_cell: 2,
+            notebook_cell_id: Some("left".into()),
+        };
+        left.put(&mut app.workspace.open[0]);
+        app.focus_group(1, false);
+        let right = CursorView {
+            anchor: 5,
+            head: 5,
+            ..Default::default()
+        };
+        right.put(&mut app.workspace.open[0]);
+        let saved = app.session_view();
+        let layout = saved.pane_views.as_ref().unwrap();
+        assert_eq!(
+            layout["views"][0]["tabs"][0],
+            serde_json::json!({"id":id,"cursor":left})
+        );
+        assert_eq!(layout["views"][1]["tabs"][0], serde_json::json!({"id":id}));
+        let project = app.project_snapshot().unwrap().read().unwrap();
+        assert_eq!(project.pane_views.as_ref(), Some(layout));
+        let removed = app.session_view_except(Some(id)).pane_views.unwrap();
+        for pane in removed["views"].as_array().unwrap() {
+            assert_ne!(pane["id"], id);
+            assert!(pane["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["id"] != id));
+        }
+        for _ in 0..2 {
+            app.workspace
+                .store
+                .save(&app.workspace.editor, app.session_view())
+                .unwrap();
+            drop(app);
+            let (workspace, errors) = Workspace::restore(dir.path().join("session")).unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+            app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+            assert_eq!(app.panes.focused, 1);
+            assert!(right.matches(app.active()));
+            app.focus_group(0, false);
+            assert!(left.matches(app.active()));
+            app.focus_group(1, false);
+            assert!(right.matches(app.active()));
+        }
+    }
+
+    #[test]
+    fn legacy_split_tabs_keep_their_own_position_when_compacted() {
+        let (dir, ctx, app) = app();
+        let id = app.active().view.id;
+        let mut saved = app.session_view();
+        saved.pane_views = Some(serde_json::json!({
+            "mode": 1, "initialized": true,
+            "views": ([0, 4].map(|head| serde_json::json!({
+                "id": id, "cursor": {"head": head}, "revision": 12,
+                "tabs": [{"id": id, "revision": 12, "cursor": {"head": head}}]
+            })))
+        }));
+        app.workspace
+            .store
+            .save(&app.workspace.editor, saved)
+            .unwrap();
+        drop(app);
+        let (workspace, errors) = Workspace::restore(dir.path().join("session")).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let compact = app.session_view().pane_views.unwrap();
+        assert!(compact["views"][1].get("cursor").is_none());
+        assert_eq!(compact["views"][1]["tabs"][0]["cursor"]["head"], 4);
+        app.focus_group(1, false);
+        assert_eq!(app.active().view.head, 4);
+    }
+
+    #[test]
+    fn stdin_checkpoint_before_display_startup_keeps_the_restored_split() {
+        let (dir, ctx, mut app) = app();
+        app.workspace.forget(0).unwrap();
+        app.workspace.open[0].page.text = "existing".into();
+        app.workspace.edit(0, "").unwrap();
+        let old = app.active().view.id;
+        app.split(1);
+        app.set_selections(vec![hedit::advanced::Selection::caret(0)]);
+        app.focus_group(1, false);
+        app.set_selections(vec![hedit::advanced::Selection::caret(3)]);
+        assert_eq!(app.panes.views[0].active_cursor().unwrap().head, 0);
+        assert_eq!(app.active().view.head, 3);
+        app.workspace
+            .store
+            .save(&app.workspace.editor, app.session_view())
+            .unwrap();
+        drop(app);
+        let session = dir.path().join("session");
+        let (mut workspace, errors) = Workspace::restore(session.clone()).unwrap();
+        assert!(errors.is_empty());
+        assert_ne!(workspace.open[0].view.id, old);
+        workspace.new_buffer().unwrap();
+        workspace.open[1].page.text = "piped".into();
+        workspace.edit(1, "").unwrap();
+        crate::app::checkpoint_stdin(&workspace).unwrap();
+        drop(workspace);
+        let (workspace, errors) = Workspace::restore(session).unwrap();
+        assert!(errors.is_empty());
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.sync_groups();
+        assert_eq!(app.active().page.text, "piped");
+        assert_eq!(app.panes.mode, 1);
+        app.focus_group(0, false);
+        assert_eq!(app.active().page.text, "existing");
+        assert_eq!(app.active().view.head, 0);
+        app.focus_group(1, false);
+        app.select_tab(0);
+        assert_eq!(app.active().view.head, 3);
+    }
+
+    #[test]
+    fn restored_layout_remaps_ids_after_an_earlier_tab_is_closed() {
+        let (dir, ctx, mut app) = app();
+        app.workspace.forget(0).unwrap();
+        app.workspace.open[0].page.text = "second text".into();
+        app.workspace.edit(0, "").unwrap();
+        let original = app.active().view.id;
+        app.split(1);
+        app.set_selections(vec![hedit::advanced::Selection::caret(0)]);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.active().view.head, 0);
+        app.focus_group(1, false);
+        app.set_selections(vec![hedit::advanced::Selection::caret(2)]);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.panes.views[0].active_cursor().unwrap().head, 0);
+        assert_eq!(app.panes.views[1].active_cursor().unwrap().head, 2);
+        app.request_quit();
+        crate::app::close_tests::finish_quit(&mut app, &ctx);
+        drop(app);
+        let (workspace, errors) = Workspace::restore(dir.path().join("session")).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let restored = app.active().view.id;
+        assert_ne!(original, restored);
+        assert_eq!(app.panes.focused, 1);
+        assert_eq!(app.active().view.head, 2);
+        for i in [0, 1] {
+            assert_eq!(app.group_tab_ids(i), [restored]);
+        }
+        app.focus_group(0, false);
+        assert_eq!(app.active().view.head, 0);
+    }
+
+    #[test]
     fn group_membership_and_cursor_metadata_survive_checkpoint_restore() {
         let (dir, ctx, mut app) = app();
         app.split(1);
         app.focus_group(1, false);
         app.set_selections(vec![hedit::advanced::Selection::caret(4)]);
         frame(&ctx, &mut app, vec![]);
-        app.workspace.checkpoint().unwrap();
-        let saved = serde_json::to_vec(&app.panes).unwrap();
+        app.request_quit();
+        crate::app::close_tests::finish_quit(&mut app, &ctx);
         let expected = app.group_tab_ids(1);
         drop(app);
         let (workspace, errors) = Workspace::restore(dir.path().join("session")).unwrap();
         assert!(errors.is_empty());
         let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
-        app.panes = serde_json::from_slice(&saved).unwrap();
-        app.sync_groups();
+        assert_eq!(app.panes.focused, 1);
+        assert_eq!(app.panes.mode, 1);
         app.restore_focused_group();
         assert_eq!(app.group_tab_ids(1), expected);
         assert_eq!(app.active().page.text, "abcdef");

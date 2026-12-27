@@ -148,7 +148,7 @@ impl Editor {
                     }
                 });
             if self.scope.is_some() {
-                remove = ui.small_button("Remove override").clicked();
+                remove = controls::compact_button(ui, "Remove override").clicked();
             }
         });
         if let Some(language) = add {
@@ -502,7 +502,7 @@ impl HeditApp {
             });
         self.quality.settings_open = open && !close;
         if !self.quality.settings_open {
-            self.focus_editor = true;
+            self.restore_transient_focus(ctx, overlays::Overlay::Settings);
         }
     }
     pub(super) fn project_settings_contents(&mut self, ui: &mut egui::Ui, inline: bool) -> bool {
@@ -515,7 +515,7 @@ impl HeditApp {
         }
         let mut close = false;
         let mut save = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (view, label) in [(View::Gui, "GUI"), (View::Json, "JSON")] {
                 if ui
                     .selectable_label(self.quality.project_editor.view == view, label)
@@ -524,16 +524,13 @@ impl HeditApp {
                     self.switch_project_settings_view(view);
                 }
             }
-            if ui
-                .add_enabled(
-                    !self.jobs.is_running(),
-                    egui::Button::new(if self.quality.project_editor.dirty {
-                        "Discard draft and reload"
-                    } else {
-                        "Reload draft"
-                    })
-                    .small(),
-                )
+            let enabled = !self.jobs.is_running();
+            let reload = if self.quality.project_editor.dirty {
+                controls::destructive_button(ui, &self.theme, "Discard draft and reload", enabled)
+            } else {
+                controls::secondary_button(ui, "Reload draft", enabled)
+            };
+            if reload
                 .on_hover_text(
                     "Replace this draft with saved values. Choose Save settings to apply them.",
                 )
@@ -551,19 +548,28 @@ impl HeditApp {
             });
         });
         ui.separator();
+        let m = hedit::ui_style::Metrics::for_ui(ui);
+        let error_limit = 2.0 * m.control;
         let error_height = if self.quality.project_editor.error.is_some() {
-            56.0
+            error_limit + m.gap
         } else {
             0.0
         };
-        let body_height = (ui.available_height() - 44.0 - error_height).max(60.0);
+        let body_height =
+            (ui.available_height() - preferences::footer_height(m) - error_height).max(m.control);
         let gui = self.quality.project_editor.view == View::Gui;
         let mut changed = false;
         egui::ScrollArea::both()
             .id_salt(("project-settings-body", gui))
+            .min_scrolled_height(m.control)
             .max_height(body_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Expanding the inspector must not push the Save and Close
+                // buttons outside the window.
+                if inline {
+                    self.project_scope_info(ui);
+                }
                 if gui {
                     changed = self.quality.project_editor.gui(ui);
                 } else {
@@ -586,7 +592,8 @@ impl HeditApp {
         if let Some(error) = &self.quality.project_editor.error {
             egui::ScrollArea::vertical()
                 .id_salt("project-settings-error")
-                .max_height(48.0)
+                .min_scrolled_height(m.control)
+                .max_height(error_limit)
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(RichText::new(error).color(self.theme.error.color()))
@@ -594,24 +601,19 @@ impl HeditApp {
                     );
                 });
         }
-        ui.separator();
-        ui.horizontal(|ui| {
-            let label =
-                self.quality
-                    .project_path
-                    .as_ref()
-                    .map_or("Current workspace".into(), |p| {
-                        p.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    });
-            ui.add(egui::Label::new(RichText::new(label).small().weak()).truncate())
-                .on_hover_text(self.quality.project_path.as_ref().map_or(
-                    "Save a project to share these settings in a .hedit-project file.".into(),
-                    |p| p.display().to_string(),
-                ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let project = self.quality.project_path.as_ref();
+        let label = project
+            .and_then(|p| p.file_name())
+            .map(|name| name.to_string_lossy());
+        let detail = project.map_or_else(
+            || "Save a project to share these settings in a .hedit-project file.".into(),
+            |p| p.display().to_string(),
+        );
+        preferences::footer(
+            ui,
+            label.as_deref().unwrap_or("Current workspace"),
+            &detail,
+            |ui| {
                 save = controls::primary_button(
                     ui,
                     &self.theme,
@@ -619,11 +621,9 @@ impl HeditApp {
                     !self.jobs.is_running() && !self.closing,
                 )
                 .clicked();
-                close = ui
-                    .add_sized([72.0, 28.0], egui::Button::new("Close"))
-                    .clicked();
-            });
-        });
+                close = controls::secondary_button(ui, "Close", true).clicked();
+            },
+        );
 
         if save {
             self.start_project_settings_save(ui.ctx());

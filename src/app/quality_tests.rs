@@ -3,6 +3,52 @@ use super::*;
 use hedit::projects;
 
 #[test]
+fn disk_comparison_keeps_both_choices_visible_and_disables_stale_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (workspace, _) = Workspace::restore(dir.path().join("session")).unwrap();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+    let size = egui::vec2(720.0, 480.0);
+    app.settings.ui_font_size = 20.0;
+    app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+    app.quality.diff_open = true;
+    app.quality.diff = "- disk\n+ draft\n".repeat(200);
+    app.quality.diff_target = Some((
+        app.active().view.id,
+        app.active().page.info.revision,
+        quality::DiskVersion::Local("disk".into()),
+    ));
+    for stale in [false, true] {
+        if stale {
+            app.workspace.open[0].page.text = "newer draft".into();
+            app.workspace.edit(0, "").unwrap();
+        }
+        for _ in 0..3 {
+            frame_size(&ctx, &mut app, vec![], size);
+        }
+        let out = frame_size(&ctx, &mut app, vec![], size);
+        let tree = out.platform_output.accesskit_update.unwrap();
+        for label in ["Take disk version", "Keep editor version and save"] {
+            assert!(
+                out.shapes.iter().any(|s| text_rect(&s.shape, label)
+                    .is_some_and(|r| s.clip_rect.contains_rect(r)
+                        && egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(r))),
+                "{label} clipped"
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(label)
+                        && node.role() == egui::Role::Button
+                        && node.is_disabled() == stale),
+                "{label} stale={stale}"
+            );
+        }
+    }
+}
+
+#[test]
 fn bottom_replace_buttons_stay_visible_and_replace_all_is_one_undo_step() {
     for size in [egui::vec2(1280.0, 820.0), egui::vec2(720.0, 480.0)] {
         let directory = tempfile::tempdir().unwrap();
@@ -79,7 +125,7 @@ fn failed_sidebar_preview_does_not_turn_the_next_explicit_open_into_a_preview() 
 }
 
 #[test]
-fn reopening_a_shelved_file_finishes_the_sidebar_preview() {
+fn reopening_a_closed_path_finishes_the_sidebar_preview_with_current_disk_text() {
     let directory = tempfile::tempdir().unwrap();
     let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
     let ctx = egui::Context::default();
@@ -97,11 +143,15 @@ fn reopening_a_shelved_file_finishes_the_sidebar_preview() {
     finish_app_job(&mut app, &ctx);
     let first = app.active().view.id;
     app.quality.preview_request = true;
+    std::fs::write(&second_path, "updated").unwrap();
     app.open(&ctx, Some(second_path));
     finish_app_job(&mut app, &ctx);
     assert!(!app.quality.preview_request);
-    assert_eq!(app.quality.preview, Some(second));
-    assert_eq!(app.active().view.id, second);
+    assert!(app.workspace.editor.get(second).is_err());
+    assert_eq!(app.quality.preview, Some(app.active().view.id));
+    assert_ne!(app.active().view.id, second);
+    assert_eq!(app.active().page.text, "updated");
+    assert!(app.workspace.recently_closed.is_empty());
     assert!(!app.workspace.open.iter().any(|b| b.view.id == first));
 }
 
@@ -197,43 +247,49 @@ fn projects_restore_unsaved_text_pin_cursor_and_split_and_preserve_other_work() 
     let (mut ws, _) = Workspace::restore(directory.path().join("second-session")).unwrap();
     // Give this session a project snapshot and independent outgoing editor state.
     projects::save_workspace_for_session(&saved.path, &saved.state.unwrap(), &ws.store).unwrap();
-    // Switching projects must also preserve a shelf already full of unsaved notes.
+    // Older closed drafts migrate to ordinary loose tabs.
     for n in 0..50 {
+        ws.new_buffer().unwrap();
         let active = ws.active;
         ws.open[active].page.text = format!("older shelved note {n}");
         ws.edit(active, "").unwrap();
-        ws.close(active).unwrap();
     }
+    let mut legacy = ws.view();
+    legacy.closed.extend(legacy.open.drain(1..));
+    ws.store.save(&ws.editor, legacy).unwrap();
+    drop(ws);
+    let (mut ws, errors) = Workspace::restore(directory.path().join("second-session")).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
     ws.open[0].page.text = "unrelated scratch".into();
     ws.edit(0, "").unwrap();
     let mut app = HeditApp::from_context(&ctx, None, ws, vec![], vec![]);
     app.load_project(&ctx, Some(project));
     finish_app_job(&mut app, &ctx);
     assert!(app.error.is_none(), "{:?}", app.error);
-    assert_eq!(app.workspace.closed.len(), 51);
+    assert!(app.workspace.closed.is_empty());
+    for n in 0..50 {
+        assert!(app
+            .workspace
+            .open
+            .iter()
+            .any(|b| b.page.text == format!("older shelved note {n}")));
+    }
     app.workspace.checkpoint().unwrap();
     assert!(app.active().page.text.contains("unsaved λ"));
     assert!(app.active().view.pinned);
     assert_eq!(app.active().view.head, 8);
     assert_eq!(app.panes.mode, 1);
     assert_eq!(app.workspace.folders.len(), 1);
-    let closed = app
+    assert!(app
         .workspace
-        .closed
+        .open
         .iter()
-        .find(|v| v.name.contains("unrelated"))
-        .unwrap();
-    assert_eq!(
-        app.workspace
-            .editor
-            .get(closed.id)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .text(1024)
-            .unwrap(),
-        "unrelated scratch"
-    );
+        .any(|b| b.page.text == "unrelated scratch"));
+    drop(app);
+    let (ws, errors) = Workspace::restore(directory.path().join("second-session")).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(ws.open.iter().any(|b| b.page.text == "unrelated scratch"));
+    assert!(ws.open[ws.active].page.text.contains("unsaved \u{03bb}"));
 }
 
 #[test]
@@ -270,6 +326,12 @@ fn switching_projects_checkpoints_untitled_drafts_before_loading_the_next_projec
         app.quality.project_path,
         Some(second.canonicalize().unwrap())
     );
+    assert!(app.workspace.closed.is_empty());
+    assert!(!app
+        .workspace
+        .open
+        .iter()
+        .any(|b| b.page.text == "draft from the first project"));
     let state = projects::open_project_for_session(&first, &app.workspace.store)
         .unwrap()
         .state
@@ -499,7 +561,7 @@ fn explorer_file_actions_leave_the_active_recovery_directory_in_place() {
 }
 
 #[test]
-fn deleting_a_folder_confirms_and_preserves_open_and_shelved_buffers() {
+fn deleting_a_folder_confirms_and_preserves_open_drafts_without_reviving_closed_files() {
     let directory = tempfile::tempdir().unwrap();
     let session = directory.path().join("session");
     let folder = directory.path().join("project");
@@ -512,7 +574,7 @@ fn deleting_a_folder_confirms_and_preserves_open_and_shelved_buffers() {
     let (ws, _) = Workspace::restore(session.clone()).unwrap();
     let ctx = egui::Context::default();
     let mut app = HeditApp::from_context(&ctx, None, ws, vec![], vec![]);
-    app.open(&ctx, Some(closed));
+    app.open(&ctx, Some(closed.clone()));
     finish_app_job(&mut app, &ctx);
     app.workspace.close(app.workspace.active).unwrap();
     app.open(&ctx, Some(open));
@@ -545,8 +607,10 @@ fn deleting_a_folder_confirms_and_preserves_open_and_shelved_buffers() {
     let (mut ws, errors) = Workspace::restore(session).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(ws.open[ws.active].page.text, "unsaved work");
-    ws.reopen().unwrap();
-    assert_eq!(ws.open[ws.active].page.text, "closed file on disk");
+    assert!(ws.closed.is_empty());
+    assert!(ws.reopen().is_err() || ws.recently_closed.is_empty());
+    assert_eq!(ws.open[ws.active].page.text, "unsaved work");
+    assert!(!closed.exists());
 }
 
 #[cfg(unix)]
@@ -584,12 +648,11 @@ fn rename_through_symlinked_parent_retargets_folder_and_open_and_closed_buffers(
         Some(renamed.join("open.txt").as_path())
     );
     assert_eq!(Path::new(&app.workspace.folders[0].path), renamed);
-    assert!(app.workspace.closed.iter().any(|view| view.id == closed_id));
-    let closed = app.workspace.editor.get(closed_id).unwrap();
-    assert_eq!(
-        closed.lock().unwrap().info().path.as_deref().map(Path::new),
-        Some(renamed.join("closed.txt").as_path())
-    );
+    assert!(app.workspace.editor.get(closed_id).is_err());
+    assert_eq!(app.workspace.recently_closed, [renamed.join("closed.txt")]);
+    app.execute(&ctx, Command::Reopen);
+    finish_app_job(&mut app, &ctx);
+    assert_eq!(app.active().page.text, "closed text");
     assert!(!root.exists());
 }
 

@@ -40,9 +40,13 @@ fn builtin_themes_are_readable_and_drive_native_controls() {
             "{} dark flag",
             theme.name
         );
-        // Hovered and open menu entries stand out from menus and the menu bar.
+        // Hovered entries stand out on menus, the menu bar and the sidebar.
         let hover = theme.hover();
-        for (name, fill) in [("surface", theme.surface), ("panel", theme.panel)] {
+        for (name, fill) in [
+            ("surface", theme.surface),
+            ("panel", theme.panel),
+            ("elevated", theme.elevated),
+        ] {
             assert!(
                 Theme::contrast(hover, fill) >= 1.2,
                 "{} hover on {name}",

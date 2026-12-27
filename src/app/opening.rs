@@ -12,27 +12,6 @@ pub(super) struct Position {
     pub cursor: usize,
 }
 
-/// Convert a document byte offset only when it is present in this UTF-8 page.
-pub(super) fn page_cursor(page: &Page, offset: u64) -> Result<usize, String> {
-    offset
-        .checked_sub(page.start)
-        .and_then(|offset| usize::try_from(offset).ok())
-        .and_then(|offset| page.text.get(..offset))
-        .map(|prefix| prefix.chars().count())
-        .ok_or_else(|| "The requested position is outside the readable text on this page.".into())
-}
-
-pub(super) fn page_at_location(
-    document: &mut Document,
-    line: u64,
-    column: u64,
-) -> Result<(Page, usize), String> {
-    let offset = document.location_offset(line, column)?;
-    let page = document.page(offset.saturating_sub(4096))?;
-    let cursor = page_cursor(&page, offset)?;
-    Ok((page, cursor))
-}
-
 pub(super) fn read_reopened(
     editor: &hedit::Editor,
     id: u64,
@@ -58,7 +37,7 @@ pub(super) fn read_reopened(
         doc.load_remote_content()?;
     }
     let (page, position) = if let Some((line, column)) = location {
-        let (page, cursor) = page_at_location(&mut doc, line, column)?;
+        let (page, cursor) = doc.page_at_location(line, column)?;
         (
             page,
             Some(Position {
@@ -177,6 +156,7 @@ pub(super) struct Opens {
     rx: Receiver<Completed>,
     visible: HashMap<u64, VisibleOpen>,
     reopening: HashMap<u64, u64>,
+    reopening_paths: HashMap<u64, PathBuf>,
 }
 impl Default for Opens {
     fn default() -> Self {
@@ -192,6 +172,7 @@ impl Default for Opens {
             rx,
             visible: HashMap::new(),
             reopening: HashMap::new(),
+            reopening_paths: HashMap::new(),
         }
     }
 }
@@ -222,6 +203,7 @@ impl Opens {
         self.ready.clear();
         self.visible.clear();
         self.reopening.clear();
+        self.reopening_paths.clear();
     }
     pub(super) fn pump(&mut self, ctx: &egui::Context) {
         while let Ok(completed) = self.rx.try_recv() {
@@ -261,6 +243,7 @@ impl Opens {
         // It still occupies a pending slot until it is ready to apply.
         self.visible.remove(&request.id);
         self.reopening.remove(&request.id);
+        self.reopening_paths.remove(&request.id);
     }
 
     fn wants_focus(&self, request: &Request, app: &HeditApp) -> bool {
@@ -320,8 +303,39 @@ impl HeditApp {
         self.opens.pump(ctx);
         ctx.request_repaint_after(Duration::from_millis(150));
     }
+    pub(super) fn last_closed(&self) -> Option<usize> {
+        self.workspace
+            .recently_closed
+            .iter()
+            .rposition(|path| !self.opens.reopening_paths.values().any(|p| p == path))
+            .map(|i| self.workspace.closed.len() + i)
+            .or_else(|| {
+                self.workspace
+                    .closed
+                    .iter()
+                    .rposition(|v| !self.opens.reopening(v.id))
+            })
+    }
     pub(super) fn reopen_closed(&mut self, ctx: &egui::Context, index: usize) -> bool {
-        self.queue_reopen(ctx, index, false)
+        let Some(recent) = index.checked_sub(self.workspace.closed.len()) else {
+            return self.queue_reopen(ctx, index, false);
+        };
+        let Some(path) = self.workspace.recently_closed.get(recent).cloned() else {
+            return false;
+        };
+        if self.closing
+            || !self.opens.room()
+            || self.opens.reopening_paths.values().any(|p| *p == path)
+        {
+            return false;
+        }
+        let before = self.opens.latest;
+        self.open_existing(ctx, path.clone());
+        if self.opens.latest == before {
+            return false;
+        }
+        self.opens.reopening_paths.insert(self.opens.latest, path);
+        true
     }
     pub(super) fn queue_reopen(
         &mut self,
@@ -393,13 +407,17 @@ impl HeditApp {
                             String::new()
                         }
                     );
+                    let reserve =
+                        controls::action_width(ui, "Cancel opening") + ui.spacing().item_spacing.x;
                     ui.add_sized(
-                        [(ui.available_width() - 125.0).max(20.0), 20.0],
+                        [
+                            (ui.available_width() - reserve).max(0.0),
+                            ui.spacing().interact_size.y,
+                        ],
                         egui::Label::new(text).truncate(),
                     )
                     .on_hover_text(&label);
-                    cancel = ui
-                        .small_button("Cancel opening")
+                    cancel = controls::secondary_button(ui, "Cancel opening", true)
                         .on_hover_text("Esc after dismissing menus or dialogs")
                         .clicked();
                 });
@@ -624,6 +642,37 @@ mod tests {
     }
 
     #[test]
+    fn long_open_label_leaves_cancel_reachable_on_a_narrow_window() {
+        use crate::app::tests::{click_at, frame_size, text_rect};
+        let (_directory, ctx, mut app) = app();
+        app.settings.ui_font_size = 20.0;
+        app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+        let size = egui::vec2(440.0, 360.0);
+        app.opens.visible.insert(
+            1,
+            VisibleOpen {
+                label: "long-path/".repeat(40),
+                started: Instant::now() - Duration::from_secs(1),
+                forwarded: false,
+            },
+        );
+        for _ in 0..3 {
+            frame_size(&ctx, &mut app, vec![], size);
+        }
+        let output = frame_size(&ctx, &mut app, vec![], size);
+        let cancel = output
+            .shapes
+            .iter()
+            .find_map(|s| {
+                text_rect(&s.shape, "Cancel opening")
+                    .filter(|r| s.clip_rect.contains_rect(*r) && r.right() <= size.x)
+            })
+            .expect("cancel must stay fully visible");
+        click_at(&ctx, &mut app, cancel.center(), size);
+        assert!(app.opens.visible.is_empty());
+    }
+
+    #[test]
     fn a_concurrent_open_still_jumps_to_the_requested_location_in_the_existing_tab() {
         let (directory, ctx, mut app) = app();
         let path = directory.path().canonicalize().unwrap().join("notes.txt");
@@ -672,6 +721,42 @@ mod tests {
         assert_eq!(app.active().page.text, "kept typing 🦀");
         assert!(app.workspace.open.iter().any(|b| b.view.id == id));
     }
+    #[test]
+    fn late_large_file_open_preserves_the_other_groups_draft_across_restart() {
+        let (dir, ctx, mut app) = app();
+        let path = dir.path().join("large.log");
+        std::fs::write(&path, "large file line\n".repeat(200_000)).unwrap();
+        app.split(1);
+        let draft = app.active().view.id;
+        let id = app.workspace.editor.id();
+        let (tx, rx) = mpsc::channel();
+        app.read_open(&ctx, "large.log".into(), move || {
+            rx.recv().unwrap();
+            let mut doc = Document::open(id, &path)?;
+            let (page, _) = doc.page_at_location(1, 1)?;
+            Ok(Action::Add(Box::new(doc), page, None))
+        });
+        app.focus_group(1, false);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![egui::Event::Text("keep me".into())]);
+        tx.send(()).unwrap();
+        finish_app_job(&mut app, &ctx);
+        assert_eq!(app.active().view.id, draft);
+        assert_eq!(app.active().view.head, 7);
+        assert!(app.group_tab_ids(0).contains(&id));
+        assert!(!app.group_tab_ids(1).contains(&id));
+        app.request_quit();
+        crate::app::close_tests::finish_quit(&mut app, &ctx);
+        drop(app);
+        let (workspace, errors) = Workspace::restore(dir.path().join("session")).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(workspace.open[workspace.active].page.text, "keep me");
+        assert_eq!(workspace.open[workspace.active].view.head, 7);
+        let large = workspace.open.iter().find(|b| b.page.info.paged).unwrap();
+        assert!(large.page.text.starts_with("large file line\n"));
+        assert!(large.page.text.len() as u64 <= PAGE_SIZE);
+    }
+
     #[test]
     fn changing_groups_with_identical_document_cursors_does_not_steal_focus() {
         let (_dir, ctx, mut app) = app();

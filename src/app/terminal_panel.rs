@@ -72,8 +72,18 @@ impl TerminalState {
     }
 }
 
-pub(super) fn input_id() -> egui::Id {
-    egui::Id::unique("integrated-terminal-input")
+fn surface_id(tab: u64) -> egui::Id {
+    egui::Id::unique(("integrated-terminal-input", tab))
+}
+
+impl TerminalState {
+    pub(super) fn input_id(&self) -> egui::Id {
+        #[cfg(feature = "terminal")]
+        if let Some(tab) = self.tabs.get(self.active) {
+            return surface_id(tab.id);
+        }
+        surface_id(0)
+    }
 }
 
 impl HeditApp {
@@ -228,8 +238,7 @@ impl HeditApp {
                 (!inherited).then(|| TerminalColors::from_theme(&self.theme));
         }
         if (self.settings.terminal_font.is_some() || self.settings.terminal_colors.is_some())
-            && ui
-                .small_button("Reset terminal appearance")
+            && controls::compact_button(ui, "Reset terminal appearance")
                 .on_hover_text(
                     "Use the app font and colors; keep terminal sessions and enablement.",
                 )
@@ -341,12 +350,12 @@ impl HeditApp {
         if !cfg!(feature = "terminal") {
             ui.label("This build does not include terminal support. Use a build with the terminal feature to enable it.");
         }
-        if ui
-            .add_enabled(
-                self.settings.terminal_enabled && cfg!(feature = "terminal"),
-                egui::Button::new("Open terminal"),
-            )
-            .clicked()
+        if controls::secondary_button(
+            ui,
+            "Open terminal",
+            self.settings.terminal_enabled && cfg!(feature = "terminal"),
+        )
+        .clicked()
         {
             self.preferences_open = false;
             self.focus_terminal_command(ui.ctx());
@@ -372,18 +381,28 @@ impl HeditApp {
             return;
         }
         let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::unique("terminal-onboarding")).show(ctx, |ui| {
-            ui.set_max_width(440.0);
-            ui.heading("An optional terminal for your projects");
-            ui.label(self.terminal_shell_location());
-            ui.weak("The integrated terminal is powered by Ghostty.");
-            ui.add_space(8.0);
-            ui.label("It starts disabled. If you enable it, a shell starts only when you open the panel from Tools → Toggle terminal.");
-            ui.weak("You can change this anytime in Settings → Terminal.");
+        let dialog = egui::Id::unique("terminal-onboarding");
+        let modal = egui::Modal::new(dialog).show(ctx, |ui| {
+            let title = "An optional terminal for your projects";
+            ui.set_width((ctx.content_rect().width() - 40.0).clamp(0.0, 440.0));
+            egui::ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.55)
+                .show(ui, |ui| {
+                    controls::dialog_heading(ui, title);
+                    ui.label(self.terminal_shell_location());
+                    ui.weak("The integrated terminal is powered by Ghostty.");
+                    ui.add_space(8.0);
+                    ui.label("It starts disabled. If you enable it, a shell starts only when you open the panel from Tools → Toggle terminal.");
+                    ui.weak("You can change this anytime in Settings → Terminal.");
+                });
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.button("Keep disabled").clicked() { choice = Some(false); }
-                if ui.button("Enable terminal").clicked() { choice = Some(true); }
+            ui.horizontal_wrapped(|ui| {
+                if controls::primary_button(ui, &self.theme, "Keep disabled", true).clicked() {
+                    choice = Some(false);
+                }
+                if controls::secondary_button(ui, "Enable terminal", true).clicked() {
+                    choice = Some(true);
+                }
             });
         });
         if modal.should_close() {
@@ -409,7 +428,7 @@ impl HeditApp {
         {
             if self.visible_panel() == Some(Panel::Terminal) {
                 self.hide_panel();
-                ctx.memory_mut(|m| m.surrender_focus(input_id()));
+                ctx.memory_mut(|m| m.surrender_focus(self.terminal.input_id()));
                 return;
             }
             if self.terminal.tabs.is_empty() {
@@ -514,6 +533,7 @@ impl HeditApp {
             if index >= self.terminal.tabs.len() {
                 return;
             }
+            let previous = self.terminal.input_id();
             self.terminal.tabs.remove(index);
             self.terminal.dragged_tab = None;
             if index < self.terminal.active {
@@ -526,7 +546,10 @@ impl HeditApp {
             self.terminal.binding_prefix = None;
             if self.terminal.tabs.is_empty() {
                 self.close_terminal_panel();
-                ctx.memory_mut(|m| m.surrender_focus(input_id()));
+                ctx.memory_mut(|m| m.surrender_focus(previous));
+            } else if previous != self.terminal.input_id() && ctx.memory(|m| m.has_focus(previous))
+            {
+                self.terminal.focus = true;
             }
         }
         #[cfg(not(feature = "terminal"))]
@@ -619,7 +642,9 @@ impl HeditApp {
         // Escape/Tab/arrows in the terminal on the first frame after opening it.
         let visible = self.visible_panel() == Some(Panel::Terminal);
         if visible
-            && ctx.memory(|m| m.had_focus_last_frame(input_id()) && m.focused().is_none())
+            && ctx.memory(|m| {
+                m.had_focus_last_frame(self.terminal.input_id()) && m.focused().is_none()
+            })
             && ctx.input(|i| {
                 i.key_pressed(Key::Escape)
                     || i.key_pressed(Key::Tab)
@@ -629,14 +654,14 @@ impl HeditApp {
                     || i.key_pressed(Key::ArrowRight)
             })
         {
-            ctx.memory_mut(|m| m.request_focus(input_id()));
+            ctx.memory_mut(|m| m.request_focus(self.terminal.input_id()));
         }
         if !visible
             || self.preferences_open
             || self.palette
             || self.open_menu.is_some()
             || self.source_control.prompt.is_some()
-            || !ctx.memory(|m| m.has_focus(input_id()))
+            || !ctx.memory(|m| m.has_focus(self.terminal.input_id()))
         {
             return false;
         }
@@ -953,7 +978,8 @@ mod surface {
                 .as_ref()
                 .and_then(|colors| colors.ansi);
             ui.spacing_mut().item_spacing.y = 0.0;
-            let actions = tabs::bar(ui, &mut self.terminal, &self.theme);
+            let shortcut = self.shortcut_text(Command::NewTerminal);
+            let actions = tabs::bar(ui, &mut self.terminal, &self.theme, &shortcut);
             if actions.new {
                 self.new_terminal(ctx);
             }
@@ -1010,7 +1036,7 @@ mod surface {
                             },
                         );
                     });
-                if ctx.memory(|m| m.has_focus(input_id())) {
+                if ctx.memory(|m| m.has_focus(surface_id(tab.id))) {
                     self.focus_editor = false;
                 }
             }
@@ -1063,7 +1089,6 @@ mod surface {
             palette,
         } = style;
         let ctx = ui.ctx().clone();
-        let session = &mut tab.session;
         let font_size = font.size;
         let cell = ui.fonts_mut(|f| {
             egui::vec2(
@@ -1075,14 +1100,36 @@ mod surface {
         let cols = (available.x / cell.x).floor().clamp(2.0, 500.0) as u16;
         let rows = (available.y / cell.y).floor().clamp(1.0, 300.0) as u16;
         let (rect, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-        let response = ui.interact(rect, input_id(), egui::Sense::click_and_drag());
+        let response = ui.interact(rect, surface_id(tab.id), egui::Sense::click_and_drag());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Terminal, ui.is_enabled(), tabs::title(tab))
+        });
         if std::mem::take(focus) || response.clicked() || response.drag_started() {
             response.request_focus();
         }
         if response.has_focus() {
+            #[cfg(not(target_os = "linux"))]
+            ctx.accesskit_node_builder(response.id, |node| {
+                node.set_live(egui::accesskit::Live::Polite);
+            });
+            #[cfg(target_os = "linux")]
+            if ctx.has_accesskit_node(response.id) {
+                // Orca reads the current line on first terminal focus. Expose
+                // only the same public title that labels the selected tab.
+                let title = ui.fonts_mut(|fonts| {
+                    fonts.layout_no_wrap(tabs::title(tab), font.clone(), theme.text.color())
+                });
+                egui::text_selection::accesskit_text::update_accesskit_for_text_widget(
+                    &ctx,
+                    response.id,
+                    Some(egui::text::CCursorRange::one(Default::default())),
+                    egui::emath::TSTransform::from_translation(rect.min.to_vec2()),
+                    &title,
+                );
+            }
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
-                    input_id(),
+                    response.id,
                     egui::EventFilter {
                         tab: true,
                         horizontal_arrows: true,
@@ -1095,6 +1142,7 @@ mod surface {
         if !response.has_focus() {
             tab.preedit.clear();
         }
+        let session = &mut tab.session;
         let scale = ctx.pixels_per_point();
         if let Err(error) =
             session.resize(cols, rows, (cell.x * scale) as u32, (cell.y * scale) as u32)

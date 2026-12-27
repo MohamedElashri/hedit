@@ -42,6 +42,49 @@ fn show_picked_manifest(app: &mut HeditApp, source: &Path, config: &Path) {
 }
 
 #[test]
+fn narrow_extension_reset_review_keeps_cancel_focused() {
+    use crate::app::tests::{key, run_pass, text_rect};
+    let ctx = egui::Context::default();
+    hedit::ui_style::apply(&ctx, 20.0, hedit::ui_style::Density::Comfortable);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 360.0));
+    let mut review = Review::ResetResourceApprovals;
+    let theme = Theme::default();
+    let mut draw = |events| {
+        let mut choice = None;
+        let output = run_pass(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| {
+                let shown = egui::Modal::new(egui::Id::unique("review-extension-test"))
+                    .show(ctx, |ui| review.show(ui, true, &theme));
+                if shown.inner.is_some() {
+                    choice = shown.inner;
+                }
+            },
+        );
+        (output, choice)
+    };
+    for _ in 0..3 {
+        assert!(draw(vec![]).1.is_none());
+    }
+    let (out, _) = draw(vec![]);
+    for label in ["Cancel", "Reset resource approvals"] {
+        assert!(
+            out.shapes.iter().any(|s| text_rect(&s.shape, label)
+                .is_some_and(|r| screen.contains_rect(r) && s.clip_rect.contains_rect(r))),
+            "{label} is clipped"
+        );
+    }
+    let (_, choice) = draw(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+    assert!(matches!(choice, Some(ReviewChoice::Cancel)));
+}
+
+#[test]
 #[ignore = "requires building hedit with HEDIT_BUNDLED_PDF"]
 fn settings_installs_and_uninstalls_the_bundled_viewer() {
     let config = tempfile::tempdir().unwrap();

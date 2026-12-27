@@ -39,10 +39,22 @@ pub(super) fn parse(value: &str) -> Result<Vec<KeyboardShortcut>, String> {
     Ok(keys)
 }
 
-/// The first key pressed this frame, with the modifiers it was pressed with.
-fn pressed(ctx: &egui::Context) -> Option<(Key, Modifiers)> {
+/// Physical modifier events can arrive separately between shortcut strokes.
+pub(super) fn pressed(ctx: &egui::Context) -> Option<(Key, Modifiers)> {
     ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
+            egui::Event::Key {
+                key:
+                    Key::ControlLeft
+                    | Key::ControlRight
+                    | Key::ShiftLeft
+                    | Key::ShiftRight
+                    | Key::AltLeft
+                    | Key::AltRight
+                    | Key::SuperLeft
+                    | Key::SuperRight,
+                ..
+            } => None,
             egui::Event::Key {
                 key,
                 pressed: true,

@@ -58,6 +58,9 @@ fn pieces(text: &str, old: Option<Previous<'_>>) -> Vec<(Range<usize>, Option<us
         let target = (start + BLOCK_BYTES).min(end);
         let next = if target == end {
             end
+        } else if let Some(n) = memchr::memrchr(b'\n', &text.as_bytes()[start..target]) {
+            // End before a long paragraph so edits above it reuse its shaped rows.
+            start + n + 1
         } else {
             memchr::memchr(b'\n', &text.as_bytes()[target..end]).map_or(end, |n| target + n + 1)
         };
@@ -101,7 +104,7 @@ pub(super) fn layout(
     use super::super::bidi_view::{apply, BidiRows};
     let ranges = pieces(&job.text, old);
     if ranges.len() == 1 {
-        let galley = fonts.layout_job(job);
+        let galley = fonts.layout_editor_block(job);
         let (galley, bidi) = apply(fonts, galley, base);
         let block = Block {
             bytes: 0..galley.job.text.len(),
@@ -138,7 +141,7 @@ pub(super) fn layout(
                 center_text_in_line_height: job.center_text_in_line_height,
                 keep_trailing_whitespace: job.keep_trailing_whitespace,
             };
-            let galley = fonts.layout_job(mini);
+            let galley = fonts.layout_editor_block(mini);
             apply(fonts, galley, base)
         };
         if !dirs.is_empty() || bidi.any() {
@@ -179,6 +182,26 @@ mod tests {
             &Theme::default(),
             None,
         )
+    }
+
+    #[test]
+    fn editing_a_short_line_reuses_the_long_paragraph_below_it() {
+        let paragraph = "word ".repeat(BLOCK_BYTES);
+        let source = format!("header\n{paragraph}");
+        let ctx = egui::Context::default();
+        crate::app::tests::run_pass(&ctx, Default::default(), |ctx| {
+            ctx.fonts_mut(|fonts| {
+                let (first, _, blocks) = layout(fonts, code(&source), Base::Ltr, None);
+                let edited = format!("x\n{paragraph}");
+                let (next, _, _) = layout(fonts, code(&edited), Base::Ltr, Some((&first, &blocks)));
+                assert_eq!(next.rows.len(), 2);
+                assert_eq!(next.rows[0].text(), "x");
+                assert!(next.rows[0].ends_with_newline);
+                assert_eq!(next.rows[1].text(), paragraph);
+                assert!(Arc::ptr_eq(&first.rows[1].row, &next.rows[1].row));
+                assert_eq!(next.end().index.0, edited.len());
+            })
+        });
     }
 
     #[test]

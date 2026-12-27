@@ -143,6 +143,30 @@ impl HeditApp {
         }
     }
 
+    /// Capture the current tab set before the foreground operation starts.
+    /// Its worker waits for older writes, then checks the session before
+    /// modifying the filesystem or applying a reviewed refactor.
+    pub(super) fn preflight_checkpoint(
+        &self,
+    ) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+        let previous = self.checkpoint_worker.clone();
+        let store = self.workspace.store.clone();
+        let editor = self.workspace.editor.clone();
+        let remote = self.workspace.remote.clone();
+        let view = self.session_view();
+        let metadata = remote.as_ref().map(|_| self.workspace.remote_view());
+        move || {
+            if let Some(worker) = previous {
+                worker.wait();
+            }
+            if let (Some(remote), Some(metadata)) = (remote, metadata) {
+                remote.metadata(Some(metadata?)).map(|_| ())
+            } else {
+                store.save(&editor, view)
+            }
+        }
+    }
+
     pub(super) fn checkpoint_job(
         &mut self,
         ctx: &egui::Context,

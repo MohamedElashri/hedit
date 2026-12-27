@@ -98,16 +98,25 @@ impl HeditApp {
         }
         let mut action = None;
         let width = (self.settings.ui_font_size + 23.0).max(48.0);
+        let side = icons::navigation_size(root);
+        // Give up gaps before shrinking a hit target. Scroll if all five cannot fit.
+        let gap = ((root.available_height() - 5.0 * side) / 6.0)
+            .max(0.0)
+            .floor();
         egui::Panel::left("activity-bar")
+            .show_separator_line(false)
             .exact_size(width)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(self.theme.panel.color())
-                    .inner_margin(egui::Margin::symmetric(6, 6)),
+                    .inner_margin(egui::Margin::symmetric(6, gap.min(6.0) as i8)),
             )
             .show(root, |ui| {
-                ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(gap);
+                let height = ui.available_height();
+                let actions = |ui: &mut egui::Ui| {
+                    let start = ui.cursor().top();
                     if icons::navigation(
                         ui,
                         Icon::Files,
@@ -174,8 +183,7 @@ impl HeditApp {
                     {
                         action = Some(Action::Sidebar(Sidebar::Remote));
                     }
-                });
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    ui.add_space((height - side - (ui.cursor().top() - start)).max(0.0));
                     let settings = ui
                         .add_enabled_ui(self.command_enabled(Command::Settings), |ui| {
                             icons::navigation(ui, Icon::Settings, "Settings", false)
@@ -185,7 +193,11 @@ impl HeditApp {
                         overlays::record_opener(&settings, overlays::Overlay::Preferences);
                         action = Some(Action::Command(Command::Settings));
                     }
-                });
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt("activity-actions")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| ui.vertical_centered(actions));
             });
         match action {
             Some(Action::Sidebar(sidebar)) => {
@@ -278,12 +290,40 @@ mod tests {
             .iter()
             .find_map(|s| match &s.shape {
                 egui::Shape::Mesh(m) if icon.matches_texture(ctx, m.texture_id) => {
-                    Some(m.calc_bounds())
+                    let bounds = m.calc_bounds();
+                    (bounds.center().x < 48.0 && s.clip_rect.contains_rect(bounds))
+                        .then_some(bounds)
                 }
                 _ => None,
             })
             .expect("visible activity action")
     }
+    #[test]
+    fn short_activity_bar_preserves_separate_targets_at_large_ui_sizes() {
+        let (_dir, ctx, mut app) = app();
+        app.settings.ui_font_size = 20.0;
+        app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+        let size = egui::vec2(440.0, 360.0);
+        for _ in 0..3 {
+            frame_size(&ctx, &mut app, vec![], size);
+        }
+        let out = frame_size(&ctx, &mut app, vec![], size);
+        let centers = [
+            Icon::Files,
+            Icon::SourceControl,
+            Icon::Search,
+            Icon::Remote,
+            Icon::Settings,
+        ]
+        .map(|symbol| icon(&out, &ctx, symbol).center());
+        for pair in centers.windows(2) {
+            assert!(pair[1].y - pair[0].y >= 36.0, "{centers:?}");
+        }
+        click_at(&ctx, &mut app, centers[4], size);
+        assert!(app.preferences_open);
+        assert_ne!(app.sidebar, Sidebar::Remote);
+    }
+
     #[test]
     fn activity_navigation_preserves_documents_and_sidebar_state() {
         let (_dir, ctx, mut app) = app();

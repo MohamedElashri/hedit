@@ -58,144 +58,105 @@ pub fn update_accesskit_for_text_widget(
         return;
     };
 
+    let mut runs = Vec::with_capacity(galley.rows.len());
     let mut prev_row_ended_with_newline = true;
 
     for (row_index, row) in galley.rows.iter().enumerate() {
-        let glyph_count = row.glyphs.len();
-        let mut value = String::with_capacity(glyph_count);
-        let mut character_lengths = Vec::<u8>::with_capacity(glyph_count);
-        let mut character_positions = Vec::<f32>::with_capacity(glyph_count);
-        let mut character_widths = Vec::<f32>::with_capacity(glyph_count);
-        let mut word_starts = Vec::<usize>::new();
-        // For soft-wrapped continuation rows, treat the start as a word
-        // boundary so the first word character gets a `word_starts` entry.
-        // Paragraph-starting runs (first row or after a newline) get an
-        // implicit word start from AccessKit, so they don't need this.
+        let total_chars = row.char_count_including_newline().0;
+        // An empty row still needs a text run for the caret.
+        let num_chunks = total_chars.div_ceil(MAX_CHARS_PER_TEXT_RUN).max(1);
+        let row_id = parent_id.with(row_index);
+        let row_rect = row.rect_without_leading_space();
+        // A paragraph start is implicit. Mark a soft-wrapped continuation,
+        // but carry word state across chunks within the same visual row.
         let mut was_at_word_end = !prev_row_ended_with_newline;
 
-        for glyph in &row.glyphs {
-            let is_word_char = is_word_char(glyph.chr);
-            if is_word_char && was_at_word_end {
-                word_starts.push(character_lengths.len());
-            }
-            was_at_word_end = !is_word_char;
-            let old_len = value.len();
-            value.push(glyph.chr);
-            character_lengths.push((value.len() - old_len) as _);
-            character_positions.push(glyph.pos.x - row.pos.x);
-            character_widths.push(glyph.advance_width);
-        }
+        for chunk_idx in 0..num_chunks {
+            let start = chunk_idx * MAX_CHARS_PER_TEXT_RUN;
+            let end = (start + MAX_CHARS_PER_TEXT_RUN).min(total_chars);
+            let len = end - start;
+            let mut value = String::with_capacity(len);
+            let mut lengths = Vec::with_capacity(len);
+            let mut positions = Vec::with_capacity(len);
+            let mut widths = Vec::with_capacity(len);
+            let mut word_starts = Vec::new();
 
-        if row.ends_with_newline {
-            value.push('\n');
-            character_lengths.push(1);
-            character_positions.push(row.size.x);
-            character_widths.push(0.0);
-        }
-
-        let total_chars = character_lengths.len();
-
-        if total_chars <= MAX_CHARS_PER_TEXT_RUN {
-            let run_id = parent_id.with(row_index).with(0usize);
-            ctx.register_accesskit_parent(run_id, parent_id);
-
-            ctx.accesskit_node_builder(run_id, |builder| {
-                builder.set_role(accesskit::Role::TextRun);
-                builder.set_text_direction(accesskit::TextDirection::LeftToRight);
-                // TODO(mwcampbell): Set more node fields for the row
-                // once AccessKit adapters expose text formatting info.
-
-                let rect = global_from_galley * row.rect_without_leading_space();
-                builder.set_bounds(accesskit::Rect {
-                    x0: rect.min.x.into(),
-                    y0: rect.min.y.into(),
-                    x1: rect.max.x.into(),
-                    y1: rect.max.y.into(),
-                });
-                builder.set_value(value);
-                builder.set_character_lengths(character_lengths);
-
-                let pos_offset = character_positions.first().copied().unwrap_or(0.0);
-                for p in &mut character_positions {
-                    *p -= pos_offset;
+            // Build each run directly. Filtering all word starts on the row
+            // once per run would be quadratic on long lines of short words.
+            for glyph in &row.glyphs[start..end.min(row.glyphs.len())] {
+                let word_char = is_word_char(glyph.chr);
+                if word_char && was_at_word_end {
+                    word_starts.push(lengths.len() as u8);
                 }
-                builder.set_character_positions(character_positions);
-                builder.set_character_widths(character_widths);
-
-                let chunk_word_starts: Vec<u8> = word_starts.iter().map(|&ws| ws as u8).collect();
-                builder.set_word_starts(chunk_word_starts);
-            });
-        } else {
-            let num_chunks = total_chars.div_ceil(MAX_CHARS_PER_TEXT_RUN);
-            let mut byte_offset = 0usize;
-
-            for chunk_idx in 0..num_chunks {
-                let char_start = chunk_idx * MAX_CHARS_PER_TEXT_RUN;
-                let char_end = (char_start + MAX_CHARS_PER_TEXT_RUN).min(total_chars);
-
-                let byte_start = byte_offset;
-                let chunk_byte_len: usize = character_lengths[char_start..char_end]
-                    .iter()
-                    .map(|&l| l as usize)
-                    .sum();
-                let byte_end = byte_start + chunk_byte_len;
-                byte_offset = byte_end;
-
-                let run_id = parent_id.with(row_index).with(chunk_idx);
-                ctx.register_accesskit_parent(run_id, parent_id);
-
-                ctx.accesskit_node_builder(run_id, |builder| {
-                    builder.set_role(accesskit::Role::TextRun);
-                    builder.set_text_direction(accesskit::TextDirection::LeftToRight);
-                    // TODO(mwcampbell): Set more node fields for the row
-                    // once AccessKit adapters expose text formatting info.
-
-                    if chunk_idx > 0 {
-                        let prev_id = parent_id.with(row_index).with(chunk_idx - 1);
-                        builder.set_previous_on_line(prev_id.accesskit_id());
-                    }
-                    if chunk_idx + 1 < num_chunks {
-                        let next_id = parent_id.with(row_index).with(chunk_idx + 1);
-                        builder.set_next_on_line(next_id.accesskit_id());
-                    }
-
-                    let row_rect = row.rect_without_leading_space();
-                    let chunk_x0 = row.pos.x + character_positions[char_start];
-                    let chunk_x1 = row.pos.x
-                        + character_positions[char_end - 1]
-                        + character_widths[char_end - 1];
-                    let chunk_rect = emath::Rect::from_min_max(
-                        emath::pos2(chunk_x0, row_rect.min.y),
-                        emath::pos2(chunk_x1, row_rect.max.y),
-                    );
-                    let rect = global_from_galley * chunk_rect;
-                    builder.set_bounds(accesskit::Rect {
-                        x0: rect.min.x.into(),
-                        y0: rect.min.y.into(),
-                        x1: rect.max.x.into(),
-                        y1: rect.max.y.into(),
-                    });
-                    builder.set_value(value[byte_start..byte_end].to_owned());
-                    builder.set_character_lengths(character_lengths[char_start..char_end].to_vec());
-
-                    let pos_offset = character_positions[char_start];
-                    let chunk_positions: Vec<f32> = character_positions[char_start..char_end]
-                        .iter()
-                        .map(|&p| p - pos_offset)
-                        .collect();
-                    builder.set_character_positions(chunk_positions);
-                    builder.set_character_widths(character_widths[char_start..char_end].to_vec());
-
-                    let chunk_word_starts: Vec<u8> = word_starts
-                        .iter()
-                        .filter(|&&ws| ws >= char_start && ws < char_end)
-                        .map(|&ws| (ws - char_start) as u8)
-                        .collect();
-                    builder.set_word_starts(chunk_word_starts);
-                });
+                was_at_word_end = !word_char;
+                value.push(glyph.chr);
+                lengths.push(glyph.chr.len_utf8() as u8);
+                positions.push(glyph.pos.x - row.pos.x);
+                widths.push(glyph.advance_width);
             }
+            if end > row.glyphs.len() {
+                value.push('\n');
+                lengths.push(1);
+                positions.push(row.size.x);
+                widths.push(0.0);
+            }
+
+            let mut builder = accesskit::Node::new(accesskit::Role::TextRun);
+            builder.set_text_direction(accesskit::TextDirection::LeftToRight);
+            if chunk_idx > 0 {
+                builder.set_previous_on_line(row_id.with(chunk_idx - 1).accesskit_id());
+            }
+            if chunk_idx + 1 < num_chunks {
+                builder.set_next_on_line(row_id.with(chunk_idx + 1).accesskit_id());
+            }
+
+            let mut rect = row_rect;
+            if num_chunks > 1 {
+                rect.min.x = row.pos.x + positions[0];
+                rect.max.x = row.pos.x + positions[len - 1] + widths[len - 1];
+            }
+            let rect = global_from_galley * rect;
+            builder.set_bounds(accesskit::Rect {
+                x0: rect.min.x.into(),
+                y0: rect.min.y.into(),
+                x1: rect.max.x.into(),
+                y1: rect.max.y.into(),
+            });
+            let origin = positions.first().copied().unwrap_or_default();
+            if origin != 0.0 {
+                for pos in &mut positions {
+                    *pos -= origin;
+                }
+            }
+            builder.set_value(value);
+            builder.set_character_lengths(lengths);
+            builder.set_character_positions(positions);
+            builder.set_character_widths(widths);
+            builder.set_word_starts(word_starts);
+            runs.push((row_id.with(chunk_idx), builder));
         }
 
         prev_row_ended_with_newline = row.ends_with_newline;
     }
+
+    ctx.pass_state_mut(|pass| {
+        let Some(state) = &mut pass.accesskit_state else {
+            return;
+        };
+        let Some(parent) = state.nodes.get_mut(&parent_id) else {
+            return;
+        };
+        state.run_index.reserve(runs.len());
+        state.text_runs.reserve(runs.len());
+        for (id, node) in runs {
+            let index = state.text_runs.len();
+            let slot = *state.run_index.entry(id).or_insert(index);
+            if slot == index {
+                parent.push_child(id.accesskit_id());
+                state.text_runs.push((id.accesskit_id(), node));
+            } else {
+                state.text_runs[slot].1 = node;
+            }
+        }
+    });
 }

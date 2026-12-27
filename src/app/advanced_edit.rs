@@ -216,6 +216,9 @@ impl HeditApp {
                 }
                 egui::Event::Ime(_) if multiple => consumed.push(i),
                 egui::Event::Copy | egui::Event::Cut => {
+                    if self.selection_before_copy(&events[..i]) {
+                        continue;
+                    }
                     let ranges = self.selections();
                     let source = &self.active().page.text;
                     ctx.copy_text(

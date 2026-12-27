@@ -210,16 +210,15 @@ egui CPU-frame measurements have separate tests. See the
 [broker validation guide](plugin-broker.md#external-tools-and-validation) for
 scope and reproduction commands.
 
-Phase profiling is available with `hedit plugin test MANIFEST FIXTURES --timings`
-and under Recent Lua activity in the extension manager. Samples contain only a
-fixed phase name, elapsed microseconds, and count. Host authorization, request
-encoding, process launch, request delivery, response transport, validation,
-proposal preparation, commit, and prompt/preview dwell are recorded separately.
-The worker's evaluation time is explicitly a worker-reported measurement; it is
-bounded and never used to establish authority, enforce a deadline, or accept a
-result. Transport includes worker execution and process exit, so phases are not
-an additive wall-time partition. Collection uses fixed atomic counters and does
-not write files or acquire a lock on the UI thread.
+View operation timings with `hedit plugin test MANIFEST FIXTURES --timings`
+or under Recent Lua activity in the extension manager. Each sample has a fixed
+operation name, elapsed microseconds, and count. Timings cover host authorization,
+request encoding, process launch, request delivery, response transport,
+validation, proposal preparation, commit, and time spent in prompts and previews.
+The worker reports its own evaluation time as a bounded diagnostic. The host
+establishes authority, enforces deadlines, and validates results independently.
+Measurements overlap because transport includes worker execution and process exit.
+Collection uses fixed atomic counters and keeps file writes and locking off the UI thread.
 
 For CPU frame and allocation evidence from the actual egui frame path:
 

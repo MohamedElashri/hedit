@@ -21,6 +21,27 @@ use host_import::ImportHosts;
 use host_watch::HostWatch;
 use workspace_picker::WorkspacePicker;
 
+// The two SSH pickers use the same path field, action and directory list geometry.
+fn path_width(ui: &egui::Ui) -> f32 {
+    (ui.available_width()
+        - controls::action_width(ui, "Browse")
+        - ui.spacing().item_spacing.x
+        - 2.0 * ui.spacing().button_padding.x)
+        .max(0.0)
+}
+
+fn directory_rows(ui: &egui::Ui) -> (f32, f32) {
+    let row =
+        ui.spacing().interact_size.y.max(
+            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y,
+        );
+    let reserved = 5.0 * (row + ui.spacing().item_spacing.y) + 32.0;
+    (
+        row,
+        (ui.ctx().viewport_rect().height() - reserved).clamp(row, 230.0),
+    )
+}
+
 pub(super) struct MenuStatus<'a> {
     pub host: &'a str,
     pub root: &'a str,
@@ -413,7 +434,7 @@ impl HeditApp {
         let mut advanced = false;
         let shown = egui::Modal::new(egui::Id::unique("ssh-connect-picker")).show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 40.0).clamp(0.0, 460.0));
-            ui.heading("Connect via SSH");
+            controls::dialog_heading(ui, "Connect via SSH");
             let input = crate::app::bidi_view::field(ui, &mut picker.query, |edit| {
                 edit.id(input_id)
                     .hint_text("Hostname, SSH alias, user@host, or workspace path")
@@ -450,6 +471,7 @@ impl HeditApp {
                             ready,
                             egui::Button::new(option.label()).selected(selected).wrap(),
                         );
+                        controls::focus_outline(ui, &row);
                         if selected && (up || down || input.changed()) {
                             row.scroll_to_me(Some(egui::Align::Center));
                         }
@@ -461,9 +483,7 @@ impl HeditApp {
             if let Some(error) = &picker.error {
                 notifications::Kind::Error.inline(ui, &self.theme, error);
             }
-            advanced = ui
-                .add_enabled(ready, egui::Button::new("Connection settings…"))
-                .clicked();
+            advanced = controls::secondary_button(ui, "Connection settings…", ready).clicked();
             if advanced {
                 choice = choices
                     .get(picker.selected)
@@ -827,6 +847,7 @@ impl HeditApp {
             options.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, true, "SSH host options")
             });
+            controls::focus_outline(ui, &options);
             options.on_hover_text("SSH host options");
         });
         let filter = crate::app::bidi_view::prose_field(ui, &mut self.remote_ui.query, |edit| {
@@ -902,12 +923,12 @@ impl HeditApp {
             {
                 notifications::Kind::Warning.inline(ui, &self.theme, &failure.to_string());
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Retry").clicked() {
+                    if controls::secondary_button(ui, "Retry", true).clicked() {
                         if let Some((config, original)) = self.remote_ui.retry.take() {
                             self.launch_remote(ui.ctx(), config, original);
                         }
                     }
-                    if ui.button("SSH Output").clicked() {
+                    if controls::secondary_button(ui, "SSH Output", true).clicked() {
                         self.show_ssh_output();
                     }
                 });
@@ -978,37 +999,30 @@ impl HeditApp {
                     .join(", ");
                 ui.label(format!("Forwarded localhost ports · {ports}"));
             }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        self.remote_ui.pending.is_none() && !connected,
-                        egui::Button::new("Reconnect"),
-                    )
-                    .clicked()
+            ui.horizontal_wrapped(|ui| {
+                if controls::secondary_button(
+                    ui,
+                    "Reconnect",
+                    self.remote_ui.pending.is_none() && !connected,
+                )
+                .clicked()
                 {
                     let remote = remote.clone();
                     self.request_ssh_reconnect(ui.ctx(), remote);
                 }
-                if ui
-                    .add_enabled(
-                        self.remote_ui.pending.is_none(),
-                        egui::Button::new("Disconnect"),
-                    )
+                if controls::secondary_button(ui, "Disconnect", self.remote_ui.pending.is_none())
                     .clicked()
                 {
                     let remote = remote.clone();
                     self.remote_background(ui.ctx(), move || remote.disconnect());
                 }
             });
-            if connected
-                && ui
-                    .button(if trusted {
-                        "Revoke execution trust"
-                    } else {
-                        "Trust workspace…"
-                    })
-                    .clicked()
-            {
+            let trust_label = if trusted {
+                "Revoke execution trust"
+            } else {
+                "Trust workspace…"
+            };
+            if connected && controls::secondary_button(ui, trust_label, true).clicked() {
                 if trusted {
                     self.remote_background(ui.ctx(), move || remote.trust(false));
                 } else {
@@ -1055,14 +1069,21 @@ impl HeditApp {
             location.as_deref(),
             &review.task.shell_cmd,
             |ui| {
-                let run = ui
-                    .add_enabled(
-                        connected && trusted && location.is_some() && !self.jobs.is_running(),
-                        egui::Button::new("Run task"),
-                    )
-                    .clicked();
-                let trust = connected && !trusted && ui.button("Trust SSH workspace…").clicked();
-                (run, trust, ui.button("Cancel").clicked())
+                let run = controls::primary_button(
+                    ui,
+                    &self.theme,
+                    "Run task",
+                    connected && trusted && location.is_some() && !self.jobs.is_running(),
+                )
+                .clicked();
+                let trust = connected
+                    && !trusted
+                    && controls::secondary_button(ui, "Trust SSH workspace…", true).clicked();
+                (
+                    run,
+                    trust,
+                    controls::secondary_button(ui, "Cancel", true).clicked(),
+                )
             },
         );
         let (run, trust, cancel) = modal.inner;
@@ -1150,11 +1171,11 @@ impl HeditApp {
                 .show(ctx, |ui| {
                     ui.label("SSH config (blank uses ~/.ssh/config and system config)");
                     ui.text_edit_singleline(&mut self.remote_ui.selected_config);
-                    ui.horizontal(|ui| {
-                        edit = ui.button("Open SSH config…").clicked();
-                        refresh = ui
-                            .add_enabled(ready, egui::Button::new("Apply and refresh"))
-                            .clicked();
+                    ui.horizontal_wrapped(|ui| {
+                        edit = controls::secondary_button(ui, "Open SSH config…", true).clicked();
+                        refresh =
+                            controls::primary_button(ui, &self.theme, "Apply and refresh", ready)
+                                .clicked();
                     });
                 });
             self.remote_ui.config_dialog = open;
@@ -1275,14 +1296,16 @@ impl HeditApp {
             let mut save = false;
             let mut trust = false;
             egui::Window::new(if remote.is_some() { "Trust SSH workspace" } else { "Connect via SSH" })
-                .open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-                    ui.set_max_width(520.0);
+                .open(&mut open).collapsible(false).resizable(false).vscroll(true).default_width(520.0).show(ctx, |ui| {
+                    ui.set_width((ctx.viewport_rect().width() - 56.0).clamp(0.0, 520.0));
                     if remote.is_some() {
                         ui.label("Git, builds, and terminals execute code with your SSH account’s permissions. Repository configuration, hooks, filters, and build scripts may run programs. Trust only a workspace and host you control.");
-                        trust = ui.add_enabled(self.remote_ui.pending.is_none(), egui::Button::new("Trust this connection for execution")).clicked();
+                        trust = controls::secondary_button(ui, "Trust this connection for execution", self.remote_ui.pending.is_none()).clicked();
                     } else {
                         ui.label("Pinned SSH host keys · recovery stays on the host");
-                        egui::Grid::new("ssh-fields").num_columns(2).show(ui, |ui| {
+                        let stacked = ui.available_width() < 38.0 * self.settings.ui_font_size;
+                        let field_width = if stacked { ui.available_width() - 12.0 } else { ui.available_width() * 0.45 };
+                        egui::Grid::new(("ssh-fields", stacked)).num_columns(if stacked {1} else {2}).max_col_width(ui.available_width()).show(ui, |ui| {
                             for (label, value) in [
                                 ("Host / SSH alias", &mut self.remote_ui.host),
                                 ("User (from SSH config)", &mut self.remote_ui.user),
@@ -1291,8 +1314,9 @@ impl HeditApp {
                                 ("Recovery directory (automatic if blank)", &mut self.remote_ui.state),
                                 ("SSH config (blank uses default)", &mut self.remote_ui.config),
                             ] {
-                                ui.label(label);
-                                ui.add(egui::TextEdit::singleline(value).desired_width(280.0));
+                                let title = ui.label(label);
+                                if stacked { ui.end_row(); }
+                                ui.add(egui::TextEdit::singleline(value).desired_width(field_width)).labelled_by(title.id);
                                 ui.end_row();
                             }
                         });
@@ -1308,10 +1332,10 @@ impl HeditApp {
                             egui::Checkbox::new(&mut self.remote_ui.interactive_auth, "Allow interactive SSH authentication"),
                         ).on_hover_text("Prompt locally for a password, passphrase, or verification code.");
                         ui.label("SSH keys remain managed by OpenSSH and your agent.");
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let ready = self.remote_ui.pending.is_none() && self.remote_ui.saving.is_none() && self.remote_ui.connecting.is_none();
-                            connect = ui.add_enabled(ready, egui::Button::new("Open remote window")).clicked();
-                            save = ui.add_enabled(ready && self.remote_ui.can_save_catalog(), egui::Button::new("Save workspace")).clicked();
+                            connect = controls::primary_button(ui, &self.theme, "Open remote window", ready).clicked();
+                            save = controls::secondary_button(ui, "Save workspace", ready && self.remote_ui.can_save_catalog()).clicked();
                         });
                     }
                 });
@@ -1386,7 +1410,7 @@ impl HeditApp {
                     Picker::Save(_) => "Save path relative to the SSH workspace",
                 });
                 let response = ui.text_edit_singleline(&mut self.remote_ui.path);
-                submit = ui.button("Continue").clicked()
+                submit = controls::primary_button(ui, &self.theme, "Continue", true).clicked()
                     || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             });
             let cancelled = !open
@@ -1449,13 +1473,12 @@ impl HeditApp {
         };
         let cancelling = cancel.load(Ordering::Relaxed);
         let modal = egui::Modal::new(egui::Id::unique("ssh-connection-progress")).show(ctx, |ui| {
-            ui.heading(format!("Connecting to {host}"));
+            controls::dialog_heading(ui, &format!("Connecting to {host}"));
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(if cancelling { "Cancelling…" } else { phase });
             });
-            ui.add_enabled(!cancelling, egui::Button::new("Cancel"))
-                .clicked()
+            controls::secondary_button(ui, "Cancel", !cancelling).clicked()
         });
         let escape = modal.is_top_modal
             && !modal.any_popup_open
@@ -1618,27 +1641,23 @@ impl HeditApp {
         let mut reconnect = false;
         let mut config = false;
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !log.entries().is_empty(),
-                    egui::Button::new("Copy SSH summary"),
-                )
+            if controls::secondary_button(ui, "Copy SSH summary", !log.entries().is_empty())
                 .clicked()
             {
                 ui.ctx().copy_text(log.summary());
             }
             if let Some(remote) = &remote {
-                reconnect = ui
-                    .add_enabled(ready && !remote.status().0, egui::Button::new("Reconnect"))
-                    .clicked();
+                reconnect =
+                    controls::secondary_button(ui, "Reconnect", ready && !remote.status().0)
+                        .clicked();
             } else {
-                retry = ui
-                    .add_enabled(
-                        ready && self.remote_ui.retry.is_some(),
-                        egui::Button::new("Retry"),
-                    )
-                    .clicked();
-                config = ui.button("Open SSH config…").clicked();
+                retry = controls::secondary_button(
+                    ui,
+                    "Retry",
+                    ready && self.remote_ui.retry.is_some(),
+                )
+                .clicked();
+                config = controls::secondary_button(ui, "Open SSH config…", true).clicked();
             }
         });
         if log.entries().is_empty() {

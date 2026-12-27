@@ -18,7 +18,7 @@ fn bounded_extension_variables_are_literal_and_preserve_character_offsets() {
 }
 
 #[test]
-fn clean_files_restore_their_selected_encoding_without_a_recovery_buffer() {
+fn clean_open_files_keep_their_encoding_and_closed_files_keep_only_the_path() {
     for (encoding, text) in [
         ("windows-1252", "café €\n"),
         ("ISO-8859-1", "café\u{0080}\n"),
@@ -34,20 +34,26 @@ fn clean_files_restore_their_selected_encoding_without_a_recovery_buffer() {
             let mut doc = Document::open_with_encoding(ws.editor.id(), &path, encoding).unwrap();
             let page = doc.page(0).unwrap();
             ws.add(doc, page).unwrap();
+            let id = ws.open[ws.active].view.id;
             if closed {
                 ws.close(ws.active).unwrap();
+                assert!(ws.editor.get(id).is_err());
             }
             ws.checkpoint().unwrap();
             drop(ws);
-            let (mut restored, errors) = Workspace::restore(session).unwrap();
+            let (restored, errors) = Workspace::restore(session).unwrap();
             assert!(errors.is_empty(), "{encoding}: {errors:?}");
             if closed {
-                restored.reopen().unwrap();
+                assert_eq!(restored.recently_closed, [path.canonicalize().unwrap()]);
+                assert!(restored.closed.is_empty());
+                assert!(restored.open.iter().all(|tab| tab.page.info.path.is_none()));
+            } else {
+                let buffer = &restored.open[restored.active];
+                assert_eq!(buffer.page.text, text);
+                assert_eq!(buffer.page.info.encoding, encoding);
+                assert!(!buffer.page.info.dirty);
+                assert!(restored.recently_closed.is_empty());
             }
-            let buffer = &restored.open[restored.active];
-            assert_eq!(buffer.page.text, text);
-            assert_eq!(buffer.page.info.encoding, encoding);
-            assert!(!buffer.page.info.dirty);
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
     }
@@ -189,14 +195,17 @@ fn utf16_and_legacy_encodings_save_and_recover_without_loss() {
         let mut doc = shared.lock().unwrap();
         assert_eq!(doc.info().encoding, label);
         let revision = doc.info().revision;
-        assert_eq!(doc.history(false, 0, revision).unwrap().text, source);
+        let unchanged = doc.history(false, 0, revision).unwrap();
+        assert_eq!(unchanged.text, format!("hello {source}"));
+        assert_eq!(unchanged.info.revision, revision);
+        assert!(!unchanged.info.dirty);
     }
     assert!(hedit::text_encoding::encode("λ", "windows-1252", false).is_err());
     assert!(hedit::text_encoding::decode(&[0xff, 0xfe, 0x00], "UTF-16LE").is_err());
 }
 
 #[test]
-fn undo_redo_and_format_history_survive_multiple_checkpoints_and_restarts() {
+fn undo_redo_and_format_history_survive_checkpoints_and_reset_on_restart() {
     let directory = tempfile::tempdir().unwrap();
     let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
     let id = ws.open[0].view.id;
@@ -215,17 +224,29 @@ fn undo_redo_and_format_history_survive_multiple_checkpoints_and_restarts() {
     drop(shared);
     ws.open[0].set_page(page);
     ws.checkpoint().unwrap();
+    {
+        let shared = ws.editor.get(id).unwrap();
+        let mut doc = shared.lock().unwrap();
+        let rev = doc.revision();
+        let page = doc.history(true, 0, rev).unwrap();
+        assert_eq!(page.text, "second β\r\n");
+        assert_eq!(page.info.eol, "CRLF");
+        let page = doc.history(false, 0, page.info.revision).unwrap();
+        assert_eq!(page.text, "first λ\n");
+        assert_eq!(page.info.eol, "LF");
+    }
     drop(ws);
     let (ws, errors) = Workspace::restore(directory.path().into()).unwrap();
     assert!(errors.is_empty());
     let shared = ws.editor.get(ws.open[0].view.id).unwrap();
     let mut doc = shared.lock().unwrap();
     let rev = doc.info().revision;
-    let page = doc.history(true, 0, rev).unwrap();
-    assert_eq!(page.text, "second β\r\n");
-    assert_eq!(page.info.eol, "CRLF");
-    let rev = doc.info().revision;
-    assert_eq!(doc.history(false, 0, rev).unwrap().text, "first λ\n");
+    for redo in [true, false] {
+        let page = doc.history(redo, 0, rev).unwrap();
+        assert_eq!(page.text, "first λ\n");
+        assert_eq!(page.info.eol, "LF");
+        assert_eq!(page.info.revision, rev);
+    }
 }
 
 #[test]
@@ -423,7 +444,7 @@ fn existing_instance_cli_forwards_paths_and_stdin_and_returns_without_a_display(
 }
 
 #[test]
-fn long_typing_history_is_coalesced_bounded_and_recoverable() {
+fn long_typing_history_is_bounded_in_memory_and_only_the_latest_text_recovers() {
     let directory = tempfile::tempdir().unwrap();
     let (ws, _) = Workspace::restore(directory.path().into()).unwrap();
     let shared = ws.editor.get(ws.open[0].view.id).unwrap();
@@ -435,28 +456,29 @@ fn long_typing_history_is_coalesced_bounded_and_recoverable() {
         }
     }
     ws.checkpoint().unwrap();
+    {
+        let mut doc = shared.lock().unwrap();
+        for remaining in (64..320).rev() {
+            let rev = doc.revision();
+            assert_eq!(doc.history(false, 0, rev).unwrap().text.len(), remaining);
+        }
+        let rev = doc.revision();
+        assert_eq!(doc.history(false, 0, rev).unwrap().text.len(), 64);
+        assert_eq!(doc.revision(), rev);
+    }
     drop(shared);
     drop(ws);
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(directory.path().join("session.json")).unwrap())
             .unwrap();
-    let history = manifest["open"][0]["document"]["history"]["undo"]
-        .as_array()
-        .unwrap();
-    assert_eq!(history.len(), 64);
-    assert!(history
-        .iter()
-        .all(|state| state["pieces"].as_array().unwrap().len() <= 1));
+    assert!(manifest["open"][0]["document"].get("history").is_none());
     let (ws, errors) = Workspace::restore(directory.path().into()).unwrap();
     assert!(errors.is_empty());
     let shared = ws.editor.get(ws.open[0].view.id).unwrap();
     let mut doc = shared.lock().unwrap();
-    for remaining in (256..320).rev() {
-        let rev = doc.info().revision;
-        assert_eq!(doc.history(false, 0, rev).unwrap().text.len(), remaining);
-    }
     let rev = doc.info().revision;
-    assert_eq!(doc.history(false, 0, rev).unwrap().text.len(), 256);
+    assert_eq!(doc.history(false, 0, rev).unwrap().text, "x".repeat(320));
+    assert_eq!(doc.revision(), rev);
 }
 
 #[test]

@@ -50,7 +50,8 @@ pub(super) fn show_with_height(
         if ui.is_rect_visible(rect) {
             let visuals = ui.style().interact_selectable(&response, row.selected);
             if row.selected || response.hovered() || response.has_focus() {
-                ui.painter().rect_filled(rect, 0.0, visuals.weak_bg_fill);
+                ui.painter()
+                    .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
             }
             let left = rect.left() + row.depth.min(32) as f32 * 12.0;
             let cy = rect.center().y;

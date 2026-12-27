@@ -471,6 +471,10 @@ pub(super) fn initialize_fallback_fonts() {
     });
 }
 
+pub(super) fn fallback_fonts_ready() -> bool {
+    FALLBACKS.get().is_some()
+}
+
 /// Available system fallbacks. Rendering can use bundled fonts while these load.
 pub(super) fn fallback_fonts() -> &'static [(String, Arc<egui::FontData>)] {
     FALLBACKS.get().map_or(&[], Vec::as_slice)

@@ -16,8 +16,14 @@ fn open_file(ws: &mut Workspace, path: &Path) -> u64 {
     id
 }
 
+fn save_legacy_closed(ws: &Workspace, from: usize) {
+    let mut view = ws.view();
+    view.closed.extend(view.open.drain(from..));
+    ws.store.save(&ws.editor, view).unwrap();
+}
+
 #[test]
-fn closing_the_last_empty_untitled_tab_keeps_its_identity_and_shelf() {
+fn closing_the_last_empty_untitled_tab_keeps_its_identity_and_history() {
     let directory = tempfile::tempdir().unwrap();
     let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
     let id = ws.open[0].view.id;
@@ -28,6 +34,7 @@ fn closing_the_last_empty_untitled_tab_keeps_its_identity_and_shelf() {
         assert_eq!(ws.open[0].view.id, id);
         assert_eq!(ws.open[0].view.name, "Untitled");
         assert!(ws.closed.is_empty());
+        assert!(ws.recently_closed.is_empty());
     }
     edit(&mut ws, "note");
     assert!(ws.can_close(0));
@@ -52,10 +59,12 @@ fn untitled_numbers_only_distinguish_open_tabs_without_a_name() {
     let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
     for _ in 0..3 {
         edit(&mut ws, "A note to recover");
-        ws.close(ws.active).unwrap();
+        assert!(ws.close(ws.active).is_err());
+        assert_eq!(ws.open[ws.active].page.text, "A note to recover");
+        ws.forget(ws.active).unwrap();
         assert_eq!(ws.open[0].view.name, "Untitled");
     }
-    assert_eq!(ws.closed.len(), 3);
+    assert!(ws.closed.is_empty() && ws.recently_closed.is_empty());
     let first = ws.open[0].view.id;
     ws.new_buffer().unwrap();
     assert_eq!(ws.open[0].view.name, "Untitled 1");
@@ -72,15 +81,18 @@ fn untitled_numbers_only_distinguish_open_tabs_without_a_name() {
     assert_eq!(ws.open[0].view.name, "Untitled");
     assert_eq!(ws.open[1].view.name, "Untitled 7");
     ws.name_scratchpad(1, "").unwrap();
-    ws.close(1).unwrap();
-    assert_eq!(ws.open[0].view.name, "Untitled");
+    assert!(ws.close(1).is_err());
     assert_eq!(ws.open[0].view.id, first);
-    assert_eq!(ws.closed.len(), 4);
-
-    ws.reopen().unwrap();
+    save_legacy_closed(&ws, 1);
+    drop(ws);
+    let (mut ws, errors) = Workspace::restore(directory.path().into()).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(ws.closed.is_empty() && ws.recently_closed.is_empty());
     assert_eq!(ws.open[0].view.name, "Untitled 1");
     assert_eq!(ws.open[1].view.name, "Untitled 2");
     assert_eq!(ws.open[1].page.text, " \n\t");
+    ws.forget(1).unwrap();
+    assert_eq!(ws.open[0].view.name, "Untitled");
 }
 
 #[test]
@@ -105,11 +117,13 @@ fn other_empty_tabs_disk_files_and_named_scratchpads_can_close() {
     assert_eq!(ws.open[0].view.id, id);
     assert!(ws.can_close(0));
     ws.close(0).unwrap();
-    assert!(ws.closed.iter().any(|view| view.id == id));
+    assert!(ws.editor.get(id).is_err());
+    assert!(ws.closed.is_empty());
+    assert_eq!(ws.recently_closed, [path.canonicalize().unwrap()]);
 }
 
 #[test]
-fn scratchpad_name_survives_edits_shelf_and_restart_without_creating_a_file() {
+fn scratchpad_name_survives_edits_and_legacy_restore_without_creating_a_file() {
     let directory = tempfile::tempdir().unwrap();
     let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
     edit(&mut ws, "first line");
@@ -117,13 +131,11 @@ fn scratchpad_name_survives_edits_shelf_and_restart_without_creating_a_file() {
     edit(&mut ws, "a completely different line");
     assert_eq!(ws.open[0].view.name, "Investigation notes");
     assert!(ws.open[0].page.info.path.is_none());
-    ws.close(0).unwrap();
-    ws.checkpoint().unwrap();
+    save_legacy_closed(&ws, 0);
     drop(ws);
     let (mut ws, errors) = Workspace::restore(directory.path().into()).unwrap();
     assert!(errors.is_empty());
-    assert_eq!(ws.closed[0].name, "Investigation notes");
-    ws.reopen_at(0).unwrap();
+    assert!(ws.closed.is_empty() && ws.recently_closed.is_empty());
     let active = ws.active;
     assert_eq!(ws.open[active].page.text, "a completely different line");
     assert_eq!(ws.open[active].view.name, "Investigation notes");
@@ -133,76 +145,97 @@ fn scratchpad_name_survives_edits_shelf_and_restart_without_creating_a_file() {
 }
 
 #[test]
-fn shelf_reopens_selected_entry_and_retains_unselected_entries() {
+fn recently_closed_reopens_selected_disk_file_and_retains_unselected_paths() {
     let directory = tempfile::tempdir().unwrap();
-    let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
+    let session = directory.path().join("session");
+    let (mut ws, _) = Workspace::restore(session.clone()).unwrap();
+    let mut paths = Vec::new();
     for name in ["first", "second", "third"] {
-        let active = ws.active;
-        edit(&mut ws, name);
-        ws.name_scratchpad(active, name).unwrap();
-        ws.close(active).unwrap();
+        let path = directory.path().join(name);
+        fs::write(&path, name).unwrap();
+        open_file(&mut ws, &path);
+        paths.push(path.canonicalize().unwrap());
     }
+    save_legacy_closed(&ws, 1);
+    drop(ws);
+    let (mut ws, errors) = Workspace::restore(session).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ws.recently_closed, paths);
+    assert!(ws.closed.is_empty());
+    fs::write(&paths[1], "updated second").unwrap();
     ws.reopen_at(1).unwrap();
-    assert_eq!(ws.open[ws.active].page.text, "second");
-    assert_eq!(
-        ws.closed
-            .iter()
-            .map(|v| v.name.as_str())
-            .collect::<Vec<_>>(),
-        ["first", "third"]
-    );
+    assert_eq!(ws.open[ws.active].page.text, "updated second");
+    paths.remove(1);
+    assert_eq!(ws.recently_closed, paths);
     assert!(ws.reopen_at(40).is_err());
-    assert_eq!(ws.closed.len(), 2);
+    assert_eq!(ws.recently_closed, paths);
+    ws.reopen().unwrap();
+    assert_eq!(ws.open[ws.active].page.text, "third");
+    assert_eq!(ws.recently_closed, paths[..1]);
 }
 
 #[test]
-fn closing_a_clean_disk_file_keeps_a_full_shelf_of_unsaved_notes() {
+fn closing_a_clean_disk_file_keeps_all_restored_legacy_drafts() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("saved.txt");
     fs::write(&path, "saved text").unwrap();
-    let (mut ws, _) = Workspace::restore(directory.path().join("session")).unwrap();
+    let session = directory.path().join("session");
+    let (mut ws, _) = Workspace::restore(session.clone()).unwrap();
     for n in 0..50 {
+        ws.new_buffer().unwrap();
         edit(&mut ws, &format!("unsaved note {n}"));
-        ws.close(ws.active).unwrap();
     }
-    let notes: Vec<_> = ws.closed.iter().map(|view| view.id).collect();
+    save_legacy_closed(&ws, 1);
+    drop(ws);
+    let (mut ws, errors) = Workspace::restore(session).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ws.open.len(), 51);
+    let notes: Vec<_> = ws.open.iter().map(|buffer| buffer.view.id).collect();
     let id = open_file(&mut ws, &path);
     ws.close(ws.active).unwrap();
     assert_eq!(
-        ws.closed.iter().map(|view| view.id).collect::<Vec<_>>(),
+        ws.open
+            .iter()
+            .map(|buffer| buffer.view.id)
+            .collect::<Vec<_>>(),
         notes
     );
+    for (n, note) in ws.open[1..].iter().enumerate() {
+        assert_eq!(note.page.text, format!("unsaved note {n}"));
+        assert!(note.page.info.dirty);
+    }
     assert!(ws.editor.get(id).is_err());
     assert!(ws.active < ws.open.len());
+    assert_eq!(ws.recently_closed, [path.canonicalize().unwrap()]);
     assert_eq!(fs::read_to_string(path).unwrap(), "saved text");
-    ws.reopen_at(0).unwrap();
-    assert_eq!(ws.open[ws.active].page.text, "unsaved note 0");
 }
 
 #[test]
-fn failed_shelf_read_does_not_remove_the_entry() {
+fn failed_reopen_keeps_the_path_and_active_draft_without_creating_a_missing_file() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("file.txt");
     fs::write(&path, "source").unwrap();
     let (mut ws, _) = Workspace::restore(directory.path().join("session")).unwrap();
     let file_id = open_file(&mut ws, &path);
+    let canonical = path.canonicalize().unwrap();
     ws.close(ws.active).unwrap();
     edit(&mut ws, "active draft");
     let active_id = ws.open[ws.active].view.id;
-    // An invalid ID simulates an unavailable document.
-    ws.closed[0].id = u64::MAX;
+    fs::remove_file(&path).unwrap();
     assert!(ws.reopen_at(0).is_err());
-    assert_eq!(ws.closed.len(), 1);
-    assert_eq!(ws.closed[0].id, u64::MAX);
-    assert_eq!(ws.closed[0].name, "file.txt");
+    assert!(!path.exists());
+    fs::write(&path, b"binary\0data").unwrap();
+    assert!(ws.reopen().is_err());
+    assert_eq!(ws.recently_closed, [canonical]);
     assert_eq!(ws.open.len(), 1);
     assert_eq!(ws.open[ws.active].view.id, active_id);
     assert_eq!(ws.open[ws.active].page.text, "active draft");
 
-    ws.closed[0].id = file_id;
+    fs::write(&path, "new source").unwrap();
     ws.reopen_at(0).unwrap();
-    assert!(ws.closed.is_empty());
-    assert_eq!(ws.open[ws.active].page.text, "source");
+    assert!(ws.recently_closed.is_empty());
+    assert_ne!(ws.open[ws.active].view.id, file_id);
+    assert_eq!(ws.open[ws.active].page.text, "new source");
 }
 
 #[test]
@@ -232,7 +265,7 @@ fn scratchpad_names_are_validated_and_do_not_rename_files() {
 }
 
 #[test]
-fn unicode_bookmarks_wrap_and_survive_shelf_and_restart() {
+fn unicode_bookmarks_wrap_and_survive_legacy_closed_draft_restore() {
     let directory = tempfile::tempdir().unwrap();
     let (mut ws, _) = Workspace::restore(directory.path().into()).unwrap();
     edit(&mut ws, "λ first\nsecond\nthird\n");
@@ -243,12 +276,11 @@ fn unicode_bookmarks_wrap_and_survive_shelf_and_restart() {
     assert_eq!(ws.open[0].view.bookmarks[0].offset, 3);
     assert_eq!(ws.adjacent_bookmark(0, true), Some(3));
     assert_eq!(ws.adjacent_bookmark(0, false), Some(3));
-    ws.close(0).unwrap();
-    ws.checkpoint().unwrap();
+    save_legacy_closed(&ws, 0);
     drop(ws);
     let (mut ws, errors) = Workspace::restore(directory.path().into()).unwrap();
     assert!(errors.is_empty());
-    ws.reopen().unwrap();
+    assert!(ws.closed.is_empty() && ws.recently_closed.is_empty());
     assert_eq!(ws.open[ws.active].view.bookmarks.len(), 2);
     ws.open[ws.active].view.head = 2;
     assert!(!ws.toggle_bookmark(ws.active).unwrap());
@@ -333,22 +365,28 @@ fn cpp_and_cuda_extensions_share_the_native_lexer() {
 }
 
 #[test]
-fn saved_file_history_still_keeps_only_the_50_most_recent_files() {
+fn recently_closed_keeps_the_ten_most_recent_distinct_paths_across_restarts() {
     let directory = tempfile::tempdir().unwrap();
     let session = directory.path().join("session");
     let (mut ws, _) = Workspace::restore(session.clone()).unwrap();
-    let mut ids = Vec::new();
+    let mut paths = Vec::new();
     for n in 0..55 {
         let path = directory.path().join(format!("saved-{n:02}.txt"));
         fs::write(&path, "saved text").unwrap();
-        ids.push(open_file(&mut ws, &path));
+        paths.push(path.canonicalize().unwrap());
+        let id = open_file(&mut ws, &path);
         ws.close(ws.active).unwrap();
+        assert!(ws.editor.get(id).is_err());
     }
-    assert_eq!(ws.closed.len(), 50);
-    assert_eq!(ws.closed.iter().map(|v| v.id).collect::<Vec<_>>(), ids[5..]);
-    for id in &ids[..5] {
-        assert!(ws.editor.get(*id).is_err());
-    }
+    assert!(ws.closed.is_empty());
+    assert_eq!(ws.recently_closed, paths[45..]);
+    let mut expected = paths.split_off(45);
+    let reopened = expected.remove(2);
+    open_file(&mut ws, &reopened);
+    assert_eq!(ws.recently_closed, expected);
+    ws.close(ws.active).unwrap();
+    expected.push(reopened);
+    assert_eq!(ws.recently_closed, expected);
     for n in 0..55 {
         assert_eq!(
             fs::read_to_string(directory.path().join(format!("saved-{n:02}.txt"))).unwrap(),
@@ -359,7 +397,6 @@ fn saved_file_history_still_keeps_only_the_50_most_recent_files() {
     drop(ws);
     let (ws, errors) = Workspace::restore(session).unwrap();
     assert!(errors.is_empty(), "{errors:?}");
-    let retained: Vec<_> = ws.closed.iter().map(|view| view.name.as_str()).collect();
-    let expected: Vec<_> = (5..55).map(|n| format!("saved-{n:02}.txt")).collect();
-    assert_eq!(retained, expected);
+    assert!(ws.closed.is_empty());
+    assert_eq!(ws.recently_closed, expected);
 }

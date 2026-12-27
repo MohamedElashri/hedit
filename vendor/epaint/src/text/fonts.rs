@@ -432,7 +432,35 @@ impl FontsView<'_> {
             self.pixels_per_point,
             job,
             allow_split_paragraphs,
+            false,
         )
+    }
+
+    /// The editor caches its own blocks. Avoid retaining old versions of
+    /// large blocks in the viewport cache as well. For plain ASCII pages,
+    /// keep shaped glyphs and build triangles only where visible.
+    /// Call `Row::materialize_mesh` before editing the vertices directly.
+    pub fn layout_editor_block(&mut self, mut job: LayoutJob) -> Arc<Galley> {
+        *self.used_since_begin_pass = true;
+        let defer = !job.wrap.max_width.is_finite()
+            && job.sections.len() == 1
+            && !job.sections[0].format.italics
+            && job.text.is_ascii();
+        if job.text.len() < 16 * 1024 {
+            return self
+                .galley_cache
+                .layout(self.fonts, self.pixels_per_point, job, true, defer);
+        }
+        // Match GalleyCache's wrap rounding even on the uncached path.
+        if job.wrap.max_width.is_finite() {
+            job.wrap.max_width = job.wrap.max_width.round();
+        }
+        Arc::new(super::text_layout::layout_impl(
+            self.fonts,
+            self.pixels_per_point,
+            Arc::new(job),
+            defer,
+        ))
     }
 
     pub fn num_galleys_in_cache(&self) -> usize {
@@ -901,6 +929,69 @@ fn synthetic_tofu(font_size_px: f32) -> RasterizedGlyph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_editor_revisions_are_released_without_waiting_for_a_new_pass() {
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let mut view = fonts.with_pixels_per_point(1.25);
+        for (width, italics) in [(400.75, false), (f32::INFINITY, true)] {
+            let mut job = LayoutJob::simple(
+                "word ".repeat(4096),
+                FontId::monospace(14.0),
+                Color32::WHITE,
+                width,
+            );
+            job.sections[0].format.italics = italics;
+            let editor = view.layout_editor_block(job);
+            assert_eq!(editor.job.wrap.max_width, width.round());
+            assert!(!editor.rows[0].visuals.mesh.is_empty());
+            let row = Arc::downgrade(&editor.rows[0].row);
+            drop(editor);
+            assert!(row.upgrade().is_none());
+            assert_eq!(view.num_galleys_in_cache(), 0);
+        }
+        assert!(fonts.used_since_begin_pass(ViewportKey::default()));
+    }
+
+    #[test]
+    fn deferred_editor_paragraphs_never_replace_regular_cached_meshes() {
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let mut view = fonts.with_pixels_per_point(1.25);
+        let job = LayoutJob::simple(
+            "first\nsecond\n\nthird\n".repeat(150),
+            FontId::monospace(14.0),
+            Color32::WHITE,
+            f32::INFINITY,
+        );
+        let editor = view.layout_editor_block(job.clone());
+        let ordinary = view.layout_job(job);
+        assert_eq!(editor.num_vertices, 0);
+        assert!(ordinary.num_vertices > 0);
+        assert_eq!(editor.rows.len(), ordinary.rows.len());
+        assert_eq!(editor.end(), ordinary.end());
+        for (row, reference) in editor.rows.iter().zip(&ordinary.rows) {
+            let mut row = (*row.row).clone();
+            row.materialize_mesh(editor.pixels_per_point);
+            assert_eq!(row, *reference.row);
+        }
+    }
+
+    #[test]
+    fn small_editor_blocks_still_share_cached_layouts_between_passes() {
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let job = LayoutJob::simple(
+            "first\nsecond".to_owned(),
+            FontId::monospace(14.0),
+            Color32::WHITE,
+            f32::INFINITY,
+        );
+        let mut view = fonts.with_pixels_per_point(1.0);
+        let first = view.layout_editor_block(job.clone());
+        assert!(Arc::ptr_eq(&first, &view.layout_editor_block(job.clone())));
+        fonts.begin_pass(TextOptions::default(), ViewportKey::default());
+        let next = fonts.with_pixels_per_point(1.0).layout_editor_block(job);
+        assert!(Arc::ptr_eq(&first, &next));
+    }
 
     #[test]
     fn viewport_passes_do_not_evict_each_others_galleys() {

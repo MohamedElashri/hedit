@@ -236,7 +236,10 @@ pub struct Workspace {
     pub editor: Arc<Editor>,
     pub store: Arc<SessionStore>,
     pub open: Vec<Buffer>,
+    /// Host-owned SSH tabs and exceptional unreadable local pages only.
     pub closed: Vec<TabView>,
+    pub recently_closed: Vec<PathBuf>,
+    pub restored_layout: crate::session::RestoredLayout,
     pub active: usize,
     pub folders: Vec<FolderView>,
 }
@@ -263,6 +266,8 @@ impl Workspace {
             store,
             open: vec![],
             closed: vec![],
+            recently_closed: vec![],
+            restored_layout: Default::default(),
             active: 0,
             folders: vec![FolderView {
                 path: remote.root().to_string_lossy().into_owned(),
@@ -416,25 +421,13 @@ impl Workspace {
                 }
             }
         }
-        let mut closed: Vec<_> = restored.closed.into_iter().map(|t| t.view).collect();
-        closed.extend(failed);
-        // Older sessions may have shelved blank scratchpads. Keep disk files
-        // and anything whose contents cannot safely be checked.
-        closed.retain(|view| {
-            let blank = editor
-                .get(view.id)
-                .ok()
-                .and_then(|doc| {
-                    doc.lock()
-                        .ok()
-                        .map(|d| d.info().path.is_none() && d.info().size == 0)
-                })
-                .unwrap_or(false);
-            if blank {
-                let _ = editor.remove(view.id);
-            }
-            !blank
-        });
+        let mut layout = restored.layout;
+        // A fallback or incomplete restore must never replace a potentially
+        // newer private project snapshot with just the surviving tabs.
+        if !errors.is_empty() && layout.project_path.take().is_some() {
+            errors.push("Restored tabs opened outside the project. Reopen the project to recover its private drafts.".into());
+        }
+        let closed = failed;
         for view in &closed {
             editor.close_document_lifetime(view.id)?;
         }
@@ -444,6 +437,8 @@ impl Workspace {
             store,
             open,
             closed,
+            recently_closed: restored.recently_closed,
+            restored_layout: layout,
             active,
             folders: if restored.folders.is_empty() {
                 restored.folder.into_iter().collect()
@@ -460,6 +455,9 @@ impl Workspace {
     }
     pub fn add(&mut self, document: Document, page: Page) -> Result<(), String> {
         self.editor.insert(document)?;
+        if let Some(path) = &page.info.path {
+            self.recently_closed.retain(|p| p != Path::new(path));
+        }
         self.open.push(Buffer::new(page, None));
         self.active = self.open.len() - 1;
         if self.open[self.active].untitled_number.is_some() {
@@ -499,6 +497,9 @@ impl Workspace {
         SessionView {
             open: self.open.iter().map(|b| b.view.clone()).collect(),
             closed: self.closed.clone(),
+            recently_closed: self.recently_closed.clone(),
+            pane_views: self.restored_layout.panes.clone(),
+            project_path: self.restored_layout.project_path.clone(),
             active: self.open.get(self.active).map(|b| b.page.info.id),
             secondary: None,
             folder: self.folders.first().cloned(),
@@ -539,7 +540,8 @@ impl Workspace {
                         || !buffer.page.text.is_empty()))
         })
     }
-    /// Close keeps the document, including untitled text, on a recoverable shelf.
+    /// Local close releases a clean document. Discard requires a separate,
+    /// explicit decision by the caller. SSH owns its own recovery shelf.
     pub fn close(&mut self, index: usize) -> Result<(), String> {
         self.editor.check_membership_writable()?;
         let Some(buffer) = self.open.get(index) else {
@@ -560,6 +562,21 @@ impl Workspace {
             && buffer.page.text.is_empty()
         {
             return self.forget(index);
+        }
+        if self.remote.is_none() && !self.editor.is_ephemeral(buffer.view.id) {
+            let Some(path) = buffer
+                .page
+                .info
+                .path
+                .as_deref()
+                .filter(|_| !buffer.page.info.dirty)
+            else {
+                return Err("Save or discard this draft before closing it.".into());
+            };
+            let path = PathBuf::from(path);
+            self.forget(index)?;
+            crate::session::remember_closed(&mut self.recently_closed, path);
+            return Ok(());
         }
         // Fifty entries is a soft history limit: evict only saved, unchanged
         // files. Unsaved notes must neither be lost nor prevent another tab closing.
@@ -624,13 +641,23 @@ impl Workspace {
         Ok(())
     }
     pub fn reopen(&mut self) -> Result<(), String> {
-        let Some(index) = self.closed.len().checked_sub(1) else {
+        let Some(index) = (self.closed.len() + self.recently_closed.len()).checked_sub(1) else {
             return Ok(());
         };
         self.reopen_at(index)
     }
     pub fn reopen_at(&mut self, index: usize) -> Result<(), String> {
         self.editor.check_membership_writable()?;
+        if let Some(recent) = index.checked_sub(self.closed.len()) {
+            let path = self
+                .recently_closed
+                .get(recent)
+                .ok_or("That path is no longer in recent files.")?
+                .clone();
+            let mut doc = Document::open(self.editor.id(), &path)?;
+            let page = doc.page(0)?;
+            return self.add(doc, page);
+        }
         let view = self
             .closed
             .get(index)
@@ -745,6 +772,35 @@ impl Workspace {
         self.edit_with_splice(index, old, crlf, None)
     }
 
+    /// Commit the visible page or restore it. If a local source changed under
+    /// the editor, keep the user's attempted edit in a separate unsaved buffer.
+    /// The returned warning describes that recovery. Never copy SSH text here.
+    pub fn commit_page_edit(
+        &mut self,
+        index: usize,
+        old: String,
+        changed: Option<(usize, usize, usize)>,
+    ) -> Result<Option<String>, String> {
+        let Err(error) = self.edit_with_splice(index, &old, None, changed) else {
+            return Ok(None);
+        };
+        let Some(buffer) = self.open.get_mut(index) else {
+            return Err(error);
+        };
+        buffer.pending_selection = None;
+        let edited = std::mem::replace(&mut buffer.page.text, old);
+        if self.remote.is_some() || edited == buffer.page.text {
+            return Err(error);
+        }
+        let mut doc = Document::empty(self.editor.id());
+        doc.replace(0, 0, edited, 0)?;
+        let page = doc.page(0)?;
+        self.add(doc, page)?;
+        Ok(Some(format!(
+            "{error}\nThe edited page has been kept in a new unsaved file."
+        )))
+    }
+
     /// Apply a widget edit whose changed span is expressed in old and new bytes.
     pub fn edit_with_splice(
         &mut self,
@@ -790,9 +846,9 @@ impl Workspace {
                 crlf,
             )?
         } else {
-            document.replace(
-                buffer.page.start + start as u64,
-                buffer.page.start + end as u64,
+            document.replace_from_page(
+                buffer.page.start,
+                buffer.page.start + start as u64..buffer.page.start + end as u64,
                 replacement.to_owned(),
                 buffer.page.info.revision,
             )?
@@ -893,45 +949,7 @@ fn restore_remote_folders(
     (!folders.is_empty()).then_some(folders)
 }
 
-pub fn splice<'a>(old: &str, new: &'a str) -> (usize, usize, &'a str) {
-    // Comparing blocks lets the compiler use vectorized equality for the
-    // unchanged region; scalar comparison only locates the differing byte.
-    let matched = old
-        .as_bytes()
-        .as_chunks::<64>()
-        .0
-        .iter()
-        .zip(new.as_bytes().as_chunks::<64>().0.iter())
-        .take_while(|(a, b)| a == b)
-        .count()
-        * 64;
-    let mut prefix = matched
-        + old.as_bytes()[matched..]
-            .iter()
-            .zip(new.as_bytes()[matched..].iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-    while !old.is_char_boundary(prefix) || !new.is_char_boundary(prefix) {
-        prefix -= 1;
-    }
-    let matched = old.as_bytes()[prefix..]
-        .rchunks_exact(64)
-        .zip(new.as_bytes()[prefix..].rchunks_exact(64))
-        .take_while(|(a, b)| a == b)
-        .count()
-        * 64;
-    let mut suffix = matched
-        + old.as_bytes()[prefix..old.len() - matched]
-            .iter()
-            .rev()
-            .zip(new.as_bytes()[prefix..new.len() - matched].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
-        suffix -= 1;
-    }
-    (prefix, old.len() - suffix, &new[prefix..new.len() - suffix])
-}
+pub use hedit_core::document::splice;
 
 fn draft_name(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;

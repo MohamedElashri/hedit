@@ -104,6 +104,53 @@ fn orphaned_and_mid_retirement_bundles_recover_without_losing_admission() {
     runs.reap().unwrap();
     assert!(runs.records().unwrap().is_empty());
 }
+
+#[cfg(windows)]
+#[test]
+fn retirement_retries_a_bundle_with_an_open_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let (root, runs, images) = fixture();
+    let (source, _) = super::super::source::tests::fixture(root.path());
+    let mut run = runs
+        .prepare(
+            image(&images, &source),
+            Projection::empty(),
+            vec![],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let id = run.record.id.to_string();
+    let removed = format!(".removed-{id}");
+    let mut open = Some(
+        File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&run.launch.executable)
+            .unwrap(),
+    );
+    run.lease.take();
+
+    let rename = || runs.directory.rename(&id, &runs.directory, &removed);
+    let mut waits = 0;
+    let error = retry_retirement(rename, || waits += 1).unwrap_err();
+    assert!(matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    ));
+    assert_eq!(waits, 10);
+    assert_eq!(runs.records().unwrap().len(), 1);
+    assert!(run.launch.executable.is_file());
+
+    retry_retirement(rename, || drop(open.take().unwrap())).unwrap();
+    assert!(open.is_none());
+    assert!(!run.launch.executable.exists());
+    runs.reap().unwrap();
+    assert!(runs.records().unwrap().is_empty());
+}
+
 #[test]
 fn run_metadata_rejects_duplicate_unsafe_and_conflicting_paths() {
     let root = Identity { volume: 1, file: 2 };

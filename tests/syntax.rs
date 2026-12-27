@@ -126,7 +126,7 @@ fn syntax_search_finds_names_extensions_and_special_filenames() {
 fn common_web_science_config_and_build_files_have_working_lexers() {
     use Language::*;
     let theme = Theme::default();
-    for (language, source, keyword, comment) in [
+    for (language, source, token, comment) in [
         (
             Assembly,
             "section .text\nmov eax, 42 ; note",
@@ -312,10 +312,14 @@ fn common_web_science_config_and_build_files_have_working_lexers() {
     ] {
         let job = highlight_language(source, 14.0, 800.0, language, &theme);
         assert_eq!(job.text, source, "{language:?}");
+        let expected = match language {
+            CMake | Css | Less | Scss => theme.property,
+            _ => theme.keyword,
+        };
         assert_eq!(
-            color_at(&job, keyword),
-            theme.keyword.color(),
-            "{language:?}: {keyword}"
+            color_at(&job, token),
+            expected.color(),
+            "{language:?}: {token}"
         );
         assert_eq!(
             color_at(&job, comment),
@@ -523,7 +527,7 @@ fn large_plain_runs_do_not_create_a_layout_section_per_character() {
 }
 
 #[test]
-fn syntax_is_per_buffer_and_survives_recovery_shelf_and_restart() {
+fn syntax_is_per_buffer_and_survives_legacy_closed_draft_restore_and_restart() {
     let directory = tempfile::tempdir().unwrap();
     let (mut workspace, _) = Workspace::restore(directory.path().into()).unwrap();
     workspace.open[0].page.text = "print('unsaved λ')".into();
@@ -544,18 +548,22 @@ fn syntax_is_per_buffer_and_survives_recovery_shelf_and_restart() {
     workspace.new_buffer().unwrap();
     assert_eq!(workspace.open[1].language(), Language::PlainText);
     workspace.open[1].set_language(Some(Language::Json));
-    workspace.close(0).unwrap();
-    workspace.checkpoint().unwrap();
+    let mut view = workspace.view();
+    view.closed.push(view.open.remove(0));
+    workspace.store.save(&workspace.editor, view).unwrap();
     drop(workspace);
 
     let (mut workspace, errors) = Workspace::restore(directory.path().into()).unwrap();
     assert!(errors.is_empty());
+    assert!(workspace.closed.is_empty() && workspace.recently_closed.is_empty());
+    assert_eq!(workspace.open.len(), 2);
+    assert_eq!(workspace.active, 0);
     assert_eq!(workspace.open[0].language(), Language::Json);
     assert_eq!(
-        workspace.closed[0].language_override.as_deref(),
+        workspace.open[1].view.language_override.as_deref(),
         Some("python")
     );
-    workspace.reopen_at(0).unwrap();
+    workspace.active = 1;
     let active = workspace.active;
     assert_eq!(workspace.open[active].language(), Language::Python);
     assert_eq!(workspace.open[active].page.text, "print('unsaved λ')");

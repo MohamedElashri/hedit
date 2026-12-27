@@ -1,47 +1,33 @@
 # Extensions
 
-Extensions add editing commands, file templates, language providers, syntax/theme
-packs and scoped project or external-service integrations using Lua 5.4.
-Install a JSON manifest or a versioned `.hedit-plugin` bundle through
-**Settings > Extensions > Custom extensions > Install from file**. Commands run from the Command
-Palette or a personal key binding; file templates appear under
-**New File from Template…**.
+Install a manifest or `.hedit-plugin` bundle in **Settings → Extensions →
+Custom extensions → Install from file**. Run commands from the palette and
+find templates under **New File from Template…**.
 
-Lua works in local buffers on macOS, Linux, and Windows x86-64 and ARM64.
-It requires the sandbox support included in the application package. See
-[building and testing extensions](../DEVELOPER_GUIDE.md#lua-extension-architecture-and-testing)
-for custom builds and platform requirements.
+| To add | Use |
+| --- | --- |
+| Snippets, templates, syntax, or colors | API 1 [declarative packs](plugin-services.md#language-and-theme-packs) |
+| Selection-only Lua | API 2 [Lua API](#lua-api) |
+| Document edits, inputs, and resources | API 3 / SDK 1 [document SDK](plugin-sdk.md) |
+| Diagnostics, completions, or native result UI | API 4 / SDK 2 [providers](plugin-services.md) |
+| Workspace edits, native services, or HTTPS | API 5 / SDK 3 [scoped services](plugin-broker.md) |
+
+Lua 5.4 requires a supported sandbox in local buffers on macOS, Linux, and Windows.
+See [developer setup](../DEVELOPER_GUIDE.md#lua-extension-architecture-and-testing).
+Each capability needs separate approval even in a signed bundle.
 
 ## Declarative example
 
-In **Settings > Extensions > Custom extensions > Install from file**, open
-[markdown-task.json](../examples/extensions/markdown-task.json) and select
-**Install**. Run **Insert Markdown task** from the Command Palette. The
-insertion is one undoable edit. Type over the selected description and press
-Tab to leave the snippet field. This example works on macOS, Windows, and Linux
-and needs no Lua approval.
+Install [markdown-task.json](../examples/extensions/markdown-task.json).
+Run **Insert Markdown task**, type a description, and press **Tab** to exit the
+field. Undo removes the insertion.
 
 ## Lua example
 
-In **Settings > Extensions > Custom extensions > Install from file**, open
-[markdown-quote.json](../examples/extensions/markdown-quote.json) and select
-**Install**. Open **Review permissions…** for the command and choose **Allow
-once** or **Approve command**. Select text and run **Quote selection as Markdown**
-from the Command Palette. With previews enabled, review the proposal and choose
-**Apply changes**. One Undo restores the original text and selections.
-
-Choose the contract for the capability you need:
-
-| Manifest API / SDK | Contract |
-| --- | --- |
-| API 1 | Declarative snippets, file templates, and [language and theme packs](plugin-services.md#language-and-theme-packs) |
-| API 2 | Selection-only Lua transforms, described below |
-| API 3 / SDK 1 | [Document edits](plugin-sdk.md), selections, declared inputs and reviewed package resources |
-| API 4 / SDK 2 | [Providers](plugin-services.md), native result UI |
-| API 5 / SDK 3 | [Scoped services](plugin-broker.md), workspace operations, reviewed native tools/LSP and fixed public HTTPS endpoints |
-
-All versions remain supported. Each capability requires its own reviewed grant;
-installing or signing a bundle does not approve its commands or external tools.
+Install [markdown-quote.json](../examples/extensions/markdown-quote.json).
+Review permissions and choose **Allow once** or **Approve command**. Select
+text, run **Quote selection as Markdown**, and apply the preview. Undo restores
+the original selection and text.
 
 ## Lua API
 

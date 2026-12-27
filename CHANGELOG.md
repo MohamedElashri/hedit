@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+### Added
+
+- Linux screen readers can read editor text and selections, identify the active tab and dialog controls, and announce the active terminal shell through AT-SPI.
+- Scroll between pages of large files with the mouse wheel or Page Up and Page Down.
+- Save the active file from the menu bar. If a local recovery checkpoint fails, save the active draft elsewhere or retry the checkpoint.
+
+### Changed
+
+- Quitting checkpoints open tabs, drafts, split groups, and cursor positions. Clean files reopen from disk and local Undo and Redo history starts fresh.
+- Closing the last view of a modified file or an unsaved note offers Save, Discard, or Cancel. Closed Files lists the last ten distinct saved paths. Older unsaved notes reopen as tabs, and loose drafts stay open when you load a project.
+- Redesigned tabs, menus, dialogs, and tool panels with more consistent controls and clearer keyboard focus. Narrow windows keep secondary actions accessible, and destructive confirmations start on Cancel.
+- Hedit Paper and Hedit Ink use warmer colors and amber accents. Custom theme colors carry over.
+- Large logs and long unwrapped ASCII lines use less memory and respond faster to typing. Plain-text search, jumps between distant lines, and draft checkpoints also take less time.
+- Reorganized the user and developer guides around task tables and diagrams.
+
+### Fixed
+
+- Quit from the macOS app menu or with Cmd+Q now waits for session recovery to be written.
+- Input-method composition stays out of saves, restored drafts, and Undo until committed. Cancelling preserves the selection.
+- Undo and Redo keep the cursor on the edited line when an edit moves a file into paged mode. Copy and Cut use the current selection even when the selection shortcut and clipboard action arrive together.
+- Two-key shortcuts work when you release and press the modifier between keys. On Linux, Alt+Shift+1 returns to a single pane without replacing the selected text.
+- Preserve piped input if the editor window fails to open, and keep project drafts separate from tabs opened outside the project during recovery.
+- On Windows, retry cleanup when a temporary native tool file stays open briefly after the tool exits.
+
 ## [0.8.7] - 2026-12-25
 
 ### Added

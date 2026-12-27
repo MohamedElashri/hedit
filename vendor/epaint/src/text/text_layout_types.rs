@@ -917,14 +917,28 @@ pub struct Row {
     /// Includes leading and trailing whitespace.
     pub size: Vec2,
 
-    /// The mesh, ready to be rendered.
+    /// Glyph geometry, possibly deferred for plain editor rows.
     pub visuals: RowVisuals,
+}
+
+/// Bounds of consecutive glyph groups in a uniformly colored editor row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub(crate) struct DeferredGlyphs {
+    pub color: Color32,
+    pub bounds: Vec<Rect>,
 }
 
 /// The tessellated output of a row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct RowVisuals {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub(crate) deferred: Option<Box<DeferredGlyphs>>,
+
     /// Cached geometry for large clipped rows. Clear after changing topology or glyph flags.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub mesh_cache: super::TextMeshCache,
@@ -950,6 +964,15 @@ pub struct RowVisuals {
 }
 
 impl RowVisuals {
+    /// Heap use for culling data in addition to the mesh and shaped glyphs.
+    pub fn geometry_index_bytes(&self) -> usize {
+        self.mesh_cache.bytes()
+            + self.deferred.as_ref().map_or(0, |d| {
+                std::mem::size_of::<DeferredGlyphs>()
+                    + d.bounds.capacity() * std::mem::size_of::<Rect>()
+            })
+    }
+
     /// Mutate mesh geometry and discard the derived bounds index.
     pub fn mesh_mut(&mut self) -> &mut Mesh {
         self.mesh_cache.invalidate();
@@ -960,6 +983,7 @@ impl RowVisuals {
 impl Default for RowVisuals {
     fn default() -> Self {
         Self {
+            deferred: None,
             mesh_cache: Default::default(),
             mesh: Default::default(),
             mesh_bounds: Rect::NOTHING,

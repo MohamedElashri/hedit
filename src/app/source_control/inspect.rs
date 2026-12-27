@@ -386,9 +386,9 @@ impl HeditApp {
                         bidi_view::field(ui, &mut state.history_path, |edit| edit.hint_text("All files").desired_width(f32::INFINITY));
                         let (mut apply, mut reset, mut active) = (false, false, false);
                         ui.horizontal_wrapped(|ui| {
-                            apply = ui.small_button("Apply scope").clicked();
-                            reset = ui.small_button("All history").clicked();
-                            active = ui.add_enabled(active_path.is_some(), egui::Button::new("Active file").small()).clicked();
+                            apply = controls::compact_button(ui, "Apply scope").clicked();
+                            reset = controls::compact_button(ui, "All history").clicked();
+                            active = controls::compact_button_enabled(ui, "Active file", active_path.is_some()).clicked();
                         });
                         if apply {
                             state.scope = HistoryScope { reference: (!state.history_reference.trim().is_empty()).then(|| state.history_reference.trim().into()), path: (!state.history_path.is_empty()).then(|| PathBuf::from(&state.history_path)) };
@@ -409,8 +409,8 @@ impl HeditApp {
                     let mut apply = entered;
                     let mut swapped = false;
                     ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("Swap").clicked() { std::mem::swap(&mut state.compare_base, &mut state.compare_head); swapped = true; }
-                        apply |= ui.add_enabled(!state.compare_base.trim().is_empty() && !state.compare_head.trim().is_empty(), egui::Button::new("Compare")).clicked();
+                        if controls::compact_button(ui, "Swap").clicked() { std::mem::swap(&mut state.compare_base, &mut state.compare_head); swapped = true; }
+                        apply |= controls::primary_button(ui, &self.theme, "Compare", !state.compare_base.trim().is_empty() && !state.compare_head.trim().is_empty()).clicked();
                     });
                     let changed = state.comparison.as_ref() != Some(&Query::Compare { base: state.compare_base.trim().into(), head: state.compare_head.trim().into(), merge_base: state.merge_base });
                     if changed && !apply && !swapped { ui.label(RichText::new("Inputs changed · Compare to update").small().color(self.theme.warning.color())); }
@@ -423,8 +423,8 @@ impl HeditApp {
                     revision_input(ui, "Revision", &mut state.blame_reference, snapshot);
                     let (mut apply, mut active) = (false, false);
                     ui.horizontal_wrapped(|ui| {
-                        apply = ui.add_enabled(!state.blame_path.is_empty() && !state.blame_reference.trim().is_empty(), egui::Button::new("Show line history")).clicked();
-                        active = ui.add_enabled(active_path.is_some(), egui::Button::new("Active file").small()).clicked();
+                        apply = controls::primary_button(ui, &self.theme, "Show line history", !state.blame_path.is_empty() && !state.blame_reference.trim().is_empty()).clicked();
+                        active = controls::compact_button_enabled(ui, "Active file", active_path.is_some()).clicked();
                     });
                     if apply {
                         state.blame = Some(Query::Blame { path: PathBuf::from(&state.blame_path), reference: state.blame_reference.trim().into() });
@@ -445,18 +445,19 @@ impl HeditApp {
     ) {
         if self.source_control.view == View::Tags
             && !snapshot.unborn
-            && ui.button("Tag HEAD…").clicked()
+            && controls::secondary_button(ui, "Tag HEAD…", true).clicked()
         {
             self.git_name_at(NamedAction::Tag(snapshot.oid.clone()));
         }
         if self.source_control.view == View::Recovery {
             ui.add(egui::Label::new("The reflog records local branch movements. Recover a commit by giving it a new branch.").wrap());
-            if ui
-                .add_enabled(
-                    snapshot.can_undo && snapshot.operation.is_none(),
-                    egui::Button::new("Undo last commit…"),
-                )
-                .clicked()
+            if controls::destructive_button(
+                ui,
+                &self.theme,
+                "Undo last commit…",
+                snapshot.can_undo && snapshot.operation.is_none(),
+            )
+            .clicked()
             {
                 self.git_confirm(
                     "Undo last commit",
@@ -470,11 +471,7 @@ impl HeditApp {
             ui.separator();
         }
         if self.source_control.view == View::Reconcile {
-            if ui
-                .add_enabled(
-                    !snapshot.remotes.is_empty(),
-                    egui::Button::new("Fetch remotes"),
-                )
+            if controls::secondary_button(ui, "Fetch remotes", !snapshot.remotes.is_empty())
                 .clicked()
             {
                 self.git_action(ctx, Operation::Fetch);
@@ -496,7 +493,7 @@ impl HeditApp {
             }
         }
         if self.source_control.view == View::StashPreview {
-            if ui.small_button("‹ Stashes").clicked() {
+            if controls::compact_button(ui, "‹ Stashes").clicked() {
                 self.source_control.visit(ctx, View::Stashes, false);
                 return;
             }
@@ -516,16 +513,13 @@ impl HeditApp {
             {
                 ui.add(egui::Label::new(RichText::new(&stash.subject).strong()).wrap());
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            snapshot.operation.is_none(),
-                            egui::Button::new("Apply stash"),
-                        )
+                    if controls::secondary_button(ui, "Apply stash", snapshot.operation.is_none())
                         .clicked()
                     {
                         self.git_action(ctx, Operation::ApplyStash(stash.oid.clone()));
                     }
-                    if ui.button("Drop stash…").clicked() {
+                    if controls::destructive_button(ui, &self.theme, "Drop stash…", true).clicked()
+                    {
                         self.git_confirm(
                             "Drop stash",
                             format!("Permanently drop {}: {}?", stash.name, stash.subject),
@@ -586,13 +580,13 @@ impl HeditApp {
                     && snapshot.oid == result.head
                     && snapshot.behind > 0;
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("Compare files").clicked() {
+                    if controls::compact_button(ui, "Compare files").clicked() {
                         self.git_start_comparison(ctx, upstream.clone(), "HEAD".into());
                     }
                     for (label, rebase) in
                         [("Rebase onto upstream…", true), ("Merge upstream…", false)]
                     {
-                        if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
+                        if controls::secondary_button(ui, label, ready).clicked() {
                             let detail = if rebase {
                                 format!(
                                     "Replay {} onto {}? This rewrites local commit IDs.",
@@ -636,8 +630,7 @@ impl HeditApp {
                             for index in rows {
                                 let commit = visible[index];
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .small_button(&commit.oid[..8])
+                                    if controls::compact_button(ui, &commit.oid[..8])
                                         .on_hover_text("Inspect commit")
                                         .clicked()
                                     {
@@ -658,7 +651,8 @@ impl HeditApp {
                         "Showing up to {} commits on each side.",
                         self.source_control.limit
                     ));
-                    if self.source_control.limit < 2000 && ui.button("Load more commits").clicked()
+                    if self.source_control.limit < 2000
+                        && controls::secondary_button(ui, "Load more commits", true).clicked()
                     {
                         self.source_control.limit += 200;
                         self.source_control.request(ctx, None);
@@ -741,14 +735,13 @@ impl HeditApp {
                                 .color(self.theme.muted.color()),
                         );
                         ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .small_button(&entry.oid[..8])
+                            if controls::compact_button(ui, &entry.oid[..8])
                                 .on_hover_text("Inspect this commit")
                                 .clicked()
                             {
                                 self.git_inspect_commit(ctx, entry.oid.clone());
                             }
-                            if ui.small_button("Recover branch…").clicked() {
+                            if controls::compact_button(ui, "Recover branch…").clicked() {
                                 self.git_name_at(NamedAction::Branch(entry.oid.clone()));
                             }
                         });
@@ -760,7 +753,7 @@ impl HeditApp {
                 }
                 if entries.len() >= self.source_control.limit
                     && self.source_control.limit < 2000
-                    && ui.button("Load more entries").clicked()
+                    && controls::secondary_button(ui, "Load more entries", true).clicked()
                 {
                     self.source_control.limit += 200;
                     self.source_control.request(ctx, None);
@@ -792,7 +785,21 @@ impl HeditApp {
         }
         let style = self.git_text_style(ui, &path);
         let font = style.font;
-        let row_height = font.row_height(ui).max(24.0);
+        let row_height = font
+            .row_height(ui)
+            .max(ui.spacing().interact_size.y)
+            .max(24.0);
+        let id_width = ui
+            .painter()
+            .layout_no_wrap(
+                "00000000".into(),
+                egui::TextStyle::Monospace.resolve(ui.style()),
+                ui.visuals().text_color(),
+            )
+            .size()
+            .x
+            .ceil()
+            .max(72.0);
         let language = style.language;
         let filter = self.source_control.filter.to_lowercase();
         let cache = &mut self.source_control.inspection.blame_rows;
@@ -839,15 +846,13 @@ impl HeditApp {
                     let line = &lines[*index];
                     ui.horizontal(|ui| {
                         ui.add_enabled_ui(!self.source_control.pending, |ui| {
-                            if ui
-                                .add_sized(
-                                    [72.0, row_height],
-                                    egui::Button::new(RichText::new(&line.oid[..8]).monospace())
-                                        .frame(false),
-                                )
-                                .on_hover_text(&line.summary)
-                                .clicked()
-                            {
+                            let commit = ui.add_sized(
+                                [id_width, row_height],
+                                egui::Button::new(RichText::new(&line.oid[..8]).monospace())
+                                    .frame(false),
+                            );
+                            controls::focus_outline(ui, &commit);
+                            if commit.on_hover_text(&line.summary).clicked() {
                                 self.git_inspect_commit(ctx, line.oid.clone());
                             }
                         });

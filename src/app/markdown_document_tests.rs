@@ -312,7 +312,7 @@ The document continues naturally after the code and equations.
 "#;
 
 #[test]
-#[ignore = "writes the redesigned Markdown reading surfaces to HEDIT_PREVIEW_DIR"]
+#[ignore = "writes the Markdown reading surfaces to HEDIT_PREVIEW_DIR"]
 fn export_markdown_document_previews() {
     let directory = PathBuf::from(std::env::var_os("HEDIT_PREVIEW_DIR").unwrap());
     std::fs::create_dir_all(&directory).unwrap();

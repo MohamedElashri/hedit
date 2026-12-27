@@ -92,9 +92,13 @@ impl HeditApp {
     }
 
     pub(super) fn showing_pinned_search(&self) -> bool {
+        self.showing_pinned_search_in(self.panes.focused)
+    }
+
+    pub(super) fn showing_pinned_search_in(&self, pane: usize) -> bool {
         self.pinned_search
             .active
-            .contains_key(&self.panes.focused_id())
+            .contains_key(&self.panes.group_id(pane))
     }
 
     pub(super) fn leave_pinned_search(&mut self) {
@@ -111,8 +115,8 @@ impl HeditApp {
         true
     }
 
-    pub(super) fn pinned_search_tab_strip(&mut self, ui: &mut egui::Ui) -> bool {
-        let group = self.panes.focused_id();
+    pub(super) fn pinned_search_tab_strip(&mut self, ui: &mut egui::Ui, pane: usize) -> bool {
+        let group = self.panes.group_id(pane);
         let selected = self.pinned_search.active.get(&group).copied();
         let mut activate = None;
         let mut close = None;
@@ -143,6 +147,9 @@ impl HeditApp {
             self.pinned_search.close(id);
         }
         if let Some(id) = activate.filter(|id| Some(*id) != close) {
+            if self.panes.focused != pane {
+                self.focus_group(pane, false);
+            }
             self.leave_review();
             self.pdf_tabs.select_text(group);
             self.pinned_search.active.insert(group, id);
@@ -153,8 +160,8 @@ impl HeditApp {
         }
     }
 
-    pub(super) fn pinned_search_pane(&mut self, ui: &mut egui::Ui) -> bool {
-        let group = self.panes.focused_id();
+    pub(super) fn pinned_search_pane(&mut self, ui: &mut egui::Ui, pane: usize) -> bool {
+        let group = self.panes.group_id(pane);
         let Some(id) = self.pinned_search.active.get(&group) else {
             return false;
         };
@@ -164,13 +171,13 @@ impl HeditApp {
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong(&tab.query);
-            close = ui.small_button("Close Results").clicked();
+            close = controls::compact_button(ui, "Close Results").clicked();
             ui.weak(format!("{} matches", tab.hits.len()));
             if tab.truncated {
                 ui.weak("Result limit reached");
             }
         });
-        if close {
+        if close && self.panes.focused == pane {
             self.close_pinned_search();
             return true;
         }
@@ -203,7 +210,7 @@ impl HeditApp {
                     }
                 }
             });
-        if let Some((path, line, column)) = destination {
+        if let Some((path, line, column)) = destination.filter(|_| self.panes.focused == pane) {
             self.leave_pinned_search();
             self.open_existing_location(ui.ctx(), path, line as u64, column as u64);
         }
@@ -256,7 +263,19 @@ fn pinned_searches_stay_selected_across_editor_group_switches() {
     app.quality.folder_snapshot.as_mut().unwrap().0 = "second".into();
     app.pin_search(&ctx);
     let second_group = app.panes.focused_id();
-    super::tests::frame(&ctx, &mut app, vec![]);
+    app.workspace.open[0].restore_cursor = false;
+    let output = super::tests::frame(&ctx, &mut app, vec![]);
+    for query in ["first", "second"] {
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| { super::tests::text_rect(&shape.shape, query).is_some() }),
+            "missing search results for {query}"
+        );
+    }
+    assert_eq!(app.panes.focused_id(), second_group);
+    assert!(!app.workspace.open[0].restore_cursor);
     assert_ne!(first_group, second_group);
     assert_ne!(
         app.pinned_search.active[&first_group],

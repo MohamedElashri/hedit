@@ -15,7 +15,12 @@ pub(super) struct Actions {
     pub focus: bool,
 }
 
-pub(super) fn bar(ui: &mut egui::Ui, state: &mut TerminalState, theme: &Theme) -> Actions {
+pub(super) fn bar(
+    ui: &mut egui::Ui,
+    state: &mut TerminalState,
+    theme: &Theme,
+    new_tab_shortcut: &str,
+) -> Actions {
     let metrics = hedit::ui_style::Metrics::for_ui(ui);
     let control = metrics.control;
     let mut actions = Actions::default();
@@ -115,75 +120,52 @@ pub(super) fn bar(ui: &mut egui::Ui, state: &mut TerminalState, theme: &Theme) -
     controls.spacing_mut().item_spacing.x = 0.0;
     let enabled = state.tabs.len() < MAX_TERMINAL_TABS;
     controls.add_enabled_ui(enabled, |ui| {
-        actions.new = icon_button(
+        actions.new = hedit::icons::button_with_id(
             ui,
-            theme,
-            "terminal-new-tab",
-            "New terminal tab · Ctrl+Shift+T (Cmd+Shift+T on macOS)",
+            egui::Id::unique("terminal-new-tab"),
             Icon::Add,
+            "New terminal tab",
         )
+        .on_hover_text(new_tab_shortcut)
         .clicked();
     });
-    controls.scope(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-        ui.spacing_mut().interact_size = egui::vec2(control, control);
-        ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
-        let response = egui::menu::MenuButton::from_button(
-            egui::Button::new("")
-                .frame(false)
-                .min_size(egui::vec2(control, control)),
-        )
-        .ui(ui, |ui| {
-            ui.set_max_width(300.0);
-            let height = (ui.ctx().content_rect().height() * 0.38).clamp(80.0, 240.0);
-            egui::ScrollArea::vertical()
-                .id_salt("terminal-tab-menu-list")
-                .max_height(height)
-                .show(ui, |ui| {
-                    ui.weak("Terminal tabs");
-                    for (index, tab) in state.tabs.iter().enumerate() {
-                        if ui
-                            .selectable_label(
-                                index == state.active,
-                                hedit::bidi::display(&title(tab)),
-                            )
-                            .clicked()
-                        {
-                            actions.activate = Some(index);
-                            ui.close();
-                        }
+    let response = hedit::icons::button(&mut controls, Icon::More, "Terminal actions");
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_max_width(300.0);
+        let height = (ui.ctx().content_rect().height() * 0.38).clamp(80.0, 240.0);
+        egui::ScrollArea::vertical()
+            .id_salt("terminal-tab-menu-list")
+            .max_height(height)
+            .show(ui, |ui| {
+                ui.weak("Terminal tabs");
+                for (index, tab) in state.tabs.iter().enumerate() {
+                    if ui
+                        .selectable_label(index == state.active, hedit::bidi::display(&title(tab)))
+                        .clicked()
+                    {
+                        actions.activate = Some(index);
+                        ui.close();
                     }
+                }
+                ui.separator();
+                if let Some(tab) = state.tabs.get_mut(state.active) {
+                    tab_menu(ui, tab, state.active, &mut actions);
                     ui.separator();
-                    if let Some(tab) = state.tabs.get_mut(state.active) {
-                        tab_menu(ui, tab, state.active, &mut actions);
-                        ui.separator();
-                        if ui.button("Copy selection").clicked() {
-                            actions.copy = true;
-                            ui.close();
-                        }
+                    if ui.button("Copy selection").clicked() {
+                        actions.copy = true;
+                        ui.close();
                     }
-                });
-            if ui.button("Hide terminal").clicked() {
-                actions.hide = true;
-                ui.close();
-            }
-        })
-        .0;
-        Icon::More.paint(
-            ui,
-            egui::Rect::from_center_size(response.rect.center(), egui::vec2(16.0, 16.0)),
-            theme.muted.color(),
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, true, "Terminal actions")
-        });
-        response.on_hover_text("Terminal actions and all tabs");
+                }
+            });
+        if ui.button("Hide terminal").clicked() {
+            actions.hide = true;
+            ui.close();
+        }
     });
     actions
 }
 
-fn title(tab: &TerminalTab) -> String {
+pub(super) fn title(tab: &TerminalTab) -> String {
     if !tab.name.trim().is_empty() {
         return tab.name.clone();
     }
@@ -232,7 +214,9 @@ fn tab_button(
         egui::Id::unique(("terminal-tab", tab.id)),
         egui::Sense::click_and_drag(),
     );
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, active, title));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Tab, ui.is_enabled(), title));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_selected(active));
     let hovered = ui.rect_contains_pointer(rect);
     let background = egui::Rect::from_min_max(
         rect.min + egui::vec2(1.0, 3.0),
@@ -313,19 +297,21 @@ fn tab_button(
     if response.clicked_by(egui::PointerButton::Middle) {
         actions.close = Some(index);
     }
-    if active || hovered || response.has_focus() {
-        let close = ui.interact(
-            close_rect,
-            egui::Id::unique(("terminal-tab-close", tab.id)),
-            egui::Sense::click(),
-        );
+    let close_id = egui::Id::unique(("terminal-tab-close", tab.id));
+    if active || hovered || response.has_focus() || ui.memory(|m| m.has_focus(close_id)) {
+        let close = ui.interact(close_rect, close_id, egui::Sense::click());
         close.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Close {title}"))
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                ui.is_enabled(),
+                format!("Close {title}"),
+            )
         });
         if close.hovered() || close.has_focus() {
             ui.painter()
                 .rect_filled(close_rect, 3.0, theme.hover().color());
         }
+        controls::focus_outline(ui, &close);
         Icon::Close.paint(
             ui,
             egui::Rect::from_center_size(close_rect.center(), egui::vec2(16.0, 16.0)),
@@ -383,39 +369,4 @@ fn tab_menu(ui: &mut egui::Ui, tab: &mut TerminalTab, index: usize, actions: &mu
         actions.close = Some(index);
         ui.close();
     }
-}
-
-fn icon_button(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    id: &str,
-    hint: &str,
-    icon: Icon,
-) -> egui::Response {
-    let control = hedit::ui_style::Metrics::for_ui(ui).control;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(control, control), egui::Sense::hover());
-    let response = ui.interact(rect, egui::Id::unique(id), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::Role::Button,
-            ui.is_enabled(),
-            hint.split('·').next().unwrap_or(hint).trim(),
-        )
-    });
-    if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, 3.0, theme.hover().color());
-    }
-    let color = if !ui.is_enabled() {
-        theme.muted.color().gamma_multiply(0.4)
-    } else if response.hovered() {
-        theme.text.color()
-    } else {
-        theme.muted.color()
-    };
-    icon.paint(
-        ui,
-        egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)),
-        color,
-    );
-    response.on_hover_text(hint)
 }
