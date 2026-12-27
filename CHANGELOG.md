@@ -10,6 +10,7 @@
 
 - Removing a folder from Explorer closes its Git review tabs and detaches the repository when no other open folder uses it, including when a folder alias no longer resolves.
 - Preserve custom project settings and JSON fields when saving a project.
+- Restore the previously assigned theme for the selected light or dark appearance when reverting.
 
 ## [0.9.0] - 2026-12-27
 

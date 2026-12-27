@@ -110,7 +110,7 @@ impl HeditApp {
         self.settings_scope.scope = settings_scope::Scope::User;
         if !self.preferences_open {
             self.settings_scope.invalidate();
-            self.appearance.original = self.theme.clone();
+            self.appearance.remember_original(&self.theme);
         }
         self.preferences_page = if page.available() {
             page

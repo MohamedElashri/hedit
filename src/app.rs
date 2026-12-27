@@ -4264,9 +4264,6 @@ impl HeditApp {
         });
     }
     fn open_appearance(&mut self) {
-        if !self.preferences_open {
-            self.appearance.original = self.theme.clone();
-        }
         self.open_preferences(PreferencesPage::Appearance);
     }
     fn import_theme(&mut self, ctx: &egui::Context) {
