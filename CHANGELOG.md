@@ -4,58 +4,27 @@
 
 ### Added
 
-- Offer Save As for the active modified tab alongside Retry checkpoint when local recovery fails.
-- Expose the editor, tabs and controls to Linux screen readers through AT-SPI. Screen readers can identify the active file, search fields and the document in the close prompt.
-- Report the active terminal title and selected shell tab to screen readers.
-- Scroll across large-file page boundaries with the mouse wheel or Page Up and Page Down. Manual controls remain available for selections and shared views.
-- Save the active file from the menu bar when space allows. The Save button highlights unsaved changes.
+- Linux screen readers can read editor text and selections, identify the active tab and dialog controls, and announce the active terminal shell through AT-SPI.
+- Scroll between pages of large files with the mouse wheel or Page Up and Page Down.
+- Save the active file from the menu bar. If a local recovery checkpoint fails, save the active draft elsewhere or retry the checkpoint.
 
 ### Changed
 
-- Reduce typing delays with screen readers, including in large documents and long lines.
-- Show keyboard focus on theme cards and report selection to screen readers.
-- Group stash modes under **Stash options** to leave room for actions on existing stashes.
-- Use consistent button sizes and keyboard focus indicators across the editor, dialogs and tool panels. Give screen readers a name for each modal dialog.
-- Start file removal and Git discard confirmations on Cancel. Mark destructive actions with a distinct outline.
-- Wrap menus and status controls in narrow windows. Keep dialog actions, search controls and build cancellation reachable with large interface text.
-- Give Hedit Paper and Hedit Ink warmer colors and amber accents. Existing sessions pick up the new defaults while keeping customized colors.
-- Group tabs in a rounded strip, inset the sidebar and editor, and show clearer hover, press, and keyboard focus states on primary actions.
-- Quit with open tabs to restore drafts, split groups and cursor positions. Local Undo and Redo start fresh after restart. Clean files reopen from disk.
-- Choose Save, Discard or Cancel when closing the last view of a modified local file or a nonempty note. Discard removes the draft. The closed-file list keeps the last 10 distinct paths and reads current disk text.
-- Open unsaved notes from older closed-file lists as tabs. Keep loose drafts open when loading a project.
-- Reduce the time and disk space needed to checkpoint large local drafts.
-- Speed up plain-text search and repeated jumps between distant lines in large files.
-- Reduce memory use and typing delays in large logs and long, unwrapped ASCII lines.
+- Quitting checkpoints open tabs, drafts, split groups, and cursor positions. Clean files reopen from disk and local Undo and Redo history starts fresh.
+- Closing the last view of a modified file or an unsaved note offers Save, Discard, or Cancel. Closed Files lists the last ten distinct saved paths. Older unsaved notes reopen as tabs, and loose drafts stay open when you load a project.
+- Redesigned tabs, menus, dialogs, and tool panels with more consistent controls and clearer keyboard focus. Narrow windows keep secondary actions accessible, and destructive confirmations start on Cancel.
+- Hedit Paper and Hedit Ink use warmer colors and amber accents. Custom theme colors carry over.
+- Large logs and long unwrapped ASCII lines use less memory and respond faster to typing. Plain-text search, jumps between distant lines, and draft checkpoints also take less time.
+- Reorganized the user and developer guides around task tables and diagrams.
 
 ### Fixed
 
-- Retry cleanup of temporary native tool files when Windows briefly keeps them open after a tool exits.
-- Route Quit from the macOS app menu and Cmd+Q through the session checkpoint.
-- Keep pending input method text out of saves, restored drafts and Undo. Cancelling preserves the selection, and switching focus clears text still being composed.
-- Report each tab character once to screen readers and keep selection offsets aligned with the document.
-- Announce the terminal title on first focus and when switching shells with Orca on Linux.
-- Keep Alt+Shift+1 from typing an exclamation mark over selected text when returning to a single pane on Linux.
-- Let Page Down after Ctrl+End reach the next page of a large file even when there is blank space below the last line.
-- Keep extension recovery actions visible below long previews and return focus to the cell after closing notebook Find.
-- Cancel a toolbar Save click if you drag off the button or switch documents before releasing it.
-- Keep the close button on an inactive terminal tab visible while it has keyboard focus.
-- Keep split tabs linked to the right documents if startup stops after reading piped text.
-- Clean up incomplete draft copies left by interrupted checkpoints after a successful session write.
-- Start the close prompt on Save and show keyboard focus as Tab moves through Discard and Cancel. Holding Enter or Space no longer activates the next prompt or types into the next tab.
-- Recognize two-key shortcuts when you release and press a modifier again between keys, including while recording shortcuts in Settings.
-- Return keyboard focus to Settings after closing Notifications, then to Find when closing Settings.
-- Keep the panel height and Problems filter focus when maximizing and restoring the bottom panel.
-- Restore the original page and selection when undoing an edit partway through a large-file page.
-- Keep the caret on the edited line through Undo and Redo when an edit takes a file over 2 MiB.
-- Copy or cut the new selection when a selection shortcut and clipboard action arrive in one frame in a plain editor.
-- Keep the active editor and its cursor in place while drawing previews, notebooks, search results and Git reviews in other groups.
-- Restore the project and its tabs together. Open older or partially recovered tabs outside the project when ownership is uncertain, preserving private drafts.
-- Align the line-number gutter with the editor's pixel grid so the first column stays visible during search and selection.
-- Keep Save and Close targeted at the visible tab or settings window when a notebook is open in the background.
-- Protect piped input if the editor window fails to open.
-- Wait for project drafts before quitting and keep the tab open if recording a discard fails.
-- Keep the editor responsive while file operations and refactors checkpoint the session.
-- Prevent background processes from delaying recovery when reopening a file right after saving.
+- Quit from the macOS app menu or with Cmd+Q now waits for session recovery to be written.
+- Input-method composition stays out of saves, restored drafts, and Undo until committed. Cancelling preserves the selection.
+- Undo and Redo keep the cursor on the edited line when an edit moves a file into paged mode. Copy and Cut use the current selection even when the selection shortcut and clipboard action arrive together.
+- Two-key shortcuts work when you release and press the modifier between keys. On Linux, Alt+Shift+1 returns to a single pane without replacing the selected text.
+- Preserve piped input if the editor window fails to open, and keep project drafts separate from tabs opened outside the project during recovery.
+- On Windows, retry cleanup when a temporary native tool file stays open briefly after the tool exits.
 
 ## [0.8.7] - 2026-12-25
 
