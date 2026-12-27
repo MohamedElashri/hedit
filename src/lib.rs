@@ -193,6 +193,11 @@ impl Editor {
                 .map_err(|_| "Buffer membership is busy.")?,
         )
     }
+    /// Use from a background worker that holds no document locks.
+    pub fn check_membership_writable_blocking(&self) -> Result<(), String> {
+        let membership = self.membership.lock().map_err(|e| e.to_string())?;
+        Self::membership_writable(&membership)
+    }
     /// Rendering never blocks on document I/O or commit setup. A briefly busy
     /// membership lock disables editing for that frame.
     pub fn workspace_document_frozen(&self, id: u64) -> bool {
@@ -303,6 +308,38 @@ pub mod remote;
 #[cfg(test)]
 mod document_membership_tests {
     use super::*;
+
+    #[test]
+    fn background_membership_check_waits_for_the_lock_and_respects_commit_freeze() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let editor = Editor::default();
+        thread::scope(|scope| {
+            let mut membership = editor.membership.lock().unwrap();
+            let (started_tx, started) = mpsc::sync_channel(0);
+            let (result_tx, result) = mpsc::channel();
+            let editor = &editor;
+            scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                result_tx
+                    .send(editor.check_membership_writable_blocking())
+                    .unwrap();
+            });
+            started.recv().unwrap();
+            assert_eq!(
+                result.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            membership.commit = Some((1, Vec::new()));
+            drop(membership);
+            assert_eq!(
+                result.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Err("Buffer membership is awaiting a workspace commit.".into())
+            );
+        });
+        editor.membership.lock().unwrap().commit = None;
+        editor.check_membership_writable_blocking().unwrap();
+    }
 
     #[test]
     fn replacing_a_closed_document_drops_its_remote_and_follow_state() {

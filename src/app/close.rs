@@ -197,7 +197,7 @@ impl HeditApp {
             if let Some(worker) = previous {
                 worker.wait();
             }
-            editor.check_membership_writable()?;
+            editor.check_membership_writable_blocking()?;
             if editor
                 .get(id)?
                 .lock()
