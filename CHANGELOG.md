@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Remove trailing line endings on save when EditorConfig sets insert_final_newline to false.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added

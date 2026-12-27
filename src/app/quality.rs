@@ -15,10 +15,6 @@ impl FormattingInput {
     pub(super) fn resolve(&self) -> Result<projects::ResolvedFormatting, String> {
         projects::resolved_formatting(&self.path, self.language, &self.user, Some(&self.project))
     }
-
-    fn formatting(&self) -> Result<projects::Formatting, String> {
-        projects::formatting(&self.path, self.language, &self.user, Some(&self.project))
-    }
 }
 
 pub(super) struct ProjectSnapshot {
@@ -932,8 +928,8 @@ impl HeditApp {
     pub(super) fn formatting_for(
         &self,
         target: Option<&Path>,
-    ) -> Result<projects::Formatting, String> {
-        self.formatting_input(target).formatting()
+    ) -> Result<projects::ResolvedFormatting, String> {
+        self.formatting_input(target).resolve()
     }
     pub(super) fn formatting_input(&self, target: Option<&Path>) -> FormattingInput {
         let b = self.active();
@@ -1042,13 +1038,21 @@ impl HeditApp {
         if self.active().follow {
             return true;
         }
-        let format = match self.formatting_for(target) {
+        let projects::ResolvedFormatting {
+            formatting: format,
+            sources,
+        } = match self.formatting_for(target) {
             Ok(f) => f,
             Err(e) => {
                 self.error = Some(e);
                 return false;
             }
         };
+        let remove_final_newline = format.insert_final_newline == Some(false)
+            && matches!(
+                sources.get("insert_final_newline"),
+                Some(projects::FormattingSource::EditorConfig { .. })
+            );
         let charset = format
             .charset
             .as_deref()
@@ -1067,6 +1071,7 @@ impl HeditApp {
         };
         if self.active().page.info.paged {
             if format.insert_final_newline == Some(true)
+                || remove_final_newline
                 || format.trim_trailing_whitespace == Some(true)
                 || format
                     .end_of_line
@@ -1090,6 +1095,9 @@ impl HeditApp {
             &format,
             self.active().page.info.eol,
         );
+        if remove_final_newline {
+            text.truncate(text.trim_end_matches(['\r', '\n']).len());
+        }
         let crlf = format.end_of_line.as_ref().map(|s| s == "crlf");
         if let Some(crlf) = crlf {
             text = hedit::editing::apply(
