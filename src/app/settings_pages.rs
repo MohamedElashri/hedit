@@ -497,14 +497,14 @@ impl HeditApp {
         let mut remove = None;
         let count = self.quality.config.snippets.len();
         for (index, snippet) in self.quality.config.snippets.iter_mut().enumerate() {
-            let title = if snippet.description.is_empty() {
-                snippet.trigger.clone()
-            } else {
-                format!("{} — {}", snippet.trigger, snippet.description)
+            let title = match (snippet.trigger.trim(), snippet.description.as_str()) {
+                ("", "") => "New snippet".into(),
+                ("", title) | (title, "") => title.to_owned(),
+                (trigger, description) => format!("{trigger} — {description}"),
             };
             egui::CollapsingHeader::new(title)
                 .id_salt(("snippet", index))
-                .default_open(index + 1 == count && snippet.trigger == "new")
+                .default_open(index + 1 == count && !snippet.is_ready())
                 .show(ui, |ui| {
                     row(ui, "Trigger", |ui| {
                         bidi_view::field(ui, &mut snippet.trigger, |edit| edit.char_limit(256));
@@ -562,9 +562,9 @@ impl HeditApp {
                     .config
                     .snippets
                     .push(hedit::intelligence::Snippet {
-                        trigger: "new".into(),
+                        trigger: String::new(),
                         description: String::new(),
-                        body: "$0".into(),
+                        body: String::new(),
                         language: None,
                     });
             }

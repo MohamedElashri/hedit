@@ -1,5 +1,5 @@
 //! settings.json: migration, saving, reloading, and broken files.
-use super::tests::{finish_app_job, frame, key, MemoryStorage};
+use super::tests::{click_label, finish_app_job, frame, key, text_rect, MemoryStorage};
 use super::*;
 use eframe::Storage;
 use std::path::Path;
@@ -23,6 +23,49 @@ fn refocus(ctx: &egui::Context, app: &mut HeditApp) {
     };
     let mut output = super::tests::run_app_frame(ctx, app, input);
     output.textures_delta.clear();
+}
+
+#[test]
+fn new_snippet_stays_inactive_until_it_has_a_trigger_and_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(directory.path(), None);
+    app.open_preferences(PreferencesPage::Snippets);
+    frame(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "Add snippet");
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(output
+        .shapes
+        .iter()
+        .any(|shape| text_rect(&shape.shape, "New snippet").is_some()));
+    let draft = app.quality.config.snippets.last_mut().unwrap();
+    assert!(draft.trigger.is_empty());
+    assert!(draft.body.is_empty());
+    draft.trigger = "new".into();
+    draft.description = "Unfinished example".into();
+
+    app.preferences_open = false;
+    app.batch(hedit::advanced::Batch {
+        text: "new".into(),
+        selections: vec![hedit::advanced::Selection::caret(3)],
+    });
+    assert!(!app.expand_trigger());
+    assert_eq!(app.active().page.text, "new");
+
+    app.execute(&ctx, Command::Snippets);
+    frame(&ctx, &mut app, vec![]);
+    let output = frame(&ctx, &mut app, vec![egui::Event::Text("new".into())]);
+    assert!(!output
+        .shapes
+        .iter()
+        .any(|shape| text_rect(&shape.shape, "new — Unfinished example").is_some()));
+    frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(app.quality.snippets_open);
+    assert_eq!(app.active().page.text, "new");
+
+    app.quality.snippets_open = false;
+    app.quality.config.snippets.last_mut().unwrap().body = "$0".into();
+    assert!(app.expand_trigger());
+    assert!(app.active().page.text.is_empty());
 }
 
 #[test]

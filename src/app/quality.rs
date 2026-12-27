@@ -2138,7 +2138,7 @@ impl HeditApp {
             .snippets
             .iter()
             .find(|s| {
-                !s.trigger.is_empty()
+                s.is_ready()
                     && before.ends_with(&s.trigger)
                     && s.language.as_deref().is_none_or(|l| l == b.language().id())
                     && before[..before.len() - s.trigger.len()]

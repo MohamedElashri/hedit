@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep new snippets inactive until they have a trigger and a body.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added
