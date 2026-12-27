@@ -1466,13 +1466,11 @@ impl HeditApp {
         self.receive_folder_search(ctx);
         self.opens.pump(ctx);
         loop {
-            // Only probe the membership lock when deferred work needs it.
-            if self.broker_deferred.len() >= 64 && self.workspace.editor.workspace_commit_pending()
+            if self.workspace.editor.workspace_commit_pending() && self.broker_deferred.len() >= 64
             {
                 break;
             }
             let deferred = if !self.broker_deferred_running
-                && !self.broker_deferred.is_empty()
                 && !self.workspace.editor.workspace_commit_pending()
             {
                 self.broker_deferred.pop_front()

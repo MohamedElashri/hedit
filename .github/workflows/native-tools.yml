@@ -2,9 +2,6 @@ name: Native tool probes
 on:
   pull_request:
     paths:
-      - '.github/workflows/native-tools.yml'
-      - '.github/workflows/ci.yml'
-      - '.github/workflows/actions.lock'
       - '.cargo/**'
       - 'rust-toolchain'
       - 'rust-toolchain.toml'
@@ -19,6 +16,7 @@ on:
       - 'tests/fixtures/viewer/**'
       - 'scripts/macos_plugin_helper.py'
       - '!**/*.md'
+  workflow_dispatch:
   workflow_call:
     inputs:
       validate_linux_arm64:

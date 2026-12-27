@@ -41,7 +41,6 @@ on:
       - 'scripts/test-package-pdf-viewer.py'
       - 'scripts/generate-pdf-fixtures.py'
       - 'tests/fixtures/viewer/**'
-      - '.github/workflows/pdf-viewer.yml'
       - '!**/*.md'
   workflow_dispatch:
     inputs:

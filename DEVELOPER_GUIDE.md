@@ -52,7 +52,8 @@ the current tip of `main` each Tuesday, including direct pushes. Pull requests
 limited to Markdown, the guides, or the website skip app and platform CI.
 The Documentation workflow checks and publishes the site.
 Use **Windows build** in Actions to build and smoke-test a portable ZIP on demand.
-The PDF worker and Windows plugin workflows have their own PR path filters.
+The native probes, PDF worker, and Windows plugin workflows run on PRs that
+change their code or build inputs. Dispatch them manually for workflow-only changes.
 Linux app checks and live SSH tests share a dependency cache. A package preview
 on `main` can warm package dependencies for future release tags.
 
