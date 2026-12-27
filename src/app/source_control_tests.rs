@@ -4124,6 +4124,74 @@ fn closing_a_folder_alias_detaches_the_canonical_repository() {
     assert!(app.source_control.repos.is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn closing_a_missing_folder_alias_detaches_its_discovered_repository() {
+    let (directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let alias = directory.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    app.workspace.folders[0].path = alias.to_str().unwrap().into();
+    app.source_control = SourceControl::default();
+    app.open_source_control(&ctx);
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.discovered_roots.get(&alias), Some(&root));
+    app.open(&ctx, Some(root.join("main.rs")));
+    finish_app_job(&mut app, &ctx);
+    std::fs::rename(&alias, directory.path().join("old-alias")).unwrap();
+
+    app.close_folder();
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.root.is_none());
+    assert!(app.source_control.repos.is_empty());
+}
+
+#[test]
+fn removing_a_folder_in_explorer_closes_its_restored_git_review_tab() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    click_label(&ctx, &mut app, "main.rs");
+    finish_git(&ctx, &mut app);
+    app.execute(&ctx, Command::PinTab);
+    assert_eq!(app.git_diff_pinned(), Some(true));
+    let mut storage = Storage::default();
+    app.source_control.save(&mut storage);
+    app.source_control = SourceControl::load(Some(&storage));
+    app.sidebar = workbench_navigation::Sidebar::Files;
+    app.settings.show_folders = true;
+    app.settings.show_status_bar = false;
+    assert!(app.source_control.review_tab);
+
+    let output = frame(&ctx, &mut app, vec![]);
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|shape| text_rect(&shape.shape, "project"))
+        .unwrap()
+        .center();
+    for pressed in [true, false] {
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    click_label(&ctx, &mut app, "Remove folder from workspace");
+    assert!(app.workspace.folders.is_empty());
+    assert!(app.source_control.diff_tabs.is_empty());
+    assert!(!app.source_control.review_tab);
+    app.open_source_control(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.repos.is_empty());
+}
+
 #[test]
 fn stash_preview_opens_a_read_only_staged_diff_in_git_review() {
     let (_directory, ctx, mut app, git) = fixture();
