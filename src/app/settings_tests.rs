@@ -55,6 +55,49 @@ pub(super) fn click_key_recorder(
 }
 
 #[test]
+fn new_snippet_stays_inactive_until_it_has_a_trigger_and_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(directory.path(), None);
+    app.open_preferences(PreferencesPage::Snippets);
+    frame(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "Add snippet");
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(output
+        .shapes
+        .iter()
+        .any(|shape| text_rect(&shape.shape, "New snippet").is_some()));
+    let draft = app.quality.config.snippets.last_mut().unwrap();
+    assert!(draft.trigger.is_empty());
+    assert!(draft.body.is_empty());
+    draft.trigger = "new".into();
+    draft.description = "Unfinished example".into();
+
+    app.preferences_open = false;
+    app.batch(hedit::advanced::Batch {
+        text: "new".into(),
+        selections: vec![hedit::advanced::Selection::caret(3)],
+    });
+    assert!(!app.expand_trigger());
+    assert_eq!(app.active().page.text, "new");
+
+    app.execute(&ctx, Command::Snippets);
+    frame(&ctx, &mut app, vec![]);
+    let output = frame(&ctx, &mut app, vec![egui::Event::Text("new".into())]);
+    assert!(!output
+        .shapes
+        .iter()
+        .any(|shape| text_rect(&shape.shape, "new — Unfinished example").is_some()));
+    frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(app.quality.snippets_open);
+    assert_eq!(app.active().page.text, "new");
+
+    app.quality.snippets_open = false;
+    app.quality.config.snippets.last_mut().unwrap().body = "$0".into();
+    assert!(app.expand_trigger());
+    assert!(app.active().page.text.is_empty());
+}
+
+#[test]
 fn keyboard_confirmation_starts_on_cancel_for_file_removal() {
     for operation in [
         quality::FileOperation::Delete,

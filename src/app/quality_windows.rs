@@ -85,7 +85,8 @@ impl HeditApp {
                 .snippets
                 .iter()
                 .find(|s| {
-                    s.language.as_deref().is_none_or(|l| l == language)
+                    s.is_ready()
+                        && s.language.as_deref().is_none_or(|l| l == language)
                         && format!("{} {}", s.trigger, s.description)
                             .to_lowercase()
                             .contains(&query)
@@ -624,7 +625,7 @@ impl HeditApp {
                     self.quality.snippet_focus = false;
                 }
                 let query = self.quality.snippet_query.to_lowercase();
-                for snippet in &self.quality.config.snippets {
+                for snippet in self.quality.config.snippets.iter().filter(|s| s.is_ready()) {
                     if snippet
                         .language
                         .as_deref()
