@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check Linux package payloads and optionally test distro install/upgrade/removal."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import os
@@ -119,8 +120,12 @@ rpm -e hedit
 test ! -e /usr/bin/hedit
 test "$(cat /root/.local/share/hedit/test-note)" = keep
 ''')]
-    for image, command in cases:
-        run('docker', 'run', '--rm', '--mount', f'type=bind,src={mounted},dst=/packages,readonly', image, 'sh', '-c', command)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        checks = [pool.submit(run, 'docker', 'run', '--rm', '--mount',
+                              f'type=bind,src={mounted},dst=/packages,readonly', image, 'sh', '-c', command)
+                  for image, command in cases]
+        for check in checks:
+            check.result()
     print('Ubuntu DEB and Fedora RPM installation, upgrade, removal, and user-data preservation passed.')
 
 

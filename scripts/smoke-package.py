@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package, extract, install, and check the executable in an isolated prefix."""
+"""Smoke-test a Linux tarball in an isolated prefix."""
 import argparse
 import hashlib
 import os
@@ -29,21 +29,28 @@ def prepare_source(source):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--archive', type=Path, help='Test an existing tarball and its adjacent checksum.')
     parser.add_argument('--binary', type=Path, default=ROOT / 'target/release/hedit')
     parser.add_argument('--helper', type=Path, default=ROOT / 'target/release/hedit-remote')
     parser.add_argument('--json-tool', type=Path)
     parser.add_argument('--native-broker', action='store_true')
     args = parser.parse_args()
-    json_tool = args.json_tool or args.binary.with_name('hedit-json-tools')
     with tempfile.TemporaryDirectory(prefix='hedit-package-smoke-') as work:
         work = Path(work)
-        source = work / 'source'
-        prepare_source(source)
-        subprocess.run([sys.executable, str(source / 'scripts/package-linux.py'),
-                        '--binary', str(args.binary.resolve()), '--helper', str(args.helper.resolve()), '--json-tool', str(json_tool.resolve()), '--out-dir', str(work)], check=True)
-        archive = next(work.glob('hedit-*.tar.gz'))
+        archive = args.archive
+        if archive is None:
+            source = work / 'source'
+            prepare_source(source)
+            json_tool = args.json_tool or args.binary.with_name('hedit-json-tools')
+            subprocess.run(
+                [sys.executable, str(source / 'scripts/package-linux.py'),
+                 '--binary', str(args.binary.resolve()), '--helper', str(args.helper.resolve()),
+                 '--json-tool', str(json_tool.resolve()), '--out-dir', str(work)],
+                check=True)
+            archive = next(work.glob('hedit-*.tar.gz'))
         checksum = archive.with_name(archive.name + '.sha256').read_text().split()[0]
-        assert hashlib.sha256(archive.read_bytes()).hexdigest() == checksum
+        with archive.open('rb') as payload:
+            assert hashlib.file_digest(payload, 'sha256').hexdigest() == checksum, archive
         with tarfile.open(archive) as data:
             data.extractall(work / 'unpacked', filter='data')
         package = next((work / 'unpacked').iterdir())

@@ -86,12 +86,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_SYS_OPTIMIZE");
     println!("cargo:rerun-if-env-changed=GHOSTTY_SOURCE_DIR");
     println!("cargo:rerun-if-env-changed=GHOSTTY_ZIG_SYSTEM_DIR");
+    println!("cargo:rerun-if-env-changed=HEDIT_GHOSTTY_INSTALL_DIR");
     println!("cargo:rerun-if-env-changed=TARGET");
     println!("cargo:rerun-if-env-changed=HOST");
     println!("cargo:rerun-if-env-changed=DEBUG");
     println!("cargo:rerun-if-env-changed=OPT_LEVEL");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=ZIG");
+    println!("cargo:rerun-if-env-changed=ZIG_LIBC");
     println!("cargo:rerun-if-env-changed=PYTHON");
     println!("cargo:rerun-if-env-changed=PATH");
     println!("cargo:rerun-if-env-changed=SDKROOT");
@@ -99,11 +101,17 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GITHUB_ACTIONS");
     println!("cargo:rerun-if-env-changed=RUNNER_TEMP");
 
-    // An explicit source override should stay authoritative even when the
-    // pkg-config feature is enabled, so local Ghostty checkouts remain easy to
-    // test against.
+    // Let local builds explicitly request a source checkout.
     if env::var_os("GHOSTTY_SOURCE_DIR").is_some() {
         build_vendored(link_mode, &target);
+        return;
+    }
+
+    // Windows CI supplies a single install for all Cargo profiles in the job.
+    if let Some(prefix) = env::var_os("HEDIT_GHOSTTY_INSTALL_DIR") {
+        let prefix = std::path::absolute(prefix).expect("resolve HEDIT_GHOSTTY_INSTALL_DIR");
+        println!("cargo:rerun-if-changed={}", prefix.display());
+        link_install(link_mode, &target, &prefix);
         return;
     }
 
@@ -213,10 +221,13 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
     }
 
     run_zig_build(build);
+    link_install(link_mode, target, &install_prefix);
+}
 
+fn link_install(link_mode: LinkMode, target: &str, install_prefix: &Path) {
     let lib_dir = install_prefix.join("lib");
     let include_dir = install_prefix.join("include");
-    let search_dirs = library_search_dirs(target, &install_prefix);
+    let search_dirs = library_search_dirs(target, install_prefix);
     warn_unused_xcframework(&lib_dir);
 
     let has_requested_library = search_dirs.iter().any(|dir| {

@@ -14,19 +14,50 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
+  preflight:
+    name: Check release eligibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        if: startsWith(github.ref, 'refs/tags/')
+      - name: Check the tag and release state
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_QUERY: >-
+            query($owner: String!, $name: String!, $tag: String!) {
+              repository(owner: $owner, name: $name) { release(tagName: $tag) { isDraft } }
+            }
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check-release.py --version-only
+          state=$(gh api graphql -f query="$RELEASE_QUERY" \
+            -f owner="${GITHUB_REPOSITORY%%/*}" -f name="${GITHUB_REPOSITORY#*/}" -f tag="$RELEASE_TAG" \
+            --jq '.data.repository.release | if . == null then "missing" elif .isDraft then "draft" else "published" end')
+          if [[ "$state" == published ]]; then
+            echo 'This release is already published. Use a new version tag for changes.' >&2
+            exit 1
+          fi
+
   validate:
     name: Release validation
+    needs: preflight
     uses: ./.github/workflows/ci.yml
     with:
-      validation_only: true
+      validate_linux_arm64: true
 
   build:
     name: Linux ${{ matrix.arch }}
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -45,28 +76,15 @@ jobs:
           python-version: '3.12'
       - name: Install pinned Zig for Ghostty VT
         run: python scripts/setup-zig.py
-      - name: Match release tag to package version
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: python3 scripts/check-release.py --version-only
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-          components: ${{ matrix.arch == 'aarch64' && 'clippy' || '' }}
           targets: ${{ matrix.arch }}-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           key: release-${{ matrix.arch }}
-      # Release validation covers Linux x86-64. Keep the full native Rust checks on ARM64.
-      - name: ARM64 Clippy
-        if: matrix.arch == 'aarch64'
-        run: make clippy
-      - name: ARM64 workspace and renderer tests
-        if: matrix.arch == 'aarch64'
-        run: |
-          cargo test --locked --workspace
-          make test-renderer
+          # A branch preview can warm caches for future tags.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Linux packaging tools
         run: |
           sudo apt-get update
@@ -84,7 +102,13 @@ jobs:
             exit 1
           fi
       - name: Package and verify every Linux format
-        run: make linux-packages smoke smoke-linux-packages REMOTE_HELPER=target/${{ matrix.arch }}-unknown-linux-musl/release/hedit-remote
+        env:
+          REMOTE_HELPER: target/${{ matrix.arch }}-unknown-linux-musl/release/hedit-remote
+          HEDIT_BUNDLED_PDF: target/bundled-pdf
+        run: |
+          make linux-packages
+          python3 scripts/smoke-package.py --native-broker --archive dist/hedit-*-linux-${{ matrix.arch }}.tar.gz
+          make smoke-linux-packages
       - name: Verify AppImage detached windows without FUSE
         run: xvfb-run -a python3 scripts/test-appimage.py dist/hedit-*-linux-${{ matrix.arch }}.AppImage
       - name: Verify packaged SSH install, upgrade, and rollback
@@ -115,12 +139,14 @@ jobs:
 
   macos:
     name: Build Apple Silicon macOS app
+    needs: preflight
     uses: ./.github/workflows/macos.yml
     with:
       package_only: true
 
   windows:
     name: Build Windows portable app
+    needs: preflight
     uses: ./.github/workflows/windows.yml
     with:
       package_only: true

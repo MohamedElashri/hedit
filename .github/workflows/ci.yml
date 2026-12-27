@@ -1,35 +1,24 @@
 name: CI
 on:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - 'website/**'
-      - 'scripts/build-docs.py'
-      - 'scripts/check-docs-site.py'
-      - 'scripts/setup-nida.py'
-      - 'scripts/test-docs-site.py'
-      - '.github/workflows/pages.yml'
-      - '.github/workflows/actions.lock'
   pull_request:
     paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
       - 'website/**'
-      - 'scripts/build-docs.py'
-      - 'scripts/check-docs-site.py'
+      - 'scripts/*docs*.py'
       - 'scripts/setup-nida.py'
-      - 'scripts/test-docs-site.py'
       - '.github/workflows/pages.yml'
-      - '.github/workflows/actions.lock'
+      - '.github/workflows/native-tools.yml'
+      - '.github/workflows/pdf-viewer.yml'
+      - '.github/workflows/windows-plugins.yml'
+  schedule:
+    # Validate direct pushes in a weekly run and refresh default-branch caches.
+    - cron: '41 3 * * 2'
   workflow_dispatch:
-    inputs:
-      validation_only:
-        description: Run checks without building Windows release packages
-        type: boolean
-        default: false
   workflow_call:
     inputs:
-      validation_only:
-        description: Run checks without building Windows release packages
+      validate_linux_arm64:
+        description: Run the Linux ARM64 workspace checks required for releases
         type: boolean
         default: false
 permissions:
@@ -41,57 +30,24 @@ concurrency:
   cancel-in-progress: true
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
   # Incremental artifacts and debug info only slow down and bloat CI caches.
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
 jobs:
   native-tools:
-    name: Native tool boundary (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    env:
-      RUSTFLAGS: ${{ startsWith(matrix.runner, 'windows-') && '-C target-feature=+crt-static' || '' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025, windows-11-arm]
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.1
-          components: clippy
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          key: native-tools-${{ runner.os }}-${{ runner.arch }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Lint the shared supervisor and native policy
-        run: cargo clippy --locked -p hedit-plugin --all-targets -- -D warnings
-      - name: Probe hostile native images through the production boundary
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p hedit-plugin --test native_tool
-      - name: Verify throttled native CPU time independently of the wall deadline
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        run: cargo test --locked -p hedit-plugin --lib native_tool_cpu_rate_and_time_limits -- --nocapture
-      - name: Verify process-specific native thread accounting
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        run: cargo test --locked -p hedit-plugin --lib native_thread_accounting -- --nocapture
-      - name: Verify private broker tool and viewer runs
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p hedit-broker --test native_tools --test native_viewer
-      - name: Run the native JSON reference through the production broker
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p hedit-json-tools
-      - name: Verify mandatory integrity against a writable LPAC control
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        run: cargo test --locked -p hedit-plugin --lib native_tool_integrity_cannot_be_raised_or_disabled -- --nocapture
+    # The focused workflow handles relevant pull requests directly.
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/native-tools.yml
+    with:
+      validate_linux_arm64: ${{ inputs.validate_linux_arm64 || false }}
 
   windows:
     name: Windows
     uses: ./.github/workflows/windows.yml
     with:
-      checks_only: ${{ inputs.validation_only || false }}
+      checks_only: true
 
   check:
     name: Linux
@@ -106,14 +62,15 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
-      - name: Install pinned Zig for Ghostty VT
-        run: python scripts/setup-zig.py
       # Seconds, no compiling: fail here before spending minutes on builds.
       - name: Format, documentation, policy, and script checks
         run: make static
+      - name: Install pinned Zig for Ghostty VT
+        run: python scripts/setup-zig.py
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          # Only the default branch saves caches; other branches reuse them.
+          # Keep the existing Linux check cache key for the live SSH job too.
+          shared-key: check
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
         run: make clippy
@@ -168,7 +125,7 @@ jobs:
         run: python scripts/setup-zig.py
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          key: remote-ssh
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: check
+          save-if: false
       - name: Real SSH and deterministic client and worker crashes
         run: make test-remote-live

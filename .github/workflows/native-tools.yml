@@ -1,0 +1,97 @@
+name: Native tool probes
+on:
+  pull_request:
+    paths:
+      - '.cargo/**'
+      - 'rust-toolchain'
+      - 'rust-toolchain.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/hedit-plugin/**'
+      - 'crates/hedit-broker/**'
+      - 'crates/hedit-core/**'
+      - 'crates/hedit-protocol/**'
+      - 'crates/hedit-json-tools/**'
+      - 'fuzz/corpus/sdk_protocol/**'
+      - 'tests/fixtures/viewer/**'
+      - 'scripts/macos_plugin_helper.py'
+      - '!**/*.md'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      validate_linux_arm64:
+        description: Also validate the editor on the Linux ARM64 runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-tools-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  native-tools:
+    name: Native tool boundary (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ inputs.validate_linux_arm64 && matrix.runner == 'ubuntu-24.04-arm' && 35 || 15 }}
+    env:
+      RUSTFLAGS: ${{ startsWith(matrix.runner, 'windows-') && '-C target-feature=+crt-static' || '' }}
+      VALIDATE_LINUX_ARM64: ${{ inputs.validate_linux_arm64 && matrix.runner == 'ubuntu-24.04-arm' || false }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: ${{ env.VALIDATE_LINUX_ARM64 == 'true' && 'release-validate-aarch64' || format('native-tools-{0}-{1}', runner.os, runner.arch) }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Lint the shared supervisor and native policy
+        run: cargo clippy --locked -p hedit-plugin --all-targets -- -D warnings
+      - name: Probe hostile native images through the production boundary
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p hedit-plugin --test native_tool
+      - name: Verify throttled native CPU time independently of the wall deadline
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: cargo test --locked -p hedit-plugin --lib native_tool_cpu_rate_and_time_limits -- --nocapture
+      - name: Verify process-specific native thread accounting
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: cargo test --locked -p hedit-plugin --lib native_thread_accounting -- --nocapture
+      - name: Verify private broker tool and viewer runs
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p hedit-broker --test native_tools --test native_viewer
+      - name: Run the native JSON reference through the production broker
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p hedit-json-tools
+      - name: Verify mandatory integrity against a writable LPAC control
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: cargo test --locked -p hedit-plugin --lib native_tool_integrity_cannot_be_raised_or_disabled -- --nocapture
+      - uses: actions/setup-python@v7.1.0
+        if: env.VALIDATE_LINUX_ARM64 == 'true'
+        with:
+          python-version: '3.12'
+      - name: Install pinned Zig for Ghostty VT
+        if: env.VALIDATE_LINUX_ARM64 == 'true'
+        run: python scripts/setup-zig.py
+      - name: ARM64 Clippy
+        if: env.VALIDATE_LINUX_ARM64 == 'true'
+        run: make clippy
+      - name: ARM64 workspace and renderer tests
+        if: env.VALIDATE_LINUX_ARM64 == 'true'
+        run: |
+          cargo test --locked --workspace
+          make test-renderer

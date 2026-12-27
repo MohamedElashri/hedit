@@ -3,7 +3,6 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - '.github/workflows/windows-plugins.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/hedit-plugin/**'
@@ -26,6 +25,7 @@ on:
       - 'tests/advanced.rs'
       - 'scripts/*windows*.py'
       - 'scripts/package_resources.py'
+      - '!**/*.md'
 permissions:
   contents: read
 concurrency:
@@ -42,6 +42,7 @@ jobs:
     timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 4
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
