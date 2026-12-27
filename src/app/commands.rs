@@ -2297,11 +2297,23 @@ impl HeditApp {
             | Command::Indent8 => {
                 let view = &mut self.workspace.open[self.workspace.active].view;
                 match command {
-                    Command::IndentSpaces => view.indent = Some("spaces".into()),
-                    Command::IndentTabs => view.indent = Some("tabs".into()),
-                    Command::Indent2 => view.tab_size = Some(2),
-                    Command::Indent8 => view.tab_size = Some(8),
-                    _ => view.tab_size = Some(4),
+                    Command::IndentSpaces | Command::IndentTabs => {
+                        let style = if command == Command::IndentTabs {
+                            "tabs"
+                        } else {
+                            "spaces"
+                        };
+                        view.indent = Some(style.into());
+                        view.indent_overridden = true;
+                    }
+                    _ => {
+                        view.tab_size = Some(match command {
+                            Command::Indent2 => 2,
+                            Command::Indent8 => 8,
+                            _ => 4,
+                        });
+                        view.tab_size_overridden = true;
+                    }
                 }
                 self.changed();
             }

@@ -421,7 +421,7 @@ impl HeditApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::{frame, key};
+    use crate::app::tests::{finish_app_job, frame, key};
     fn fixture() -> (tempfile::TempDir, egui::Context, HeditApp) {
         let dir = tempfile::tempdir().unwrap();
         settings_store::TEST_CONFIG_DIR.with(|p| *p.borrow_mut() = Some(dir.path().join("config")));
@@ -703,6 +703,7 @@ mod tests {
         for pressed in [Key::K, Key::S] {
             frame(&ctx, &mut app, vec![key(pressed, Modifiers::COMMAND)]);
         }
+        finish_app_job(&mut app, &ctx);
         assert!(!app.quality.project_editor.dirty);
         assert_eq!(app.quality.project_settings.formatting.indent_size, Some(6));
         assert!(app.preferences_open);
