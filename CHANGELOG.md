@@ -12,6 +12,7 @@
 - Preserve custom project settings and JSON fields when saving a project.
 - Restore the previously assigned theme for the selected light or dark appearance when reverting.
 - Remove trailing line endings on save when EditorConfig sets insert_final_newline to false.
+- Associate Settings controls with their setting names for screen readers.
 
 ## [0.9.0] - 2026-12-27
 
