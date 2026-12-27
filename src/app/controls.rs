@@ -125,7 +125,7 @@ pub(super) fn sidebar_button(
 
 pub(super) fn sidebar_frame(theme: &Theme) -> egui::Frame {
     egui::Frame::new()
-        .fill(theme.elevated.color())
+        .fill(theme.sidebar_background().color())
         .corner_radius(14)
         .outer_margin(egui::Margin {
             left: 3,

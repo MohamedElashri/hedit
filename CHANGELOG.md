@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Soften the contrast between the sidebar and editor backgrounds across themes.
+
 ### Fixed
 
 - Removing a folder from Explorer closes its Git review tabs and detaches the repository when no other open folder uses it, including when a folder alias no longer resolves.

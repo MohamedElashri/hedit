@@ -418,6 +418,14 @@ fn sidebar_headers_align_and_keep_their_actions_reachable() {
             )
             .unwrap()
             .outer_rect;
+            let fill = app.theme.sidebar_background().color();
+            assert!(
+                output.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Rect(rect) if rect.fill == fill && rect.rect.contains(bounds.center())
+                )),
+                "{title} uses the theme's sidebar background"
+            );
             let heading = output
                 .shapes
                 .iter()
