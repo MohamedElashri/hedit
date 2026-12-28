@@ -287,7 +287,7 @@ impl HeditApp {
                             let (response, clicked) = ux::scm_row(ui, |ui| {
                                 ui.spacing_mut().item_spacing.x = ux::SCM_ACTION_GAP;
                                 let action_width = action.map_or(0.0, |_| {
-                                    ux::SCM_INLINE_ACTION_SIZE
+                                    ux::scm_inline_action_size(ui)
                                         + 2.0 * ux::SCM_ACTION_GAP
                                         + ux::scm_status_width(ui)
                                 });

@@ -132,13 +132,13 @@ fn change_groups_reuse_rows_until_the_snapshot_changes() {
 }
 
 fn fixture() -> (tempfile::TempDir, egui::Context, HeditApp, Git) {
-    let (directory, ctx, mut app, git) = fixture_untrusted();
-    app.trust_git_repository(&ctx);
+    let (directory, ctx, mut app, git) = fixture_with_local_git_disabled();
+    app.settings.automatic_local_git = true;
     finish_git(&ctx, &mut app);
     (directory, ctx, app, git)
 }
 
-fn fixture_untrusted() -> (tempfile::TempDir, egui::Context, HeditApp, Git) {
+fn fixture_with_local_git_disabled() -> (tempfile::TempDir, egui::Context, HeditApp, Git) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("project");
     std::fs::create_dir(&root).unwrap();
@@ -187,18 +187,31 @@ fn fixture_untrusted() -> (tempfile::TempDir, egui::Context, HeditApp, Git) {
 }
 
 #[test]
-fn local_source_control_requires_trust_for_each_repository() {
-    let (_directory, ctx, mut app, git) = fixture_untrusted();
+fn automatic_local_git_controls_existing_and_newly_attached_repositories() {
+    let (_directory, ctx, mut app, git) = fixture_with_local_git_disabled();
     let root = app.source_control.root.clone().unwrap();
-    assert_eq!(app.source_control.trust_required(), Some(root.as_path()));
+    assert!(!app.settings.automatic_local_git);
     assert!(app.source_control.snapshot.is_none());
     assert!(app.source_control.due().is_none());
+    let disabled_worker = app
+        .source_control
+        .git_trust()
+        .runner(Arc::new(AtomicBool::new(false)));
+    assert!(disabled_worker.status_files(&root).is_err());
     app.source_control.request(&ctx, None);
     assert!(!app.source_control.pending);
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(visible(&output, "Automatic local Git is off."));
+    click_label(&ctx, &mut app, "Open Settings");
+    assert!(app.preferences_open);
+    assert_eq!(app.settings_browser.query, "automatic_local_git");
 
-    click_label(&ctx, &mut app, "Trust Git Repository");
+    app.set_browser_value("automatic_local_git", serde_json::json!(true))
+        .unwrap();
+    app.preferences_open = false;
     finish_git(&ctx, &mut app);
     assert_eq!(app.source_control.snapshot.as_ref().unwrap().root, root);
+    assert!(disabled_worker.status_files(&root).is_err());
 
     let nested = root.join("nested");
     std::fs::create_dir(&nested).unwrap();
@@ -214,8 +227,7 @@ fn local_source_control_requires_trust_for_each_repository() {
     assert!(app.source_control.repos.contains(&nested));
     app.source_control.change_root(&ctx, nested.clone());
     finish_git(&ctx, &mut app);
-    assert_eq!(app.source_control.trust_required(), Some(nested.as_path()));
-    assert!(app.source_control.snapshot.is_none());
+    assert_eq!(app.source_control.snapshot.as_ref().unwrap().root, nested);
 
     let mut storage = Storage::default();
     app.source_control.save(&mut storage);
@@ -242,13 +254,17 @@ fn replacing_repository_metadata_revokes_late_git_workers() {
     .unwrap();
     git.command(&root, &["init", "-b", "replacement"]).unwrap();
     assert!(worker.status_files(&root).is_err());
+    app.prepare_source_control(&ctx);
     finish_git(&ctx, &mut app);
-    assert_eq!(app.source_control.trust_required(), Some(root.as_path()));
-    assert!(app.source_control.snapshot.is_none());
+    assert_eq!(
+        app.source_control.snapshot.as_ref().unwrap().branch,
+        "replacement"
+    );
+    assert!(worker.status_files(&root).is_err());
 }
 
 #[test]
-fn reattaching_a_folder_requires_fresh_git_trust() {
+fn reattaching_a_folder_replaces_its_local_git_worker() {
     let (_directory, ctx, mut app, _git) = fixture();
     let root = app.source_control.root.clone().unwrap();
     let worker = app
@@ -259,76 +275,34 @@ fn reattaching_a_folder_requires_fresh_git_trust() {
     assert!(worker.status_files(&root).is_err());
     app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
     finish_git(&ctx, &mut app);
-    assert_eq!(app.source_control.trust_required(), Some(root.as_path()));
-    app.trust_git_repository(&ctx);
-    finish_git(&ctx, &mut app);
-    assert!(app.source_control.snapshot.is_some());
+    assert_eq!(app.source_control.snapshot.as_ref().unwrap().root, root);
     assert!(worker.status_files(&root).is_err());
 }
 
 #[test]
-fn saved_git_trust_follows_the_repository_across_windows_and_reattaches() {
-    let (directory, ctx, mut app, _git) = fixture_untrusted();
-    let data = directory.path().join("data");
+fn disabling_automatic_local_git_revokes_workers_until_they_are_recreated() {
+    let (_directory, ctx, mut app, _git) = fixture();
     let root = app.source_control.root.clone().unwrap();
-    app.source_control.use_saved_trust(&data);
-    app.trust_git_repository(&ctx);
-    finish_git(&ctx, &mut app);
-    assert!(app.source_control.snapshot.is_some());
-
-    let folders = app.workspace.folders.clone();
-    let (mut other, errors) = Workspace::restore(directory.path().join("second-session")).unwrap();
-    other.folders = folders;
-    let other_ctx = egui::Context::default();
-    let mut other = HeditApp::from_context(&other_ctx, None, other, errors, vec![]);
-    other.source_control.use_saved_trust(&data);
-    other.open_source_control(&other_ctx);
-    finish_git(&other_ctx, &mut other);
-    assert!(other.source_control.snapshot.is_some());
-
-    app.close_folder();
-    app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
-    app.open_source_control(&ctx);
-    finish_git(&ctx, &mut app);
-    assert!(app.source_control.snapshot.is_some());
-
-    let old_worker = other
+    let old_worker = app
         .source_control
         .git_trust()
         .runner(Arc::new(AtomicBool::new(false)));
     assert!(old_worker.status_files(&root).is_ok());
-    open_git_menu(&ctx, &mut app, &["Revoke Git Trust"]);
-    finish_git(&ctx, &mut app);
-    assert_eq!(app.source_control.trust_required(), Some(root.as_path()));
-    assert!(app.source_control.snapshot.is_none());
-    assert!(Store::new(&data).restore(&root).unwrap().is_none());
-    assert!(other.source_control.git_trust().check(&root).is_err());
 
-    app.trust_git_repository(&ctx);
-    finish_git(&ctx, &mut app);
-    assert!(app.source_control.snapshot.is_some());
+    app.set_browser_value("automatic_local_git", serde_json::json!(false))
+        .unwrap();
     assert!(old_worker.status_files(&root).is_err());
-}
-
-#[test]
-fn saved_git_trust_rejects_replaced_repository_metadata() {
-    let (directory, ctx, mut app, git) = fixture_untrusted();
-    let data = directory.path().join("data");
-    let root = app.source_control.root.clone().unwrap();
-    app.source_control.use_saved_trust(&data);
-    app.trust_git_repository(&ctx);
     finish_git(&ctx, &mut app);
-    assert!(app.source_control.snapshot.is_some());
-    let store = Store::new(&data);
-    assert!(store.restore(&root).unwrap().is_some());
+    assert!(app.source_control.snapshot.is_none());
+    assert!(app.source_control.due().is_none());
+    assert!(app.source_control.git_trust().check(&root).is_err());
 
-    std::fs::rename(
-        root.join(".git"),
-        directory.path().join("previous-metadata"),
-    )
-    .unwrap();
-    git.command(&root, &["init", "-b", "replacement"]).unwrap();
-    assert!(store.restore(&root).unwrap().is_none());
+    app.set_browser_value("automatic_local_git", serde_json::json!(true))
+        .unwrap();
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.snapshot.as_ref().unwrap().root, root);
+    assert!(old_worker.status_files(&root).is_err());
+    assert!(app.source_control.git_trust().check(&root).is_ok());
 }
 
 #[test]
@@ -468,7 +442,7 @@ fn open_git_menu(ctx: &egui::Context, app: &mut HeditApp, items: &[&str]) {
     }
 }
 
-fn click_group_action(ctx: &egui::Context, app: &mut HeditApp, group: &str, glyph: &str) {
+fn click_group_action(ctx: &egui::Context, app: &mut HeditApp, group: &str, label: &str) {
     let output = frame(
         ctx,
         app,
@@ -486,7 +460,7 @@ fn click_group_action(ctx: &egui::Context, app: &mut HeditApp, group: &str, glyp
         .shapes
         .iter()
         .find_map(|shape| {
-            text_rect(&shape.shape, glyph).filter(|rect| {
+            text_rect(&shape.shape, label).filter(|rect| {
                 sidebar_bounds(ctx).contains(rect.center())
                     && (header.center().y - rect.center().y).abs() < 8.0
             })
@@ -514,7 +488,7 @@ fn dragging_a_file_between_groups_stages_and_unstages_it() {
         pressed,
         modifiers: Modifiers::NONE,
     };
-    for (group, staged) in [("Staged Changes", true), ("Changes", false)] {
+    for (group, staged) in [("Staged Changes", true), ("Unstaged Changes", false)] {
         let output = frame(&ctx, &mut app, vec![]);
         let start = sidebar_position(&output, "main.rs");
         frame(
@@ -975,6 +949,7 @@ fn shared_display_commands_preserve_git_review_and_editor_state() {
 #[test]
 fn review_controls_remain_visible_across_themes_fonts_gutters_and_window_sizes() {
     let (_directory, ctx, mut app, _git) = fixture();
+    ctx.enable_accesskit();
     app.source_control.select(
         &ctx,
         Selection {
@@ -991,6 +966,11 @@ fn review_controls_remain_visible_across_themes_fonts_gutters_and_window_sizes()
     let output = frame(&ctx, &mut app, vec![]);
     assert!(visible(&output, "Hide unchanged lines"));
     assert!(visible(&output, "Accessible Diff Viewer"));
+    egui::Popup::close_all(&ctx);
+    click_label(&ctx, &mut app, "File tools");
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(visible(&output, "Edit beside diff"));
+    assert!(visible(&output, "Git output"));
     egui::Popup::close_all(&ctx);
     let index = app
         .source_control
@@ -1014,8 +994,12 @@ fn review_controls_remain_visible_across_themes_fonts_gutters_and_window_sizes()
                         app.source_control.diff_view.set_test_split(split);
                         app.source_control.last_refresh = Instant::now();
                         let output = frame_size(&ctx, &mut app, vec![], egui::vec2(width, 600.0));
+                        assert!(discard_icon_bounds(&output)
+                            .any(|rect| rect.left() >= sidebar_bounds(&ctx).right()));
+                        assert!(!visible(&output, ux::DISCARD_CHANGES));
                         for label in [
                             "Stage file",
+                            "File tools",
                             "Copy diff",
                             "Stage selected (1)",
                             "Clear selection",
@@ -1077,6 +1061,88 @@ fn changed_lines_can_be_selected_and_staged_in_both_layouts() {
             .command(&root, &["show", ":main.rs"])
             .unwrap()
             .contains("unwrap()"));
+    }
+}
+
+#[test]
+fn selecting_a_line_keeps_the_adjacent_change_in_place_in_both_layouts() {
+    let size = egui::vec2(1280.0, 820.0);
+    let position = |output: &egui::FullOutput, label: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let rect = text_rect(&shape.shape, label)?.intersect(shape.clip_rect);
+                rect.is_positive().then_some(rect.center())
+            })
+            .unwrap_or_else(|| panic!("Missing visible changed line: {label}"))
+    };
+    for split in [false, true] {
+        let (_directory, ctx, mut app, _git) = fixture();
+        app.source_control.diff_view.set_test_split(split);
+        click_label(&ctx, &mut app, "main.rs");
+        finish_git(&ctx, &mut app);
+
+        let before = "    std::fs::read_to_string(path).unwrap()";
+        let after = "    std::fs::read_to_string(path).unwrap_or_default()";
+        let initial = frame(&ctx, &mut app, vec![]);
+        let next = position(&initial, after);
+        click_at(&ctx, &mut app, position(&initial, before), size);
+        let selected = frame(&ctx, &mut app, vec![]);
+        assert!(visible(&selected, "Stage selected (1)"));
+        assert_eq!(position(&selected, after).y, next.y, "split={split}");
+
+        let modifiers = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        for pressed in [true, false] {
+            run_app_frame(
+                &ctx,
+                &mut app,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    focused: true,
+                    events: vec![
+                        egui::Event::ModifiersChanged(modifiers),
+                        egui::Event::PointerMoved(next),
+                        egui::Event::PointerButton {
+                            pos: next,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(app.source_control.selected_lines.len(), 2, "split={split}");
+    }
+}
+
+#[test]
+fn hunk_action_fits_on_its_header_when_ui_text_is_larger_than_diff_text() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    app.settings.ui_font_size = 20.0;
+    click_label(&ctx, &mut app, "main.rs");
+    finish_git(&ctx, &mut app);
+
+    for split in [false, true] {
+        app.source_control.diff_view.set_test_split(split);
+        let output = frame(&ctx, &mut app, vec![]);
+        let action = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Stage hunk" => {
+                    Some(&text.galley)
+                }
+                _ => None,
+            })
+            .expect("Stage hunk is visible");
+        assert_eq!(action.rows.len(), 1, "split={split}");
+        assert!(!action.elided, "split={split}");
     }
 }
 
@@ -1544,24 +1610,33 @@ fn line_selection_clears_after_a_changed_diff_and_unsaved_text_blocks_staging() 
 }
 
 fn discard_icon_bounds(output: &egui::FullOutput) -> impl Iterator<Item = egui::Rect> + '_ {
-    output.shapes.iter().filter_map(|shape| {
-        let egui::Shape::Vec(parts) = &shape.shape else {
-            return None;
-        };
-        if !matches!(
-            parts.as_slice(),
-            [egui::Shape::CubicBezier(_), egui::Shape::Path(_)]
-        ) {
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    tree.nodes.iter().filter_map(|(_, node)| {
+        if node.label() != Some(ux::DISCARD_CHANGES) {
             return None;
         }
-        let rect = shape.shape.visual_bounding_rect();
-        shape.clip_rect.contains_rect(rect).then_some(rect)
+        assert_eq!(node.role(), egui::accesskit::Role::Button);
+        let bounds = node.bounds().unwrap();
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+        );
+        output
+            .shapes
+            .iter()
+            .any(|shape| {
+                matches!(&shape.shape, egui::Shape::CubicBezier(curve)
+                if rect.contains_rect(curve.visual_bounding_rect())
+                    && shape.clip_rect.contains_rect(rect))
+            })
+            .then_some(rect)
     })
 }
 
 #[test]
 fn change_status_marks_distinguish_staged_and_working_rows_in_both_layouts() {
     let (_directory, ctx, mut app, git) = fixture();
+    ctx.enable_accesskit();
     let root = app.source_control.root.clone().unwrap();
     std::fs::write(root.join("old.txt"), "Old notes\n").unwrap();
     git.command(&root, &["add", "old.txt"]).unwrap();
@@ -1626,8 +1701,9 @@ fn change_status_marks_distinguish_staged_and_working_rows_in_both_layouts() {
 }
 
 #[test]
-fn inline_discard_reviews_the_clicked_notebook_and_restores_only_its_worktree() {
+fn notebook_discard_is_visible_from_changes_and_review_and_restores_only_the_worktree() {
     let (_directory, ctx, mut app, git) = fixture();
+    ctx.enable_accesskit();
     let root = app.source_control.root.clone().unwrap();
     let name = "review.ipynb";
     let notebook = root.join(name);
@@ -1640,24 +1716,38 @@ fn inline_discard_reviews_the_clicked_notebook_and_restores_only_its_worktree() 
     app.source_control.request(&ctx, None);
     finish_git(&ctx, &mut app);
 
-    for confirm in [false, true] {
-        let size = egui::vec2(1280.0, 800.0);
-        let output = frame_size(&ctx, &mut app, vec![], size);
-        let names: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| text_rect(&shape.shape, name))
-            .filter(|rect| sidebar_bounds(&ctx).contains(rect.center()))
-            .collect();
-        let discard = discard_icon_bounds(&output)
-            .find(|discard| {
-                names.iter().any(|name| {
-                    name.right() < discard.left()
-                        && (name.center().y - discard.center().y).abs() < 3.0
+    for (from_review, confirm) in [(false, false), (true, false), (true, true)] {
+        if from_review {
+            app.settings.ui_font_size = 20.0;
+            app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+            click_label(&ctx, &mut app, "Notebook diff");
+            let size = egui::vec2(720.0, 620.0);
+            frame_size(&ctx, &mut app, vec![], size);
+            let output = frame_size(&ctx, &mut app, vec![], size);
+            assert!(app.source_control.raw_notebook.is_none());
+            let discard = discard_icon_bounds(&output)
+                .find(|rect| !sidebar_bounds(&ctx).contains(rect.center()))
+                .expect("visible Discard action in structured notebook review");
+            click_at(&ctx, &mut app, discard.center(), size);
+        } else {
+            let size = egui::vec2(1280.0, 800.0);
+            let output = frame_size(&ctx, &mut app, vec![], size);
+            let names: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| text_rect(&shape.shape, name))
+                .filter(|rect| sidebar_bounds(&ctx).contains(rect.center()))
+                .collect();
+            let discard = discard_icon_bounds(&output)
+                .find(|discard| {
+                    names.iter().any(|name| {
+                        name.right() < discard.left()
+                            && (name.center().y - discard.center().y).abs() < 3.0
+                    })
                 })
-            })
-            .expect("visible Discard Changes action for the notebook's working row");
-        click_at(&ctx, &mut app, discard.center(), size);
+                .expect("visible Discard Changes action for the notebook's working row");
+            click_at(&ctx, &mut app, discard.center(), size);
+        }
         finish_git(&ctx, &mut app);
 
         assert!(matches!(
@@ -1679,6 +1769,9 @@ fn inline_discard_reviews_the_clicked_notebook_and_restores_only_its_worktree() 
             std::fs::read_to_string(&notebook).unwrap(),
             if confirm { staged } else { &working },
         );
+        if !confirm {
+            assert!(!app.workspace.store.directory().join("git-backups").exists());
+        }
     }
 
     assert_eq!(
@@ -1693,14 +1786,82 @@ fn inline_discard_reviews_the_clicked_notebook_and_restores_only_its_worktree() 
 }
 
 #[test]
-fn source_control_uses_compact_row_and_action_dimensions() {
+fn discard_reports_unsaved_editor_changes_before_opening_a_confirmation() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let file = root.join("main.rs");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    app.open(&ctx, Some(file.clone()));
+    finish_app_job(&mut app, &ctx);
+    let index = app.workspace.active;
+    app.workspace.open[index].page.text.push_str("// unsaved\n");
+    app.workspace.edit(index, &saved).unwrap();
+
+    app.git_request_discard(
+        &ctx,
+        Selection {
+            path: "main.rs".into(),
+            original: None,
+            kind: DiffKind::Working,
+        },
+    );
+    assert!(app.source_control.prompt.is_none());
+    assert!(!app.source_control.pending);
+    assert!(app
+        .source_control
+        .error
+        .as_ref()
+        .unwrap()
+        .contains("Save or close"));
+    assert!(app.active().page.text.ends_with("// unsaved\n"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    assert!(!git.snapshot(&root, 10).unwrap().files[0].staged());
+    assert!(!app.workspace.store.directory().join("git-backups").exists());
+}
+
+#[test]
+fn discarding_the_only_change_for_a_file_closes_its_diff_preview() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    std::fs::write(root.join("another.txt"), "Another change\n").unwrap();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+
+    click_label(&ctx, &mut app, "main.rs");
+    finish_git(&ctx, &mut app);
+    assert!(!app.source_control.diff_tabs.is_empty());
+    let selection = app.source_control.selection.clone().unwrap();
+    app.git_request_discard(&ctx, selection);
+    finish_git(&ctx, &mut app);
+    click_label(&ctx, &mut app, "Discard changes");
+    finish_git(&ctx, &mut app);
+
+    assert!(!git
+        .snapshot(&root, 10)
+        .unwrap()
+        .files
+        .iter()
+        .any(|file| file.path == Path::new("main.rs")));
+    assert!(app.source_control.diff_tabs.is_empty());
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(visible(&output, "Git review"));
+    assert!(visible(&output, "1 change ready to review"));
+}
+
+#[test]
+fn source_control_actions_keep_their_dimensions_when_outlined() {
     let (_directory, ctx, mut app, _git) = fixture();
+    ctx.enable_accesskit();
     let root = app.source_control.root.as_ref().unwrap();
     std::fs::write(root.join("next.txt"), "A second change\n").unwrap();
     app.source_control.draft = "Review two files".into();
     app.source_control.request(&ctx, None);
     finish_git(&ctx, &mut app);
-    let output = frame(&ctx, &mut app, vec![]);
+    let output = frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(egui::pos2(700.0, 400.0))],
+    );
     let bounds = |label| {
         output
             .shapes
@@ -1712,40 +1873,214 @@ fn source_control_uses_compact_row_and_action_dimensions() {
     let first = bounds("main.rs");
     let next = bounds("next.txt");
     assert_eq!(next.center().y - first.center().y, 22.0);
-    let commit = bounds("Commit");
-    let primary = output
-        .shapes
-        .iter()
-        .find_map(|shape| match &shape.shape {
-            egui::Shape::Rect(rect)
-                if rect.fill == app.theme.accent.color() && rect.rect.contains(commit.center()) =>
-            {
-                Some(rect.rect)
-            }
-            _ => None,
-        })
-        .unwrap();
+    let target = |output: &egui::FullOutput, label| {
+        let rect = accessible_node(output, label).bounds().unwrap();
+        egui::Rect::from_min_max(
+            egui::pos2(rect.x0 as f32, rect.y0 as f32),
+            egui::pos2(rect.x1 as f32, rect.y1 as f32),
+        )
+    };
+    let primary = target(&output, "Commit");
     assert!((primary.height() - 28.0).abs() <= 1.0, "{primary:?}");
-    let inline = output
-        .shapes
-        .iter()
-        .find_map(|shape| match &shape.shape {
+    let inline = target(&output, "Stage Changes");
+    assert_eq!(inline.size(), egui::Vec2::splat(20.0));
+    assert!(inline.left() > first.right() && inline.right() < bounds("M").left());
+    let painted_frame = |output: &egui::FullOutput| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Rect(rect)
-                if (rect.rect.center().y - first.center().y).abs() < 1.5
-                    && rect.rect.left() > first.right()
-                    && rect.rect.right() < bounds("M").left()
-                    && (rect.rect.width() - 19.0).abs() <= 0.1 =>
+                if rect.rect.contains(primary.center())
+                    && (rect.rect.width() - primary.width()).abs() < 3.0
+                    && (rect.rect.height() - primary.height()).abs() < 3.0
+                    && (rect.fill.a() > 0 || rect.stroke.color.a() > 0) =>
             {
-                Some(rect.rect)
+                Some((rect.fill, rect.stroke))
             }
             _ => None,
         })
-        .unwrap();
-    assert_eq!(
-        inline.height(),
-        19.0,
-        "20-point target inset for its outline"
+    };
+    assert!(painted_frame(&output).is_none());
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(primary.center())],
     );
+    let hovered = frame(&ctx, &mut app, vec![]);
+    assert_eq!(target(&hovered, "Commit"), primary);
+    let (fill, stroke) = painted_frame(&hovered).expect("hover outline");
+    assert_eq!(fill, egui::Color32::TRANSPARENT);
+    assert_eq!(stroke.color, app.theme.accent.color());
+}
+
+#[test]
+fn narrow_sidebar_section_labels_do_not_overlap_their_actions() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.as_deref().unwrap();
+    git.command(root, &["add", "main.rs"]).unwrap();
+    std::fs::write(root.join("main.rs"), "// after staging\n").unwrap();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+    app.settings.ui_font_size = 20.0;
+    app.settings.ui_density = hedit::ui_style::Density::Comfortable;
+    let size = egui::vec2(720.0, 620.0);
+    frame_size(&ctx, &mut app, vec![], size);
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    let bounds = |labels: &[&str]| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                labels.iter().find_map(|label| {
+                    text_rect(&shape.shape, label).filter(|rect| {
+                        sidebar_bounds(&ctx).contains(rect.center())
+                            && shape.clip_rect.contains_rect(*rect)
+                    })
+                })
+            })
+            .unwrap_or_else(|| panic!("Missing visible sidebar label {labels:?}"))
+    };
+    for (heading, action) in [
+        (&["Staged Changes", "Staged"][..], "Unstage all"),
+        (&["Unstaged Changes", "Unstaged"][..], "Stage all"),
+        (&["Source Control Graph", "Graph"][..], "Refs"),
+    ] {
+        let label = bounds(heading);
+        let button = bounds(&[action]);
+        assert!(label.right() < button.left());
+        assert!((label.center().y - button.center().y).abs() < 5.0);
+    }
+}
+
+#[test]
+fn sidebar_tabs_keep_history_branches_remotes_and_stashes_reachable() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    git.command(&root, &["branch", "topic"]).unwrap();
+    git.command(&root, &["remote", "add", "example", "."])
+        .unwrap();
+    git.execute(&root, &Operation::Stash("Review stash".into()))
+        .unwrap();
+    app.source_control.request(&ctx, None);
+    finish_git(&ctx, &mut app);
+
+    click_label(&ctx, &mut app, "History");
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.view, View::History);
+    assert!(visible(
+        &frame(&ctx, &mut app, vec![]),
+        "Read project notes"
+    ));
+
+    click_label(&ctx, &mut app, "Branches");
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.view, View::Branches);
+    let output = frame(&ctx, &mut app, vec![]);
+    for label in [
+        "Create Branch from",
+        "Worktrees",
+        "Switch",
+        "Actions",
+        "Remotes",
+        "example",
+        "Fetch",
+        "Add remote…",
+    ] {
+        assert!(visible(&output, label), "Missing {label}");
+    }
+
+    click_label(&ctx, &mut app, "Stashes");
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.view, View::Stashes);
+    let output = frame(&ctx, &mut app, vec![]);
+    for label in ["Stash options", "Preview", "Apply", "Drop…"] {
+        assert!(visible(&output, label), "Missing {label}");
+    }
+}
+
+#[test]
+fn periodic_refresh_waits_for_the_worktrees_menu_to_close() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    app.source_control.visit(&ctx, View::Branches, false);
+    finish_git(&ctx, &mut app);
+    click_label(&ctx, &mut app, "Worktrees");
+    assert!(visible(
+        &frame(&ctx, &mut app, vec![]),
+        "Create Worktree..."
+    ));
+
+    app.source_control.last_refresh = Instant::now() - Duration::from_secs(5);
+    app.poll_source_control(&ctx);
+    assert!(!app.source_control.pending);
+    assert!(app.source_control.refresh_due(&ctx).is_none());
+    assert!(visible(
+        &frame(&ctx, &mut app, vec![]),
+        "Create Worktree..."
+    ));
+
+    egui::Popup::close_all(&ctx);
+    app.poll_source_control(&ctx);
+    assert!(app.source_control.pending);
+    finish_git(&ctx, &mut app);
+}
+
+#[test]
+fn branch_switch_does_not_move_during_fetch_feedback() {
+    let (_directory, ctx, mut app, git) = fixture();
+    ctx.enable_accesskit();
+    let root = app.source_control.root.clone().unwrap();
+    git.command(&root, &["branch", "topic"]).unwrap();
+    git.command(&root, &["remote", "add", "example", "."])
+        .unwrap();
+    app.close_git_review(&ctx);
+    app.source_control.visit(&ctx, View::Branches, false);
+    finish_git(&ctx, &mut app);
+
+    let switch = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                text_rect(&shape.shape, "Switch").filter(|rect| {
+                    shape.clip_rect.contains_rect(*rect)
+                        && sidebar_bounds(&ctx).contains(rect.center())
+                })
+            })
+            .expect("Visible Switch action in the sidebar")
+    };
+    let before = switch(&frame(&ctx, &mut app, vec![]));
+
+    // Hold the activity state to test the busy frame without racing the local fetch.
+    app.source_control.pending = true;
+    app.source_control.ux.activity = Some("Fetching remotes…");
+    let busy = frame(&ctx, &mut app, vec![]);
+    assert_eq!(switch(&busy), before);
+    assert!(visible(&busy, "Cancel"));
+    click_label(&ctx, &mut app, "Cancel");
+    assert!(app.source_control.cancel.load(Ordering::Relaxed));
+    app.source_control.pending = false;
+    app.source_control.ux.activity = None;
+
+    app.git_action(&ctx, Operation::Fetch);
+    finish_git(&ctx, &mut app);
+    let result = frame(&ctx, &mut app, vec![]);
+    assert_eq!(switch(&result), before);
+    assert_eq!(
+        app.source_control.ux.notice,
+        Some("Remote references updated")
+    );
+    let dismiss = accessible_node(&result, "Dismiss Git result")
+        .bounds()
+        .unwrap();
+    click_at(
+        &ctx,
+        &mut app,
+        egui::pos2(
+            ((dismiss.x0 + dismiss.x1) / 2.0) as f32,
+            ((dismiss.y0 + dismiss.y1) / 2.0) as f32,
+        ),
+        egui::vec2(1280.0, 820.0),
+    );
+    assert!(app.source_control.ux.notice.is_none());
+    assert_eq!(switch(&frame(&ctx, &mut app, vec![])), before);
 }
 
 #[test]
@@ -1921,7 +2256,7 @@ fn changes_groups_scroll_below_the_commit_controls_and_above_the_graph() {
             break;
         }
     }
-    assert!(visible(&scrolled, "Changes"));
+    assert!(visible(&scrolled, "Unstaged Changes"));
     assert!(visible(&scrolled, "main.rs"));
     assert!(visible(&scrolled, "Source Control"));
     assert!(visible(&scrolled, "Source Control Graph"));
@@ -1929,9 +2264,88 @@ fn changes_groups_scroll_below_the_commit_controls_and_above_the_graph() {
 }
 
 #[test]
+fn compact_changes_list_stays_above_the_graph_with_two_repositories() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    app.settings.show_activity_bar = true;
+    let mut snapshot = (**app.source_control.snapshot.as_ref().unwrap()).clone();
+    app.source_control.repos.push(snapshot.root.join("second"));
+    snapshot.files.extend((0..5).map(|index| FileStatus {
+        path: format!("note-{index}.txt").into(),
+        original: None,
+        index: '.',
+        worktree: 'M',
+        conflict: false,
+    }));
+    app.source_control.snapshot = Some(Arc::new(snapshot));
+    let size = egui::vec2(760.0, 530.0);
+    frame_size(&ctx, &mut app, vec![], size);
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    let graph = output
+        .shapes
+        .iter()
+        .find(|shape| text_rect(&shape.shape, "Source Control Graph").is_some())
+        .expect("visible graph heading")
+        .clip_rect;
+    let changes = output
+        .shapes
+        .iter()
+        .find(|shape| text_rect(&shape.shape, "Unstaged Changes").is_some())
+        .expect("visible changes heading")
+        .clip_rect;
+    assert!(
+        changes.bottom() <= graph.top(),
+        "{changes:?} overlaps {graph:?}"
+    );
+    assert!(visible(&output, "main.rs"));
+    let mut scrolled = output;
+    for _ in 0..8 {
+        scrolled = frame_size(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(changes.center()),
+                egui::Event::MouseWheel {
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -4.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            size,
+        );
+        if visible(&scrolled, "note-4.txt") {
+            break;
+        }
+    }
+    assert!(visible(&scrolled, "note-4.txt"));
+}
+
+#[test]
+fn large_type_keeps_the_changes_actions_visible_in_a_short_window() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    ctx.enable_accesskit();
+    app.settings.show_activity_bar = true;
+    app.settings.ui_font_size = 20.0;
+    let root = app.source_control.root.as_ref().unwrap();
+    app.source_control.repos.push(root.join("second"));
+
+    let size = egui::vec2(720.0, 530.0);
+    frame_size(&ctx, &mut app, vec![], size);
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    assert!(app.source_control.ux.graph_limited);
+    assert!(visible(&output, "Unstaged") || visible(&output, "Unstaged Changes"));
+    assert!(discard_icon_bounds(&output).any(|rect| sidebar_bounds(&ctx).contains_rect(rect)));
+
+    frame_size(&ctx, &mut app, vec![], egui::vec2(1280.0, 820.0));
+    assert!(!app.source_control.ux.graph_limited);
+    assert!(!app.source_control.ux.graph_collapsed);
+}
+
+#[test]
 fn collapsed_changes_reveal_filter_matches_and_restore_the_group_state() {
     let (_directory, ctx, mut app, _git) = fixture();
-    click_label(&ctx, &mut app, "Changes");
+    click_label(&ctx, &mut app, "Unstaged Changes");
     assert!(!visible(&frame(&ctx, &mut app, vec![]), "main.rs"));
     app.source_control.filter = "main".into();
     assert!(visible(&frame(&ctx, &mut app, vec![]), "main.rs"));
@@ -2082,7 +2496,7 @@ fn sidebar_separates_staged_edits_and_stages_only_filter_matches() {
     finish_git(&ctx, &mut app);
     let output = frame(&ctx, &mut app, vec![]);
     assert!(visible(&output, "Staged Changes"));
-    assert!(visible(&output, "Changes"));
+    assert!(visible(&output, "Unstaged Changes"));
 
     click_label(&ctx, &mut app, "Message");
     frame(
@@ -2105,7 +2519,7 @@ fn sidebar_separates_staged_edits_and_stages_only_filter_matches() {
     assert!(!app.source_control.open);
 
     app.source_control.filter = "draft.txt".into();
-    click_group_action(&ctx, &mut app, "Changes", "+");
+    click_group_action(&ctx, &mut app, "Unstaged Changes", "Stage matches");
     finish_git(&ctx, &mut app);
     let status = git.status_files(&root).unwrap();
     assert!(status
@@ -2162,13 +2576,13 @@ fn staging_edits_to_a_renamed_file_keeps_both_sides_of_the_index_rename() {
         .unwrap();
     app.source_control.request(&ctx, None);
     finish_git(&ctx, &mut app);
-    click_group_action(&ctx, &mut app, "Changes", "+");
+    click_group_action(&ctx, &mut app, "Unstaged Changes", "Stage all");
     finish_git(&ctx, &mut app);
     let files = git.status_files(&root).unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].index, 'R');
     assert_eq!(files[0].worktree, '.');
-    click_group_action(&ctx, &mut app, "Staged Changes", "−");
+    click_group_action(&ctx, &mut app, "Staged Changes", "Unstage all");
     finish_git(&ctx, &mut app);
     assert!(git
         .status_files(&root)
@@ -2293,7 +2707,6 @@ fn discovery_keeps_new_repositories_when_the_selected_repository_disappears() {
     assert!(app.source_control.snapshot.is_none());
     assert!(app.source_control.repos.contains(&available));
     app.source_control.change_root(&ctx, available.clone());
-    app.trust_git_repository(&ctx);
     finish_git(&ctx, &mut app);
     assert_eq!(
         app.source_control.snapshot.as_ref().unwrap().root,
@@ -2324,7 +2737,7 @@ fn a_failed_commit_is_visible_in_the_sidebar_and_keeps_the_draft_and_index() {
     .unwrap();
     let before = git.resolve_commit(&root, "HEAD").unwrap();
     app.leave_review();
-    click_group_action(&ctx, &mut app, "Changes", "+");
+    click_group_action(&ctx, &mut app, "Unstaged Changes", "Stage all");
     finish_git(&ctx, &mut app);
     click_label(&ctx, &mut app, "Message");
     let message = "Keep this message after failure";
@@ -3172,10 +3585,65 @@ fn background_refresh_keeps_navigation_live_and_repository_actions_disabled() {
 }
 
 #[test]
+fn branches_can_open_an_attached_worktree_without_switching_either_branch() {
+    let (directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let linked = directory.path().join("linked");
+    git.command(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "linked-branch",
+            linked.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    let linked = linked.canonicalize().unwrap();
+    app.set_folder(hedit::folder::read_directory(linked.clone()).unwrap());
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.repos.contains(&linked));
+    app.source_control.visit(&ctx, View::Branches, false);
+    finish_git(&ctx, &mut app);
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(visible(&output, "linked-branch"));
+    assert!(!visible(&output, "Switch"));
+    click_label(&ctx, &mut app, "Open");
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.root.as_deref(), Some(linked.as_path()));
+    assert_eq!(
+        git.command(&root, &["branch", "--show-current"])
+            .unwrap()
+            .trim(),
+        "main"
+    );
+    assert_eq!(
+        git.command(&linked, &["branch", "--show-current"])
+            .unwrap()
+            .trim(),
+        "linked-branch"
+    );
+}
+
+#[test]
 fn status_bar_loads_git_summary_and_upgrades_for_review() {
-    let (_directory, ctx, mut app, git) = fixture_untrusted();
+    let (directory, ctx, mut app, git) = fixture_with_local_git_disabled();
+    ctx.enable_accesskit();
     let root = app.source_control.root.clone().unwrap();
     git.command(&root, &["branch", "feature/status"]).unwrap();
+    let linked = directory.path().join("linked");
+    git.command(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "linked-branch",
+            linked.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
     git.command(&root, &["stash", "push", "-m", "Review-only stash"])
         .unwrap();
     std::fs::write(root.join("main.rs"), "Current working tree edit\n").unwrap();
@@ -3189,7 +3657,7 @@ fn status_bar_loads_git_summary_and_upgrades_for_review() {
     app.leave_review();
     app.sidebar = workbench_navigation::Sidebar::Files;
     app.settings.show_status_bar = true;
-    app.trust_git_repository(&ctx);
+    app.settings.automatic_local_git = true;
     finish_git(&ctx, &mut app);
 
     let snapshot = app.source_control.snapshot.as_ref().unwrap();
@@ -3222,6 +3690,7 @@ fn status_bar_loads_git_summary_and_upgrades_for_review() {
     assert!(visible(&output, "Find a branch…"));
     assert!(visible(&output, "feature/status"));
     assert!(visible(&output, "origin/main"));
+    assert!(accessible_node(&output, "linked-branch").is_disabled());
     assert!(app.source_control.snapshot_is_summary);
 
     app.activate_review();
@@ -4416,10 +4885,48 @@ fn close_repository_in_source_control_keeps_folder_and_files_open() {
     );
     assert_eq!(app.source_control.drafts[&root], "Keep draft");
 
+    let mut storage = Storage::default();
+    app.source_control.save(&mut storage);
+    app.source_control = SourceControl::load(Some(&storage));
+    app.prepare_source_control(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.root.is_none());
+    assert!(app.source_control.repos.is_empty());
+    assert_eq!(app.workspace.folders[0].path, folder);
+
     app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
     finish_git(&ctx, &mut app);
     assert_eq!(app.source_control.root.as_deref(), Some(root.as_path()));
     assert_eq!(app.source_control.draft, "Keep draft");
+}
+
+#[test]
+fn explicitly_opening_a_child_folder_reopens_its_closed_repository_after_restart() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let child = root.join("nested");
+    std::fs::create_dir(&child).unwrap();
+    app.workspace.folders.clear();
+    app.set_folder(hedit::folder::read_directory(child.clone()).unwrap());
+    finish_git(&ctx, &mut app);
+    app.close_git_repository();
+    finish_git(&ctx, &mut app);
+    let mut storage = Storage::default();
+    app.source_control.save(&mut storage);
+
+    app.source_control = SourceControl::load(Some(&storage));
+    app.set_folder(hedit::folder::read_directory(child.clone()).unwrap());
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.root.as_deref(), Some(root.as_path()));
+    assert!(app.source_control.snapshot.is_some());
+    assert!(!app.source_control.closed_roots.contains(&root));
+
+    git.command(&child, &["init", "-b", "inner"]).unwrap();
+    app.source_control = SourceControl::load(Some(&storage));
+    app.set_folder(hedit::folder::read_directory(child.clone()).unwrap());
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.root.as_deref(), Some(child.as_path()));
+    assert!(app.source_control.closed_roots.contains(&root));
 }
 
 #[test]

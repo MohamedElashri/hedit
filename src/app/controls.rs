@@ -327,7 +327,7 @@ fn action_button<'a>(label: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
 
 // Styling uses a child UI, which cannot wrap back to its parent's left edge.
 // Start the new row before entering that scope.
-fn wrap_action(ui: &mut egui::Ui, label: &str) {
+pub(super) fn wrap_action(ui: &mut egui::Ui, label: &str) {
     if ui.layout().is_horizontal() && ui.layout().main_wrap() {
         let remaining = ui.available_size_before_wrap().x;
         if remaining < ui.available_width() && remaining < action_width(ui, label) {
@@ -538,16 +538,21 @@ pub(super) fn dialog_buttons(
     enabled: bool,
     enter: bool,
 ) -> Choice {
+    dialog_buttons_with(ui, enter, |ui| primary_button(ui, theme, confirm, enabled))
+}
+
+pub(super) fn dialog_buttons_with(
+    ui: &mut egui::Ui,
+    enter: bool,
+    confirm: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> Choice {
     let mut choice = Choice::None;
     ui.add_space(4.0);
     // Inside a horizontal strip, so the right-aligned row keeps one line's height.
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if primary_button(ui, theme, confirm, enabled)
-                .on_hover_text("Enter")
-                .clicked()
-                || (enabled && enter)
-            {
+            let confirm = confirm(ui).on_hover_text("Enter");
+            if confirm.clicked() || (confirm.enabled() && enter) {
                 choice = Choice::Confirm;
             }
             if secondary_button(ui, "Cancel", true)

@@ -23,7 +23,8 @@ pub(super) mod timeline;
 mod trust;
 mod ux;
 pub(super) use trust::GitTrust;
-use trust::{Repository, Store};
+use trust::Repository;
+use workspace_trust::Grant;
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum View {
@@ -165,6 +166,7 @@ impl ChangeSelection {
 }
 struct Reply {
     repositories: Vec<(PathBuf, PathBuf)>,
+    local_grants: BTreeMap<PathBuf, Result<Grant<Repository>, String>>,
     explicit_repository: bool,
     stage_review: Option<(StageRequest, Result<git::StageReview, String>)>,
     root: Option<PathBuf>,
@@ -237,10 +239,9 @@ pub(super) struct SourceControl {
     removed_folders: BTreeSet<PathBuf>,
     explicit_roots: BTreeSet<PathBuf>,
     closed_roots: BTreeSet<PathBuf>,
+    reopen_folders: BTreeSet<PathBuf>,
     trust: GitTrust,
-    trust_store: Option<Store>,
-    trust_reviewed: Option<PathBuf>,
-    trust_pending: Option<workspace_trust::Request<Option<workspace_trust::Grant<Repository>>>>,
+    local_git_enabled: bool,
     pub view: View,
     pub prompt: Option<Prompt>,
     pub pending: bool,
@@ -312,20 +313,16 @@ impl SourceControl {
         self.trust.clone()
     }
 
-    pub(super) fn use_saved_trust(&mut self, data: &Path) {
-        self.trust_store = Some(Store::new(data));
+    pub(super) fn closed_git_roots(&self) -> &BTreeSet<PathBuf> {
+        &self.closed_roots
     }
 
-    pub(super) fn saved_git_trust_directory(&self) -> Option<&Path> {
-        self.trust_store.as_ref().map(Store::directory)
-    }
-
-    fn trust_required(&self) -> Option<&Path> {
-        let root = self.root.as_deref()?;
-        (!self.trust.permits(root)
-            && (self.explicit_roots.contains(root)
-                || self.discovered_roots.values().any(|known| known == root)))
-        .then_some(root)
+    fn local_git_disabled(&self) -> bool {
+        !self.local_git_enabled
+            && self
+                .root
+                .as_deref()
+                .is_none_or(|root| !hedit_core::backend::is_remote(root))
     }
 
     pub(super) fn notification_error(&self) -> Option<(u64, &str)> {
@@ -403,10 +400,9 @@ impl Default for SourceControl {
             removed_folders: BTreeSet::new(),
             explicit_roots: BTreeSet::new(),
             closed_roots: BTreeSet::new(),
+            reopen_folders: BTreeSet::new(),
             trust: GitTrust::default(),
-            trust_store: None,
-            trust_reviewed: None,
-            trust_pending: None,
+            local_git_enabled: false,
             view: View::default(),
             prompt: None,
             pending: false,
@@ -483,6 +479,9 @@ impl SourceControl {
         state.removed_folders = storage
             .and_then(|s| eframe::get_value(s, "git-removed-folders"))
             .unwrap_or_default();
+        state.closed_roots = storage
+            .and_then(|s| eframe::get_value(s, "git-closed-repositories"))
+            .unwrap_or_default();
         state.diff_tabs = review_tabs::ReviewTabs::load(storage);
         state.review_tab = !state.diff_tabs.is_empty();
         state.drafts.extend(
@@ -510,6 +509,7 @@ impl SourceControl {
         eframe::set_value(storage, "git-commit-drafts", &drafts);
         eframe::set_value(storage, "git-tree-view", &self.tree_view);
         eframe::set_value(storage, "git-removed-folders", &self.removed_folders);
+        eframe::set_value(storage, "git-closed-repositories", &self.closed_roots);
         self.diff_tabs.save(storage);
     }
     pub(super) fn change_count(&self) -> usize {
@@ -542,6 +542,13 @@ impl SourceControl {
             None
         }
     }
+
+    pub(super) fn refresh_due(&self, ctx: &egui::Context) -> Option<Duration> {
+        let due = self.due()?;
+        // A periodic refresh can briefly disable and close a Git menu mid-use.
+        let preparing_review = self.reviewing() && self.snapshot_is_summary;
+        (preparing_review || !egui::Popup::is_any_open(ctx)).then_some(due)
+    }
     fn request(&mut self, ctx: &egui::Context, operation: Option<Operation>) {
         self.request_with_discovery(ctx, operation, None, vec![], false);
     }
@@ -564,7 +571,7 @@ impl SourceControl {
             return;
         };
         let initializing = matches!(operation, Some(Operation::Init));
-        if !initializing && !self.trust.permits(&directory) {
+        if self.local_git_disabled() || (!initializing && !self.trust.permits(&directory)) {
             return;
         }
         // SSH keeps its existing snapshot request. Explicit and staged actions
@@ -582,6 +589,8 @@ impl SourceControl {
             self.ux.notice = None;
         }
         self.cancel = Arc::new(AtomicBool::new(false));
+        let local_git_enabled = self.local_git_enabled;
+        let closed_roots = self.closed_roots.clone();
         let trust = self.git_trust();
         let git = trust.runner(self.cancel.clone());
         let tx = self.tx.clone();
@@ -596,8 +605,10 @@ impl SourceControl {
         let limit = self.limit;
         let query = (!summary).then(|| self.inspection_query()).flatten();
         let reconciling = !summary && self.view == View::Reconcile;
-        let show_graph =
-            self.sidebar_visible && self.view == View::Changes && !self.ux.graph_collapsed;
+        let show_graph = self.sidebar_visible
+            && self.view == View::Changes
+            && !self.ux.graph_collapsed
+            && !self.ux.graph_limited;
         let graph_reference = self.graph_reference.clone();
         let history_head = self.commit_input.history_head(&directory);
         let load_commit_history = self.sidebar_visible || self.open;
@@ -750,8 +761,20 @@ impl SourceControl {
                 ))
             });
             let (repositories, _) = discover_git_roots(&git, &directories);
+            let opened = initializing.then_some(root.as_deref()).flatten();
+            let local_grants = capture_local_git(
+                &git,
+                &trust,
+                local_git_enabled,
+                repositories
+                    .iter()
+                    .map(|(_, root)| root.as_path())
+                    .filter(|root| !closed_roots.contains(*root))
+                    .chain(opened),
+            );
             let _ = tx.send(Some(Reply {
                 repositories,
+                local_grants,
                 explicit_repository: initializing,
                 stage_review,
                 root,
@@ -781,13 +804,15 @@ impl SourceControl {
         if self.pending || self.root.as_ref() == Some(&root) {
             return;
         }
+        if self.local_git_enabled && !self.trust.permits(&root) {
+            self.sidebar_initialized = false;
+        }
         self.set_root(Some(root));
         self.request(ctx, None);
     }
     fn set_root(&mut self, root: Option<PathBuf>) {
         if self.root != root {
             self.diff_tabs.clear_active();
-            self.trust_reviewed = None;
             self.output.clear();
             self.output_open = false;
         }
@@ -843,13 +868,13 @@ impl SourceControl {
         let had_diff_tabs = !self.diff_tabs.is_empty();
         self.repos.retain(|root| allowed(root));
         self.diff_tabs.retain(allowed);
+        self.trust.retain(allowed);
         if self.root.as_deref().is_some_and(|root| !allowed(root)) {
             if self.ux.activity.is_none() {
                 self.cancel.store(true, Ordering::Relaxed);
             }
             // Discard any queued result for the detached repository.
             (self.tx, self.rx) = mpsc::channel();
-            self.trust_pending = None;
             self.pending = false;
             self.refresh = false;
             self.stage_request = None;
@@ -933,138 +958,44 @@ impl HeditApp {
         self.prepare_source_control(ctx);
     }
     pub(super) fn prepare_source_control(&mut self, ctx: &egui::Context) {
-        self.source_control.trust_reviewed = None;
         self.prepare_git_repositories(ctx, false);
     }
-    pub(super) fn trust_git_repository(&mut self, ctx: &egui::Context) {
-        self.approve_git_trust(ctx, self.source_control.trust_store.clone());
-    }
-
-    fn approve_git_trust(&mut self, ctx: &egui::Context, store: Option<Store>) {
-        if self.source_control.pending || self.closing {
+    pub(super) fn sync_automatic_local_git(&mut self) {
+        let state = &mut self.source_control;
+        let enabled = self.settings.automatic_local_git;
+        if enabled == state.local_git_enabled {
             return;
         }
-        let Some(root) = self.source_control.trust_required().map(Path::to_owned) else {
-            return;
-        };
-        self.request_git_trust(root, ctx, move |root| {
-            match store {
-                Some(store) => store.approve(root),
-                None => Repository::capture(&Git::default(), root),
-            }
-            .map(Some)
-            .map_err(|error| format!("Could not trust this Git repository: {error}"))
-        });
-    }
-
-    fn request_git_trust(
-        &mut self,
-        root: PathBuf,
-        ctx: &egui::Context,
-        request: impl FnOnce(&Path) -> Result<Option<workspace_trust::Grant<Repository>>, String>
-            + Send
-            + 'static,
-    ) {
-        self.source_control.trust_reviewed = Some(root.clone());
-        self.source_control.error = None;
-        self.source_control.pending = true;
-        self.source_control.trust_pending =
-            Some(workspace_trust::Request::start(root, ctx, request));
-    }
-
-    fn restore_git_trust(&mut self, ctx: &egui::Context) {
-        let state = &self.source_control;
-        if state.pending || self.closing {
+        state.local_git_enabled = enabled;
+        if !enabled {
+            state.trust.retain(|_| false);
+        }
+        if self.workspace.remote.is_some() {
             return;
         }
-        let (Some(root), Some(store)) = (state.trust_required(), state.trust_store.clone()) else {
-            return;
-        };
-        if state.trust_reviewed.as_deref() == Some(root) {
-            return;
-        }
-        self.request_git_trust(root.to_owned(), ctx, move |root| {
-            store
-                .restore(root)
-                .map_err(|error| format!("Could not read saved Git trust: {error}"))
-        });
-    }
-
-    fn revoke_git_trust(&mut self, ctx: &egui::Context) {
-        let state = &self.source_control;
-        let Some(root) = state
-            .root
-            .as_ref()
-            .filter(|root| !hedit_core::backend::is_remote(root) && state.trust.permits(root))
-        else {
-            return;
-        };
-        if state.pending || self.closing {
-            return;
-        }
-        let store = state.trust_store.clone();
-        self.request_git_trust(root.clone(), ctx, move |root| {
-            if let Some(store) = store {
-                store
-                    .revoke(root)
-                    .map_err(|error| format!("Could not revoke Git trust: {error}"))?;
-            }
-            Ok(None)
-        });
-    }
-
-    fn poll_git_trust(&mut self, ctx: &egui::Context) {
-        let Some((root, result)) = self
-            .source_control
-            .trust_pending
-            .as_ref()
-            .and_then(workspace_trust::Request::poll)
-        else {
-            return;
-        };
-        self.source_control.trust_pending = None;
-        self.source_control.pending = false;
-        if self.source_control.root.as_ref() != Some(&root) || self.closing {
-            return;
-        }
-        match result {
-            Ok(Some(grant)) => {
-                self.source_control.trust.insert(root, grant);
-                self.explorer.badges.invalidate();
-                self.source_control.refresh_visible_snapshot(ctx);
-            }
-            Ok(None) if self.source_control.trust.permits(&root) => {
-                self.source_control.trust.retain(|trusted| trusted != root);
-                self.source_control.set_root(Some(root));
-                self.explorer.badges.invalidate();
-            }
-            Ok(None) => {}
-            Err(error) => self
-                .source_control
-                .report_error(&mut self.notifications, error),
+        state.sidebar_initialized = false;
+        if !enabled {
+            state.cancel.store(true, Ordering::Relaxed);
+            (state.tx, state.rx) = mpsc::channel();
+            state.pending = false;
+            state.refresh = false;
+            state.stage_request = None;
+            state.set_root(state.root.clone());
+            self.explorer.badges.invalidate();
         }
     }
 
-    fn git_trust_prompt(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
-        let Some(root) = self.source_control.trust_required() else {
+    fn git_local_settings_link(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
+        if self.workspace.remote.is_some() || !self.source_control.local_git_disabled() {
             return false;
-        };
-        ui.label(root.display().to_string());
-        ui.label("Git can run programs configured by this repository.");
-        let persistent = self.source_control.trust_store.is_some();
-        if persistent {
-            ui.label("hedit remembers this repository across windows until you revoke trust.");
         }
-        let enabled = !self.source_control.pending && !self.closing;
-        if controls::secondary_button(ui, "Trust Git Repository", enabled).clicked() {
-            self.trust_git_repository(ctx);
-        }
-        if persistent && controls::secondary_button(ui, "Trust for This Window", enabled).clicked()
-        {
-            self.approve_git_trust(ctx, None);
+        ui.label("Automatic local Git is off.");
+        if controls::secondary_button(ui, "Open Settings", !self.closing).clicked() {
+            self.open_automatic_local_git_setting(ctx);
         }
         true
     }
+
     fn prepare_git_repositories(&mut self, ctx: &egui::Context, quiet: bool) {
         if self.source_control.pending {
             self.source_control.refresh = true;
@@ -1131,6 +1062,7 @@ impl HeditApp {
         self.source_control.pending = true;
         self.source_control.cancel = Arc::new(AtomicBool::new(false));
         let trust = self.source_control.git_trust();
+        let local_git_enabled = self.source_control.local_git_enabled;
         let git = trust.runner(self.source_control.cancel.clone());
         let tx = self.source_control.tx.clone();
         let ctx = ctx.clone();
@@ -1154,8 +1086,18 @@ impl HeditApp {
                 Some((_, root)) => snapshot(&git, &trust, root, 200, summary),
                 None => error.map_or(Ok(None), Err),
             };
+            let local_grants = capture_local_git(
+                &git,
+                &trust,
+                local_git_enabled,
+                roots
+                    .iter()
+                    .map(|(_, root)| root.as_path())
+                    .filter(|root| !closed_roots.contains(*root)),
+            );
             let _ = tx.send(Some(Reply {
                 repositories: roots,
+                local_grants,
                 explicit_repository: false,
                 stage_review: None,
                 root,
@@ -1191,6 +1133,7 @@ impl HeditApp {
         self.source_control.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.source_control.cancel.clone();
         let trust = self.source_control.git_trust();
+        let local_git_enabled = self.source_control.local_git_enabled;
         let tx = self.source_control.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
@@ -1213,9 +1156,12 @@ impl HeditApp {
                 .as_ref()
                 .map_err(Clone::clone)
                 .and_then(|root| snapshot(&git, &trust, root, 200, false));
+            let local_grants =
+                capture_local_git(&git, &trust, local_git_enabled, discovered.as_deref().ok());
             let root = discovered.unwrap_or(directory);
             let _ = tx.send(Some(Reply {
                 repositories: vec![],
+                local_grants,
                 explicit_repository: true,
                 stage_review: None,
                 root: Some(root),
@@ -1244,6 +1190,7 @@ impl HeditApp {
         let state = &mut self.source_control;
         if let Some(root) = state.root.clone() {
             state.explicit_roots.remove(&root);
+            self.explorer.badges.repository_closed(&root);
             state.closed_roots.insert(root);
             state.prune_repositories(&self.workspace.folders);
         }
@@ -1251,11 +1198,12 @@ impl HeditApp {
 
     pub(super) fn git_folder_opened(&mut self, folder: &Path) {
         let state = &mut self.source_control;
-        let root = state
-            .discovered_roots
-            .get(folder)
-            .map_or(folder, PathBuf::as_path);
-        if state.closed_roots.remove(root) {
+        if state
+            .closed_roots
+            .iter()
+            .any(|root| folder.starts_with(root))
+        {
+            state.reopen_folders.insert(folder.to_owned());
             state.sidebar_initialized = false;
         }
     }
@@ -1272,6 +1220,8 @@ impl HeditApp {
                 .then(|| folder.canonicalize().ok())
                 .flatten();
             let location = canonical.as_deref().unwrap_or(&folder);
+            state.reopen_folders.remove(&folder);
+            state.reopen_folders.remove(location);
             let discovered = state.discovered_roots.get(&folder).cloned();
             let affected = |root: &Path| {
                 root.starts_with(location)
@@ -1280,14 +1230,6 @@ impl HeditApp {
             };
             state.explicit_roots.retain(|root| !affected(root));
             state.trust.retain(|root| !affected(root));
-            if state
-                .trust_pending
-                .as_ref()
-                .is_some_and(|pending| affected(pending.root()))
-            {
-                state.trust_pending = None;
-                state.pending = false;
-            }
             // A missing or retargeted alias can still have a discovered Git root.
             if let Some(root) =
                 discovered.filter(|root| !root.starts_with(location) && !location.starts_with(root))
@@ -1301,6 +1243,7 @@ impl HeditApp {
     }
 
     pub(super) fn poll_source_control(&mut self, ctx: &egui::Context) {
+        self.sync_automatic_local_git();
         let removed: Vec<_> = self
             .source_control
             .discovered_folders
@@ -1319,13 +1262,21 @@ impl HeditApp {
             self.git_folders_removed(removed);
         }
         self.source_control.sidebar_visible = self.git_sidebar_visible();
-        self.source_control.status_visible =
-            self.settings.show_status_bar && !self.distraction_free;
-        self.poll_git_trust(ctx);
-        if self.source_control.snapshot.is_some() && self.source_control.trust_required().is_some()
+        let state = &mut self.source_control;
+        let status_visible = self.settings.show_status_bar && !self.distraction_free;
+        if status_visible && !state.status_visible && state.snapshot.is_none() {
+            state.sidebar_initialized = false;
+        }
+        state.status_visible = status_visible;
+        if !state.pending
+            && state.snapshot.is_some()
+            && state
+                .root
+                .as_deref()
+                .is_some_and(|root| !state.trust.permits(root))
         {
-            self.source_control
-                .set_root(self.source_control.root.clone());
+            state.set_root(state.root.clone());
+            state.sidebar_initialized = false;
         }
         if !self.source_control.status_visible {
             self.source_control.ux.branch_menu_open = false;
@@ -1342,12 +1293,20 @@ impl HeditApp {
             let folders = &self.workspace.folders;
             for (directory, root) in &reply.repositories {
                 // A discovery result can arrive after its folder was removed.
-                if state.removed_folders.contains(directory)
-                    && !folders
+                let removed = state.removed_folders.contains(directory);
+                let reopening = state.reopen_folders.remove(directory);
+                if removed || reopening {
+                    let attached = folders
                         .iter()
-                        .any(|folder| Path::new(&folder.path) == directory)
-                {
-                    state.removed_folders.insert(root.clone());
+                        .any(|folder| Path::new(&folder.path) == directory);
+                    if removed && !attached {
+                        state.removed_folders.insert(root.clone());
+                    }
+                    // Reopen the repository Git actually found for the attached folder.
+                    if reopening && attached && state.closed_roots.remove(root) {
+                        state.sidebar_initialized = false;
+                        self.explorer.badges.invalidate();
+                    }
                 }
                 state
                     .discovered_roots
@@ -1373,7 +1332,9 @@ impl HeditApp {
             }
             if let Some(root) = reply.root {
                 if reply.explicit_repository && reply.snapshot.is_ok() {
-                    state.closed_roots.remove(&root);
+                    if state.closed_roots.remove(&root) {
+                        self.explorer.badges.invalidate();
+                    }
                     state.explicit_roots.insert(root.clone());
                 }
                 if !repository_in_scope(
@@ -1397,6 +1358,23 @@ impl HeditApp {
                         || reply.snapshot.as_ref().is_ok_and(Option::is_some))
                 {
                     state.repos.push(root);
+                }
+            }
+            let mut refresh_new_root = false;
+            for (root, grant) in reply.local_grants {
+                if !state.local_git_enabled || !state.repos.contains(&root) {
+                    continue;
+                }
+                match grant {
+                    Ok(grant) => {
+                        refresh_new_root |= state.root.as_ref() == Some(&root);
+                        state.trust.insert(root, grant);
+                        self.explorer.badges.invalidate();
+                    }
+                    Err(error) if state.root.as_ref() == Some(&root) => {
+                        state.report_error(&mut self.notifications, error);
+                    }
+                    Err(_) => {}
                 }
             }
             if let Some(outcome) = reply.outcome {
@@ -1475,9 +1453,7 @@ impl HeditApp {
                         if !same_diff {
                             state.clear_line_selection();
                         }
-                        if let Some(selection) = &reply.selection {
-                            state.diff_tabs.follow_preview(selection);
-                        }
+                        state.diff_tabs.follow_preview(reply.selection.as_ref());
                         state.selection = reply.selection;
                         state.diff = None;
                         if let Some(diff) = reply.diff {
@@ -1505,10 +1481,16 @@ impl HeditApp {
                     }
                 }
                 Ok(None) => {
-                    state.resolve_operation_error(
-                        &mut self.notifications,
-                        Some("Refresh repository"),
-                    );
+                    if state
+                        .root
+                        .as_deref()
+                        .is_none_or(|root| state.trust.permits(root))
+                    {
+                        state.resolve_operation_error(
+                            &mut self.notifications,
+                            Some("Refresh repository"),
+                        );
+                    }
                 }
                 Ok(Some(_)) => {}
                 Err(error) => {
@@ -1518,6 +1500,14 @@ impl HeditApp {
                     state.selection = None;
                     state.diff = None;
                     state.clear_line_selection();
+                    if state.local_git_enabled
+                        && state.root.as_deref().is_some_and(|root| {
+                            state.repos.iter().any(|known| known == root)
+                                && !state.trust.permits(root)
+                        })
+                    {
+                        state.sidebar_initialized = false;
+                    }
                     if state.error.is_none() {
                         state.report_operation_error(
                             &mut self.notifications,
@@ -1565,8 +1555,18 @@ impl HeditApp {
                     Err(error) => state.report_error(&mut self.notifications, error),
                 }
             }
+            if refresh_new_root
+                && !self.source_control.pending
+                && (self.source_control.reviewing() || self.source_control.status_visible)
+            {
+                self.source_control.refresh_visible_snapshot(ctx);
+            }
         }
-        if (self.source_control.sidebar_visible || self.source_control.status_visible)
+        let explorer_needs_git = self.source_control.local_git_enabled
+            && self.sidebar_visible(workbench_navigation::Sidebar::Files);
+        if (self.source_control.sidebar_visible
+            || self.source_control.status_visible
+            || explorer_needs_git)
             && !self.source_control.pending
             && (!self.source_control.sidebar_initialized
                 || (self.source_control.snapshot.is_none()
@@ -1596,9 +1596,8 @@ impl HeditApp {
                 self.git_confirm_discard(&selection);
             }
         }
-        self.restore_git_trust(ctx);
         self.poll_git_repository_overview(ctx);
-        if self.source_control.due() == Some(Duration::ZERO) {
+        if self.source_control.refresh_due(ctx) == Some(Duration::ZERO) {
             self.source_control.refresh_visible_snapshot(ctx);
         }
     }
@@ -1620,6 +1619,14 @@ impl HeditApp {
                 }
             })
             .collect()
+    }
+
+    fn git_block_unsaved(&mut self, unsaved: Vec<String>) -> bool {
+        if unsaved.is_empty() {
+            return false;
+        }
+        self.source_control.report_error(&mut self.notifications, format!("Save or close these edited files before this Git action: {}. Your editor text has been kept.", unsaved.join(", ")));
+        true
     }
     pub(super) fn git_merge_root_matches(&self, root: &Path) -> bool {
         self.workspace.remote.is_none()
@@ -1717,8 +1724,7 @@ impl HeditApp {
         } else {
             vec![]
         };
-        if !unsaved.is_empty() {
-            self.source_control.report_error(&mut self.notifications, format!("Save or close these edited files before this Git action: {}. Your editor text has been kept.", unsaved.join(", ")));
+        if self.git_block_unsaved(unsaved) {
             return;
         }
         self.source_control
@@ -1751,6 +1757,7 @@ impl HeditApp {
             .max_size((ctx.viewport_rect().width() * 0.4).clamp(260.0, 520.0))
             .frame(controls::sidebar_frame(&self.theme))
             .show(root, |ui| {
+                ux::flat_actions(ui);
                 if !self.settings.show_activity_bar
                     && self.workspace_header(ui, true) == Some(false)
                 {
@@ -1763,18 +1770,15 @@ impl HeditApp {
                 }
                 self.git_repository_header(ui, ctx);
                 self.git_repository_overview(ui, ctx);
-                if !self.source_control.open {
-                    self.git_activity(ui);
-                }
+                self.git_sidebar_feedback(ui);
                 if self.source_control.snapshot_is_summary {
                     ui.label("Loading Source Control…");
                     return;
                 }
                 let pending = self.source_control.pending || self.jobs.is_running() || self.closing;
                 let Some(snapshot) = self.source_control.snapshot.clone() else {
-                    self.git_sidebar_feedback(ui, ctx);
                     ui.add_space(hedit::ui_style::Metrics::for_ui(ui).gap);
-                    if self.git_trust_prompt(ui, ctx) {
+                    if self.git_local_settings_link(ui, ctx) {
                         return;
                     }
                     ui.label(
@@ -1782,7 +1786,7 @@ impl HeditApp {
                         {
                             "Looking for a Git repository…"
                         } else {
-                            "No Git repository found."
+                            "No open Git repositories."
                         },
                     );
                     if !pending
@@ -1806,42 +1810,39 @@ impl HeditApp {
                     }
                     return;
                 };
+                self.git_view_switcher(ui, ctx);
+                if !self.source_control.open {
+                    self.git_review_feedback(ui, ctx);
+                }
                 if self.source_control.view == View::Changes {
+                    let changes_collapsed = self.source_control.ux.changes_collapsed;
+                    if !changes_collapsed {
+                        self.git_commit_box(ui, ctx, &snapshot);
+                        ui.separator();
+                    }
                     self.git_graph_pane(ui, ctx, &snapshot);
-                    if self.source_control.ux.changes_collapsed {
-                        self.git_sidebar_feedback(ui, ctx);
+                    if changes_collapsed {
                         return;
                     }
-                    self.git_commit_box(ui, ctx, &snapshot);
-                    ui.separator();
                 } else {
-                    ui.horizontal_wrapped(|ui| {
-                        if controls::compact_button(ui, "‹ Changes").clicked() {
-                            self.source_control.visit(ctx, View::Changes, false);
-                        }
-                        ui.strong(if self.source_control.view == View::History {
-                            "Source Control Graph"
-                        } else {
-                            inspect::view_name(self.source_control.view)
-                        });
+                    ui.strong(if self.source_control.view == View::History {
+                        "Source Control Graph"
+                    } else {
+                        inspect::view_name(self.source_control.view)
                     });
                     ui.separator();
                 }
-                let mut scroll = egui::ScrollArea::vertical()
+                let scroll = egui::ScrollArea::vertical()
                     .id_salt((
                         "git-sidebar-scroll",
                         &snapshot.root,
                         self.source_control.view,
                     ))
+                    .min_scrolled_height(0.0)
                     .auto_shrink([false, false]);
-                let reveal_output = std::mem::take(&mut self.source_control.ux.reveal_output);
-                if reveal_output && !self.source_control.open {
-                    scroll = scroll.vertical_scroll_offset(0.0);
-                }
                 scroll.show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     self.git_inspection_controls(ui, ctx, &snapshot);
-                    self.git_sidebar_feedback(ui, ctx);
                     if self.source_control.view != View::Changes
                         || self.source_control.ux.show_filter
                         || !self.source_control.filter.is_empty()
@@ -1880,51 +1881,97 @@ impl HeditApp {
                 });
             });
     }
+
+    fn git_view_switcher(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let metrics = hedit::ui_style::Metrics::for_ui(ui);
+        let entries = [
+            (View::Changes, "Changes"),
+            (View::History, "History"),
+            (View::Branches, "Branches"),
+            (View::Stashes, "Stashes"),
+        ];
+        let current = self.source_control.view;
+        let enabled = self.source_control.prompt.is_none();
+        let compact = ui.available_width() < metrics.font * 21.0;
+        let mut selected = None;
+        let mut views = |ui: &mut egui::Ui| {
+            for (view, label) in entries {
+                let button =
+                    ui.add_enabled(enabled, egui::Button::selectable(current == view, label));
+                controls::focus_outline(ui, &button);
+                if button.clicked() {
+                    if compact {
+                        ui.close();
+                    }
+                    selected = Some(view);
+                }
+            }
+        };
+        if compact {
+            ux::menu_button(ui, format!("View: {}", inspect::view_name(current)), views);
+        } else {
+            ui.horizontal_wrapped(&mut views);
+        }
+        if let Some(view) = selected.filter(|view| *view != current) {
+            self.source_control.visit(ctx, view, false);
+        }
+        ui.add_space(metrics.padding);
+    }
+
     fn git_graph_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Snapshot) {
-        let expanded = !self.source_control.ux.graph_collapsed;
+        const MIN_GRAPH_HEIGHT: f32 = 100.0;
+        let row_height = ux::scm_row_height(ui);
+        let changes_height = if self.source_control.ux.changes_collapsed {
+            0.0
+        } else {
+            // Leave room for a group heading and a full changed-file row.
+            row_height * 2.0 + ui.spacing().item_spacing.y
+        };
+        let graph_budget = ui.available_height() - changes_height;
+        let can_expand = graph_budget >= MIN_GRAPH_HEIGHT;
+        self.source_control.ux.graph_limited = !can_expand;
+        if graph_budget < row_height {
+            return;
+        }
+        let expanded = can_expand && !self.source_control.ux.graph_collapsed;
         let graph = self.source_control.graph_details.clone();
         let panel = egui::Panel::bottom("source-control-graph").resizable(expanded);
         let panel = if expanded {
             panel
-                .default_size(180.0)
-                .min_size(100.0)
-                .max_size((ui.available_height() * 0.40).max(100.0))
+                .default_size(140.0)
+                .min_size(MIN_GRAPH_HEIGHT)
+                .max_size((ui.available_height() * 0.30).clamp(MIN_GRAPH_HEIGHT, graph_budget))
         } else {
-            panel.exact_size(ux::scm_row_height(ui))
+            panel.exact_size(row_height)
         };
         panel.show(ui, |ui| {
-            ux::scm_row(ui, |ui| {
-                let icon = if expanded {
-                    hedit::icons::Icon::ChevronDown
-                } else {
-                    hedit::icons::Icon::ChevronRight
-                };
-                let size = egui::Vec2::splat(12.0);
-                let texture = icon.texture(ui.ctx(), size.x);
-                if ui
-                    .add(
-                        egui::Button::image_and_text(
-                            egui::Image::new((texture.id(), size)).tint(self.theme.muted.color()),
-                            RichText::new("Source Control Graph").small().strong(),
+            let muted = self.theme.muted.color();
+            let (heading, ()) = egui::Sides::new()
+                .height(row_height)
+                .shrink_left()
+                .truncate()
+                .show(
+                    ui,
+                    |ui| {
+                        ux::section_toggle(
+                            ui,
+                            "Source Control Graph",
+                            "Graph",
+                            expanded,
+                            can_expand,
+                            muted,
                         )
-                        .small()
-                        .frame(false)
-                        .min_size(egui::vec2(0.0, ux::scm_row_height(ui))),
-                    )
-                    .clicked()
-                {
-                    self.source_control.ux.graph_collapsed = expanded;
-                    if !expanded && !self.source_control.pending {
-                        self.source_control.request(ctx, None);
-                    }
-                }
-                if expanded {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        .on_disabled_hover_text("Make the window taller to expand the graph.")
+                    },
+                    |ui| {
+                        if !expanded {
+                            return;
+                        }
                         let pending =
                             self.source_control.pending || self.jobs.is_running() || self.closing;
                         let refresh = ux::scm_icon_action(
                             ui,
-                            ux::SCM_INLINE_ACTION_SIZE,
+                            ux::scm_inline_action_size(ui),
                             hedit::icons::Icon::Refresh,
                             "Refresh Graph",
                             !pending,
@@ -1937,7 +1984,7 @@ impl HeditApp {
                         } else {
                             "Refs".into()
                         };
-                        ui.menu_button(label, |ui| {
+                        ux::menu_button(ui, label, |ui| {
                             ui.add_enabled_ui(!pending, |ui| {
                                 let state = &mut self.source_control;
                                 let mut reference = state.graph_reference.clone();
@@ -1992,9 +2039,14 @@ impl HeditApp {
                                 }
                             });
                         });
-                    });
+                    },
+                );
+            if heading.clicked() {
+                self.source_control.ux.graph_collapsed = expanded;
+                if !expanded && !self.source_control.pending {
+                    self.source_control.request(ctx, None);
                 }
-            });
+            }
             if expanded {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -2016,8 +2068,6 @@ impl HeditApp {
         });
     }
     fn git_changes(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Arc<Snapshot>) {
-        use hedit::icons::Icon;
-
         if snapshot.files.is_empty() {
             ui.label("Working tree clean");
             return;
@@ -2042,7 +2092,7 @@ impl HeditApp {
                     }),
                 ),
                 _ => (
-                    "Changes",
+                    "Unstaged Changes",
                     Some(if filtered {
                         "Stage Matching Changes"
                     } else {
@@ -2065,69 +2115,66 @@ impl HeditApp {
             } else {
                 files.len()
             };
-            let mut bulk_action = false;
             let collapsed = &mut self.source_control.ux.collapsed_changes;
             let mut expanded = filtered || !collapsed.contains(title);
-            ux::scm_row(ui, |ui| {
-                let row_height = ux::scm_row_height(ui);
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let icon = if expanded {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                };
-                let label = RichText::new(title).strong();
-                let header = ui.add_enabled(
-                    !filtered,
-                    egui::Button::image_and_text(
-                        ux::scm_icon(ui, icon, self.theme.muted.color()),
-                        label,
-                    )
-                    .small()
-                    .frame(false)
-                    .min_size(egui::vec2(0.0, row_height)),
-                );
-                controls::focus_outline(ui, &header);
-                if header.clicked() {
-                    expanded = !expanded;
-                    if expanded {
-                        collapsed.remove(title);
-                    } else {
-                        collapsed.insert(title);
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = ux::SCM_ACTION_GAP;
-                    ui.add_space(ux::SCM_TRAILING_INSET);
-                    ui.add_sized(
-                        [ux::scm_status_width(ui), row_height],
-                        egui::Label::new(
-                            RichText::new(count.to_string())
-                                .small()
-                                .color(self.theme.muted.color()),
+            let row_height = ux::scm_row_height(ui);
+            let muted = self.theme.muted.color();
+            let enabled = count > 0 && can_change_index;
+            let (header, mut bulk_action) = egui::Sides::new()
+                .height(row_height)
+                .shrink_left()
+                .truncate()
+                .show(
+                    ui,
+                    |ui| {
+                        let compact = match kind {
+                            DiffKind::Staged => "Staged",
+                            DiffKind::Working => "Unstaged",
+                            _ => title,
+                        };
+                        ux::section_toggle(ui, title, compact, expanded, !filtered, muted)
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = ux::SCM_ACTION_GAP;
+                        ui.add_space(ux::SCM_TRAILING_INSET);
+                        ui.add_sized(
+                            [ux::scm_status_width(ui), row_height],
+                            egui::Label::new(RichText::new(count.to_string()).small().color(muted))
+                                .halign(egui::Align::Center)
+                                .truncate(),
                         )
-                        .halign(egui::Align::Center)
-                        .truncate(),
-                    )
-                    .on_hover_text(format!("{count} files"));
-                    if let Some(label) = action {
-                        let enabled = count > 0 && can_change_index;
-                        let glyph = if kind == DiffKind::Staged { "−" } else { "+" };
-                        bulk_action = ux::git_icon_button(ui, glyph, label, enabled).clicked();
-                    }
-                });
-                if let Some(label) = action {
-                    header.context_menu(|ui| {
-                        if ui
-                            .add_enabled(count > 0 && can_change_index, egui::Button::new(label))
-                            .clicked()
-                        {
+                        .on_hover_text(format!("{count} files"));
+                        action.is_some_and(|description| {
+                            let label = match (kind == DiffKind::Staged, filtered) {
+                                (true, true) => "Unstage matches",
+                                (true, false) => "Unstage all",
+                                (false, true) => "Stage matches",
+                                (false, false) => "Stage all",
+                            };
+                            controls::compact_button_enabled(ui, label, enabled)
+                                .on_hover_text(description)
+                                .clicked()
+                        })
+                    },
+                );
+            if header.clicked() {
+                expanded = !expanded;
+                if expanded {
+                    collapsed.remove(title);
+                } else {
+                    collapsed.insert(title);
+                }
+            }
+            if let Some(label) = action {
+                egui::Popup::context_menu(&header)
+                    .style(ux::menu_style)
+                    .show(|ui| {
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
                             bulk_action = true;
                             ui.close();
                         }
                     });
-                }
-            });
+            }
             if bulk_action {
                 let paths = files
                     .iter()
@@ -2217,22 +2264,18 @@ impl HeditApp {
         };
         let color = status_color(code, &self.theme);
         let show_discard = kind == DiffKind::Working;
-        let discard_label = "Discard Changes...";
         ui.push_id((&file.path, format!("{kind:?}")), |ui| {
             ux::scm_row(ui, |ui| {
                 let spacing = ux::SCM_ACTION_GAP;
                 ui.spacing_mut().item_spacing.x = spacing;
                 let metrics = hedit::ui_style::Metrics::for_ui(ui);
                 let row_height = ux::scm_row_height(ui);
-                let action_slot = ux::SCM_INLINE_ACTION_SIZE + spacing;
-                let discard_width = if show_discard { action_slot } else { 0.0 };
-                let show_open = ui.available_width() >= metrics.font * 21.0 + discard_width;
+                let action_size = ux::scm_inline_action_size(ui);
+                let action_slot = action_size + spacing;
                 let action_width = if kind.read_only() {
                     0.0
-                } else if show_open {
-                    action_slot * 2.0 + discard_width
                 } else {
-                    action_slot + discard_width
+                    action_slot * if show_discard { 2.0 } else { 1.0 }
                 };
                 let status_width = ux::scm_status_width(ui);
                 let reserved = action_width + status_width + spacing + ux::SCM_TRAILING_INSET;
@@ -2407,43 +2450,44 @@ impl HeditApp {
                 let can_stage = enabled && !kind.read_only();
                 let mut stage = false;
                 let mut discard = false;
-                row.context_menu(|ui| {
-                    if !kind.read_only()
-                        && ui
-                            .add_enabled(can_stage, egui::Button::new(action))
-                            .clicked()
-                    {
-                        stage = true;
-                        ui.close();
-                    }
-                    if ui.button("Open File").clicked() {
-                        self.git_open_file(ctx, &file.path);
-                        ui.close();
-                    }
-                    if ui.button("File History").clicked() {
-                        self.git_file_history(ctx, file.path.clone());
-                        ui.close();
-                    }
-                    if ui.button("Line History").clicked() {
-                        self.git_line_history(ctx, file.path.clone());
-                        ui.close();
-                    }
-                    if show_discard
-                        && ui
-                            .add_enabled(enabled, egui::Button::new(discard_label))
-                            .on_disabled_hover_text("Wait for the current Git action")
-                            .clicked()
-                    {
-                        discard = true;
-                        ui.close();
-                    }
-                });
+                egui::Popup::context_menu(&row)
+                    .style(ux::menu_style)
+                    .show(|ui| {
+                        if !kind.read_only()
+                            && ui
+                                .add_enabled(can_stage, egui::Button::new(action))
+                                .clicked()
+                        {
+                            stage = true;
+                            ui.close();
+                        }
+                        if ui.button("Open File").clicked() {
+                            self.git_open_file(ctx, &file.path);
+                            ui.close();
+                        }
+                        if ui.button("File History").clicked() {
+                            self.git_file_history(ctx, file.path.clone());
+                            ui.close();
+                        }
+                        if ui.button("Line History").clicked() {
+                            self.git_line_history(ctx, file.path.clone());
+                            ui.close();
+                        }
+                        if show_discard
+                            && ui
+                                .add_enabled(enabled, egui::Button::new(ux::DISCARD_CHANGES))
+                                .on_disabled_hover_text("Wait for the current Git action")
+                                .clicked()
+                        {
+                            discard = true;
+                            ui.close();
+                        }
+                    });
                 if !kind.read_only() {
-                    if show_open && ux::git_open_file_button(ui).clicked() {
-                        self.git_open_file(ctx, &file.path);
-                    }
                     if show_discard {
-                        discard |= ux::git_discard_button(ui, discard_label, enabled).clicked();
+                        discard |=
+                            ux::git_discard_button(ui, action_size, ux::DISCARD_CHANGES, enabled)
+                                .clicked();
                     }
                     let glyph = if staged { "−" } else { "+" };
                     stage |= ux::git_icon_button(ui, glyph, action, can_stage).clicked();
@@ -2510,6 +2554,9 @@ impl HeditApp {
     }
 
     fn git_request_discard(&mut self, ctx: &egui::Context, selection: Selection) {
+        if self.git_block_unsaved(self.git_unsaved(None)) {
+            return;
+        }
         let state = &mut self.source_control;
         state.select(ctx, selection.clone());
         if notebooks::is_candidate(&selection) && state.raw_notebook.as_ref() != Some(&selection) {
@@ -2523,8 +2570,14 @@ impl HeditApp {
     }
 
     fn git_confirm_discard(&mut self, selection: &Selection) {
+        if self.git_block_unsaved(self.git_unsaved(None)) {
+            return;
+        }
         let state = &self.source_control;
-        if state.selection.as_ref() != Some(selection) || state.prompt.is_some() {
+        if selection.kind != DiffKind::Working
+            || state.selection.as_ref() != Some(selection)
+            || state.prompt.is_some()
+        {
             return;
         }
         let Some(diff) = state.diff.as_ref().filter(|diff| !diff.patch.is_empty()) else {
@@ -2665,20 +2718,22 @@ impl HeditApp {
                     }
                 });
                 let mut open = response.double_clicked();
-                response.context_menu(|ui| {
-                    if ui.button("Open Commit Details").clicked() {
-                        open = true;
-                        ui.close();
-                    }
-                    if ui.button("Copy Commit ID").clicked() {
-                        ctx.copy_text(commit.oid.clone());
-                        ui.close();
-                    }
-                    if ui.button("Copy Commit Subject").clicked() {
-                        ctx.copy_text(commit.subject.clone());
-                        ui.close();
-                    }
-                });
+                egui::Popup::context_menu(&response)
+                    .style(ux::menu_style)
+                    .show(|ui| {
+                        if ui.button("Open Commit Details").clicked() {
+                            open = true;
+                            ui.close();
+                        }
+                        if ui.button("Copy Commit ID").clicked() {
+                            ctx.copy_text(commit.oid.clone());
+                            ui.close();
+                        }
+                        if ui.button("Copy Commit Subject").clicked() {
+                            ctx.copy_text(commit.subject.clone());
+                            ui.close();
+                        }
+                    });
                 if open {
                     self.git_inspect_commit(ctx, commit.oid.clone());
                 } else if response.clicked() {
@@ -2750,6 +2805,12 @@ impl HeditApp {
             }
             let selected = self.source_control.commit.as_ref() == Some(&commit.oid);
             ui.push_id(&commit.oid, |ui| {
+                let subject = if selected {
+                    self.theme.selection_text
+                } else {
+                    self.theme.text
+                };
+                let metadata = if selected { subject } else { self.theme.muted };
                 let response = egui::Frame::new()
                     .fill(if selected {
                         self.theme.selection.color()
@@ -2758,31 +2819,38 @@ impl HeditApp {
                     })
                     .inner_margin(7.0)
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.horizontal_top(|ui| {
                             let graph = &snapshot.graph[index];
+                            let width = (graph.width as f32 * 12.0 + 8.0)
+                                .min((ui.available_width() * 0.25).clamp(20.0, 84.0));
                             let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2((graph.width as f32 * 12.0 + 8.0).min(84.0), 36.0),
+                                egui::vec2(width, ux::scm_row_height(ui)),
                                 egui::Sense::hover(),
                             );
                             ui.vertical(|ui| {
                                 ui.add(egui::Label::new(git_commit_galley(
                                     ui,
-                                    RichText::new(&commit.subject).strong(),
+                                    RichText::new(&commit.subject)
+                                        .strong()
+                                        .color(subject.color()),
                                     egui::TextWrapMode::Wrap,
                                 )));
                                 ui.add(egui::Label::new(git_commit_galley(
                                     ui,
                                     RichText::new(format!("{} · {}", commit.author, commit.date))
                                         .small()
-                                        .color(self.theme.muted.color()),
+                                        .color(metadata.color()),
                                     egui::TextWrapMode::Wrap,
                                 )));
                                 if !commit.refs.is_empty() {
                                     ui.add(egui::Label::new(git_commit_galley(
                                         ui,
-                                        RichText::new(&commit.refs)
-                                            .small()
-                                            .color(self.theme.accent.color()),
+                                        RichText::new(&commit.refs).small().color(if selected {
+                                            subject.color()
+                                        } else {
+                                            self.theme.accent.color()
+                                        }),
                                         egui::TextWrapMode::Wrap,
                                     )));
                                 }
@@ -2817,6 +2885,7 @@ impl HeditApp {
                         &commit.subject,
                     )
                 });
+                controls::focus_outline(ui, &click);
                 if click.clicked() {
                     if self.source_control.view != View::History {
                         self.source_control.navigate(View::History, false);
@@ -2851,65 +2920,135 @@ impl HeditApp {
         }
     }
     fn git_branches(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Snapshot) {
-        if controls::secondary_button(ui, "New branch…", true).clicked() {
-            self.source_control.prompt = Some(Prompt::Branch(String::new()));
-        }
-        self.git_branch_from_menu(ui, snapshot);
-        self.git_worktree_commands(ui, ctx, snapshot);
-        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if controls::secondary_button(ui, "New branch…", true).clicked() {
+                self.source_control.prompt = Some(Prompt::Branch(String::new()));
+            }
+            self.git_branch_from_menu(ui, snapshot);
+            self.git_worktree_commands(ui, ctx, snapshot);
+        });
         let filter = self.source_control.filter.clone();
-        for remote in [false, true] {
-            ui.strong(if remote {
-                "Remote branches"
-            } else {
-                "Local branches"
-            });
-            for branch in snapshot
+        for (remote, heading) in [(false, "Local branches"), (true, "Remote branches")] {
+            ui.separator();
+            ui.strong(heading);
+            let mut branches = snapshot
                 .branches
                 .iter()
-                .filter(|b| b.remote == remote && matches_filter(&b.name, &filter))
-            {
-                ui.push_id(&branch.reference, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(if branch.current { "●" } else { "○" }).color(self.theme.accent.color()));
-                        ui.label(RichText::new(&branch.name).strong()).on_hover_text(format!("{}\n{}", branch.oid, branch.upstream));
-                        ui.menu_button("…", |ui| {
-                            self.git_branch_extra_actions(ui, ctx, snapshot, branch);
-                            if !branch.current && ui.button(if remote { if snapshot.branches.iter().any(|local| !local.remote && local.upstream == branch.reference) { "Switch tracking branch" } else { "Create tracking branch…" } } else { "Switch branch" }).clicked() {
-                                if remote { self.git_track_remote(ctx, snapshot, branch); } else { self.git_action(ctx, Operation::Switch(branch.name.clone())); } ui.close();
-                            }
-                            if ui.button("Compare with current branch").clicked() {
-                                self.git_start_comparison(ctx, branch.reference.clone(), "HEAD".into()); ui.close();
-                            }
-                            if ui.button("View branch history").clicked() {
-                                self.git_branch_history(ctx, branch.reference.clone()); ui.close();
-                            }
-                            if !branch.current && ui.button("Rebase current branch onto this…").clicked() {
-                                self.git_confirm("Rebase current branch", format!("Replay {} onto {}? This rewrites commit IDs. Git stops for conflicts; Continue and Abort are available in Changes.", snapshot.branch, branch.name), Operation::Rebase(branch.reference.clone())); ui.close();
-                            }
-                            if !remote && ui.button("Rename branch…").clicked() {
-                                self.source_control.prompt = Some(Prompt::Named { action: inspect::NamedAction::Rename(branch.name.clone()), name: branch.name.clone(), message: String::new() }); ui.close();
-                            }
-                            if remote && snapshot.branch != "(detached)" && ui.button("Set as upstream…").clicked() {
-                                self.git_confirm("Set upstream", format!("Track {} from {}? Pull uses this upstream.", branch.name, snapshot.branch), Operation::SetUpstream { branch: snapshot.branch.clone(), upstream: branch.reference.clone() }); ui.close();
-                            }
-                            if !branch.current && ui.button("Merge into current branch…").clicked() {
-                                self.git_confirm("Merge branch", format!("Merge {} into {}? Git will stop if there are conflicts.", branch.name, snapshot.branch), Operation::Merge(branch.reference.clone())); ui.close();
-                            }
-                            if !branch.current && !remote && ui.button("Delete branch…").clicked() {
-                                self.git_confirm("Delete branch", format!("Delete {}? Git will refuse if it contains unmerged commits.", branch.name), Operation::DeleteBranch(branch.name.clone())); ui.close();
-                            }
-                        });
-                    });
+                .filter(|branch| branch.remote == remote && matches_filter(&branch.name, &filter))
+                .peekable();
+            if branches.peek().is_none() {
+                ui.weak(if filter.is_empty() {
+                    "No branches"
+                } else {
+                    "No matching branches"
                 });
             }
-            ui.add_space(12.0);
+            for branch in branches {
+                ui.push_id(&branch.reference, |ui| {
+                    egui::Sides::new().shrink_left().truncate().show(
+                        ui,
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&branch.name).strong()).truncate(),
+                            )
+                            .on_hover_text(format!(
+                                "{}\n{}\n{}",
+                                branch.name, branch.oid, branch.upstream
+                            ));
+                        },
+                        |ui| {
+                            let actions = ux::menu_button(ui, "Actions", |ui| {
+                                self.git_branch_actions(ui, ctx, snapshot, branch)
+                            });
+                            actions.response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    actions.response.enabled(),
+                                    format!("Actions for {}", branch.name),
+                                )
+                            });
+                            let local = local_branch_for_checkout(snapshot, branch);
+                            let worktree = local.and_then(|local| branch_worktree(snapshot, local));
+                            if branch.current {
+                                ui.weak("Current");
+                            } else if let Some(tree) = worktree {
+                                let available =
+                                    !tree.prunable && !tree.bare && self.workspace.remote.is_none();
+                                let response =
+                                    controls::compact_button_enabled(ui, "Open", available);
+                                let title = format!("Open worktree for {}", branch.name);
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        response.enabled(),
+                                        &title,
+                                    )
+                                });
+                                if response
+                                    .on_hover_text(format!("{title}\n{}", tree.path.display()))
+                                    .on_disabled_hover_text("This worktree is unavailable.")
+                                    .clicked()
+                                {
+                                    self.git_open_worktree(ctx, &tree.path);
+                                }
+                            } else if local.is_some_and(|local| local.checked_out_elsewhere) {
+                                ui.weak("In a worktree");
+                            } else {
+                                let tracking = remote && local.is_none();
+                                if controls::compact_button(
+                                    ui,
+                                    if tracking { "Track..." } else { "Switch" },
+                                )
+                                .on_hover_text(&branch.name)
+                                .clicked()
+                                {
+                                    if remote {
+                                        self.git_track_remote(ctx, snapshot, branch);
+                                    } else {
+                                        self.git_action(
+                                            ctx,
+                                            Operation::Switch(branch.name.clone()),
+                                        );
+                                    }
+                                }
+                            }
+                        },
+                    );
+                });
+            }
         }
+        ui.separator();
         ui.strong("Remotes");
+        if snapshot.remotes.is_empty() {
+            ui.weak("No remotes configured");
+        }
         for remote in &snapshot.remotes {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(remote);
-                if controls::compact_button(ui, "Remove…").clicked() { self.git_confirm("Remove remote", format!("Remove the configuration and tracking references for {remote}? The remote server is unchanged."), Operation::RemoveRemote(remote.clone())); }
+            ui.push_id(remote, |ui| {
+                egui::Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| ui.add(egui::Label::new(remote).truncate()).on_hover_text(remote),
+                    |ui| {
+                        if controls::compact_button(ui, "Remove…")
+                            .on_hover_text(format!("Remove remote {remote}"))
+                            .clicked()
+                        {
+                            self.git_confirm(
+                                "Remove remote",
+                                format!("Remove the configuration and tracking references for {remote}? The remote server is unchanged."),
+                                Operation::RemoveRemote(remote.clone()),
+                            );
+                        }
+                        if controls::compact_button(ui, "Fetch")
+                            .on_hover_text(format!("Fetch from {remote}"))
+                            .clicked()
+                        {
+                            self.git_action(ctx, Operation::Repository(git::RepositoryOperation::Fetch {
+                                remote: Some(remote.clone()),
+                                prune: false,
+                            }));
+                        }
+                    },
+                );
             });
         }
         if controls::secondary_button(ui, "Add remote…", true).clicked() {
@@ -2919,6 +3058,81 @@ impl HeditApp {
             });
         }
     }
+
+    fn git_branch_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snapshot: &Snapshot,
+        branch: &git::Branch,
+    ) {
+        self.git_branch_extra_actions(ui, ctx, snapshot, branch);
+        if ui.button("Compare with current branch").clicked() {
+            self.git_start_comparison(ctx, branch.reference.clone(), "HEAD".into());
+            ui.close();
+        }
+        if ui.button("View branch history").clicked() {
+            self.git_branch_history(ctx, branch.reference.clone());
+            ui.close();
+        }
+        ui.separator();
+        if !branch.remote && ui.button("Rename branch…").clicked() {
+            self.source_control.prompt = Some(Prompt::Named {
+                action: inspect::NamedAction::Rename(branch.name.clone()),
+                name: branch.name.clone(),
+                message: String::new(),
+            });
+            ui.close();
+        }
+        if branch.remote
+            && snapshot.branch != "(detached)"
+            && ui.button("Set as upstream…").clicked()
+        {
+            self.git_confirm(
+                "Set upstream",
+                format!(
+                    "Track {} from {}? Pull uses this upstream.",
+                    branch.name, snapshot.branch
+                ),
+                Operation::SetUpstream {
+                    branch: snapshot.branch.clone(),
+                    upstream: branch.reference.clone(),
+                },
+            );
+            ui.close();
+        }
+        if !branch.current && ui.button("Merge into current branch…").clicked() {
+            self.git_confirm(
+                "Merge branch",
+                format!(
+                    "Merge {} into {}? Git will stop if there are conflicts.",
+                    branch.name, snapshot.branch
+                ),
+                Operation::Merge(branch.reference.clone()),
+            );
+            ui.close();
+        }
+        if !branch.current && ui.button("Rebase current branch onto this…").clicked() {
+            self.git_confirm(
+                "Rebase current branch",
+                format!("Replay {} onto {}? This rewrites commit IDs. Git stops for conflicts; Continue and Abort are available in Changes.", snapshot.branch, branch.name),
+                Operation::Rebase(branch.reference.clone()),
+            );
+            ui.close();
+        }
+        if !branch.current && !branch.remote && ui.button("Delete branch…").clicked() {
+            self.git_confirm(
+                "Delete branch",
+                format!(
+                    "Delete {}? Git will refuse if it contains unmerged commits.",
+                    branch.name
+                ),
+                Operation::DeleteBranch(branch.name.clone()),
+            );
+            ui.close();
+        }
+    }
+
     fn git_stashes(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Snapshot) {
         let blocked = if snapshot.unborn {
             Some("Create the first commit before stashing changes.")
@@ -2929,14 +3143,15 @@ impl HeditApp {
         } else {
             None
         };
-        if controls::primary_button(ui, &self.theme, "Stash changes…", blocked.is_none())
-            .on_disabled_hover_text(blocked.unwrap_or_default())
-            .clicked()
-        {
-            self.source_control.prompt = Some(Prompt::Stash(String::new()));
-        }
-        ui.menu_button("Stash options", |ui| self.git_stash_modes(ui, snapshot));
-        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ux::primary_button(ui, "Stash changes…", blocked.is_none())
+                .on_disabled_hover_text(blocked.unwrap_or_default())
+                .clicked()
+            {
+                self.source_control.prompt = Some(Prompt::Stash(String::new()));
+            }
+            ux::menu_button(ui, "Stash options", |ui| self.git_stash_modes(ui, snapshot));
+        });
         let filter = self.source_control.filter.clone();
         let mut stashes = snapshot
             .stashes
@@ -2954,8 +3169,9 @@ impl HeditApp {
         }
         for stash in stashes {
             ui.push_id(&stash.name, |ui| {
-                ui.strong(&stash.name);
-                ui.add(egui::Label::new(&stash.subject).wrap());
+                ui.separator();
+                ui.add(egui::Label::new(RichText::new(&stash.subject).strong()).wrap());
+                ui.weak(&stash.name);
                 ui.horizontal_wrapped(|ui| {
                     if controls::secondary_button(ui, "Preview", true).clicked() {
                         self.git_preview_stash(ctx, stash.clone());
@@ -2969,7 +3185,7 @@ impl HeditApp {
                     {
                         self.git_action(ctx, Operation::ApplyStash(stash.oid.clone()));
                     }
-                    if controls::destructive_button(ui, &self.theme, "Drop…", true).clicked() {
+                    if ux::destructive_button(ui, &self.theme, "Drop…", true).clicked() {
                         self.git_confirm(
                             "Drop stash",
                             format!("Permanently drop {}: {}?", stash.name, stash.subject),
@@ -2981,7 +3197,6 @@ impl HeditApp {
                         );
                     }
                 });
-                ui.separator();
             });
         }
     }
@@ -2998,7 +3213,9 @@ impl HeditApp {
         self.git_prompt(ctx);
     }
     pub(super) fn source_control_contents(&mut self, ui: &mut egui::Ui) {
+        ux::flat_actions(ui);
         let ctx = &ui.ctx().clone();
+        self.git_feedback(ui);
         if self.source_control.snapshot_is_summary {
             ui.label("Loading Git review…");
             return;
@@ -3010,24 +3227,21 @@ impl HeditApp {
         let theme = self.theme.clone();
         let reviewing_changes =
             self.source_control.view == View::Changes && self.source_control.selection.is_some();
-        if reviewing_changes {
-            self.git_activity(ui);
-        } else {
-            ui.horizontal(|ui| {
-                ui.heading(inspect::view_name(self.source_control.view));
-                self.git_activity(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.toggle_value(&mut self.source_control.output_open, "Git output");
-                });
-            });
+        if !reviewing_changes {
+            let title = inspect::view_name(self.source_control.view);
+            egui::Sides::new().shrink_left().truncate().show(
+                ui,
+                |ui| ui.heading(title),
+                |ui| ui.toggle_value(&mut self.source_control.output_open, "Git output"),
+            );
         }
-        self.git_feedback(ui, ctx);
+        self.git_review_feedback(ui, ctx);
         if !reviewing_changes {
             ui.separator();
         }
-        if self.source_control.trust_required().is_some() {
+        if self.workspace.remote.is_none() && self.source_control.local_git_disabled() {
             if !self.git_sidebar_visible() {
-                self.git_trust_prompt(ui, ctx);
+                self.git_local_settings_link(ui, ctx);
             }
             return;
         }
@@ -3044,25 +3258,25 @@ impl HeditApp {
                             .color(theme.muted.color()),
                     )
                     .on_hover_text(&oid);
-                    if controls::compact_button(ui, "Copy ID").clicked() {
+                    if controls::secondary_button(ui, "Copy ID", true).clicked() {
                         ui.ctx().copy_text(oid.clone());
                     }
                     ui.add_enabled_ui(!self.source_control.pending, |ui| {
-                        if controls::compact_button(ui, "Cherry-pick…").clicked() {
+                        if controls::secondary_button(ui, "Cherry-pick…", true).clicked() {
                             self.git_confirm(
                                 "Cherry-pick commit",
                                 format!("Apply commit {} to the current branch?", &oid[..8]),
                                 Operation::CherryPick(oid.clone()),
                             );
                         }
-                        if controls::compact_button(ui, "Revert…").clicked() {
+                        if ux::destructive_button(ui, &self.theme, "Revert…", true).clicked() {
                             self.git_confirm(
                                 "Revert commit",
                                 format!("Create a new commit that reverses {}?", &oid[..8]),
                                 Operation::Revert(oid.clone()),
                             );
                         }
-                        ui.menu_button("More…", |ui| {
+                        ux::menu_button(ui, "Commit tools", |ui| {
                             if ui.button("Branch here…").clicked() {
                                 self.git_name_at(inspect::NamedAction::Branch(oid.clone()));
                                 ui.close();
@@ -3127,55 +3341,110 @@ impl HeditApp {
             self.git_diff_canvas(ui, ctx);
         }
     }
-    fn git_activity(&mut self, ui: &mut egui::Ui) {
-        if let Some(activity) = self.source_control.ux.activity {
-            ui.horizontal_wrapped(|ui| {
-                ui.spinner();
-                ui.label(RichText::new(activity).color(self.theme.muted.color()));
-                if controls::compact_button(ui, "Cancel").clicked() {
+    fn git_sidebar_feedback(&mut self, ui: &mut egui::Ui) {
+        if !self.source_control.open {
+            self.git_feedback(ui);
+        }
+    }
+
+    fn git_feedback(&mut self, ui: &mut egui::Ui) {
+        let state = &self.source_control;
+        let activity = state.ux.activity;
+        let notice = state.ux.notice;
+        let error = state.error.is_some();
+        let show_output = state.output_open || !state.output.is_empty();
+        if activity.is_none() && notice.is_none() && !error && !show_output {
+            return;
+        }
+
+        let row_height = hedit::ui_style::Metrics::for_ui(ui).control;
+        let details: f32 = if state.output_open {
+            150.0
+        } else if error {
+            92.0
+        } else {
+            0.0
+        };
+        let details = details.min(ui.available_height() * 0.30);
+        egui::Panel::bottom("git-feedback")
+            .exact_size(row_height + details + 4.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(self.theme.elevated.color())
+                    .inner_margin(egui::Margin::symmetric(4, 2)),
+            )
+            .show(ui, |ui| {
+                let ((), (cancel, dismiss)) = egui::Sides::new()
+                    .height(row_height)
+                    .shrink_left()
+                    .truncate()
+                    .show(
+                        ui,
+                        |ui| {
+                            if let Some(activity) = activity {
+                                ui.spinner();
+                                ui.label(RichText::new(activity).color(self.theme.muted.color()))
+                                    .on_hover_text(activity);
+                            } else if error {
+                                notifications::Kind::Error.marker(ui, &self.theme);
+                                ui.strong("Git error");
+                            } else if let Some(notice) = notice {
+                                ui.label(RichText::new(notice).color(self.theme.success.color()))
+                                    .on_hover_text(notice);
+                            }
+                        },
+                        |ui| {
+                            let cancel = activity.is_some()
+                                && controls::compact_button(ui, "Cancel").clicked();
+                            let dismiss = if error {
+                                controls::close_button(ui, "Dismiss Git message").clicked()
+                            } else {
+                                notice.is_some()
+                                    && controls::close_button(ui, "Dismiss Git result").clicked()
+                            };
+                            if show_output
+                                && ui
+                                    .toggle_value(
+                                        &mut self.source_control.output_open,
+                                        "Git output",
+                                    )
+                                    .clicked()
+                            {
+                                self.source_control.ux.reveal_output =
+                                    self.source_control.output_open;
+                            }
+                            (cancel, dismiss)
+                        },
+                    );
+                if cancel {
                     self.source_control.cancel.store(true, Ordering::Relaxed);
                 }
+                if dismiss {
+                    if error {
+                        self.source_control.error = None;
+                    } else {
+                        self.source_control.ux.notice = None;
+                    }
+                }
+                if details > 0.0 {
+                    self.git_feedback_details(ui, details);
+                }
             });
-        }
     }
-    fn git_sidebar_feedback(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if !self.source_control.open {
-            self.git_feedback(ui, ctx);
-        }
-    }
-    fn git_feedback(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        self.git_review_feedback(ui, ctx);
-        if let Some(error) = self.source_control.error.clone() {
-            let color = self.theme.error.color();
-            egui::Frame::new()
-                .fill(color.gamma_multiply(0.10))
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        notifications::Kind::Error.marker(ui, &self.theme);
-                        ui.strong("Git error");
-                        if !self.source_control.output.is_empty() {
-                            ui.toggle_value(&mut self.source_control.output_open, "Git output");
-                        }
-                        if controls::close_button(ui, "Dismiss Git message").clicked() {
-                            self.source_control.error = None;
-                        }
-                    });
-                    egui::ScrollArea::vertical()
-                        .id_salt("git-error")
-                        .max_height(92.0)
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(error).wrap().selectable(true));
-                        });
-                });
-        }
-        if self.source_control.output_open {
-            egui::ScrollArea::vertical()
-                .id_salt("git-output")
-                .max_height(150.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for text in &self.source_control.output {
+
+    fn git_feedback_details(&mut self, ui: &mut egui::Ui, height: f32) {
+        let state = &mut self.source_control;
+        let reveal_output = std::mem::take(&mut state.ux.reveal_output);
+        egui::ScrollArea::vertical()
+            .id_salt("git-feedback-details")
+            .max_height((height - ui.spacing().item_spacing.y).max(0.0))
+            .stick_to_bottom(state.output_open)
+            .show(ui, |ui| {
+                if let Some(error) = &state.error {
+                    ui.add(egui::Label::new(error).wrap().selectable(true));
+                }
+                if state.output_open {
+                    for text in &state.output {
                         ui.add(
                             egui::Label::new(RichText::new(text).monospace().size(11.0))
                                 .wrap()
@@ -3183,8 +3452,11 @@ impl HeditApp {
                         );
                         ui.separator();
                     }
-                });
-        }
+                    if reveal_output {
+                        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                    }
+                }
+            });
     }
     fn git_commit_files(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, oid: &str) {
         self.git_tree_controls(ui);
@@ -3206,10 +3478,11 @@ impl HeditApp {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         selection: &Selection,
+        enabled: bool,
     ) {
         let staged = selection.kind == DiffKind::Staged;
         let label = if staged { "Unstage file" } else { "Stage file" };
-        if controls::compact_button(ui, label).clicked() {
+        if controls::secondary_button(ui, label, enabled).clicked() {
             let paths = self
                 .source_control
                 .snapshot
@@ -3228,6 +3501,60 @@ impl HeditApp {
                 },
             );
         }
+    }
+
+    fn git_review_file_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        selection: &Selection,
+        pending: bool,
+        stage_ready: bool,
+        discard_ready: bool,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            if matches!(
+                selection.kind,
+                DiffKind::Working | DiffKind::Staged | DiffKind::Untracked
+            ) {
+                self.git_stage_file_button(ui, ctx, selection, !pending && stage_ready);
+            }
+            if selection.kind == DiffKind::Working
+                && ux::git_discard_button(
+                    ui,
+                    hedit::ui_style::Metrics::for_ui(ui).control,
+                    ux::DISCARD_CHANGES,
+                    !pending && discard_ready,
+                )
+                .clicked()
+            {
+                self.git_request_discard(ctx, selection.clone());
+            }
+            if controls::compact_button(ui, "Open file").clicked() {
+                self.git_open_file(ctx, &selection.path);
+            }
+            let can_edit_beside = matches!(selection.kind, DiffKind::Working | DiffKind::Untracked);
+            let show_output_control = self.source_control.view == View::Changes;
+            if can_edit_beside || show_output_control {
+                ux::menu_button(ui, "File tools", |ui| {
+                    if can_edit_beside
+                        && ui
+                            .add_enabled(!pending, egui::Button::new("Edit beside diff"))
+                            .clicked()
+                    {
+                        self.git_edit_beside_diff(ctx, &selection.path);
+                        ui.close();
+                    }
+                    if show_output_control
+                        && ui
+                            .toggle_value(&mut self.source_control.output_open, "Git output")
+                            .clicked()
+                    {
+                        ui.close();
+                    }
+                });
+            }
+        });
     }
 
     fn git_diff_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3263,13 +3590,14 @@ impl HeditApp {
                     }),
                 _ => None,
             });
+        let path = selection.original.as_ref().map_or_else(
+            || selection.path.display().to_string(),
+            |original| format!("{} → {}", original.display(), selection.path.display()),
+        );
+        ui.add(egui::Label::new(RichText::new(&path).strong()).truncate())
+            .on_hover_text(path);
         let mut next = None;
         ui.horizontal_wrapped(|ui| {
-            let path = selection.original.as_ref().map_or_else(
-                || selection.path.display().to_string(),
-                |original| format!("{} → {}", original.display(), selection.path.display()),
-            );
-            ui.label(RichText::new(path).strong());
             if let Some(alternate) = alternate {
                 ui.add_enabled_ui(!pending, |ui| {
                     let staged = selection.kind == DiffKind::Staged;
@@ -3290,20 +3618,12 @@ impl HeditApp {
                         DiffKind::Working => "Unstaged changes",
                         DiffKind::Conflict => "Merge conflict",
                     })
-                    .size(10.0)
+                    .small()
                     .color(theme.muted.color()),
                 );
             }
             if self.source_control.view == View::Changes {
                 self.git_review_navigation(ui, ctx);
-            }
-            if controls::compact_button(ui, "Open file").clicked() {
-                self.git_open_file(ctx, &selection.path);
-            }
-            if matches!(selection.kind, DiffKind::Working | DiffKind::Untracked)
-                && controls::compact_button_enabled(ui, "Edit beside diff", !pending).clicked()
-            {
-                self.git_edit_beside_diff(ctx, &selection.path);
             }
             if notebooks::is_candidate(&selection) {
                 let raw = self.source_control.raw_notebook.as_ref() == Some(&selection);
@@ -3314,9 +3634,6 @@ impl HeditApp {
                     self.source_control
                         .show_raw_notebook(ctx, selection.clone());
                 }
-            }
-            if self.source_control.view == View::Changes {
-                ui.toggle_value(&mut self.source_control.output_open, "Git output");
             }
         });
         if let Some(kind) = next {
@@ -3340,7 +3657,16 @@ impl HeditApp {
             self.notebook_diff_canvas(ui, ctx, &selection, pending);
             return;
         }
-        let Some(diff) = self.source_control.diff.clone() else {
+        let diff = self.source_control.diff.clone();
+        self.git_review_file_actions(
+            ui,
+            ctx,
+            &selection,
+            pending,
+            diff.as_ref().is_some_and(|diff| diff.conflict.is_none()),
+            diff.as_ref().is_some_and(|diff| !diff.patch.is_empty()),
+        );
+        let Some(diff) = diff else {
             ui.label(if self.source_control.pending {
                 "Loading diff…"
             } else {
@@ -3367,17 +3693,6 @@ impl HeditApp {
             ui.label(
                 RichText::new(format!("−{}", diff.deletions)).color(status_color('D', &theme)),
             );
-            ui.add_enabled_ui(!pending, |ui| {
-                if !selection.kind.read_only() {
-                    self.git_stage_file_button(ui, ctx, &selection);
-                    if selection.kind == DiffKind::Working
-                        && !diff.patch.is_empty()
-                        && controls::compact_button(ui, "Discard working changes…").clicked()
-                    {
-                        self.git_confirm_discard(&selection);
-                    }
-                }
-            });
             if controls::compact_button(ui, "Copy diff").clicked() {
                 ui.ctx().copy_text(diff.patch.clone());
             }
@@ -3552,6 +3867,7 @@ impl HeditApp {
         let mut choice = controls::Choice::None;
         let dialog = egui::Id::unique("git-prompt");
         egui::Modal::new(dialog).show(ctx, |ui| {
+            ux::flat_actions(ui);
             ui.set_width(410.0_f32.min(ctx.viewport_rect().width() - 48.0));
             controls::name_dialog(ui, &title);
             ui.strong(title);
@@ -3579,7 +3895,7 @@ impl HeditApp {
                 submit
             });
             choice = match &mut prompt {
-                Prompt::Repository(prompt) => prompt.show(ui, ctx, &self.theme, first, submit),
+                Prompt::Repository(prompt) => prompt.show(ui, ctx, first, submit),
                 Prompt::Confirm {
                     detail,
                     operation: op,
@@ -3607,9 +3923,9 @@ impl HeditApp {
                             | Operation::RemoveRemote(_)
                             | Operation::Resolve { .. }
                             | Operation::Abort(_) => {
-                                controls::destructive_button(ui, &self.theme, label, true)
+                                ux::destructive_button(ui, &self.theme, label, true)
                             }
-                            _ => controls::primary_button(ui, &self.theme, label, true),
+                            _ => ux::primary_button(ui, label, true),
                         }
                     })
                 }
@@ -3624,7 +3940,7 @@ impl HeditApp {
                     );
                     let ready = !name.trim().is_empty();
                     ui.add_space(10.0);
-                    controls::dialog_buttons(ui, &self.theme, "Create", ready, entered || submit)
+                    ux::dialog_buttons(ui, "Create", ready, entered || submit)
                 }
                 Prompt::Named {
                     action,
@@ -3647,13 +3963,7 @@ impl HeditApp {
                         }
                     }
                     let ready = !name.trim().is_empty() && (!tag || !message.trim().is_empty());
-                    controls::dialog_buttons(
-                        ui,
-                        &self.theme,
-                        action.button(),
-                        ready,
-                        submit || (entered && !tag),
-                    )
+                    ux::dialog_buttons(ui, action.button(), ready, submit || (entered && !tag))
                 }
                 Prompt::Clone { url, destination } => {
                     ui.label("Repository URL or local path");
@@ -3669,7 +3979,7 @@ impl HeditApp {
                         next,
                     );
                     let ready = !url.trim().is_empty() && !destination.trim().is_empty();
-                    controls::dialog_buttons(ui, &self.theme, "Clone", ready, entered || submit)
+                    ux::dialog_buttons(ui, "Clone", ready, entered || submit)
                 }
                 Prompt::Remote { name, url } => {
                     ui.label("Remote name");
@@ -3679,13 +3989,7 @@ impl HeditApp {
                     let entered =
                         git_prompt_input(ui, ctx, url, "git-remote-url", "Remote URL", next);
                     let ready = !name.trim().is_empty() && !url.trim().is_empty();
-                    controls::dialog_buttons(
-                        ui,
-                        &self.theme,
-                        "Add remote",
-                        ready,
-                        entered || submit,
-                    )
+                    ux::dialog_buttons(ui, "Add remote", ready, entered || submit)
                 }
             };
         });
@@ -3957,6 +4261,9 @@ impl HeditApp {
                 }
             }
         } else {
+            if !self.source_control.local_git_enabled {
+                return;
+            }
             destination
         };
         if self.source_control.pending {
@@ -3972,6 +4279,7 @@ impl HeditApp {
         let git = Git::new(self.source_control.cancel.clone());
         let trust = self.source_control.git_trust();
         let scoped_git = trust.runner(git.cancel.clone());
+        let local_git_enabled = self.source_control.local_git_enabled;
         let tx = self.source_control.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
@@ -3985,8 +4293,10 @@ impl HeditApp {
                     .map_err(Clone::clone),
             );
             let snapshot = cloned.and_then(|root| snapshot(&scoped_git, &trust, &root, 200, false));
+            let local_grants = capture_local_git(&git, &trust, local_git_enabled, root.as_deref());
             let _ = tx.send(Some(Reply {
                 repositories: vec![],
+                local_grants,
                 explicit_repository: true,
                 stage_review: None,
                 root,
@@ -4044,6 +4354,36 @@ fn repo_name(path: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
+
+fn local_branch_for_checkout<'a>(
+    snapshot: &'a Snapshot,
+    branch: &'a git::Branch,
+) -> Option<&'a git::Branch> {
+    if branch.remote {
+        snapshot
+            .branches
+            .iter()
+            .find(|local| !local.remote && local.upstream == branch.reference)
+    } else {
+        Some(branch)
+    }
+}
+
+fn branch_worktree<'a>(snapshot: &'a Snapshot, local: &git::Branch) -> Option<&'a git::Worktree> {
+    if local.current {
+        return None;
+    }
+    snapshot
+        .worktrees
+        .iter()
+        .find(|tree| tree.path != snapshot.root && tree.branch.as_deref() == Some(&local.name))
+}
+
+fn branch_is_occupied(snapshot: &Snapshot, branch: &git::Branch) -> bool {
+    local_branch_for_checkout(snapshot, branch).is_some_and(|local| {
+        local.checked_out_elsewhere || branch_worktree(snapshot, local).is_some()
+    })
+}
 /// Follow a file between groups after Git changes the index. Commit comparisons
 /// are immutable; files with no remaining changes leave the review pane.
 fn repository_in_scope(
@@ -4083,6 +4423,26 @@ fn discover_git_roots(
         }
     }
     (roots, error)
+}
+
+fn capture_local_git<'a>(
+    git: &Git,
+    trust: &GitTrust,
+    enabled: bool,
+    roots: impl IntoIterator<Item = &'a Path>,
+) -> BTreeMap<PathBuf, Result<Grant<Repository>, String>> {
+    let mut grants = BTreeMap::new();
+    if enabled {
+        for root in roots.into_iter().filter(|root| !trust.permits(root)) {
+            if git.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            grants
+                .entry(root.to_owned())
+                .or_insert_with(|| Repository::capture(git, root));
+        }
+    }
+    grants
 }
 
 fn no_repository(error: &str) -> bool {
@@ -4186,19 +4546,6 @@ fn status_color(code: char, theme: &Theme) -> egui::Color32 {
     }
 }
 
-fn branch_icon(ui: &mut egui::Ui, color: egui::Color32) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 22.0), egui::Sense::hover());
-    let a = egui::pos2(r.left() + 4.0, r.top() + 4.0);
-    let b = egui::pos2(a.x, r.bottom() - 4.0);
-    let c = egui::pos2(r.right() - 3.0, r.top() + 6.0);
-    let p = ui.painter();
-    let stroke = egui::Stroke::new(1.5_f32, color);
-    p.line_segment([a, b], stroke);
-    p.line_segment([b, c], stroke);
-    for point in [a, b, c] {
-        p.circle_filled(point, 2.5, color);
-    }
-}
 fn git_commit_galley(ui: &egui::Ui, text: RichText, wrap: egui::TextWrapMode) -> Arc<egui::Galley> {
     bidi_view::prose_galley(ui, text, wrap, ui.available_width())
 }

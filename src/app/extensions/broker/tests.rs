@@ -45,7 +45,7 @@ fn install(config: &std::path::Path, source: &str, capabilities: serde_json::Val
 }
 
 #[test]
-fn workspace_grants_cannot_read_saved_git_trust() {
+fn workspace_grants_cannot_read_legacy_git_approvals() {
     use hedit_broker::workspace::{Budget, Policy, Right, Root};
 
     let directory = tempfile::tempdir().unwrap();
@@ -54,9 +54,13 @@ fn workspace_grants_cannot_read_saved_git_trust() {
     let git_trust = directory.path().join("data/git-trust-v1");
     std::fs::create_dir(&config).unwrap();
     std::fs::create_dir(&session).unwrap();
+    super::super::open_workspace_broker(&config, session.clone(), Some(git_trust.clone())).unwrap();
+    assert!(!git_trust.exists());
+
+    hedit::session::open_private_directory(&git_trust, true).unwrap();
+    std::fs::write(git_trust.join("approval.json"), "fixture").unwrap();
     let state =
         super::super::open_workspace_broker(&config, session, Some(git_trust.clone())).unwrap();
-    std::fs::write(git_trust.join("approval.json"), "fixture").unwrap();
 
     let policy = Policy::new([Right::Read]).unwrap();
     assert!(Root::open_selected(&git_trust, policy.clone(), state.protected()).is_err());

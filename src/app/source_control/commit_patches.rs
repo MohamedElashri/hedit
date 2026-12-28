@@ -104,7 +104,6 @@ impl HeditApp {
                 state.commit_patches.showing = None;
             }
             if pages > 1 {
-                ui.label(format!("Page {} of {pages}", index + 1));
                 if controls::compact_button_enabled(ui, "Previous", index > 0 && !state.pending)
                     .clicked()
                 {
@@ -115,6 +114,12 @@ impl HeditApp {
                 {
                     next = Some(index + 1);
                 }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Page {} of {pages}", index + 1)).weak(),
+                    )
+                    .extend(),
+                );
             }
         });
         if let Some(next) = next {
@@ -142,9 +147,11 @@ impl HeditApp {
             .id_salt(("all-commit-diffs", oid, index))
             .show(ui, |ui| {
                 for (file_index, (path, patch)) in page.patches.iter().enumerate() {
-                    egui::CollapsingHeader::new(path.display().to_string())
+                    let label = path.display().to_string();
+                    let header = egui::CollapsingHeader::new(label.as_str())
                         .id_salt(path)
                         .default_open(file_index == 0)
+                        .wrap_mode(egui::TextWrapMode::Truncate)
                         .show(ui, |ui| {
                             if controls::compact_button(ui, "Open full diff").clicked() {
                                 open = Some(path.clone());
@@ -166,10 +173,12 @@ impl HeditApp {
                                         });
                                 }
                                 Err(error) => {
-                                    ui.label(error);
+                                    ui.add(egui::Label::new(error).wrap());
                                 }
                             }
                         });
+                    controls::focus_outline(ui, &header.header_response);
+                    header.header_response.on_hover_text(label);
                 }
             });
         if let Some(file) = open.and_then(|path| state.files.iter().find(|file| file.path == path))
@@ -179,5 +188,44 @@ impl HeditApp {
             state.select(ctx, selection);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_commit_patch_review_truncates_file_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _) = Workspace::restore(directory.path().join("session")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        let oid = "a".repeat(40);
+        let path: PathBuf = format!("{}long-file-name.rs", "directory/".repeat(20)).into();
+        let title = path.display().to_string();
+        app.source_control.commit_patches = State {
+            showing: Some((oid.clone(), 0)),
+            page: Some(Page {
+                oid: oid.clone(),
+                index: 0,
+                patches: vec![(path, Ok(("diff fixture".into(), false)))],
+            }),
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(180.0, 340.0));
+        let output = crate::app::tests::run_pass(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| assert!(app.git_commit_patches(ui, ctx, &oid)));
+            },
+        );
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(text) if text.galley.job.text == title && text.galley.elided
+        )));
     }
 }

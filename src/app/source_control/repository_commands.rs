@@ -1,6 +1,65 @@
 use super::*;
 use hedit::git::{Branch, RemoteBranch, RepositoryOperation, Stash, StashMode};
 
+pub(super) fn git_menu_width(ui: &egui::Ui) -> f32 {
+    let metrics = hedit::ui_style::Metrics::for_ui(ui);
+    (20.0 * metrics.font).min((ui.ctx().content_rect().width() - metrics.control).max(0.0))
+}
+
+fn git_menu_control<'a>(ui: &egui::Ui, button: egui::Button<'a>) -> egui::Button<'a> {
+    let height = hedit::ui_style::Metrics::for_ui(ui).control;
+    button.min_size(egui::Vec2::splat(height)).truncate()
+}
+
+pub(super) fn git_menu_item(
+    ui: &mut egui::Ui,
+    button: egui::Button<'_>,
+    enabled: bool,
+) -> egui::Response {
+    let button = git_menu_control(ui, button);
+    let response = ui.add_enabled(enabled, button);
+    controls::focus_outline(ui, &response);
+    response
+}
+
+pub(super) fn git_menu_button<R>(
+    ui: &mut egui::Ui,
+    button: egui::Button<'_>,
+    enabled: bool,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    use egui::containers::menu::{self, MenuButton, MenuConfig, SubMenuButton};
+
+    let button = git_menu_control(ui, button);
+    let enabled = enabled && ui.is_enabled();
+    let content = |ui: &mut egui::Ui| {
+        if enabled {
+            Some(content(ui))
+        } else {
+            ui.close();
+            None
+        }
+    };
+    let (response, inner) = ui
+        .add_enabled_ui(enabled, |ui| {
+            let config = MenuConfig::find(ui)
+                .style(ux::menu_style)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            if menu::is_in_menu(ui) {
+                SubMenuButton::from_button(button.right_text(SubMenuButton::arrow_atom(None)))
+                    .config(config)
+                    .ui(ui, content)
+            } else {
+                MenuButton::from_button(button)
+                    .config(config)
+                    .ui(ui, content)
+            }
+        })
+        .inner;
+    controls::focus_outline(ui, &response);
+    egui::InnerResponse::new(inner.and_then(|menu| menu.inner), response)
+}
+
 pub(in crate::app) enum RepositoryPrompt {
     BranchFrom {
         source: String,
@@ -42,7 +101,6 @@ impl RepositoryPrompt {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
-        theme: &Theme,
         first: bool,
         submit: bool,
     ) -> controls::Choice {
@@ -50,7 +108,8 @@ impl RepositoryPrompt {
             Self::BranchFrom {
                 reference, name, ..
             } => {
-                ui.label(format!("Starting point: {reference}"));
+                ui.add(egui::Label::new(format!("Starting point: {reference}")).truncate())
+                    .on_hover_text(reference.as_str());
                 let entered =
                     git_prompt_input(ui, ctx, name, "git-branch-from-name", "Branch name", first);
                 (entered, !name.trim().is_empty(), "Create Branch")
@@ -81,7 +140,8 @@ impl RepositoryPrompt {
                         first,
                     )
                 } else {
-                    ui.label(format!("Branch: {branch}"));
+                    ui.add(egui::Label::new(format!("Branch: {branch}")).truncate())
+                        .on_hover_text(branch.as_str());
                     first
                 };
                 ui.label("Full path to a new folder");
@@ -101,7 +161,7 @@ impl RepositoryPrompt {
             }
         };
         ui.add_space(10.0);
-        controls::dialog_buttons(ui, theme, button, ready, entered || submit)
+        ux::dialog_buttons(ui, button, ready, entered || submit)
     }
 
     pub(super) fn operation(&self) -> Operation {
@@ -134,57 +194,59 @@ impl HeditApp {
         ctx: &egui::Context,
         snapshot: &Snapshot,
     ) {
-        ui.add_enabled_ui(!snapshot.remotes.is_empty(), |ui| {
-            if ui.button("Fetch").clicked() {
+        let can_fetch = !snapshot.remotes.is_empty();
+        let fetch_actions = [("Fetch", false), ("Fetch (Prune)", true)];
+        for (label, prune) in fetch_actions {
+            if git_menu_item(ui, egui::Button::new(label), can_fetch).clicked() {
                 self.git_action(
                     ctx,
                     Operation::Repository(RepositoryOperation::Fetch {
                         remote: None,
-                        prune: false,
+                        prune,
                     }),
                 );
                 ui.close();
             }
-            if ui.button("Fetch (Prune)").clicked() {
-                self.git_action(
-                    ctx,
-                    Operation::Repository(RepositoryOperation::Fetch {
-                        remote: None,
-                        prune: true,
-                    }),
-                );
-                ui.close();
-            }
-            ui.menu_button("Fetch from", |ui| {
-                for remote in &snapshot.remotes {
-                    ui.menu_button(remote, |ui| {
-                        for (label, prune) in [("Fetch", false), ("Fetch (Prune)", true)] {
-                            if ui.button(label).clicked() {
-                                self.git_action(
-                                    ctx,
-                                    Operation::Repository(RepositoryOperation::Fetch {
-                                        remote: Some(remote.clone()),
-                                        prune,
-                                    }),
-                                );
-                                ui.close();
+        }
+        git_menu_button(ui, egui::Button::new("Fetch from"), can_fetch, |ui| {
+            ui.set_width(git_menu_width(ui));
+            egui::ScrollArea::vertical()
+                .max_height(280.0)
+                .show(ui, |ui| {
+                    for remote in &snapshot.remotes {
+                        git_menu_button(ui, egui::Button::new(remote), true, |ui| {
+                            for (label, prune) in fetch_actions {
+                                if git_menu_item(ui, egui::Button::new(label), true).clicked() {
+                                    self.git_action(
+                                        ctx,
+                                        Operation::Repository(RepositoryOperation::Fetch {
+                                            remote: Some(remote.clone()),
+                                            prune,
+                                        }),
+                                    );
+                                    ui.close();
+                                }
                             }
-                        }
-                    });
-                }
-            });
+                        })
+                        .response
+                        .on_hover_text(remote);
+                    }
+                });
         });
-        let available = !snapshot.unborn
+        let can_pull = !snapshot.unborn
             && snapshot.branch != "(detached)"
             && snapshot.operation.is_none()
             && !snapshot.remote_branches.is_empty();
-        ui.add_enabled_ui(available, |ui| {
-            for (label, rebase) in [("Pull from", false), ("Pull (Rebase) from", true)] {
-                ui.menu_button(label, |ui| {
-                    egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+        for (label, rebase) in [("Pull from", false), ("Pull (Rebase) from", true)] {
+            git_menu_button(ui, egui::Button::new(label), can_pull, |ui| {
+                ui.set_width(git_menu_width(ui));
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                         for branch in &snapshot.remote_branches {
                             let name = format!("{}/{}", branch.remote, branch.name);
-                            if ui.button(&name).clicked() {
+                            if git_menu_item(ui, egui::Button::new(&name), true)
+                                .on_hover_text(&name)
+                                .clicked()
+                            {
                                 let operation = Operation::Repository(RepositoryOperation::Pull {
                                     remote: branch.remote.clone(),
                                     branch: branch.name.clone(),
@@ -204,20 +266,23 @@ impl HeditApp {
                             }
                         }
                     });
-                });
-            }
-        });
+            });
+        }
     }
 
     pub(super) fn git_branch_from_menu(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
-        ui.add_enabled_ui(!snapshot.unborn && snapshot.operation.is_none(), |ui| {
-            ui.menu_button("Create Branch from", |ui| {
+        controls::wrap_action(ui, "Create Branch from");
+        git_menu_button(
+            ui,
+            egui::Button::new("Create Branch from"),
+            !snapshot.unborn && snapshot.operation.is_none(),
+            |ui| {
+                ui.set_width(git_menu_width(ui));
                 egui::ScrollArea::vertical()
                     .max_height(280.0)
                     .show(ui, |ui| {
                         for branch in &snapshot.branches {
-                            if ui
-                                .button(&branch.name)
+                            if git_menu_item(ui, egui::Button::new(&branch.name), true)
                                 .on_hover_text(&branch.reference)
                                 .clicked()
                             {
@@ -226,8 +291,8 @@ impl HeditApp {
                             }
                         }
                     });
-            });
-        });
+            },
+        );
     }
 
     fn git_branch_from(&mut self, branch: &Branch) {
@@ -245,29 +310,35 @@ impl HeditApp {
         snapshot: &Snapshot,
         branch: &Branch,
     ) {
-        if ui
-            .add_enabled(
-                snapshot.operation.is_none(),
-                egui::Button::new("Create Branch from This..."),
-            )
-            .clicked()
+        if git_menu_item(
+            ui,
+            egui::Button::new("Create Branch from This..."),
+            snapshot.operation.is_none(),
+        )
+        .clicked()
         {
             self.git_branch_from(branch);
             ui.close();
         }
-        for remote in snapshot
+        let mut remotes = snapshot
             .remote_branches
             .iter()
             .filter(|remote| remote.tracking_ref == branch.reference)
-        {
-            let name = format!("{}/{}", remote.remote, remote.name);
-            if ui
-                .button(format!("Delete Remote Branch {name}..."))
-                .clicked()
-            {
-                self.git_confirm_remote_branch_delete(remote);
-                ui.close();
-            }
+            .peekable();
+        if remotes.peek().is_some() {
+            git_menu_button(ui, egui::Button::new("Delete Remote Branch"), true, |ui| {
+                ui.set_width(git_menu_width(ui));
+                for remote in remotes {
+                    let name = format!("{}/{}", remote.remote, remote.name);
+                    if git_menu_item(ui, egui::Button::new(&name), true)
+                        .on_hover_text(&name)
+                        .clicked()
+                    {
+                        self.git_confirm_remote_branch_delete(remote);
+                        ui.close();
+                    }
+                }
+            });
         }
     }
 
@@ -299,8 +370,7 @@ impl HeditApp {
             ),
             ("Stash Staged Changes...", StashMode::Staged, staged),
         ] {
-            let response = ui.add_enabled(available && enabled, egui::Button::new(label));
-            controls::focus_outline(ui, &response);
+            let response = git_menu_item(ui, egui::Button::new(label), available && enabled);
             let response = if mode == StashMode::Staged {
                 response.on_hover_text("Requires Git 2.35 or later")
             } else {
@@ -340,13 +410,21 @@ impl HeditApp {
         if self.workspace.remote.is_some() {
             return;
         }
+        controls::wrap_action(ui, "Worktrees");
         if snapshot.worktrees.is_empty() {
-            ui.add_enabled(false, egui::Button::new("Worktrees"))
+            git_menu_item(ui, egui::Button::new("Worktrees"), false)
                 .on_disabled_hover_text("Worktree actions require Git 2.36 or later");
             return;
         }
-        ui.menu_button("Worktrees", |ui| {
-            if ui.add_enabled(!snapshot.unborn, egui::Button::new("Create Worktree...")).clicked() {
+        git_menu_button(ui, egui::Button::new("Worktrees"), true, |ui| {
+            ui.set_width(git_menu_width(ui));
+            if git_menu_item(
+                ui,
+                egui::Button::new("Create Worktree..."),
+                !snapshot.unborn,
+            )
+            .clicked()
+            {
                 self.source_control.prompt = Some(Prompt::Repository(RepositoryPrompt::Worktree {
                     branch: String::new(),
                     destination: String::new(),
@@ -354,41 +432,57 @@ impl HeditApp {
                 }));
                 ui.close();
             }
-            ui.add_enabled_ui(!snapshot.unborn, |ui| {
-                ui.menu_button("Create Worktree from Existing Branch", |ui| {
-                    egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                        for branch in snapshot.branches.iter().filter(|branch| !branch.remote && !branch.current) {
-                            if snapshot.worktrees.iter().any(|tree| tree.branch.as_ref() == Some(&branch.name)) {
-                                continue;
+            git_menu_button(
+                ui,
+                egui::Button::new("Create from Existing Branch"),
+                !snapshot.unborn,
+                |ui| {
+                    ui.set_width(git_menu_width(ui));
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            for branch in snapshot
+                                .branches
+                                .iter()
+                                .filter(|branch| !branch.remote && !branch.current)
+                            {
+                                if snapshot
+                                    .worktrees
+                                    .iter()
+                                    .any(|tree| tree.branch.as_ref() == Some(&branch.name))
+                                {
+                                    continue;
+                                }
+                                if git_menu_item(ui, egui::Button::new(&branch.name), true)
+                                    .on_hover_text(&branch.reference)
+                                    .clicked()
+                                {
+                                    self.source_control.prompt =
+                                        Some(Prompt::Repository(RepositoryPrompt::Worktree {
+                                            branch: branch.name.clone(),
+                                            destination: String::new(),
+                                            create: false,
+                                        }));
+                                    ui.close();
+                                }
                             }
-                            if ui.button(&branch.name).clicked() {
-                                self.source_control.prompt = Some(Prompt::Repository(RepositoryPrompt::Worktree {
-                                    branch: branch.name.clone(),
-                                    destination: String::new(),
-                                    create: false,
-                                }));
-                                ui.close();
-                            }
-                        }
-                    });
-                });
-            });
-            if !snapshot.worktrees.is_empty() {
-                ui.separator();
-            }
+                        });
+                },
+            );
+            ui.separator();
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                 for tree in &snapshot.worktrees {
                     let path = tree.path.display().to_string();
                     let branch = tree.branch.as_deref().unwrap_or(if tree.bare { "Bare" } else { "Detached HEAD" });
+                    let folder = tree.path.file_name().unwrap_or(tree.path.as_os_str()).to_string_lossy();
                     ui.push_id(&tree.path, |ui| {
-                        ui.menu_button(format!("{branch} ({path})"), |ui| {
+                        git_menu_button(ui, egui::Button::new(format!("{branch} - {folder}")), true, |ui| {
                             let available = !tree.bare && !tree.prunable && tree.path != snapshot.root;
-                            if ui.add_enabled(available, egui::Button::new("Open Worktree")).clicked() {
-                                let path = tree.path.clone();
-                                self.job(ctx, move || hedit::folder::read_directory(path).map(Action::Folder));
+                            if git_menu_item(ui, egui::Button::new("Open Worktree"), available).clicked() {
+                                self.git_open_worktree(ctx, &tree.path);
                                 ui.close();
                             }
-                            if ui.add_enabled(available && !tree.main && !tree.locked, egui::Button::new("Remove Worktree...")).clicked() {
+                            if git_menu_item(ui, egui::Button::new("Remove Worktree..."), available && !tree.main && !tree.locked).clicked() {
                                 self.git_confirm(
                                     "Remove Worktree",
                                     format!("Remove the folder {path}? Git checks that the linked worktree is clean. The branch is kept."),
@@ -396,11 +490,24 @@ impl HeditApp {
                                 );
                                 ui.close();
                             }
-                        });
+                        })
+                        .response
+                        .on_hover_text(format!("{branch}\n{path}"));
                     });
                 }
             });
         });
+    }
+
+    pub(super) fn git_open_worktree(&mut self, ctx: &egui::Context, path: &Path) {
+        let path = path.to_owned();
+        if self.source_control.repos.contains(&path) {
+            self.source_control.change_root(ctx, path);
+        } else {
+            self.job(ctx, move || {
+                hedit::folder::read_directory(path).map(Action::Folder)
+            });
+        }
     }
 
     pub(super) fn git_worktree_action_blocked(&mut self, operation: &Operation) -> bool {

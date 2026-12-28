@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Add direct Source Control navigation for Changes, History, Branches, and Stashes, with a compact view menu at narrow widths.
+- Label staging, branch, and remote actions, and keep file actions in the same toolbar for text and notebook reviews.
+- Use an undo-arrow icon for Discard Changes in the sidebar and diff toolbar.
+- Replace per-repository Git approvals with one opt-in setting for automatic local Git.
+- Improve the layout of history, comparison, commit, tag, recovery, worktree, and Timeline controls at narrow widths and large UI font sizes.
+- Use flat Git actions with hover and focus outlines. Show Git progress and results below the controls so common actions stay in place.
+
+### Fixed
+
+- Collapse the Source Control Graph when a short window needs more room for the Changes list.
+- Close a diff preview when discarding the file's last change.
+- Keep repositories closed across app restarts while leaving their folders in Explorer.
+- Clear Explorer Git badges when their repository is closed.
+- Reopen the containing Git repository when a child folder is opened again.
+- Report unsaved editor changes before asking to confirm Discard.
+- Keep diff rows in place when selecting lines, and fit hunk actions on one line.
+- Offer to open a branch's linked worktree from the Branches list.
+- Defer periodic Git refreshes while a menu is open.
+
 ## [0.9.2] - 2026-12-28
 
 ### Changed

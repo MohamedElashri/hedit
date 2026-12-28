@@ -32,18 +32,32 @@ pub(super) use options::SaveResult;
 pub(super) use services::Services;
 pub(super) use templates::Template;
 
+fn legacy_git_approval_directory() -> Option<PathBuf> {
+    std::env::var_os("HEDIT_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            directories::ProjectDirs::from("", "hedit", "hedit")
+                .map(|dirs| dirs.data_local_dir().to_owned())
+        })
+        .map(|data| data.join("git-trust-v1"))
+}
+
 fn open_workspace_broker(
     config: &Path,
     session: PathBuf,
-    git_trust: Option<PathBuf>,
+    legacy_approvals: Option<PathBuf>,
 ) -> io::Result<hedit_broker::state::State> {
-    // The configuration root is already protected by the broker. Also
-    // protect Git approvals stored under the platform data directory.
-    let git_trust = git_trust.filter(|directory| !directory.starts_with(config));
-    if let Some(directory) = &git_trust {
-        hedit::session::open_private_directory(directory, true)?;
+    let mut protected = vec![session];
+    // The broker already protects the configuration root. Exclude old
+    // approval records in the platform data directory when present.
+    if let Some(directory) = legacy_approvals.filter(|directory| !directory.starts_with(config)) {
+        match hedit::session::open_private_directory(&directory, false) {
+            Ok(_) => protected.push(directory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
-    hedit_broker::state::State::open(config, std::iter::once(session).chain(git_trust))
+    hedit_broker::state::State::open(config, protected)
 }
 
 pub(super) fn start_pdf(

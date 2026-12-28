@@ -399,6 +399,7 @@ impl HeditApp {
     }
     /// Apply settings that other parts of the app copy at startup.
     pub(super) fn apply_settings(&mut self) {
+        self.sync_automatic_local_git();
         self.quality.options.case_sensitive = self.settings.find_case_sensitive;
         self.quality.options.regex = self.settings.find_regex;
         self.quality.options.whole_word = self.settings.find_whole_word;

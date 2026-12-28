@@ -344,9 +344,13 @@ fn narrow_ssh_menu_keeps_state_and_every_command_menu_reachable() {
 #[test]
 fn sidebar_headers_align_and_keep_their_actions_reachable() {
     use super::tests::sidebar_options_rect;
-    for theme in [Theme::default(), Theme::paper()] {
+    let cases = [Theme::default(), Theme::paper()]
+        .into_iter()
+        .flat_map(|theme| [(theme.clone(), false), (theme, true)]);
+    for (theme, automatic_local_git) in cases {
         let (_directory, ctx, mut app) = app();
         app.set_theme(&ctx, theme);
+        app.settings.automatic_local_git = automatic_local_git;
         app.settings.ui_font_size = 20.0;
         app.settings.ui_density = hedit::ui_style::Density::Comfortable;
         let mut baseline = None;
@@ -362,7 +366,11 @@ fn sidebar_headers_align_and_keep_their_actions_reachable() {
                 Some(Command::SourceControl),
                 "source-control",
                 "Source Control",
-                Some("Open Repository\u{2026}"),
+                Some(if automatic_local_git {
+                    "Open Repository\u{2026}"
+                } else {
+                    "Automatic local Git Settings"
+                }),
             ),
         ] {
             if let Some(command) = command {

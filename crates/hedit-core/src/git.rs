@@ -396,11 +396,48 @@ impl Git {
         self.require_root(root)?;
         let mut snapshot = self.read_status(root, &["--branch", "--ahead-behind"])?;
         snapshot.root = root.to_owned();
-        snapshot.branches = self.command(root, &["for-each-ref", "--sort=refname", "--format=%(refname:short)%00%(refname)%00%(objectname)%00%(upstream)%00%(HEAD)%00%(symref)", "refs/heads", "refs/remotes"])?
-            .lines().filter_map(|s| {
-                let v: Vec<_> = s.split('\0').collect();
-                (v.len() == 6 && v[5].is_empty()).then(|| Branch { name: v[1].strip_prefix("refs/heads/").or_else(|| v[1].strip_prefix("refs/remotes/")).unwrap_or(v[0]).into(), reference: v[1].into(), oid: v[2].into(), upstream: v[3].into(), current: v[4] == "*", remote: v[1].starts_with("refs/remotes/") })
-            }).collect();
+        // Include occupancy in the same ref query used by the status bar.
+        // Emitting a marker keeps worktree paths containing newlines out of this format.
+        let refs = self.command(
+            root,
+            &[
+                "for-each-ref",
+                "--sort=refname",
+                concat!(
+                    "--format=%(refname:short)%00%(refname)%00%(objectname)%00",
+                    "%(upstream)%00%(HEAD)%00%(symref)%00%(if)%(worktreepath)%(then)occupied%(end)",
+                ),
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )?;
+        snapshot.branches = refs
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split('\0').collect();
+                let [short, reference, oid, upstream, head, symbolic, worktree] = fields.as_slice()
+                else {
+                    return None;
+                };
+                if !symbolic.is_empty() {
+                    return None;
+                }
+                let current = *head == "*";
+                Some(Branch {
+                    name: reference
+                        .strip_prefix("refs/heads/")
+                        .or_else(|| reference.strip_prefix("refs/remotes/"))
+                        .unwrap_or(short)
+                        .into(),
+                    reference: (*reference).into(),
+                    oid: (*oid).into(),
+                    upstream: (*upstream).into(),
+                    current,
+                    remote: reference.starts_with("refs/remotes/"),
+                    checked_out_elsewhere: !current && *worktree == "occupied",
+                })
+            })
+            .collect();
         if let Some(current) = snapshot.branches.iter().find(|branch| branch.current) {
             let (remote, reference, tracking) = self.push_target(root, current)?;
             snapshot.push_remote = remote;
@@ -1668,6 +1705,8 @@ pub struct Branch {
     pub upstream: String,
     pub current: bool,
     pub remote: bool,
+    #[serde(default)]
+    pub checked_out_elsewhere: bool,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Commit {
