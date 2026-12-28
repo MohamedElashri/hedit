@@ -477,9 +477,9 @@ impl HeditApp {
                     let folder = tree.path.file_name().unwrap_or(tree.path.as_os_str()).to_string_lossy();
                     ui.push_id(&tree.path, |ui| {
                         git_menu_button(ui, egui::Button::new(format!("{branch} - {folder}")), true, |ui| {
-                            let available = !tree.bare && !tree.prunable && tree.path != snapshot.root;
+                            let available = !tree.bare && !tree.prunable && tree.checkout_path() != snapshot.root;
                             if git_menu_item(ui, egui::Button::new("Open Worktree"), available).clicked() {
-                                self.git_open_worktree(ctx, &tree.path);
+                                self.git_open_worktree(ctx, tree.checkout_path());
                                 ui.close();
                             }
                             if git_menu_item(ui, egui::Button::new("Remove Worktree..."), available && !tree.main && !tree.locked).clicked() {
@@ -521,7 +521,8 @@ impl HeditApp {
             .filter(|buffer| {
                 (buffer.page.info.dirty || self.notebooks.dirty(buffer.view.id))
                     && buffer.page.info.path.as_ref().is_some_and(|path| {
-                        hedit::remote::relative_path(&tree.path, Path::new(path)).is_some()
+                        hedit::remote::relative_path(tree.checkout_path(), Path::new(path))
+                            .is_some()
                     })
             })
             .map(|buffer| buffer.view.name.as_str())

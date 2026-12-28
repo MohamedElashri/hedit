@@ -2989,7 +2989,7 @@ impl HeditApp {
                                     .on_disabled_hover_text("This worktree is unavailable.")
                                     .clicked()
                                 {
-                                    self.git_open_worktree(ctx, &tree.path);
+                                    self.git_open_worktree(ctx, tree.checkout_path());
                                 }
                             } else if local.is_some_and(|local| local.checked_out_elsewhere) {
                                 ui.weak("In a worktree");
@@ -4373,10 +4373,9 @@ fn branch_worktree<'a>(snapshot: &'a Snapshot, local: &git::Branch) -> Option<&'
     if local.current {
         return None;
     }
-    snapshot
-        .worktrees
-        .iter()
-        .find(|tree| tree.path != snapshot.root && tree.branch.as_deref() == Some(&local.name))
+    snapshot.worktrees.iter().find(|tree| {
+        tree.checkout_path() != snapshot.root && tree.branch.as_deref() == Some(&local.name)
+    })
 }
 
 fn branch_is_occupied(snapshot: &Snapshot, branch: &git::Branch) -> bool {
