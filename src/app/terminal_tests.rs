@@ -371,6 +371,26 @@ fn terminal_hide_keeps_session_and_disabling_ends_it_without_editing_buffer() {
         assert!(Instant::now() < until, "hidden shell output did not drain");
         thread::sleep(Duration::from_millis(10));
     }
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let output = crate::app::tests::run_pass(
+            &ctx,
+            egui::RawInput {
+                predicted_dt: 0.0,
+                ..Default::default()
+            },
+            |ctx| app.poll_terminal(ctx),
+        );
+        assert!(app.terminal.active_session().unwrap().running);
+        if output.viewport_output[&egui::ViewportId::ROOT].repaint_delay == Duration::MAX {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "idle hidden shell requested a repaint"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     app.execute(&ctx, Command::Terminal);
     assert_eq!(app.active_panel(), Some(workbench_panel::Panel::Terminal));
     assert_eq!(app.terminal.tabs[0].id, session_id);
