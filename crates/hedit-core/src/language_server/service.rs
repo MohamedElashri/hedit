@@ -29,7 +29,7 @@ pub struct Document {
     pub root: PathBuf,
     pub language: String,
     pub revision: u64,
-    pub text: String,
+    pub text: Arc<str>,
     pub dirty: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -969,7 +969,7 @@ impl Worker {
                 continue;
             }
             session.client.update_workspace_authority(workspace);
-            // Clone text only for the bounded set of selected sessions.
+            // Session and workspace snapshots share their immutable text.
             let docs = docs
                 .into_iter()
                 .map(|index| self.documents[index].clone())
@@ -1168,7 +1168,9 @@ fn sync_session(
         if session.documents.get(&document.path).is_some_and(|old| {
             old.language != document.language
                 || document.revision < old.revision
-                || (document.revision == old.revision && document.text != old.text)
+                || (document.revision == old.revision
+                    && !Arc::ptr_eq(&document.text, &old.text)
+                    && document.text != old.text)
         }) {
             // A close/reopen can be coalesced into one workspace snapshot.
             // Start a new LSP lifecycle before an editor revision is reused;
@@ -1181,27 +1183,95 @@ fn sync_session(
             }
         }
         match session.documents.get(&document.path) {
-            None=>session.client.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri,"languageId":session.protocol_language_id.as_deref().unwrap_or_else(|| language_id(&document)),"version":document.revision,"text":document.text}}))?,
-            Some(old)=>{
-                if old.revision!=document.revision {
-                    let sync=&session.client.capabilities["textDocumentSync"];
-                    let kind=sync.as_u64().or_else(||sync["change"].as_u64()).unwrap_or(0);
-                    if kind!=0{
-                        let change=if kind==2{let end=session.client.encoding.position(&old.text,old.text.chars().count())?;json!({"range":{"start":Position::default(),"end":end},"text":document.text})}else{json!({"text":document.text})};
-                        session.client.notify("textDocument/didChange",json!({"textDocument":{"uri":uri,"version":document.revision},"contentChanges":[change]}))?;
+            None => session.client.notify(
+                "textDocument/didOpen",
+                json!({"textDocument": {
+                    "uri": uri,
+                    "languageId": session.protocol_language_id.as_deref()
+                        .unwrap_or_else(|| language_id(&document)),
+                    "version": document.revision,
+                    "text": &*document.text,
+                }}),
+            )?,
+            Some(old) => {
+                let sync = &session.client.capabilities["textDocumentSync"];
+                if old.revision != document.revision {
+                    let kind = sync
+                        .as_u64()
+                        .or_else(|| sync["change"].as_u64())
+                        .unwrap_or(0);
+                    if kind != 0 {
+                        let change = if kind == 2 {
+                            incremental_change(session.client.encoding, &old.text, &document.text)
+                        } else {
+                            json!({"text": &*document.text})
+                        };
+                        session.client.notify(
+                            "textDocument/didChange",
+                            json!({
+                                "textDocument": {"uri": uri, "version": document.revision},
+                                "contentChanges": [change],
+                            }),
+                        )?;
                     }
                 }
-                let save=&session.client.capabilities["textDocumentSync"]["save"];
-                if !document.dirty && (old.dirty || old.revision!=document.revision) && !save.is_null() && save!=false {
-                    let mut params=json!({"textDocument":{"uri":uri}});
-                    if save["includeText"]==true{params["text"]=json!(document.text);}
-                    session.client.notify("textDocument/didSave",params)?;
+                let save = &sync["save"];
+                if !document.dirty
+                    && (old.dirty || old.revision != document.revision)
+                    && !save.is_null()
+                    && save != false
+                {
+                    let mut params = json!({"textDocument": {"uri": uri}});
+                    if save["includeText"] == true {
+                        params["text"] = json!(&*document.text);
+                    }
+                    session.client.notify("textDocument/didSave", params)?;
                 }
             }
         }
         session.documents.insert(document.path.clone(), document);
     }
     Ok(())
+}
+
+fn incremental_change(encoding: Encoding, before: &str, after: &str) -> Value {
+    let (mut start, mut end, replacement) = crate::document::splice(before, after);
+    let mut new_end = start + replacement.len();
+    let boundary = hedit_protocol::text::boundary;
+    // LSP coordinates cannot address the interior of CRLF. Include the
+    // adjacent unchanged byte if the minimal splice splits either line ending.
+    if !boundary(before, start) || !boundary(after, start) {
+        start -= 1;
+    }
+    if !boundary(before, end) || !boundary(after, new_end) {
+        end += 1;
+        new_end += 1;
+    }
+
+    let start_position = advance_position(encoding, Position::default(), &before[..start]);
+    let end_position = advance_position(encoding, start_position, &before[start..end]);
+    json!({
+        "range": {"start": start_position, "end": end_position},
+        "text": &after[start..new_end],
+    })
+}
+
+fn advance_position(encoding: Encoding, mut position: Position, text: &str) -> Position {
+    let mut start = 0;
+    for newline in memchr::memchr_iter(b'\n', text.as_bytes()) {
+        start = newline + 1;
+        position.line += 1;
+    }
+    if start != 0 {
+        position.character = 0;
+    }
+    let tail = &text[start..];
+    position.character += match encoding {
+        Encoding::Utf8 => tail.len(),
+        Encoding::Utf16 => tail.encode_utf16().count(),
+        Encoding::Utf32 => tail.chars().count(),
+    } as u32;
+    position
 }
 
 /// Resolve encoded columns away from the UI before navigating to unopened files.
@@ -1247,7 +1317,7 @@ fn normalize_locations(
                         .map(|(text, _)| text)
                 })
         };
-        let source = document.map(|d| d.text.as_str()).or(loaded.as_deref());
+        let source = document.map(|d| d.text.as_ref()).or(loaded.as_deref());
         let Some(source) = source else {
             location["heditInvalidPosition"] = json!(true);
             continue;
@@ -1267,6 +1337,43 @@ fn normalize_locations(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn incremental_changes_encode_columns_and_keep_crlf_boundaries() {
+        for (encoding, column) in [
+            (Encoding::Utf8, 6),
+            (Encoding::Utf16, 3),
+            (Encoding::Utf32, 2),
+        ] {
+            let before = "head\r\n\u{e9}\u{1f600}old\r\n";
+            let after = "head\r\n\u{e9}\u{1f600}new\r\n";
+            let change = incremental_change(encoding, before, after);
+            assert_eq!(
+                change,
+                json!({
+                    "range": {
+                        "start": {"line": 1, "character": column},
+                        "end": {"line": 1, "character": column + 3},
+                    },
+                    "text": "new",
+                })
+            );
+
+            for (before, after) in [
+                ("left\r\nright", "left\r!\nright"),
+                ("left\r!\nright", "left\r\nright"),
+                ("left\r\nright", "left\nright"),
+                ("left\r\nright", "left\r\nright"),
+            ] {
+                let change = incremental_change(encoding, before, after);
+                let edit = text::TextEdit {
+                    range: serde_json::from_value(change["range"].clone()).unwrap(),
+                    new_text: change["text"].as_str().unwrap().to_owned(),
+                };
+                assert_eq!(text::apply(before, &[edit], encoding).unwrap(), after);
+            }
+        }
+    }
 
     #[test]
     fn diagnostics_reject_negative_and_mismatched_versions_but_accept_unversioned_results() {
@@ -1344,7 +1451,7 @@ mod tests {
             root: root.clone(),
             language: "javascript".into(),
             revision: 0,
-            text: String::new(),
+            text: "".into(),
             dirty: false,
         };
         assert_eq!(

@@ -219,10 +219,10 @@ pub enum Request {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Envelope {
+pub struct Envelope<R = Request> {
     pub version: u32,
     pub id: u64,
-    pub request: Request,
+    pub request: R,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -425,9 +425,15 @@ fn encode_to<W: Write>(
 }
 
 pub fn write_frame(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
-    let bytes = encode(value)?;
+    write_encoded_frame(out, &encode(value)?)
+}
+
+pub(crate) fn write_encoded_frame(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() || bytes.len() > MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame limit"));
+    }
     out.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    out.write_all(&bytes)?;
+    out.write_all(bytes)?;
     out.flush()
 }
 

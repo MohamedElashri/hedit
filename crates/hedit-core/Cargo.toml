@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 hedit-protocol = { path = "../hedit-protocol" }
 percent-encoding = "2"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
 tempfile = "3"

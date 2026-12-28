@@ -5,7 +5,7 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, Seek, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::SystemTime,
 };
 use tempfile::NamedTempFile;
@@ -228,7 +228,73 @@ pub struct Document {
     version: u64,
     saved_version: Option<u64>,
     line_starts: LineStarts,
+    search_identity: SearchIdentity,
 }
+
+#[derive(Default)]
+struct SearchIdentity(OnceLock<Arc<()>>);
+
+impl Clone for SearchIdentity {
+    fn clone(&self) -> Self {
+        // Two clones can make different edits at the same revision number.
+        Self::default()
+    }
+}
+pub struct PatternSearch<'a> {
+    pub regex: &'a regex::Regex,
+    pub scope: Option<std::ops::Range<usize>>,
+    pub anchor: u64,
+    pub previous: bool,
+    pub skip_zero: bool,
+}
+
+/// One private, immutable paged Find snapshot for a sequence of searches.
+#[derive(Default)]
+pub struct PatternSnapshotCache {
+    entry: Option<PatternSnapshotEntry>,
+}
+
+struct PatternSnapshotEntry {
+    document: Arc<()>,
+    revision: u64,
+    text: SnapshotText,
+}
+
+/// A read-only mapping of a private file, validated as UTF-8 once.
+struct SnapshotText(memmap2::Mmap);
+
+impl SnapshotText {
+    fn as_str(&self) -> &str {
+        // SAFETY: build_search_snapshot validated all bytes in this mapping.
+        // The anonymous file has no remaining writer or visible pathname.
+        unsafe { std::str::from_utf8_unchecked(&self.0) }
+    }
+}
+
+impl PatternSnapshotCache {
+    const MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+    fn snapshot(
+        &mut self,
+        doc: &Document,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<&SnapshotText, String> {
+        let document = doc.search_identity.0.get_or_init(|| Arc::new(()));
+        let current = self.entry.as_ref().is_some_and(|entry| {
+            Arc::ptr_eq(&entry.document, document) && entry.revision == doc.revision
+        });
+        if !current {
+            self.entry = None;
+            self.entry = Some(PatternSnapshotEntry {
+                document: Arc::clone(document),
+                revision: doc.revision,
+                text: doc.build_search_snapshot(cancelled)?,
+            });
+        }
+        Ok(&self.entry.as_ref().unwrap().text)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SavedDocument {
     path: Option<PathBuf>,
@@ -717,6 +783,7 @@ impl Document {
             version: self.version,
             saved_version: self.saved_version,
             line_starts: LineStarts::default(),
+            search_identity: SearchIdentity::default(),
         }
     }
     pub fn same_workspace_source(&self, other: &Self) -> bool {
@@ -1058,6 +1125,7 @@ impl Document {
             version: 0,
             saved_version: Some(0),
             line_starts: LineStarts::default(),
+            search_identity: SearchIdentity::default(),
         }
     }
 
@@ -1496,6 +1564,7 @@ impl Document {
             version: 0,
             saved_version: if unsaved { None } else { Some(0) },
             line_starts: LineStarts::default(),
+            search_identity: SearchIdentity::default(),
             bom,
             eol: detected_eol(&sample),
             encoding: utf8_encoding(),
@@ -2367,6 +2436,7 @@ impl Document {
                 version: 0,
                 saved_version: if saved.dirty { None } else { Some(0) },
                 line_starts: LineStarts::default(),
+                search_identity: SearchIdentity::default(),
             });
         }
         let Some(buffer) = &saved.buffer else {
@@ -2421,6 +2491,7 @@ impl Document {
             version: 0,
             saved_version: if saved.dirty { None } else { Some(0) },
             line_starts: LineStarts::default(),
+            search_identity: SearchIdentity::default(),
         })
     }
     fn save_remote(
@@ -2729,7 +2800,46 @@ impl Document {
         skip_zero: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<(std::ops::Range<usize>, usize)>, String> {
+        self.find_pattern_inner(
+            PatternSearch {
+                regex,
+                scope,
+                anchor,
+                previous,
+                skip_zero,
+            },
+            None,
+            cancelled,
+        )
+    }
+
+    /// Reuse a validated snapshot for a subsequent search of the same revision.
+    pub fn find_pattern_cached(
+        &self,
+        search: PatternSearch<'_>,
+        cache: &mut PatternSnapshotCache,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<(std::ops::Range<usize>, usize)>, String> {
+        self.find_pattern_inner(search, Some(cache), cancelled)
+    }
+
+    fn find_pattern_inner(
+        &self,
+        search: PatternSearch<'_>,
+        cache: Option<&mut PatternSnapshotCache>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<(std::ops::Range<usize>, usize)>, String> {
         self.check_source()?;
+        if cancelled() {
+            return Err("Search cancelled.".into());
+        }
+        let PatternSearch {
+            regex,
+            scope,
+            anchor,
+            previous,
+            skip_zero,
+        } = search;
         let scan = |text: &str| {
             let scope = scope.unwrap_or(0..text.len());
             if text.get(scope.clone()).is_none() {
@@ -2766,27 +2876,43 @@ impl Document {
         };
         let result = if self.size <= SMALL_LIMIT {
             scan(&self.text(SMALL_LIMIT)?)
+        } else if let Some(cache) = cache.filter(|_| self.size <= PatternSnapshotCache::MAX_BYTES) {
+            scan(cache.snapshot(self, &cancelled)?.as_str())
         } else {
-            let mut snapshot = tempfile::tempfile().map_err(err)?;
-            let mut start = 0;
-            while start < self.size {
-                if cancelled() {
-                    return Err("Search cancelled.".into());
-                }
-                let len = IO_SIZE.min(self.size - start);
-                snapshot
-                    .write_all(&self.read_range(start, len)?)
-                    .map_err(err)?;
-                start += len;
-            }
-            self.check_source()?;
-            // The anonymous file belongs to this call. No code can mutate or
-            // truncate it while the read-only mapping is in use.
-            let mapped = unsafe { memmap2::Mmap::map(&snapshot) }.map_err(err)?;
-            scan(std::str::from_utf8(&mapped).map_err(err)?)
+            scan(self.build_search_snapshot(&cancelled)?.as_str())
         };
         self.check_source()?;
         result
+    }
+
+    fn build_search_snapshot(&self, cancelled: &impl Fn() -> bool) -> Result<SnapshotText, String> {
+        let mut snapshot = tempfile::tempfile().map_err(err)?;
+        let mut start = 0;
+        while start < self.size {
+            if cancelled() {
+                return Err("Search cancelled.".into());
+            }
+            let len = IO_SIZE.min(self.size - start);
+            let bytes = self.read_range(start, len)?;
+            if bytes.iter().all(|&byte| byte == 0) {
+                snapshot
+                    .seek(io::SeekFrom::Current(len as i64))
+                    .map_err(err)?;
+            } else {
+                snapshot.write_all(&bytes).map_err(err)?;
+            }
+            start += len;
+        }
+        // A trailing hole must still be readable up to the logical EOF.
+        snapshot.set_len(self.size).map_err(err)?;
+        self.check_source()?;
+        // SAFETY: this is an anonymous private file with no other writers.
+        let mapped = unsafe { memmap2::Mmap::map(&snapshot) }.map_err(err)?;
+        std::str::from_utf8(&mapped).map_err(err)?;
+        if cancelled() {
+            return Err("Search cancelled.".into());
+        }
+        Ok(SnapshotText(mapped))
     }
 
     /// Find a non-overlapping literal match, wrapping at either end. The
@@ -3152,6 +3278,119 @@ mod location_tests {
                 .unwrap(),
             "ΣIGNAL\r\nDone".as_bytes()
         );
+    }
+
+    #[test]
+    fn advanced_find_reuses_paged_text_and_rechecks_edits_and_disk_changes() {
+        use std::cell::Cell;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("paged.txt");
+        let mut text = "needle\n".to_owned();
+        text.push_str(&"x".repeat(SMALL_LIMIT as usize));
+        let last = text.len();
+        text.push_str("needle");
+        fs::write(&path, text).unwrap();
+        let mut doc = Document::open(1, &path).unwrap();
+        let regex = regex::Regex::new("needle").unwrap();
+        let search = |scope, anchor, previous| PatternSearch {
+            regex: &regex,
+            scope,
+            anchor,
+            previous,
+            skip_zero: false,
+        };
+        let mut cache = PatternSnapshotCache::default();
+        let checks = Cell::new(0);
+        let count_check = || {
+            checks.set(checks.get() + 1);
+            false
+        };
+        assert_eq!(
+            doc.find_pattern_cached(search(None, 0, false), &mut cache, || {
+                checks.set(checks.get() + 1);
+                checks.get() > 2
+            }),
+            Err("Search cancelled.".into())
+        );
+        assert!(cache.entry.is_none());
+
+        checks.set(0);
+        assert_eq!(
+            doc.find_pattern_cached(search(None, 0, false), &mut cache, count_check)
+                .unwrap(),
+            Some((0..6, 2))
+        );
+        let cold_checks = checks.replace(0);
+        assert_eq!(
+            doc.find_pattern_cached(search(None, 0, true), &mut cache, count_check)
+                .unwrap(),
+            Some((last..last + 6, 2))
+        );
+        assert!(checks.get() < cold_checks);
+        assert_eq!(
+            doc.find_pattern_cached(search(Some(last..last + 6), 0, false), &mut cache, || false)
+                .unwrap(),
+            Some((last..last + 6, 1))
+        );
+        assert_eq!(
+            doc.find_pattern_cached(search(None, 0, true), &mut cache, || true),
+            Err("Search cancelled.".into())
+        );
+
+        let mut other = doc.clone();
+        doc.replace(last as u64, (last + 6) as u64, "edited".into(), 0)
+            .unwrap();
+        assert_eq!(
+            doc.find_pattern_cached(search(None, 0, true), &mut cache, || false)
+                .unwrap(),
+            Some((0..6, 1))
+        );
+        other.replace(0, 6, "edited".into(), 0).unwrap();
+        assert_eq!(other.revision(), doc.revision());
+        assert_eq!(
+            other
+                .find_pattern_cached(search(None, 0, false), &mut cache, || false)
+                .unwrap(),
+            Some((last..last + 6, 1))
+        );
+        fs::write(&path, "externally replaced\n").unwrap();
+        assert!(other
+            .find_pattern_cached(search(None, 0, false), &mut cache, || false)
+            .is_err());
+    }
+
+    #[test]
+    fn advanced_find_keeps_sparse_offsets_beyond_the_snapshot_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sparse.txt");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&vec![b'x'; IO_SIZE as usize]).unwrap();
+        let marker = PatternSnapshotCache::MAX_BYTES + 2;
+        file.seek(io::SeekFrom::Start(marker)).unwrap();
+        file.write_all(b"needle").unwrap();
+        let size = marker + IO_SIZE;
+        file.set_len(size).unwrap();
+        drop(file);
+
+        let doc = Document::open(1, &path).unwrap();
+        let regex = regex::Regex::new(r"needle|\x00\z").unwrap();
+        let mut cache = PatternSnapshotCache::default();
+        let found = doc
+            .find_pattern_cached(
+                PatternSearch {
+                    regex: &regex,
+                    scope: None,
+                    anchor: marker + 1,
+                    previous: false,
+                    skip_zero: false,
+                },
+                &mut cache,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(found, Some(((size - 1) as usize..size as usize, 2)));
+        assert!(cache.entry.is_none());
     }
 
     #[test]

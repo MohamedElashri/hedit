@@ -1,7 +1,13 @@
 use super::*;
-use hedit::{intelligence, projects, search};
+use hedit::{
+    document::{PatternSearch, PatternSnapshotCache},
+    intelligence, projects, search,
+};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct FormattingInput {
@@ -226,6 +232,11 @@ pub(super) struct SymbolLookup {
     pub results: Option<Vec<intelligence::Symbol>>,
 }
 
+struct PagedFind {
+    document: u64,
+    cache: Arc<Mutex<PatternSnapshotCache>>,
+}
+
 #[derive(Default)]
 pub(super) struct Quality {
     pub conflict_path: Option<super::conflict_blocks::Request>,
@@ -235,6 +246,7 @@ pub(super) struct Quality {
     pub scope: Option<FindScope>,
     pub match_status: String,
     pub last_find: Option<LastFind>,
+    paged_find: Option<PagedFind>,
     pub folders_open: bool,
     pub folder_query: String,
     pub saved_searches: folder_search::Saved,
@@ -332,6 +344,30 @@ impl Quality {
             self.preview = None;
             self.preview_group = None;
         }
+    }
+
+    pub(super) fn retain_paged_find(&mut self, live: impl FnOnce(u64) -> bool) {
+        if self
+            .paged_find
+            .as_ref()
+            .is_some_and(|find| !live(find.document))
+        {
+            self.clear_paged_find();
+        }
+    }
+
+    pub(super) fn clear_paged_find(&mut self) {
+        // A running search releases its own reference when the worker exits.
+        self.paged_find = None;
+    }
+
+    fn paged_find_cache(&mut self, document: u64) -> Arc<Mutex<PatternSnapshotCache>> {
+        self.retain_paged_find(|id| id == document);
+        let find = self.paged_find.get_or_insert_with(|| PagedFind {
+            document,
+            cache: Arc::default(),
+        });
+        Arc::clone(&find.cache)
     }
 }
 
@@ -1206,12 +1242,28 @@ impl HeditApp {
             None
         };
         let editor = Arc::clone(&self.workspace.editor);
+        let literal = scope.is_none() && options == search::Options::default();
+        let cache = (!literal).then(|| self.quality.paged_find_cache(id));
         self.job_with_cancel(ctx, move |cancel| {
             let shared = editor.get(id)?;
             let mut doc = shared.lock().map_err(|e| e.to_string())?;
             let anchor = if previous { old_anchor } else { anchor };
             let cancelled = || cancel.load(Ordering::Relaxed);
-            let (start, end, count) = if scope.is_none() && options == search::Options::default() {
+            let (start, end, count) = if let Some(cache) = cache {
+                let pattern = options.compile(&query)?;
+                let search = PatternSearch {
+                    regex: &pattern,
+                    scope,
+                    anchor,
+                    previous,
+                    skip_zero,
+                };
+                let mut cache = cache.lock().map_err(|error| error.to_string())?;
+                let (hit, count) = doc
+                    .find_pattern_cached(search, &mut cache, cancelled)?
+                    .ok_or("No matches found.")?;
+                (hit.start as u64, hit.end as u64, Some(count))
+            } else {
                 let (offset, visited) = doc
                     .find_literal(&query, anchor, previous, cancelled)?
                     .ok_or("No matches found.")?;
@@ -1220,12 +1272,6 @@ impl HeditApp {
                     offset + query.len() as u64,
                     previous.then_some(visited),
                 )
-            } else {
-                let pattern = options.compile(&query)?;
-                let (hit, count) = doc
-                    .find_pattern(&pattern, scope, anchor, previous, skip_zero, cancelled)?
-                    .ok_or("No matches found.")?;
-                (hit.start as u64, hit.end as u64, Some(count))
             };
             let page = doc.page(start.saturating_sub(4096))?;
             if end > page.end {

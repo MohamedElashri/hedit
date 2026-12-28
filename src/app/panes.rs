@@ -486,6 +486,7 @@ impl HeditApp {
         }
         let live: std::collections::HashSet<_> =
             self.workspace.open.iter().map(|b| b.view.id).collect();
+        self.quality.retain_paged_find(|id| live.contains(&id));
         self.editor_layout.retain_documents(&live);
         for layout in &mut self.extra_layouts {
             layout.retain_documents(&live);

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Speed up repeated advanced Find in paged files and bracket matching in the editor.
+- Reduce copying during language-server sync and SSH editing.
+
 ## [0.9.5] - 2026-12-28
 
 ### Fixed

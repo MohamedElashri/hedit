@@ -1601,7 +1601,7 @@ mod tests {
                     root: "".into(),
                     language: "rust".into(),
                     revision: 1,
-                    text: "x".repeat(100_000),
+                    text: "x".repeat(100_000).into(),
                     dirty: true,
                 }],
             },
