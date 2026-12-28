@@ -313,8 +313,12 @@ impl SourceControl {
         self.trust.clone()
     }
 
-    pub(super) fn closed_git_roots(&self) -> &BTreeSet<PathBuf> {
-        &self.closed_roots
+    pub(super) fn closed_git_roots(&self) -> BTreeSet<PathBuf> {
+        self.closed_roots
+            .iter()
+            .chain(&self.removed_folders)
+            .cloned()
+            .collect()
     }
 
     fn local_git_disabled(&self) -> bool {
@@ -590,7 +594,11 @@ impl SourceControl {
         }
         self.cancel = Arc::new(AtomicBool::new(false));
         let local_git_enabled = self.local_git_enabled;
-        let closed_roots = self.closed_roots.clone();
+        let closed_roots = if directories.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.closed_git_roots()
+        };
         let trust = self.git_trust();
         let git = trust.runner(self.cancel.clone());
         let tx = self.tx.clone();
@@ -1066,7 +1074,7 @@ impl HeditApp {
         let git = trust.runner(self.source_control.cancel.clone());
         let tx = self.source_control.tx.clone();
         let ctx = ctx.clone();
-        let closed_roots = self.source_control.closed_roots.clone();
+        let closed_roots = self.source_control.closed_git_roots();
         // Use a separate result channel for the directory picker/discovery so
         // no filesystem probing or Git runs on the UI thread.
         thread::spawn(move || {
@@ -1201,6 +1209,7 @@ impl HeditApp {
         if state
             .closed_roots
             .iter()
+            .chain(&state.removed_folders)
             .any(|root| folder.starts_with(root))
         {
             state.reopen_folders.insert(folder.to_owned());
@@ -1230,6 +1239,7 @@ impl HeditApp {
             };
             state.explicit_roots.retain(|root| !affected(root));
             state.trust.retain(|root| !affected(root));
+            self.explorer.badges.repository_closed(location);
             // A missing or retargeted alias can still have a discovered Git root.
             if let Some(root) =
                 discovered.filter(|root| !root.starts_with(location) && !location.starts_with(root))
@@ -1299,13 +1309,21 @@ impl HeditApp {
                     let attached = folders
                         .iter()
                         .any(|folder| Path::new(&folder.path) == directory);
-                    if removed && !attached {
+                    if removed
+                        && !attached
+                        && !directory.starts_with(root)
+                        && !root.starts_with(directory)
+                    {
                         state.removed_folders.insert(root.clone());
                     }
                     // Reopen the repository Git actually found for the attached folder.
-                    if reopening && attached && state.closed_roots.remove(root) {
-                        state.sidebar_initialized = false;
-                        self.explorer.badges.invalidate();
+                    if reopening && attached {
+                        let closed = state.closed_roots.remove(root);
+                        let removed = state.removed_folders.remove(root);
+                        if closed || removed {
+                            state.sidebar_initialized = false;
+                            self.explorer.badges.invalidate();
+                        }
                     }
                 }
                 state
@@ -1332,7 +1350,9 @@ impl HeditApp {
             }
             if let Some(root) = reply.root {
                 if reply.explicit_repository && reply.snapshot.is_ok() {
-                    if state.closed_roots.remove(&root) {
+                    let closed = state.closed_roots.remove(&root);
+                    let removed = state.removed_folders.remove(&root);
+                    if closed || removed {
                         self.explorer.badges.invalidate();
                     }
                     state.explicit_roots.insert(root.clone());
@@ -4383,8 +4403,6 @@ fn branch_is_occupied(snapshot: &Snapshot, branch: &git::Branch) -> bool {
         local.checked_out_elsewhere || branch_worktree(snapshot, local).is_some()
     })
 }
-/// Follow a file between groups after Git changes the index. Commit comparisons
-/// are immutable; files with no remaining changes leave the review pane.
 fn repository_in_scope(
     root: &Path,
     folders: &[hedit::session::FolderView],
@@ -4393,17 +4411,20 @@ fn repository_in_scope(
     discovered: &BTreeMap<PathBuf, PathBuf>,
     closed: &BTreeSet<PathBuf>,
 ) -> bool {
-    !closed.contains(root)
-        && (explicit.contains(root)
-            || !removed
-                .iter()
-                .any(|folder| root.starts_with(folder) || folder.starts_with(root))
-            || folders.iter().any(|folder| {
-                let path = Path::new(&folder.path);
-                discovered
-                    .get(path)
-                    .map_or_else(|| path.starts_with(root), |known| known == root)
-            }))
+    // An open child folder cannot implicitly reopen a removed repository root.
+    if closed.contains(root) || removed.contains(root) {
+        return false;
+    }
+    explicit.contains(root)
+        || !removed
+            .iter()
+            .any(|folder| root.starts_with(folder) || folder.starts_with(root))
+        || folders.iter().any(|folder| {
+            let path = Path::new(&folder.path);
+            discovered
+                .get(path)
+                .map_or_else(|| path.starts_with(root), |known| known == root)
+        })
 }
 
 fn discover_git_roots(
@@ -4465,6 +4486,8 @@ fn staging_paths(file: &FileStatus, kind: &DiffKind) -> Vec<PathBuf> {
     }
 }
 
+/// Follow a file between groups after Git changes the index. Commit comparisons
+/// are immutable; files with no remaining changes leave the review pane.
 fn current_selection(snapshot: &Snapshot, selected: &Selection) -> Option<Selection> {
     if selected.kind.read_only() {
         return Some(selected.clone());

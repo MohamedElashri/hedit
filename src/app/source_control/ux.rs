@@ -820,6 +820,40 @@ impl HeditApp {
         snapshot: Option<&Snapshot>,
         pending: bool,
     ) {
+        let state = &self.source_control;
+        if state
+            .root
+            .as_ref()
+            .is_some_and(|root| state.repos.contains(root))
+        {
+            if ui
+                .add_enabled(
+                    !self.closing
+                        && !self.jobs.is_running()
+                        && state.prompt.is_none()
+                        && state.ux.activity.is_none(),
+                    egui::Button::new("Close Repository"),
+                )
+                .clicked()
+            {
+                self.close_git_repository();
+                ui.close();
+                return;
+            }
+            ui.separator();
+        }
+        controls::scrollable_menu(ui, |ui| {
+            self.git_repository_menu_items(ui, ctx, snapshot, pending);
+        });
+    }
+
+    fn git_repository_menu_items(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snapshot: Option<&Snapshot>,
+        pending: bool,
+    ) {
         if let Some(snapshot) = snapshot {
             ui.add_enabled_ui(!pending && self.source_control.prompt.is_none(), |ui| {
                 let tracking =
@@ -962,24 +996,6 @@ impl HeditApp {
             .clicked()
         {
             self.source_control.ux.reveal_output = self.source_control.output_open;
-            ui.close();
-        }
-        let state = &self.source_control;
-        if state
-            .root
-            .as_ref()
-            .is_some_and(|root| state.repos.contains(root))
-            && ui
-                .add_enabled(
-                    !self.closing
-                        && !self.jobs.is_running()
-                        && state.prompt.is_none()
-                        && state.ux.activity.is_none(),
-                    egui::Button::new("Close Repository"),
-                )
-                .clicked()
-        {
-            self.close_git_repository();
             ui.close();
         }
         ui.add_enabled_ui(!pending, |ui| {

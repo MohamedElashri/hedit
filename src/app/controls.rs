@@ -34,6 +34,18 @@ pub(super) fn focus_outline(ui: &egui::Ui, response: &egui::Response) {
     }
 }
 
+pub(super) fn scrollable_menu(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    let used = ui.next_widget_position().y - ui.min_rect().top();
+    let margins = egui::Frame::popup(ui.style()).total_margin().sum().y;
+    let height = (ui.ctx().content_rect().height() - used - margins).max(0.0);
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        // Popups start from their previous size. Let the menu fit its current contents.
+        .min_scrolled_height(height)
+        .auto_shrink([true, true])
+        .show(ui, contents);
+}
+
 pub(super) const TIP_LABEL: &str = "Leave a tip on Ko-fi";
 pub(super) const TIP_URL: &str = "https://ko-fi.com/melashri";
 
