@@ -460,6 +460,85 @@ impl LayoutCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::{
+        tests::{finish_app_job, frame},
+        Command, HeditApp,
+    };
+    use hedit::workspace::Workspace;
+
+    #[test]
+    fn typing_reuses_the_committed_source_index_in_the_editing_pane() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut workspace, _) = Workspace::restore(directory.path().into()).unwrap();
+        let source = "alpha\nβeta\n";
+        workspace.open[0].page.text = source.into();
+        workspace.edit(0, "").unwrap();
+        let ctx = egui::Context::default();
+        // A second pass could warm the cache independently after the edit.
+        ctx.options_mut(|options| options.max_passes = std::num::NonZeroUsize::MIN);
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.execute(&ctx, Command::SplitColumns);
+        app.execute(&ctx, Command::FocusGroup2);
+        frame(&ctx, &mut app, vec![]);
+        let old_index = app.projections[1].index.clone().unwrap();
+        let old_projection = app.projections[1].projection(4, &[]);
+
+        frame(&ctx, &mut app, vec![egui::Event::Text("λ\n".into())]);
+
+        let edited = "λ\nalpha\nβeta\n";
+        assert_eq!(app.active().page.text, edited);
+        assert_eq!(app.projections[0].source, source);
+        let cache = &mut app.projections[1];
+        assert_eq!(cache.source, edited);
+        let adopted = cache.index.clone().unwrap();
+        assert!(!Arc::ptr_eq(&adopted, &old_index));
+        assert_eq!(adopted.byte(edited, 8), 9);
+        assert_eq!(adopted.lines(), 4);
+        assert!(Arc::ptr_eq(&adopted, &cache.source_index(edited)));
+        let new_projection = cache.projection(4, &[]);
+        assert!(!Arc::ptr_eq(&old_projection, &new_projection));
+        assert_eq!(new_projection.text, edited);
+
+        app.execute(&ctx, Command::Undo);
+        finish_app_job(&mut app, &ctx);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.active().page.text, source);
+        let cache = &app.projections[1];
+        assert_eq!(cache.source, source);
+        let undone = cache.index.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&adopted, undone));
+        assert_eq!(undone.lines(), 3);
+    }
+
+    #[test]
+    fn rejected_widget_edit_keeps_the_original_source_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut workspace, _) = Workspace::restore(directory.path().into()).unwrap();
+        let source = "alpha\nβeta\n";
+        workspace.open[0].page.text = source.into();
+        workspace.edit(0, "").unwrap();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = std::num::NonZeroUsize::MIN);
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        frame(&ctx, &mut app, vec![]);
+        let old_index = app.projections[0].index.clone().unwrap();
+
+        // Advance the backend revision while the editor still shows the old page.
+        let document = app.workspace.editor.get(app.active().view.id).unwrap();
+        {
+            let mut document = document.lock().unwrap();
+            let revision = document.revision();
+            document.replace(0, 0, "backend ".into(), revision).unwrap();
+        }
+        frame(&ctx, &mut app, vec![egui::Event::Text("λ\n".into())]);
+
+        assert_eq!(app.workspace.open.len(), 2);
+        assert_eq!(app.workspace.open[0].page.text, source);
+        assert_eq!(app.active().page.text, "λ\nalpha\nβeta\n");
+        let cache = &app.projections[0];
+        assert_eq!(cache.source, source);
+        assert!(Arc::ptr_eq(&old_index, cache.index.as_ref().unwrap()));
+    }
 
     #[test]
     fn warm_tabs_reuse_layout_and_evict_the_least_recent_tab() {
@@ -749,13 +828,7 @@ impl ProjectionCache {
         if let Some(index) = &mut self.index {
             if self.source != text {
                 Arc::make_mut(index).update(&self.source, text);
-                if self.source.capacity() > text.len().saturating_mul(2).max(64 * 1024) {
-                    self.source = text.to_owned();
-                } else {
-                    self.source.clear();
-                    self.source.push_str(text);
-                }
-                self.generation = self.generation.wrapping_add(1);
+                self.set_source(text);
             }
         } else {
             self.index = Some(Arc::new(text_index::TextIndex::new(text)));
@@ -763,7 +836,24 @@ impl ProjectionCache {
         }
         Arc::clone(self.index.as_ref().unwrap())
     }
-    /// Project the text most recently passed to `source_index`.
+
+    /// Keep the index the widget already updated for the committed source text.
+    pub(super) fn commit_source_index(&mut self, text: &str, index: Arc<TextIndex>) {
+        self.set_source(text);
+        self.index = Some(index);
+    }
+
+    fn set_source(&mut self, text: &str) {
+        if self.source.capacity() > text.len().saturating_mul(2).max(64 * 1024) {
+            self.source = text.to_owned();
+        } else {
+            self.source.clear();
+            self.source.push_str(text);
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Project the cached source text.
     pub(super) fn projection(
         &mut self,
         width: u8,
