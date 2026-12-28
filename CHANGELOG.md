@@ -2,9 +2,21 @@
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-28
+
+### Changed
+
+- Remove the top-right Save button. Save from the File menu or with the keyboard shortcut.
+
 ### Fixed
 
 - Keep removed Explorer repositories detached when Git discovery finishes late. Use Close Repository in Source Control to detach a repository while keeping its folder and files open.
+- Keep the editor caret and Explorer file list steady during saves.
+- Avoid rebuilding workspace watches after saves that leave the folder structure intact.
+- Keep idle terminal sessions from repainting the editor when their panel is hidden.
+- Skip history, stash, and worktree refreshes when only the status bar is showing local Git information.
+- Reuse syntax colors and text layout when returning to an unchanged Rust tab.
+- Reuse the text index after typing instead of updating it again on the next frame.
 
 ## [0.9.1] - 2026-12-27
 
