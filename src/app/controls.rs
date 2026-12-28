@@ -356,8 +356,7 @@ pub(super) fn compact_button_enabled(
 
 pub(super) fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     wrap_action(ui, label);
-    // Keep the same scope as a primary action when emphasis changes, e.g.
-    // when the user undoes an edit while the toolbar Save button has focus.
+    // Keep the same scope as a primary action when emphasis changes.
     ui.add_enabled_ui(enabled, |ui| {
         let response = ui.add(action_button(label));
         focus_outline(ui, &response);

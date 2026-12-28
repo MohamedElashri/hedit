@@ -159,9 +159,10 @@ fn close_prompts_without_writing_and_cancel_keeps_edits() {
 }
 
 #[test]
-fn toolbar_save_writes_the_active_file_and_keeps_it_open() {
+fn file_menu_save_writes_the_active_file_and_keeps_it_open() {
     let (_directory, ctx, mut app, path, id) = disk_app();
     frame(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "File");
     click_label(&ctx, &mut app, "Save");
     finish_app_job(&mut app, &ctx);
     assert_eq!(std::fs::read_to_string(path).unwrap(), "edited\n");
