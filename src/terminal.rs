@@ -8,16 +8,17 @@ use libghostty_vt::{
     terminal::ScrollViewport,
     RenderState, Terminal, TerminalOptions,
 };
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, ExitStatus, MasterPty, PtySize};
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
         Arc,
     },
     thread,
+    time::Duration,
 };
 
 const IO_CHUNK: usize = 8192;
@@ -46,6 +47,50 @@ enum Output {
     Bytes(Vec<u8>),
     Error(String),
     Exit,
+    LocalExit(io::Result<ExitStatus>),
+}
+
+struct HangUp {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    foreground: Option<rustix::process::Pid>,
+}
+
+struct LocalProcess {
+    stop: SyncSender<HangUp>,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pid: Option<u32>,
+}
+
+fn watch_child(
+    mut child: Box<dyn Child + Send + Sync>,
+    stop: Receiver<HangUp>,
+) -> Option<io::Result<ExitStatus>> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(Ok(status)),
+            Ok(None) => (),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Some(Err(error)),
+        }
+        // Keep ownership of the child here so stopping it can still kill and
+        // reap it. Only terminal events wake the UI, never this timeout.
+        let hangup = match stop.recv_timeout(Duration::from_millis(100)) {
+            Err(RecvTimeoutError::Timeout) => continue,
+            request => request,
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Ok(HangUp {
+            foreground: Some(group),
+        }) = hangup
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::HUP);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = hangup;
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
 }
 
 pub struct Session {
@@ -57,7 +102,7 @@ pub struct Session {
     encoder: key::Encoder<'static>,
     master: Option<Box<dyn MasterPty + Send>>,
     remote: Option<hedit_core::backend::RemotePty>,
-    child: Option<Box<dyn Child + Send + Sync>>,
+    local: Option<LocalProcess>,
     input: SyncSender<Vec<u8>>,
     output: Receiver<Output>,
     pub directory: PathBuf,
@@ -150,7 +195,7 @@ impl Session {
             encoder,
             master: None,
             remote: Some(remote),
-            child: None,
+            local: None,
             input,
             output,
             directory: directory.to_owned(),
@@ -240,6 +285,21 @@ impl Session {
             .map_err(|e| format!("Cannot start shell: {e}"))?;
         drop(pair.slave);
         let wake = std::sync::Arc::new(wake);
+        let (stop, stop_requests) = mpsc::sync_channel(1);
+        let local = LocalProcess {
+            stop,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            pid: child.process_id(),
+        };
+        let exit_wake = wake.clone();
+        let exit_output = output.clone();
+        thread::spawn(move || {
+            if let Some(status) = watch_child(child, stop_requests) {
+                if exit_output.send(Output::LocalExit(status)).is_ok() {
+                    exit_wake();
+                }
+            }
+        });
         let write_wake = wake.clone();
         let write_errors = output.clone();
         thread::spawn(move || {
@@ -282,7 +342,7 @@ impl Session {
             encoder,
             master: Some(pair.master),
             remote: None,
-            child: Some(child),
+            local: Some(local),
             input,
             output: reads,
             directory: directory.into(),
@@ -316,20 +376,16 @@ impl Session {
                     self.status = "Shell exited".into();
                     self.running = false;
                 }
-                Output::Error(_) | Output::Exit => {}
+                Output::LocalExit(status) if self.local.take().is_some() => {
+                    self.status = match status {
+                        Ok(status) => format!("Shell exited: {status}"),
+                        Err(error) => format!("Shell status: {error}"),
+                    };
+                    self.running = false;
+                }
+                Output::Error(_) | Output::Exit | Output::LocalExit(_) => {}
             }
             count += 1;
-        }
-        if let Some(child) = &mut self.child {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    self.status = format!("Shell exited: {status}");
-                    self.running = false;
-                    self.child = None;
-                }
-                Err(error) => self.status = format!("Shell status: {error}"),
-                Ok(None) => {}
-            }
         }
         count == QUEUE_SIZE
     }
@@ -480,25 +536,18 @@ impl Session {
         if let Some(remote) = self.remote.take() {
             (remote.stop)();
         }
-        if self.child.is_none() {
+        let Some(local) = self.local.take() else {
             return;
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(group) = self
-            .master
-            .as_ref()
-            .and_then(|master| master.process_group_leader())
-            .filter(|&pid| pid > 1)
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::HUP);
-        }
-        if let Some(mut child) = self.child.take() {
-            thread::spawn(move || {
-                let _ = child.kill();
-                let _ = child.wait();
-            });
-        }
+        };
+        let _ = local.stop.try_send(HangUp {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            foreground: self
+                .master
+                .as_ref()
+                .and_then(|master| master.process_group_leader())
+                .filter(|&pid| pid > 1)
+                .and_then(rustix::process::Pid::from_raw),
+        });
     }
 }
 
@@ -514,7 +563,7 @@ impl Drop for Session {
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     fn remote_terminal() -> (Session, mpsc::SyncSender<Output>) {
         let (input, _commands) = mpsc::sync_channel(1);
@@ -689,6 +738,32 @@ mod tests {
         assert!(session.paste("more").is_err());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_child_exit_wakes_after_pty_output_has_already_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            "trap '' HUP; exec </dev/null >/dev/null 2>&1; while [ ! -e allow-exit ]; do sleep 0.05; done; exit 7",
+        ]);
+        let (wake, ready) = mpsc::channel();
+        let mut session = Session::spawn(directory.path(), command, move || {
+            let _ = wake.send(());
+        })
+        .unwrap();
+        // The reader has reached EOF, but the shell is still waiting for the latch.
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        session.poll();
+        assert!(session.running);
+
+        std::fs::write(directory.path().join("allow-exit"), []).unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        session.poll();
+        assert!(!session.running);
+        assert!(session.status.contains('7'), "{}", session.status);
+    }
+
     #[cfg(unix)]
     #[test]
     fn terminal_query_responses_reach_the_pty() {
@@ -733,10 +808,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut session = shell(directory.path(), "printf READY; exec sleep 60");
         wait_for(&mut session, "READY");
-        let pid = rustix::process::Pid::from_raw(
-            session.child.as_ref().unwrap().process_id().unwrap() as i32,
-        )
-        .unwrap();
+        let pid =
+            rustix::process::Pid::from_raw(session.local.as_ref().unwrap().pid.unwrap() as i32)
+                .unwrap();
         drop(session);
         let until = Instant::now() + Duration::from_secs(5);
         while rustix::process::test_kill_process(pid).is_ok() {

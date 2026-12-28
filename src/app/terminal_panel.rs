@@ -609,12 +609,9 @@ impl HeditApp {
         self.sync_terminal();
         #[cfg(feature = "terminal")]
         for tab in &mut self.terminal.tabs {
+            // Workers wake the UI for output and exit, even with the panel hidden.
             if tab.session.poll() {
                 ctx.request_repaint();
-            }
-            // Every shell keeps draining and reports exit even when hidden.
-            if tab.session.running {
-                ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
         #[cfg(not(feature = "terminal"))]
