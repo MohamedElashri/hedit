@@ -403,19 +403,26 @@ impl Files {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Search cancelled.".into());
             }
-            let actual = self.actual(&path).map_err(|e| e.to_string())?;
-            let loaded = host::read_encoded(
-                &self.root,
-                &Self::relative(&path).map_err(|e| e.to_string())?,
-            );
-            let (disk, encoding, bom, hash) = match loaded {
-                Ok(v) => v,
+            let relative = Self::relative(&path).map_err(|e| e.to_string())?;
+            let actual = self.path.join(host::path_or_empty(&relative));
+            let editor = open.get(&path);
+            let loaded = if replacement.is_some() || editor.is_none() {
+                host::read_encoded(&self.root, &relative).map(Some)
+            } else {
+                // The editor supplies the text. Recheck that the host path still
+                // names a readable, bounded regular file before using it.
+                host::open_encoded(&self.root, &relative).map(|_| None)
+            };
+            let disk = match loaded {
+                Ok(disk) => disk,
                 Err(_) => {
                     result.skipped += 1;
                     continue;
                 }
             };
-            let text = open.get(&path).unwrap_or(&disk);
+            let text = editor
+                .or_else(|| disk.as_ref().map(|(text, ..)| text))
+                .ok_or("Missing search source")?;
             let search::FileMatches {
                 hits,
                 lines,
@@ -446,24 +453,30 @@ impl Files {
                 lines,
             };
             let plan = if let Some(replacement) = replacement {
-                let (after, _) = search::replace_matches(
+                search::changed_replacement(
                     text,
                     replacement,
                     options.regex.then_some(&regex),
                     &spans,
                     remaining.saturating_sub(text.len()),
-                )?;
-                let hash: [u8; 32] = hash.try_into().map_err(|_| "Invalid source identity")?;
-                Some(search::FilePlan {
-                    path: actual.clone(),
-                    open: open.contains_key(&path),
-                    before: text.clone(),
-                    after,
-                    hash,
-                    encoding,
-                    bom,
-                    selected: true,
+                )?
+                .map(|after| {
+                    let (_, encoding, bom, hash) = disk.as_ref().ok_or("Missing search source")?;
+                    Ok::<_, &str>(search::FilePlan {
+                        path: actual,
+                        open: editor.is_some(),
+                        before: text.clone(),
+                        after,
+                        hash: hash
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "Invalid source identity")?,
+                        encoding: encoding.clone(),
+                        bom: *bom,
+                        selected: true,
+                    })
                 })
+                .transpose()?
             } else {
                 None
             };

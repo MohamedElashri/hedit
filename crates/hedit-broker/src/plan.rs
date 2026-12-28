@@ -15,25 +15,29 @@ use std::{
 pub const MAX_PLAN_FILES: usize = 32;
 pub const MAX_REPLACEMENT_BYTES: usize = 256 * 1024;
 pub use hedit_plugin::broker::Change;
-pub struct Proposed {
+struct PreparedFile {
     resource: Arc<Resource>,
     text: String,
     _memory: crate::resources::Reservation,
+}
+
+pub struct Proposed {
+    prepared: PreparedFile,
     before_pages: pages::Pages,
     after_pages: pages::Pages,
 }
 impl Proposed {
     pub fn relative(&self) -> &str {
-        &self.resource.snapshot().relative
+        &self.prepared.resource.snapshot().relative
     }
     pub fn before(&self) -> &str {
-        &self.resource.snapshot().text
+        &self.prepared.resource.snapshot().text
     }
     pub fn after(&self) -> &str {
-        &self.text
+        &self.prepared.text
     }
     pub fn identity(&self) -> crate::workspace::Identity {
-        self.resource.snapshot().stamp.identity
+        self.prepared.resource.snapshot().stamp.identity
     }
     pub fn before_page(&self, page: usize) -> (&str, usize) {
         self.before_pages.get(self.before(), page)
@@ -42,7 +46,7 @@ impl Proposed {
         self.after_pages.get(self.after(), page)
     }
     pub(crate) fn snapshot(&self) -> &crate::workspace::Snapshot {
-        self.resource.snapshot()
+        self.prepared.resource.snapshot()
     }
 }
 pub struct Plan {
@@ -70,6 +74,37 @@ impl Plan {
         changes: Vec<Change>,
         budget: &mut Budget<'_>,
     ) -> io::Result<Self> {
+        let files = Self::prepare_files(resources, scope, &changes, budget)?
+            .into_iter()
+            .map(|prepared| Proposed {
+                before_pages: pages::Pages::new(&prepared.resource.snapshot().text),
+                after_pages: pages::Pages::new(&prepared.text),
+                prepared,
+            })
+            .collect();
+        Ok(Self {
+            id: Handle::fresh()?,
+            scope,
+            created: Instant::now(),
+            files,
+        })
+    }
+
+    pub(crate) fn validate_stage(
+        resources: &Resources,
+        scope: Handle,
+        change: &Change,
+        budget: &mut Budget<'_>,
+    ) -> io::Result<()> {
+        Self::prepare_files(resources, scope, std::slice::from_ref(change), budget).map(|_| ())
+    }
+
+    fn prepare_files(
+        resources: &Resources,
+        scope: Handle,
+        changes: &[Change],
+        budget: &mut Budget<'_>,
+    ) -> io::Result<Vec<PreparedFile>> {
         let root = resources.root(scope)?;
         root.require(Right::Edit)?;
         if changes.is_empty() || changes.len() > MAX_PLAN_FILES {
@@ -126,9 +161,7 @@ impl Plan {
                 return Err(invalid());
             }
             if text != snapshot.text {
-                files.push(Proposed {
-                    before_pages: pages::Pages::new(&snapshot.text),
-                    after_pages: pages::Pages::new(&text),
+                files.push(PreparedFile {
                     resource,
                     text,
                     _memory: memory,
@@ -138,12 +171,7 @@ impl Plan {
         if files.is_empty() {
             return Err(invalid());
         }
-        Ok(Self {
-            id: Handle::fresh()?,
-            scope,
-            created: Instant::now(),
-            files,
-        })
+        Ok(files)
     }
     pub fn id(&self) -> Handle {
         self.id

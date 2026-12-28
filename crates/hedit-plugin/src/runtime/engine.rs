@@ -43,7 +43,7 @@ pub(super) fn run_sdk(
     approval: Option<File>,
     cancelled: &AtomicBool,
     save: bool,
-) -> Result<crate::sdk::Transaction, crate::sdk::Failure> {
+) -> Result<crate::sdk::Prepared, crate::sdk::Failure> {
     run_sdk_profiled(input, approval, cancelled, save, &Default::default())
 }
 
@@ -53,7 +53,7 @@ pub(super) fn run_sdk_profiled(
     cancelled: &AtomicBool,
     save: bool,
     trace: &crate::telemetry::Recorder,
-) -> Result<crate::sdk::Transaction, crate::sdk::Failure> {
+) -> Result<crate::sdk::Prepared, crate::sdk::Failure> {
     use crate::telemetry::Phase;
     if !super::SUPPORTED {
         return Err(Error::Unavailable.into());
@@ -79,14 +79,14 @@ pub(super) fn run_sdk_profiled(
 pub(super) fn decode_sdk_reply(
     input: &crate::sdk::Input,
     reply: &[u8],
-) -> Result<crate::sdk::Transaction, crate::sdk::Failure> {
+) -> Result<crate::sdk::Prepared, crate::sdk::Failure> {
     decode_sdk_reply_traced(input, reply, &Default::default())
 }
 fn decode_sdk_reply_traced(
     input: &crate::sdk::Input,
     reply: &[u8],
     trace: &crate::telemetry::Recorder,
-) -> Result<crate::sdk::Transaction, crate::sdk::Failure> {
+) -> Result<crate::sdk::Prepared, crate::sdk::Failure> {
     if reply.len() > protocol::MAX_BATCH_REPLY_BYTES {
         return Err(Error::Worker.into());
     }
@@ -103,8 +103,7 @@ fn decode_sdk_reply_traced(
             if transaction.storage.is_some() && input.storage.is_none() {
                 return Err(Error::Worker.into());
             }
-            transaction.prepare(&input.snapshot)?;
-            Ok(transaction)
+            Ok(transaction.prepare(&input.snapshot)?)
         }
         crate::sdk::Outcome::Failure(failure) => {
             failure.validate(input)?;
@@ -516,7 +515,9 @@ mod tests {
             ("../plugin", 1, false),
         ] {
             let reply = serde_json::json!({"protocol_version":1,"outcome":{"failure":{"kind":"syntax","location":{"script":script,"line":line}}}});
-            let error = decode_sdk_reply(&input, &serde_json::to_vec(&reply).unwrap()).unwrap_err();
+            let error = decode_sdk_reply(&input, &serde_json::to_vec(&reply).unwrap())
+                .err()
+                .unwrap();
             assert_eq!(error.location.is_some(), accepted);
             assert!(!error.to_string().contains("private fixture"));
         }

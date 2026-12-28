@@ -13,7 +13,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const ENCODED_DOCUMENT_LIMIT: u64 = MAX_DOCUMENT as u64 * 4;
+pub(crate) const ENCODED_DOCUMENT_LIMIT: u64 = MAX_DOCUMENT as u64 * 4;
 
 fn components(path: &Path, absolute: bool) -> Result<Vec<OsString>> {
     if path.is_absolute() != absolute || path.as_os_str().as_bytes().len() > 4096 {
@@ -183,14 +183,19 @@ pub(crate) fn open_optional_source(root: &File, bytes: &[u8]) -> Result<Option<F
     }
     Ok(Some(file))
 }
-pub fn read_encoded(root: &File, bytes: &[u8]) -> Result<(String, String, bool, Vec<u8>)> {
-    use sha2::{Digest, Sha256};
-    let mut file = open_source(root, bytes)?;
+pub(crate) fn open_encoded(root: &File, bytes: &[u8]) -> Result<(File, std::fs::Metadata)> {
+    let file = open_source(root, bytes)?;
     let before = file.metadata().map_err(|_| Error::Storage)?;
-    let limit = ENCODED_DOCUMENT_LIMIT;
-    if before.len() > limit {
+    if before.len() > ENCODED_DOCUMENT_LIMIT {
         return Err(Error::Limit);
     }
+    Ok((file, before))
+}
+
+pub fn read_encoded(root: &File, bytes: &[u8]) -> Result<(String, String, bool, Vec<u8>)> {
+    use sha2::{Digest, Sha256};
+    let (mut file, before) = open_encoded(root, bytes)?;
+    let limit = ENCODED_DOCUMENT_LIMIT;
     let raw =
         hedit_core::file_io::read_bounded(file.try_clone().map_err(|_| Error::Storage)?, limit)
             .map_err(|_| Error::Storage)?;

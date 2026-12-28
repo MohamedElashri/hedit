@@ -84,7 +84,12 @@ pub(super) struct Guide {
 impl Guide {
     fn load(&mut self, document: usize) {
         if self.reader.is_none() || self.document != document {
-            self.reader = Some(Reader::new(document));
+            let reader = Reader::new(document);
+            self.cache.link_hooks_clear();
+            for target in &reader.prepared.targets {
+                self.cache.add_link_hook(target);
+            }
+            self.reader = Some(reader);
             self.document = document;
             self.notice = None;
         }
@@ -237,10 +242,6 @@ impl HeditApp {
                     ui.weak(notice);
                 }
                 let reader = self.guide.reader.as_ref().unwrap();
-                self.guide.cache.link_hooks_clear();
-                for target in &reader.prepared.targets {
-                    self.guide.cache.add_link_hook(target);
-                }
                 let jump = self.guide.jump;
                 let found = std::rc::Rc::new(std::cell::Cell::new(false));
                 let seen = std::rc::Rc::clone(&found);

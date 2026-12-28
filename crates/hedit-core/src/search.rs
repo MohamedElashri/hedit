@@ -3,6 +3,7 @@ use regex::{Regex, RegexBuilder};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::{
+    borrow::Cow,
     ops::Range,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -271,6 +272,21 @@ pub fn replace_matches(
         Ok((hit.clone(), values))
     });
     write_replacement(text, replacement, captures, found, limit)
+}
+
+/// Build a replacement preview only when at least one match changes the file.
+pub fn changed_replacement(
+    text: &str,
+    replacement: &str,
+    captures: Option<&Regex>,
+    found: &[Range<usize>],
+    limit: usize,
+) -> Result<Option<String>, String> {
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let (after, _) = replace_matches(text, replacement, captures, found, limit)?;
+    Ok((after != text).then_some(after))
 }
 
 fn write_replacement<'a>(
@@ -797,7 +813,7 @@ pub fn folders(
         }
         let in_editor = open.get(&path);
         let (text, bytes, encoding, bom) = if let Some(text) = in_editor {
-            (text.clone(), vec![], "", false)
+            (Cow::Borrowed(text.as_str()), vec![], "", false)
         } else {
             let bytes = match crate::file_io::open_regular(&path)
                 .and_then(|file| crate::file_io::read_bounded(file, FILE_LIMIT))
@@ -816,7 +832,7 @@ pub fn folders(
                     continue;
                 }
             };
-            (text, bytes, encoding, bom)
+            (Cow::Owned(text), bytes, encoding, bom)
         };
         let FileMatches {
             hits,
@@ -842,20 +858,17 @@ pub fn folders(
             result.truncated = true;
             break;
         }
-        if spans.is_empty() {
-            continue;
-        }
         if let Some(replacement) = replacement {
-            let (after, _) = replace_matches(
+            let Some(after) = changed_replacement(
                 &text,
                 replacement,
                 options.regex.then_some(&regex),
                 &spans,
                 REPLACEMENT_LIMIT,
-            )?;
-            if after == text {
+            )?
+            else {
                 continue;
-            }
+            };
             retained += text.len() + after.len();
             if retained > REPLACEMENT_PREVIEW_LIMIT {
                 return Err("Replacement preview exceeds 128 MiB; narrow the search.".into());
@@ -863,7 +876,7 @@ pub fn folders(
             result.plans.push(FilePlan {
                 path,
                 open: in_editor.is_some(),
-                before: text,
+                before: text.into_owned(),
                 after,
                 hash: Sha256::digest(&bytes).into(),
                 encoding: encoding.into(),

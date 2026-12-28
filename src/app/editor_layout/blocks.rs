@@ -11,7 +11,6 @@ const BLOCK_BYTES: usize = 4096;
 pub(super) struct Block {
     bytes: Range<usize>,
     galley: Arc<Galley>,
-    styles: Vec<LayoutSection>,
     bidi: super::super::bidi_view::BidiRows,
 }
 
@@ -19,7 +18,7 @@ impl Block {
     pub(super) fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.galley.job.text.len()
-            + self.styles.len() * std::mem::size_of::<LayoutSection>()
+            + self.galley.job.sections.len() * std::mem::size_of::<LayoutSection>()
     }
 }
 
@@ -73,26 +72,32 @@ fn pieces(text: &str, old: Option<Previous<'_>>) -> Vec<(Range<usize>, Option<us
     }
     pieces
 }
-fn styles(job: &LayoutJob, range: &Range<usize>) -> Vec<LayoutSection> {
+fn styles<'a>(
+    job: &'a LayoutJob,
+    range: &'a Range<usize>,
+) -> impl Iterator<Item = LayoutSection> + 'a {
     let first = job
         .sections
         .partition_point(|s| s.byte_range.end.0 <= range.start);
-    let mut styles = Vec::new();
-    for section in &job.sections[first..] {
-        if section.byte_range.start.0 >= range.end {
-            break;
-        }
-        let mut style = section.clone();
-        style.byte_range = ByteIndex(section.byte_range.start.0.max(range.start) - range.start)
-            ..ByteIndex(section.byte_range.end.0.min(range.end) - range.start);
-        styles.push(style);
-    }
-    if let Some(section) = job.sections.last().filter(|_| styles.is_empty()) {
-        let mut style = section.clone();
-        style.byte_range = ByteIndex(0)..ByteIndex(0);
-        styles.push(style);
-    }
-    styles
+    let mut sections = job.sections[first..]
+        .iter()
+        .take_while(|section| section.byte_range.start.0 < range.end)
+        .map(|section| {
+            let mut style = section.clone();
+            style.byte_range = ByteIndex(section.byte_range.start.0.max(range.start) - range.start)
+                ..ByteIndex(section.byte_range.end.0.min(range.end) - range.start);
+            style
+        })
+        .peekable();
+    let fallback = if sections.peek().is_none() {
+        job.sections.last().cloned().map(|mut section| {
+            section.byte_range = ByteIndex(0)..ByteIndex(0);
+            section
+        })
+    } else {
+        None
+    };
+    sections.chain(fallback)
 }
 
 pub(super) fn layout(
@@ -109,7 +114,6 @@ pub(super) fn layout(
         let block = Block {
             bytes: 0..galley.job.text.len(),
             galley: Arc::clone(&galley),
-            styles: galley.job.sections.clone(),
             bidi: bidi.clone(),
         };
         return (galley, bidi, vec![block]);
@@ -122,16 +126,23 @@ pub(super) fn layout(
         // Concat restores the line break separating adjacent blocks.
         let trim = usize::from(index + 1 < ranges.len() && job.text[bytes.clone()].ends_with('\n'));
         let part = bytes.start..bytes.end - trim;
-        let sections = styles(&job, &part);
         let (galley, bidi) = if let Some(block) = previous
             .and_then(|i| old.map(|(_, blocks)| &blocks[i]))
-            .filter(|block| block.styles == sections && block.galley.job.text.len() == part.len())
-        {
+            .filter(|block| {
+                block.galley.job.text.len() == part.len()
+                    && block
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .cloned()
+                        .eq(styles(&job, &part))
+            }) {
             (Arc::clone(&block.galley), block.bidi.clone())
         } else {
             let mini = LayoutJob {
-                text: job.text[part].into(),
-                sections: sections.clone(),
+                text: job.text[part.clone()].into(),
+                sections: styles(&job, &part).collect(),
                 wrap: job.wrap,
                 first_row_min_height: 0.0,
                 break_on_newline: job.break_on_newline,
@@ -153,7 +164,6 @@ pub(super) fn layout(
         blocks.push(Block {
             bytes: bytes.clone(),
             galley,
-            styles: sections,
             bidi,
         });
     }

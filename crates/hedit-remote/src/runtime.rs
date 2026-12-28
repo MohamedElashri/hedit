@@ -1313,6 +1313,80 @@ mod tests {
     }
 
     #[test]
+    fn ssh_search_prefers_text_overlays_and_omits_unchanged_replacements() {
+        let (_temp, journal, _, _) = language_fixture();
+        let root = journal.root_path().unwrap();
+        std::fs::write(root.join("live.rs"), b"disk\0binary").unwrap();
+        std::os::unix::fs::symlink("live.rs", root.join("link.rs")).unwrap();
+        std::fs::File::create(root.join("oversize.rs"))
+            .unwrap()
+            .set_len(host::ENCODED_DOCUMENT_LIMIT + 1)
+            .unwrap();
+        let open = [
+            (PathBuf::from("live.rs"), "fo".into()),
+            (PathBuf::from("link.rs"), "fo".into()),
+            (PathBuf::from("oversize.rs"), "fo".into()),
+        ]
+        .into();
+        let files = Files {
+            root: journal.root_file().unwrap(),
+            path: root.clone(),
+            state: journal.state_path().to_owned(),
+        };
+        assert!(matches!(
+            host::open_encoded(&files.root, b"link.rs"),
+            Err(Error::Permission)
+        ));
+        assert!(matches!(
+            host::open_encoded(&files.root, b"../live.rs"),
+            Err(Error::Permission)
+        ));
+        assert!(matches!(
+            host::open_encoded(&files.root, b"oversize.rs"),
+            Err(Error::Limit)
+        ));
+        let roots = [PathBuf::new()];
+        let filter =
+            hedit_core::search::RemoteFilenameFilter::compile(vec![vec![]], "*.rs").unwrap();
+        let cancel = AtomicBool::new(false);
+        let results = files
+            .search(
+                &roots,
+                &filter,
+                "fo",
+                None,
+                &Default::default(),
+                &open,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(results.hits.len(), 2);
+        assert!(results
+            .hits
+            .iter()
+            .any(|hit| hit.path == root.join("live.rs")));
+        assert_eq!(results.skipped, 1);
+        assert!(!results.truncated);
+
+        let results = files
+            .search(
+                &roots,
+                &filter,
+                "fo",
+                Some("fo"),
+                &Default::default(),
+                &open,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(results.hits.len(), 1);
+        assert_eq!(results.hits[0].path, root.join("main.rs"));
+        assert_eq!(results.skipped, 2);
+        assert!(results.plans.is_empty());
+        assert!(!results.truncated);
+    }
+
+    #[test]
     fn search_reply_budget_counts_typed_paths_and_escaped_text() {
         use hedit_core::{search, wire_path};
         let path = wire_path::from_bytes(b"file-\xff".to_vec());

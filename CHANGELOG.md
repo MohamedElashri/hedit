@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Prepare CSV and TSV previews in the background so editing can continue while large tables are parsed and sorted.
+
+### Fixed
+
+- Exclude unchanged files from SSH folder replacement previews.
+
 ## [0.9.5] - 2026-12-28
 
 ### Fixed

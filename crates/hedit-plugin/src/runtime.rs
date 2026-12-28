@@ -80,7 +80,7 @@ pub const SERVICE_HELPER_ARG: &str = "--hedit-plugin-service-worker";
 
 pub type RunningPlugin = Running<Vec<String>>;
 pub type RunningBroker = Running<crate::broker::Output, crate::sdk::Failure>;
-pub type RunningSdk = Running<crate::sdk::Transaction, crate::sdk::Failure>;
+pub type RunningSdk = Running<crate::sdk::Prepared, crate::sdk::Failure>;
 
 pub struct Running<T, E = Error> {
     receiver: mpsc::Receiver<Result<T, E>>,
@@ -344,7 +344,7 @@ fn run_sdk(
     approval: Option<File>,
     cancelled: &AtomicBool,
     save: bool,
-) -> Result<crate::sdk::Transaction, crate::sdk::Failure> {
+) -> Result<crate::sdk::Prepared, crate::sdk::Failure> {
     if !SUPPORTED {
         return Err(Error::Unavailable.into());
     }
@@ -360,23 +360,14 @@ pub fn run_sdk_fixture_traced(
     input: crate::sdk::Input,
     trace: &crate::telemetry::Recorder,
 ) -> Result<crate::sdk::Prepared, crate::sdk::Failure> {
-    let snapshot = input.snapshot.clone();
-    Ok(
-        engine::run_sdk_profiled(input, None, &AtomicBool::new(false), false, trace)?
-            .prepare(&snapshot)?,
-    )
+    engine::run_sdk_profiled(input, None, &AtomicBool::new(false), false, trace)
 }
 
 pub fn run_sdk_save(
     input: crate::sdk::Input,
     approval: File,
 ) -> Result<String, crate::sdk::Failure> {
-    let snapshot = input.snapshot.clone();
-    Ok(
-        run_sdk(input, Some(approval), &AtomicBool::new(false), true)?
-            .prepare(&snapshot)?
-            .text,
-    )
+    Ok(run_sdk(input, Some(approval), &AtomicBool::new(false), true)?.text)
 }
 
 pub fn run_fixture(input: Input) -> Result<String, Error> {
