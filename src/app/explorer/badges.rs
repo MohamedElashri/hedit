@@ -279,7 +279,7 @@ impl HeditApp {
         let wake = ctx.clone();
         let local = self.workspace.remote.is_none();
         let trust = self.source_control.git_trust();
-        let closed = self.source_control.closed_git_roots().clone();
+        let closed = self.source_control.closed_git_roots();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let (tx, rx) = mpsc::channel();

@@ -4715,17 +4715,33 @@ fn removing_a_folder_in_explorer_closes_its_restored_git_review_tab() {
     app.settings.show_status_bar = false;
     assert!(app.source_control.review_tab);
 
-    let output = frame(&ctx, &mut app, vec![]);
+    app.settings.ui_font_size = 20.0;
+    remove_folder_from_explorer(&ctx, &mut app, "project", egui::vec2(860.0, 480.0));
+    assert!(app.workspace.folders.is_empty());
+    assert!(app.source_control.diff_tabs.is_empty());
+    assert!(!app.source_control.review_tab);
+    app.open_source_control(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.repos.is_empty());
+}
+
+fn remove_folder_from_explorer(
+    ctx: &egui::Context,
+    app: &mut HeditApp,
+    name: &str,
+    size: egui::Vec2,
+) {
+    let output = frame_size(ctx, app, vec![], size);
     let pos = output
         .shapes
         .iter()
-        .find_map(|shape| text_rect(&shape.shape, "project"))
+        .find_map(|shape| text_rect(&shape.shape, name))
         .unwrap()
         .center();
     for pressed in [true, false] {
-        frame(
-            &ctx,
-            &mut app,
+        frame_size(
+            ctx,
+            app,
             vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -4735,15 +4751,19 @@ fn removing_a_folder_in_explorer_closes_its_restored_git_review_tab() {
                     modifiers: Modifiers::NONE,
                 },
             ],
+            size,
         );
     }
-    click_label(&ctx, &mut app, "Remove folder from workspace");
-    assert!(app.workspace.folders.is_empty());
-    assert!(app.source_control.diff_tabs.is_empty());
-    assert!(!app.source_control.review_tab);
-    app.open_source_control(&ctx);
-    finish_git(&ctx, &mut app);
-    assert!(app.source_control.repos.is_empty());
+    let output = frame_size(ctx, app, vec![], size);
+    let remove = output
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            text_rect(&shape.shape, "Remove folder from workspace")
+                .filter(|rect| shape.clip_rect.contains_rect(*rect))
+        })
+        .expect("Remove folder from workspace fits in the context menu");
+    click_at(ctx, app, remove.center(), size);
 }
 
 #[test]
@@ -4788,17 +4808,55 @@ fn stash_preview_opens_a_read_only_staged_diff_in_git_review() {
 }
 
 #[test]
-fn removing_one_of_two_folders_in_the_same_repository_keeps_source_control_attached() {
+fn removing_the_repository_folder_closes_git_even_with_an_open_child_folder() {
     let (_directory, ctx, mut app, _git) = fixture();
     let root = app.source_control.root.clone().unwrap();
-    let folder = app.workspace.folders[0].path.clone();
+    let nested = root.join("nested");
+    let file = nested.join("note.txt");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(&file, "Keep this open\n").unwrap();
+    app.set_folder(hedit::folder::read_directory(nested.clone()).unwrap());
+    app.open(&ctx, Some(file.clone()));
+    finish_app_job(&mut app, &ctx);
+    finish_git(&ctx, &mut app);
+
+    app.execute(&ctx, Command::FocusExplorer);
+    remove_folder_from_explorer(&ctx, &mut app, "project", egui::vec2(1280.0, 820.0));
+    assert_eq!(app.workspace.folders.len(), 1);
+    assert_eq!(Path::new(&app.workspace.folders[0].path), nested);
+    assert!(app.source_control.repos.is_empty());
+    assert!(app.source_control.root.is_none());
+    assert!(app.source_control.snapshot.is_none());
+    assert_eq!(app.active().page.info.path.as_deref(), file.to_str());
+
+    let mut storage = Storage::default();
+    app.source_control.save(&mut storage);
+    app.source_control = SourceControl::load(Some(&storage));
+    app.open_source_control(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.repos.is_empty());
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(visible(&output, "No open Git repositories."));
+
+    app.set_folder(hedit::folder::read_directory(nested).unwrap());
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.repos, vec![root.clone()]);
+    assert_eq!(app.source_control.snapshot.as_ref().unwrap().root, root);
+}
+
+#[test]
+fn removing_a_child_folder_keeps_the_open_repository_folder_attached() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
     let nested = root.join("nested");
     std::fs::create_dir(&nested).unwrap();
     app.set_folder(hedit::folder::read_directory(nested.clone()).unwrap());
     finish_git(&ctx, &mut app);
 
-    app.workspace.folders.retain(|entry| entry.path != folder);
-    app.git_folders_removed([PathBuf::from(folder)]);
+    app.execute(&ctx, Command::FocusExplorer);
+    click_label(&ctx, &mut app, "project");
+    remove_folder_from_explorer(&ctx, &mut app, "nested", egui::vec2(1280.0, 820.0));
+    app.open_source_control(&ctx);
     finish_git(&ctx, &mut app);
     assert_eq!(app.source_control.root.as_deref(), Some(root.as_path()));
     assert_eq!(app.source_control.repos, vec![root]);
@@ -4869,7 +4927,21 @@ fn close_repository_in_source_control_keeps_folder_and_files_open() {
     assert_eq!(app.git_diff_pinned(), Some(true));
     app.source_control.draft = "Keep draft".into();
 
-    open_git_menu(&ctx, &mut app, &["Close Repository"]);
+    app.settings.ui_font_size = 20.0;
+    let size = egui::vec2(860.0, 480.0);
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    let options = sidebar_options_rect(&ctx, &output, "source-control");
+    click_at(&ctx, &mut app, options.center(), size);
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    let close = output
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            text_rect(&shape.shape, "Close Repository")
+                .filter(|rect| shape.clip_rect.contains_rect(*rect))
+        })
+        .expect("Close Repository fits in the Git menu");
+    click_at(&ctx, &mut app, close.center(), size);
     app.prepare_source_control(&ctx);
     finish_git(&ctx, &mut app);
 
@@ -4906,11 +4978,11 @@ fn explicitly_opening_a_child_folder_reopens_its_closed_repository_after_restart
     let root = app.source_control.root.clone().unwrap();
     let child = root.join("nested");
     std::fs::create_dir(&child).unwrap();
-    app.workspace.folders.clear();
     app.set_folder(hedit::folder::read_directory(child.clone()).unwrap());
     finish_git(&ctx, &mut app);
     app.close_git_repository();
     finish_git(&ctx, &mut app);
+    assert!(app.source_control.closed_roots.contains(&root));
     let mut storage = Storage::default();
     app.source_control.save(&mut storage);
 

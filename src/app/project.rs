@@ -639,6 +639,18 @@ impl HeditApp {
         });
     }
     fn folder_context_menu(&mut self, ui: &mut egui::Ui, path: &str, directory: bool) {
+        if self.workspace.folders.iter().any(|f| f.path == path) {
+            if ui.button("Remove folder from workspace").clicked() {
+                self.remove_folder(path);
+                ui.close();
+                return;
+            }
+            ui.separator();
+        }
+        controls::scrollable_menu(ui, |ui| self.folder_context_actions(ui, path, directory));
+    }
+
+    fn folder_context_actions(&mut self, ui: &mut egui::Ui, path: &str, directory: bool) {
         if directory {
             if ui.button("New file…").clicked() {
                 self.start_explorer_entry(ui.ctx(), path.to_owned(), false, false);
@@ -749,12 +761,6 @@ impl HeditApp {
         }
         if ui.button("Refresh folder").clicked() {
             self.refresh_folder();
-            ui.close();
-        }
-        if self.workspace.folders.iter().any(|f| f.path == path)
-            && ui.button("Remove folder from workspace").clicked()
-        {
-            self.remove_folder(path);
             ui.close();
         }
     }

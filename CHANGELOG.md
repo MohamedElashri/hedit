@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Close a Git repository when its root folder is removed from Explorer, even if a subfolder stays open.
+- Keep repository and folder removal actions visible in short windows and let the rest of each menu scroll.
+
 ## [0.9.3] - 2026-12-28
 
 ### Changed
