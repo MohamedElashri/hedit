@@ -4322,15 +4322,14 @@ fn stash_preview_opens_a_read_only_staged_diff_in_git_review() {
 fn removing_one_of_two_folders_in_the_same_repository_keeps_source_control_attached() {
     let (_directory, ctx, mut app, _git) = fixture();
     let root = app.source_control.root.clone().unwrap();
+    let folder = app.workspace.folders[0].path.clone();
     let nested = root.join("nested");
     std::fs::create_dir(&nested).unwrap();
     app.set_folder(hedit::folder::read_directory(nested.clone()).unwrap());
     finish_git(&ctx, &mut app);
 
-    app.workspace
-        .folders
-        .retain(|folder| Path::new(&folder.path) != root);
-    app.git_folders_removed([root.clone()]);
+    app.workspace.folders.retain(|entry| entry.path != folder);
+    app.git_folders_removed([PathBuf::from(folder)]);
     finish_git(&ctx, &mut app);
     assert_eq!(app.source_control.root.as_deref(), Some(root.as_path()));
     assert_eq!(app.source_control.repos, vec![root]);
@@ -4338,6 +4337,89 @@ fn removing_one_of_two_folders_in_the_same_repository_keeps_source_control_attac
     app.execute(&ctx, Command::CloseFolder);
     finish_git(&ctx, &mut app);
     assert!(app.source_control.repos.is_empty());
+}
+
+#[test]
+fn removing_outer_folder_during_discovery_detaches_its_repository() {
+    let (_directory, ctx, mut app, git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let folder = app.workspace.folders[0].path.clone();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    git.command(&nested, &["init", "-b", "main"]).unwrap();
+    let nested = git.discover(&nested).unwrap();
+
+    // Explorer has added a folder whose own Git root is not known yet.
+    app.set_folder(hedit::folder::read_directory(nested.clone()).unwrap());
+    app.workspace.folders.retain(|entry| entry.path != folder);
+    app.git_folders_removed([PathBuf::from(folder)]);
+    finish_git(&ctx, &mut app);
+
+    assert_eq!(app.source_control.repos, vec![nested.clone()]);
+    assert_eq!(app.source_control.root.as_deref(), Some(nested.as_path()));
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_a_missing_alias_discards_its_queued_discovery() {
+    let (directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let alias = directory.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    app.workspace.folders[0].path = alias.to_str().unwrap().into();
+    app.source_control = SourceControl::default();
+    app.open_source_control(&ctx);
+    let reply = app
+        .source_control
+        .rx
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.repositories, vec![(alias.clone(), root)]);
+    std::fs::rename(&alias, directory.path().join("old-alias")).unwrap();
+
+    app.close_folder();
+    app.source_control.tx.send(Some(reply)).unwrap();
+    finish_git(&ctx, &mut app);
+
+    assert!(app.source_control.repos.is_empty());
+    assert!(app.source_control.root.is_none());
+}
+
+#[test]
+fn close_repository_in_source_control_keeps_folder_and_files_open() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let folder = app.workspace.folders[0].path.clone();
+    let file = root.join("main.rs");
+    app.open(&ctx, Some(file.clone()));
+    finish_app_job(&mut app, &ctx);
+    click_label(&ctx, &mut app, "main.rs");
+    finish_git(&ctx, &mut app);
+    app.execute(&ctx, Command::PinTab);
+    assert_eq!(app.git_diff_pinned(), Some(true));
+    app.source_control.draft = "Keep draft".into();
+
+    open_git_menu(&ctx, &mut app, &["Close Repository"]);
+    app.prepare_source_control(&ctx);
+    finish_git(&ctx, &mut app);
+
+    assert!(app.source_control.repos.is_empty());
+    assert!(app.source_control.root.is_none());
+    assert!(app.source_control.diff_tabs.is_empty());
+    assert!(!app.source_control.review_tab);
+    assert_eq!(app.workspace.folders.len(), 1);
+    assert_eq!(app.workspace.folders[0].path, folder);
+    assert_eq!(
+        std::fs::canonicalize(app.active().page.info.path.as_deref().unwrap()).unwrap(),
+        file.canonicalize().unwrap()
+    );
+    assert_eq!(app.source_control.drafts[&root], "Keep draft");
+
+    app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
+    finish_git(&ctx, &mut app);
+    assert_eq!(app.source_control.root.as_deref(), Some(root.as_path()));
+    assert_eq!(app.source_control.draft, "Keep draft");
 }
 
 #[test]

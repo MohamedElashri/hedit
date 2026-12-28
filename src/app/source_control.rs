@@ -236,6 +236,7 @@ pub(super) struct SourceControl {
     discovered_roots: BTreeMap<PathBuf, PathBuf>,
     removed_folders: BTreeSet<PathBuf>,
     explicit_roots: BTreeSet<PathBuf>,
+    closed_roots: BTreeSet<PathBuf>,
     trust: GitTrust,
     trust_store: Option<Store>,
     trust_reviewed: Option<PathBuf>,
@@ -401,6 +402,7 @@ impl Default for SourceControl {
             discovered_roots: BTreeMap::new(),
             removed_folders: BTreeSet::new(),
             explicit_roots: BTreeSet::new(),
+            closed_roots: BTreeSet::new(),
             trust: GitTrust::default(),
             trust_store: None,
             trust_reviewed: None,
@@ -826,6 +828,43 @@ impl SourceControl {
         self.trees.clear();
         self.clear_line_selection();
     }
+
+    fn prune_repositories(&mut self, folders: &[hedit::session::FolderView]) {
+        let allowed = |root: &Path| {
+            repository_in_scope(
+                root,
+                folders,
+                &self.removed_folders,
+                &self.explicit_roots,
+                &self.discovered_roots,
+                &self.closed_roots,
+            )
+        };
+        let had_diff_tabs = !self.diff_tabs.is_empty();
+        self.repos.retain(|root| allowed(root));
+        self.diff_tabs.retain(allowed);
+        if self.root.as_deref().is_some_and(|root| !allowed(root)) {
+            if self.ux.activity.is_none() {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            // Discard any queued result for the detached repository.
+            (self.tx, self.rx) = mpsc::channel();
+            self.trust_pending = None;
+            self.pending = false;
+            self.refresh = false;
+            self.stage_request = None;
+            self.set_root(self.repos.first().cloned());
+            self.view = View::Changes;
+            self.sidebar_initialized = false;
+            self.open = false;
+            self.review_tab = !self.diff_tabs.is_empty();
+            self.review_selected = false;
+            self.review_group = None;
+            self.reveal_review = false;
+        } else if had_diff_tabs && self.diff_tabs.is_empty() && !self.review_selected {
+            self.review_tab = false;
+        }
+    }
     fn select(&mut self, ctx: &egui::Context, selection: Selection) {
         self.commit_input.close_editor();
         self.show_review();
@@ -1095,6 +1134,7 @@ impl HeditApp {
         let git = trust.runner(self.source_control.cancel.clone());
         let tx = self.source_control.tx.clone();
         let ctx = ctx.clone();
+        let closed_roots = self.source_control.closed_roots.clone();
         // Use a separate result channel for the directory picker/discovery so
         // no filesystem probing or Git runs on the UI thread.
         thread::spawn(move || {
@@ -1104,15 +1144,13 @@ impl HeditApp {
                 ctx.request_repaint();
                 return;
             }
-            let root = roots
-                .first()
+            let repository = roots.iter().find(|(_, root)| !closed_roots.contains(root));
+            let root = repository
                 .map(|(_, root)| root.clone())
-                .or_else(|| directories.first().cloned());
+                .or_else(|| directories.first().filter(|_| roots.is_empty()).cloned());
             let summary = summary
-                && root
-                    .as_deref()
-                    .is_some_and(|root| !hedit_core::backend::is_remote(root));
-            let snapshot = match roots.first() {
+                && repository.is_some_and(|(_, root)| !hedit_core::backend::is_remote(root));
+            let snapshot = match repository {
                 Some((_, root)) => snapshot(&git, &trust, root, 200, summary),
                 None => error.map_or(Ok(None), Err),
             };
@@ -1201,9 +1239,29 @@ impl HeditApp {
             ctx.request_repaint();
         });
     }
+
+    fn close_git_repository(&mut self) {
+        let state = &mut self.source_control;
+        if let Some(root) = state.root.clone() {
+            state.explicit_roots.remove(&root);
+            state.closed_roots.insert(root);
+            state.prune_repositories(&self.workspace.folders);
+        }
+    }
+
+    pub(super) fn git_folder_opened(&mut self, folder: &Path) {
+        let state = &mut self.source_control;
+        let root = state
+            .discovered_roots
+            .get(folder)
+            .map_or(folder, PathBuf::as_path);
+        if state.closed_roots.remove(root) {
+            state.sidebar_initialized = false;
+        }
+    }
+
     pub(super) fn git_folders_removed(&mut self, removed: impl IntoIterator<Item = PathBuf>) {
         let state = &mut self.source_control;
-        let had_diff_tabs = !state.diff_tabs.is_empty();
         for folder in removed {
             // Git reports canonical local roots, while a restored workspace can
             // still contain an alias (such as /var on macOS or a drive prefix).
@@ -1222,7 +1280,6 @@ impl HeditApp {
             };
             state.explicit_roots.retain(|root| !affected(root));
             state.trust.retain(|root| !affected(root));
-            state.diff_tabs.retain(|root| !affected(root));
             if state
                 .trust_pending
                 .as_ref()
@@ -1240,37 +1297,7 @@ impl HeditApp {
             state.removed_folders.extend(canonical);
             state.removed_folders.insert(folder);
         }
-        let folders = &self.workspace.folders;
-        let allowed = |root: &Path| {
-            repository_in_scope(
-                root,
-                folders,
-                &state.removed_folders,
-                &state.explicit_roots,
-                &state.discovered_roots,
-            )
-        };
-        state.repos.retain(|root| allowed(root));
-        if state.root.as_deref().is_some_and(|root| !allowed(root)) {
-            if state.ux.activity.is_none() {
-                state.cancel.store(true, Ordering::Relaxed);
-            }
-            // Detach the review from any result queued by the removed repository.
-            (state.tx, state.rx) = mpsc::channel();
-            state.pending = false;
-            state.refresh = false;
-            state.stage_request = None;
-            state.set_root(state.repos.first().cloned());
-            state.view = View::Changes;
-            state.sidebar_initialized = false;
-            state.open = false;
-            state.review_tab = !state.diff_tabs.is_empty();
-            state.review_selected = false;
-            state.review_group = None;
-            state.reveal_review = false;
-        } else if had_diff_tabs && state.diff_tabs.is_empty() && !state.review_selected {
-            state.review_tab = false;
-        }
+        state.prune_repositories(&self.workspace.folders);
     }
 
     pub(super) fn poll_source_control(&mut self, ctx: &egui::Context) {
@@ -1313,8 +1340,24 @@ impl HeditApp {
                 continue;
             };
             let folders = &self.workspace.folders;
-            for (directory, root) in reply.repositories {
-                state.discovered_roots.insert(directory, root.clone());
+            for (directory, root) in &reply.repositories {
+                // A discovery result can arrive after its folder was removed.
+                if state.removed_folders.contains(directory)
+                    && !folders
+                        .iter()
+                        .any(|folder| Path::new(&folder.path) == directory)
+                {
+                    state.removed_folders.insert(root.clone());
+                }
+                state
+                    .discovered_roots
+                    .insert(directory.clone(), root.clone());
+            }
+            if !reply.repositories.is_empty() {
+                // A remaining folder may have a Git root of its own.
+                state.prune_repositories(folders);
+            }
+            for (_, root) in reply.repositories {
                 if !state.repos.contains(&root)
                     && repository_in_scope(
                         &root,
@@ -1322,6 +1365,7 @@ impl HeditApp {
                         &state.removed_folders,
                         &state.explicit_roots,
                         &state.discovered_roots,
+                        &state.closed_roots,
                     )
                 {
                     state.repos.push(root);
@@ -1329,6 +1373,7 @@ impl HeditApp {
             }
             if let Some(root) = reply.root {
                 if reply.explicit_repository && reply.snapshot.is_ok() {
+                    state.closed_roots.remove(&root);
                     state.explicit_roots.insert(root.clone());
                 }
                 if !repository_in_scope(
@@ -1337,6 +1382,7 @@ impl HeditApp {
                     &state.removed_folders,
                     &state.explicit_roots,
                     &state.discovered_roots,
+                    &state.closed_roots,
                 ) {
                     state.set_root(state.repos.first().cloned());
                     state.sidebar_initialized = state.root.is_none();
@@ -4006,17 +4052,19 @@ fn repository_in_scope(
     removed: &BTreeSet<PathBuf>,
     explicit: &BTreeSet<PathBuf>,
     discovered: &BTreeMap<PathBuf, PathBuf>,
+    closed: &BTreeSet<PathBuf>,
 ) -> bool {
-    explicit.contains(root)
-        || !removed
-            .iter()
-            .any(|folder| root.starts_with(folder) || folder.starts_with(root))
-        || folders.iter().any(|folder| {
-            let path = Path::new(&folder.path);
-            discovered
-                .get(path)
-                .map_or_else(|| path.starts_with(root), |known| known == root)
-        })
+    !closed.contains(root)
+        && (explicit.contains(root)
+            || !removed
+                .iter()
+                .any(|folder| root.starts_with(folder) || folder.starts_with(root))
+            || folders.iter().any(|folder| {
+                let path = Path::new(&folder.path);
+                discovered
+                    .get(path)
+                    .map_or_else(|| path.starts_with(root), |known| known == root)
+            }))
 }
 
 fn discover_git_roots(

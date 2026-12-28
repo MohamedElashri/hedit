@@ -833,6 +833,24 @@ impl HeditApp {
             self.source_control.ux.reveal_output = self.source_control.output_open;
             ui.close();
         }
+        let state = &self.source_control;
+        if state
+            .root
+            .as_ref()
+            .is_some_and(|root| state.repos.contains(root))
+            && ui
+                .add_enabled(
+                    !self.closing
+                        && !self.jobs.is_running()
+                        && state.prompt.is_none()
+                        && state.ux.activity.is_none(),
+                    egui::Button::new("Close Repository"),
+                )
+                .clicked()
+        {
+            self.close_git_repository();
+            ui.close();
+        }
         ui.add_enabled_ui(!pending, |ui| {
             if self.source_control.root.as_deref().is_some_and(|root| {
                 !hedit_core::backend::is_remote(root) && self.source_control.trust.permits(root)

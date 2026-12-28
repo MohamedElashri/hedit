@@ -180,6 +180,7 @@ impl HeditApp {
         });
     }
     pub(super) fn set_folder(&mut self, listing: FolderListing) {
+        self.git_folder_opened(Path::new(&listing.path));
         // Roots are canonicalized by read_directory; reopening one refreshes it.
         if let Some(folder) = self
             .workspace
