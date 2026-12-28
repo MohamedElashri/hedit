@@ -3082,7 +3082,7 @@ impl HeditApp {
         // Move the text out for this frame instead of copying a page of up to
         // 2 MiB; it goes back, possibly edited, right after the editor is drawn.
         let old = std::mem::take(&mut buffer.page.text);
-        let mut edited_text: Option<String> = None;
+        let mut edited_page = None;
         let mut known_splice = None;
         let scroll_output = ui
             .scope_builder(egui::UiBuilder::new().max_rect(editor_area), |ui| {
@@ -3157,8 +3157,8 @@ impl HeditApp {
                             // Let the last caret clear the clip edge at maximum scroll.
                             ui.add_space(2.0);
                         }
-                        let edited_chars = editor_text.index.as_ref().map(|index| index.chars);
-                        known_splice = editor_text.change.filter(|_| edited_chars.is_some());
+                        let widget_index = editor_text.index;
+                        known_splice = editor_text.change.filter(|_| widget_index.is_some());
                         let row_index = self.row_indexes[pane_id].get(&output.galley);
                         let visible_rows =
                             row_index.visible(&output.galley, output.galley_pos, ui.clip_rect());
@@ -3737,15 +3737,15 @@ impl HeditApp {
                                 head: range.primary.index.0,
                             };
                             if focused && output.response.changed() {
-                                let changed_chars = edited_chars.filter(|_| {
+                                let edited_index = widget_index.filter(|_| {
                                     known_splice.is_some() && editor_view.folds.is_empty()
                                 });
-                                let edited = if let Some(count) = changed_chars {
+                                let edited = if let Some(index) = &edited_index {
                                     hedit::advanced::Batch {
                                         text: std::mem::take(&mut display).into_owned(),
                                         selections: vec![hedit::advanced::Selection {
-                                            anchor: selection.anchor.min(count),
-                                            head: selection.head.min(count),
+                                            anchor: selection.anchor.min(index.chars),
+                                            head: selection.head.min(index.chars),
                                         }],
                                     }
                                 } else {
@@ -3764,7 +3764,7 @@ impl HeditApp {
                                 if !(original_selection.anchor == original_selection.head
                                     && touched)
                                 {
-                                    edited_text = Some(edited.text);
+                                    edited_page = Some((edited.text, edited_index));
                                 }
                                 let selected = edited.selections[0];
                                 editor_view.anchor = selected.anchor;
@@ -3784,7 +3784,9 @@ impl HeditApp {
                                     let head = editor_view.head;
                                     if modifiers.shift {
                                         let mut ranges = hedit::advanced::rectangle(
-                                            edited_text.as_deref().unwrap_or(&old),
+                                            edited_page
+                                                .as_ref()
+                                                .map_or(old.as_str(), |(text, _)| text.as_str()),
                                             self.rectangle_start
                                                 .filter(|(pane, _)| *pane == pane_id)
                                                 .map_or(
@@ -4017,17 +4019,17 @@ impl HeditApp {
                         // second, potentially large TextEdit undo history.
                         output.state.clear_undoer();
                         output.state.store(ctx, id);
-                        edited_text.as_ref().is_some_and(|text| *text != old)
+                        edited_page.as_ref().is_some_and(|(text, _)| *text != old)
                     })
                     .inner
                 })
             })
             .inner;
         // Keep the previous text only when it changed; history needs it.
-        let previous = match edited_text {
-            Some(text) if text != old => {
+        let previous = match edited_page {
+            Some((text, index)) if text != old => {
                 buffer.page.text = text;
-                Some(old)
+                Some((old, index))
             }
             _ => {
                 buffer.page.text = old;
@@ -4114,13 +4116,21 @@ impl HeditApp {
             editor_view.apply_source(buffer);
             buffer.restore_cursor = minimap_target.is_some();
             buffer.reveal_cursor = false;
-            if let Some(old) = previous {
+            if let Some((old, edited_index)) = previous {
                 let b = &mut self.workspace.open[index];
                 let mut cursors = b.view.selections.clone();
                 cursors.push(original_selection);
                 b.pending_selection = Some(cursors);
                 match self.workspace.commit_page_edit(index, old, known_splice) {
-                    Ok(None) => self.changed(),
+                    Ok(None) => {
+                        if let Some(edited_index) = edited_index {
+                            self.projections[pane_id].commit_source_index(
+                                &self.workspace.open[index].page.text,
+                                edited_index,
+                            );
+                        }
+                        self.changed();
+                    }
                     Ok(Some(warning)) => {
                         self.changed();
                         self.focus_editor = true;
