@@ -331,7 +331,7 @@ impl State {
                 self.navigate_hunk(diff, forward, self.accessible_line.is_some());
             }
         }
-        ui.menu_button("Diff options", |ui| {
+        ux::menu_button(ui, "Diff options", |ui| {
             if ui
                 .checkbox(&mut self.hide_context, "Hide unchanged lines")
                 .changed()
@@ -645,56 +645,58 @@ impl HeditApp {
         pending: bool,
     ) {
         let line = &diff.lines[index];
-        response.context_menu(|ui| {
-            if matches!(line.kind, '+' | '-') && diff.supports_partial() {
-                let selected = self.source_control.selected_lines.contains(&index);
-                let label = match (selection.kind == DiffKind::Staged, selected) {
-                    (false, true) => "Stage Selected Ranges",
-                    (false, false) => "Stage This Line",
-                    (true, true) => "Unstage Selected Ranges",
-                    (true, false) => "Unstage This Line",
-                };
-                if ui.add_enabled(!pending, egui::Button::new(label)).clicked() {
-                    let lines = if selected {
-                        self.source_control.selected_lines.iter().copied().collect()
-                    } else {
-                        vec![index]
+        egui::Popup::context_menu(response)
+            .style(ux::menu_style)
+            .show(|ui| {
+                if matches!(line.kind, '+' | '-') && diff.supports_partial() {
+                    let selected = self.source_control.selected_lines.contains(&index);
+                    let label = match (selection.kind == DiffKind::Staged, selected) {
+                        (false, true) => "Stage Selected Ranges",
+                        (false, false) => "Stage This Line",
+                        (true, true) => "Unstage Selected Ranges",
+                        (true, false) => "Unstage This Line",
                     };
-                    self.git_apply_lines(ui.ctx(), selection, diff, lines);
+                    if ui.add_enabled(!pending, egui::Button::new(label)).clicked() {
+                        let lines = if selected {
+                            self.source_control.selected_lines.iter().copied().collect()
+                        } else {
+                            vec![index]
+                        };
+                        self.git_apply_lines(ui.ctx(), selection, diff, lines);
+                        ui.close();
+                    }
+                    if selection.kind == DiffKind::Working
+                        && ui
+                            .add_enabled(
+                                !pending,
+                                egui::Button::new("Discard Changes in Selection..."),
+                            )
+                            .clicked()
+                    {
+                        let lines = if selected {
+                            self.source_control.selected_lines.iter().copied().collect()
+                        } else {
+                            vec![index]
+                        };
+                        self.git_confirm_discard_lines(selection, diff, lines);
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+                if ui.button("Copy line").clicked() {
+                    let text = if matches!(line.kind, '+' | '-' | ' ') {
+                        line.text.get(1..).unwrap_or("")
+                    } else {
+                        &line.text
+                    };
+                    ui.ctx().copy_text(text.to_owned());
                     ui.close();
                 }
-                if selection.kind == DiffKind::Working
-                    && ui
-                        .add_enabled(
-                            !pending,
-                            egui::Button::new("Discard Changes in Selection..."),
-                        )
-                        .clicked()
-                {
-                    let lines = if selected {
-                        self.source_control.selected_lines.iter().copied().collect()
-                    } else {
-                        vec![index]
-                    };
-                    self.git_confirm_discard_lines(selection, diff, lines);
+                if ui.button("Copy diff").clicked() {
+                    ui.ctx().copy_text(diff.patch.clone());
                     ui.close();
                 }
-                ui.separator();
-            }
-            if ui.button("Copy line").clicked() {
-                let text = if matches!(line.kind, '+' | '-' | ' ') {
-                    line.text.get(1..).unwrap_or("")
-                } else {
-                    &line.text
-                };
-                ui.ctx().copy_text(text.to_owned());
-                ui.close();
-            }
-            if ui.button("Copy diff").clicked() {
-                ui.ctx().copy_text(diff.patch.clone());
-                ui.close();
-            }
-        });
+            });
     }
 
     pub(super) fn git_hunk_action(
@@ -714,11 +716,24 @@ impl HeditApp {
         } else {
             "Stage hunk"
         };
+        // The header shares the diff's line height, which can be smaller than UI text.
+        let font_size = egui::TextStyle::Button
+            .resolve(ui.style())
+            .size
+            .min(target.1.height() * 0.8);
         let clicked = ui
             .add_enabled_ui(!pending, |ui| {
-                let action = ui.put(target.1, egui::Button::new(label).small());
+                let action = ui.put(
+                    target.1,
+                    egui::Button::new(RichText::new(label).size(font_size))
+                        .small()
+                        .truncate(),
+                );
                 controls::focus_outline(ui, &action);
-                action.clicked()
+                action
+                    .on_hover_text(label)
+                    .on_disabled_hover_text(label)
+                    .clicked()
             })
             .inner;
         if clicked {
@@ -779,31 +794,69 @@ impl HeditApp {
         if count == 0 || !diff.supports_partial() {
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!pending, |ui| {
-                let action = if selection.kind == DiffKind::Staged {
-                    "Unstage selected"
-                } else {
-                    "Stage selected"
-                };
-                if controls::compact_button(ui, format!("{action} ({count})")).clicked() {
-                    let lines = self.source_control.selected_lines.iter().copied().collect();
-                    self.git_apply_lines(ctx, selection, diff, lines);
+        let stage = if selection.kind == DiffKind::Staged {
+            "Unstage selected"
+        } else {
+            "Stage selected"
+        };
+        let stage = format!("{stage} ({count})");
+        let working = selection.kind == DiffKind::Working;
+        let control_height = hedit::ui_style::Metrics::for_ui(ui).control;
+        // Showing selection actions below the diff keeps the next line under the pointer.
+        egui::Panel::bottom("git-selected-lines")
+            .exact_size(control_height + 4.0)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(self.theme.elevated.color())
+                    .inner_margin(egui::Margin::symmetric(4, 2)),
+            )
+            .show(ui, |ui| {
+                let mut inline_width = controls::action_width(ui, &stage)
+                    + controls::action_width(ui, "Clear selection")
+                    + ui.spacing().item_spacing.x;
+                if working {
+                    inline_width += control_height + ui.spacing().item_spacing.x;
                 }
-                if selection.kind == DiffKind::Working
-                    && controls::compact_button(ui, "Discard selected...").clicked()
-                {
-                    let lines = self.source_control.selected_lines.iter().copied().collect();
-                    self.git_confirm_discard_lines(selection, diff, lines);
+                let mut actions = |ui: &mut egui::Ui| {
+                    let stage = controls::compact_button_enabled(ui, &stage, !pending).clicked();
+                    let discard = working
+                        && ux::git_discard_button(
+                            ui,
+                            control_height,
+                            "Discard Selected Changes...",
+                            !pending,
+                        )
+                        .clicked();
+                    let clear = controls::compact_button(ui, "Clear selection").clicked();
+                    if stage || discard {
+                        let lines = self.source_control.selected_lines.iter().copied().collect();
+                        if stage {
+                            self.git_apply_lines(ctx, selection, diff, lines);
+                        } else {
+                            self.git_confirm_discard_lines(selection, diff, lines);
+                        }
+                    } else if clear {
+                        self.source_control.clear_line_selection();
+                    }
+                    stage || discard || clear
+                };
+                if ui.available_width() < inline_width {
+                    ux::menu_button(ui, format!("{count} selected"), |ui| {
+                        if actions(ui) {
+                            ui.close();
+                        }
+                    });
+                } else {
+                    ui.horizontal(actions);
                 }
             });
-            if controls::compact_button(ui, "Clear selection").clicked() {
-                self.source_control.clear_line_selection();
-            }
-        });
     }
 
     fn git_confirm_discard_lines(&mut self, selection: &Selection, diff: &Diff, lines: Vec<usize>) {
+        if self.git_block_unsaved(self.git_unsaved(None)) {
+            return;
+        }
         self.git_confirm(
             "Discard selected changes",
             format!(

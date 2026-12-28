@@ -13,12 +13,25 @@ pub struct RemoteBranch {
 pub struct Worktree {
     #[serde(with = "crate::wire_path")]
     pub path: PathBuf,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::wire_path::option"
+    )]
+    canonical_path: Option<PathBuf>,
     pub head: String,
     pub branch: Option<String>,
     pub main: bool,
     pub bare: bool,
     pub locked: bool,
     pub prunable: bool,
+}
+
+impl Worktree {
+    /// Path in the same form as repository discovery, for workspace lookup.
+    pub fn checkout_path(&self) -> &Path {
+        self.canonical_path.as_deref().unwrap_or(&self.path)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,7 +207,20 @@ impl Git {
             // Git before 2.36 has only the ambiguous newline-delimited listing.
             return Ok(vec![]);
         }
-        parse_worktrees(&output.checked()?)
+        let mut worktrees = parse_worktrees(&output.checked()?)?;
+        for tree in worktrees
+            .iter_mut()
+            .filter(|tree| !tree.bare && !tree.prunable)
+        {
+            // Git can report a path differently from the workspace. Keep its
+            // original spelling for the removal check, which checks for links.
+            tree.canonical_path = tree
+                .path
+                .canonicalize()
+                .ok()
+                .filter(|path| path != &tree.path);
+        }
+        Ok(worktrees)
     }
 
     pub(super) fn require_stash(
@@ -615,11 +641,13 @@ mod tests {
         .unwrap();
         let worktrees = git.snapshot(&root, 10).unwrap().worktrees;
         assert!(worktrees[0].main);
+        assert_eq!(worktrees[0].checkout_path(), root);
         let worktree = worktrees
             .into_iter()
             .find(|tree| tree.branch.as_deref() == Some("review"))
             .unwrap();
         assert_eq!(git.discover(&worktree.path).unwrap(), linked);
+        assert_eq!(worktree.checkout_path(), linked);
         let mut stale = worktree.clone();
         stale.head = "0".repeat(40);
         assert!(execute(&git, &root, RepositoryOperation::RemoveWorktree(stale)).is_err());

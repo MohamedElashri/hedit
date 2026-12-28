@@ -373,9 +373,8 @@ fn export_readme_screenshots() {
     git.command(&scene.root, &["commit", "-m", "Add daily sensor report"])
         .unwrap();
     std::fs::write(scene.root.join("src/main.rs"), MAIN_RS.replace("    let total:", "    // Ignore invalid samples before computing the summary.\n    let total:").replace("    let average = total / readings.len() as f64;", "    let average = if readings.is_empty() {\n        0.0\n    } else {\n        total / readings.len() as f64\n    };" )).unwrap();
+    scene.app.settings.automatic_local_git = true;
     scene.app.open_source_control(&scene.ctx);
-    scene.wait(|app| !app.source_control.pending);
-    scene.click("Trust Git Repository");
     scene.wait(|app| !app.source_control.pending);
     scene.click("main.rs");
     scene.wait(|app| !app.source_control.pending);

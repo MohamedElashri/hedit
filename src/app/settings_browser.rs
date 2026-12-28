@@ -51,6 +51,7 @@ fn catalog() -> &'static [Setting] {
             };
         }
         setting!(General, Bool, "auto_refresh_workspace", "Automatically refresh workspace", "Refresh local and SSH folders when files are added, moved, or removed. Use Refresh folders to rescan on demand.");
+        setting!(General, Bool, "automatic_local_git", "Automatic local Git", "Enable Git for local repositories across all workspaces. Repository configuration can run programs during background refreshes.");
         setting!(
             General,
             Bool,
@@ -560,6 +561,7 @@ fn matches(setting: &Setting, query: &str) -> bool {
         _ => String::new(),
     };
     let aliases = match setting.key {
+        "automatic_local_git" => "source control git trust",
         "language_servers" => "rust-analyzer clangd python ty ruff lua lua-language-server toml tombi taplo go gopls typescript javascript typescript-language-server html css json vscode-html-language-server vscode-css-language-server vscode-json-language-server yaml yaml-language-server bash bash-language-server pylsp",
         "color_theme" => themes::MATCH_SYSTEM_APPEARANCE_LABEL,
         _ => "",
@@ -594,6 +596,12 @@ fn defaults() -> &'static Value {
     &DEFAULTS
 }
 impl HeditApp {
+    pub(super) fn open_automatic_local_git_setting(&mut self, ctx: &egui::Context) {
+        self.open_preferences(PreferencesPage::General);
+        self.settings_browser.query = "automatic_local_git".into();
+        ctx.request_repaint();
+    }
+
     pub(super) fn settings_search_active(&self) -> bool {
         !self.settings_browser.query.trim().is_empty() || self.settings_browser.modified
     }
@@ -1114,6 +1122,28 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn the_local_git_link_opens_the_opt_in_in_user_settings() {
+        let (_dir, ctx, mut app) = app();
+        app.settings_scope.scope = settings_scope::Scope::Project;
+        app.settings_browser.modified = true;
+        app.open_automatic_local_git_setting(&ctx);
+
+        assert!(app.preferences_open);
+        assert!(app.settings_scope.scope == settings_scope::Scope::User);
+        let counts = app.settings_category_counts();
+        assert_eq!(counts.iter().sum::<usize>(), 1);
+        assert_eq!(counts[PreferencesPage::General as usize], 1);
+        assert!(!app.settings.automatic_local_git);
+        app.set_browser_value("automatic_local_git", json!(true))
+            .unwrap();
+        assert!(app.settings.automatic_local_git);
+        app.set_browser_value("automatic_local_git", Value::Null)
+            .unwrap();
+        assert!(!app.settings.automatic_local_git);
+    }
+
     #[test]
     fn edits_validate_reset_and_keep_documents_and_other_preferences_intact() {
         let (_dir, _ctx, mut app) = app();

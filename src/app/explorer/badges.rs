@@ -35,6 +35,47 @@ impl State {
     pub(in crate::app) fn invalidate(&mut self) {
         self.dirty = true;
     }
+
+    pub(in crate::app) fn repository_closed(&mut self, root: &Path) {
+        Arc::make_mut(&mut self.files).retain(|path, _| !path.starts_with(root));
+        self.invalidate_scope();
+    }
+
+    fn invalidate_scope(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.dirty = true;
+        self.at = None;
+    }
+
+    fn receive(&mut self) {
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(reply) => {
+                self.rx = None;
+                self.cancel = None;
+                if reply.generation == self.generation {
+                    self.files = Arc::new(reply.files);
+                    self.metadata = reply.metadata;
+                    self.note = if reply.limited {
+                        "Git decorations have limited metadata coverage or reached their file/path budget. Source Control provides the full review."
+                            .into()
+                    } else {
+                        String::new()
+                    };
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.rx = None;
+                self.cancel = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
 }
 fn priority(status: char) -> u8 {
     match status {
@@ -106,6 +147,7 @@ fn collect(
     trust: &GitTrust,
     generation: u64,
     roots: Vec<PathBuf>,
+    closed: &BTreeSet<PathBuf>,
     local: bool,
 ) -> Reply {
     let mut reply = Reply {
@@ -125,7 +167,10 @@ fn collect(
         let Ok(root) = git.discover(&directory) else {
             continue;
         };
-        if !repositories.insert(root.clone()) || trust.check(&root).is_err() {
+        if closed.contains(&root)
+            || !repositories.insert(root.clone())
+            || trust.check(&root).is_err()
+        {
             continue;
         }
         if local {
@@ -186,10 +231,14 @@ impl HeditApp {
             self.explorer.badges.diagnostics = Arc::default();
         }
         let allowed = self.settings.explorer_git_badges
-            && self.workspace.remote.as_ref().is_none_or(|remote| {
-                let (connected, trusted, _, _) = remote.status();
-                connected && trusted
-            });
+            && self
+                .workspace
+                .remote
+                .as_ref()
+                .map_or(self.settings.automatic_local_git, |remote| {
+                    let (connected, trusted, _, _) = remote.status();
+                    connected && trusted
+                });
         let state = &mut self.explorer.badges;
         let changed = !state.roots.iter().map(PathBuf::as_path).eq(self
             .workspace
@@ -198,10 +247,7 @@ impl HeditApp {
             .map(|f| Path::new(&f.path)));
         if changed || state.enabled != Some(allowed) {
             state.enabled = Some(allowed);
-            if let Some(cancel) = &state.cancel {
-                cancel.store(true, Ordering::Release);
-            }
-            state.generation = state.generation.wrapping_add(1);
+            state.invalidate_scope();
             state.roots = self
                 .workspace
                 .folders
@@ -211,35 +257,11 @@ impl HeditApp {
             state.files = Arc::default();
             state.metadata.clear();
             state.note.clear();
-            state.dirty = true;
-            state.at = None;
         }
         if !allowed {
             return;
         }
-        if let Some(rx) = &state.rx {
-            match rx.try_recv() {
-                Ok(reply) => {
-                    state.rx = None;
-                    state.cancel = None;
-                    if reply.generation == state.generation {
-                        state.files = Arc::new(reply.files);
-                        state.metadata = reply.metadata;
-                        state.note = if reply.limited {
-                            "Git decorations have limited metadata coverage or reached their file/path budget. Source Control provides the full review."
-                                .into()
-                        } else {
-                            String::new()
-                        };
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    state.rx = None;
-                    state.cancel = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
+        state.receive();
         if state.rx.is_some() || (!state.dirty && state.at.is_some()) || state.roots.is_empty() {
             return;
         }
@@ -257,6 +279,7 @@ impl HeditApp {
         let wake = ctx.clone();
         let local = self.workspace.remote.is_none();
         let trust = self.source_control.git_trust();
+        let closed = self.source_control.closed_git_roots().clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let (tx, rx) = mpsc::channel();
@@ -264,7 +287,7 @@ impl HeditApp {
             .name("hedit-explorer-status".into())
             .spawn(move || {
                 let git = trust.runner(stop);
-                let result = collect(&git, &trust, generation, roots, local);
+                let result = collect(&git, &trust, generation, roots, &closed, local);
                 let _ = tx.send(result);
                 wake.request_repaint();
             }) {
@@ -282,6 +305,53 @@ impl HeditApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_repository_clears_its_badges_and_rejects_an_older_reply() {
+        let closed = PathBuf::from("closed");
+        let remaining_file = PathBuf::from("remaining/tracked.rs");
+        let files = BTreeMap::from([
+            (closed.clone(), 'M'),
+            (closed.join("tracked.rs"), 'M'),
+            (remaining_file.clone(), 'A'),
+        ]);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Reply {
+            generation: 1,
+            files: files.clone(),
+            metadata: vec![],
+            limited: false,
+        })
+        .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut state = State {
+            roots: vec![],
+            enabled: Some(true),
+            rx: Some(rx),
+            cancel: Some(cancel.clone()),
+            generation: 1,
+            at: Some(Instant::now()),
+            dirty: false,
+            metadata: vec![],
+            files: Arc::new(files),
+            diagnostics: Arc::default(),
+            note: String::new(),
+        };
+
+        state.repository_closed(&closed);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(state.dirty);
+        assert!(state.at.is_none());
+        assert_eq!(
+            *state.files,
+            BTreeMap::from([(remaining_file.clone(), 'A')])
+        );
+
+        state.receive();
+        assert!(state.rx.is_none());
+        assert_eq!(*state.files, BTreeMap::from([(remaining_file, 'A')]));
+    }
+
     #[test]
     fn git_badges_combine_repository_paths_and_folder_status_without_history() {
         let dir = tempfile::tempdir().unwrap();
@@ -312,16 +382,19 @@ mod tests {
         let git = hedit::git::Git::default();
         let roots = vec![root.clone(), root.join("src")];
         let mut trust = GitTrust::default();
-        let untrusted = collect(&git, &trust, 2, roots.clone(), true);
+        let untrusted = collect(&git, &trust, 2, roots.clone(), &BTreeSet::new(), true);
         assert!(untrusted.files.is_empty() && untrusted.metadata.is_empty());
         trust.grant(root.clone());
-        let reply = collect(&git, &trust, 3, roots, true);
+        let reply = collect(&git, &trust, 3, roots.clone(), &BTreeSet::new(), true);
         assert_eq!(reply.generation, 3);
         assert!(!reply.limited);
         assert_eq!(reply.files[&root.join("src/tracked.rs")], 'M');
         assert_eq!(reply.files[&root.join("src")], 'M');
         assert_eq!(reply.files[&root.join("new.rs")], '?');
         assert_eq!(reply.metadata.len(), 2);
+
+        let closed = collect(&git, &trust, 4, roots, &BTreeSet::from([root]), true);
+        assert!(closed.files.is_empty() && closed.metadata.is_empty());
     }
 }
 
@@ -383,6 +456,7 @@ mod reference_watch_tests {
             &trust,
             1,
             vec![root.clone()],
+            &BTreeSet::new(),
             true,
         );
         let parent = ref_parent(&root);
@@ -414,6 +488,7 @@ mod reference_watch_tests {
             &trust,
             1,
             vec![linked.clone()],
+            &BTreeSet::new(),
             true,
         );
         let common = root.join(".git").canonicalize().unwrap();
@@ -438,15 +513,10 @@ mod reference_watch_tests {
         let ctx = egui::Context::default();
         let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
         app.choose_terminal(false);
+        app.settings.automatic_local_git = true;
+        app.settings.show_status_bar = false;
         app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
-        app.show_git_sidebar(&ctx);
-        let discovery = Instant::now();
-        while app.source_control.pending {
-            app.poll_source_control(&ctx);
-            assert!(discovery.elapsed() < Duration::from_secs(5));
-            thread::sleep(Duration::from_millis(5));
-        }
-        app.trust_git_repository(&ctx);
+        app.focus_explorer(&ctx);
         let started = Instant::now();
         let mut quiet = None;
         loop {

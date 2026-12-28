@@ -139,6 +139,7 @@ impl HeditApp {
         self.source_control.notebook_review.pump(ctx, &trust);
         let page = self.source_control.notebook_review.page.clone();
         let busy = self.source_control.notebook_review.running.is_some();
+        self.git_review_file_actions(ui, ctx, selection, pending, !busy && page.is_some(), true);
         ui.horizontal_wrapped(|ui| {
             if let Some(review) = &page {
                 ui.label(format!("{} cell changes", review.page.total));
@@ -147,10 +148,6 @@ impl HeditApp {
                 self.source_control.notebook_review.invalidate();
                 ctx.request_repaint();
             }
-            ui.add_enabled_ui(
-                !pending && !busy && page.is_some() && !selection.kind.read_only(),
-                |ui| self.git_stage_file_button(ui, ctx, selection),
-            );
         });
         if let Some(error) = &self.source_control.notebook_review.error {
             ui.label(error);

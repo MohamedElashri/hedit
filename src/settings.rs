@@ -216,6 +216,8 @@ pub struct Settings {
     pub show_breadcrumbs: bool,
     pub show_outline: bool,
     pub auto_refresh_workspace: bool,
+    /// Permit local Git to use repository configuration and run its programs.
+    pub automatic_local_git: bool,
     pub explorer_auto_reveal: bool,
     pub explorer_compact_folders: bool,
     pub explorer_git_badges: bool,
@@ -316,6 +318,7 @@ impl Default for Settings {
             show_breadcrumbs: true,
             show_outline: false,
             auto_refresh_workspace: true,
+            automatic_local_git: false,
             explorer_auto_reveal: true,
             explorer_compact_folders: false,
             explorer_git_badges: true,
@@ -608,6 +611,17 @@ pub fn strip_comments(text: &str) -> String {
 #[cfg(test)]
 mod workbench_tests {
     use super::*;
+
+    #[test]
+    fn automatic_local_git_requires_an_explicit_opt_in() {
+        assert!(!Settings::parse("{}").unwrap().0.automatic_local_git);
+        let (settings, warnings) = Settings::parse(r#"{"automatic_local_git":true}"#).unwrap();
+        assert!(warnings.is_empty());
+        assert!(settings.automatic_local_git);
+        assert_eq!(Settings::parse(&settings.to_json()).unwrap().0, settings);
+        assert!(Settings::parse(r#"{"automatic_local_git":"true"}"#).is_err());
+    }
+
     #[test]
     fn old_preferences_gain_independent_workbench_defaults() {
         let (s, warnings) = Settings::parse(r#"{"font_size":18,"font_face":"editor"}"#).unwrap();

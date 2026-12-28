@@ -375,66 +375,155 @@ impl HeditApp {
     ) {
         let pending = self.source_control.pending || self.jobs.is_running() || self.closing;
         let active_path = self.git_active_relative_path();
-        ui.add_enabled_ui(!pending, |ui| {
-            match self.source_control.view {
-                View::History => {
-                    egui::CollapsingHeader::new("History scope").id_salt("git-history-scope").show(ui, |ui| {
+        ui.add_enabled_ui(!pending, |ui| match self.source_control.view {
+            View::History => {
+                egui::CollapsingHeader::new("History scope")
+                    .id_salt("git-history-scope")
+                    .show(ui, |ui| {
                         let state = &mut self.source_control.inspection;
-                        ui.label("Branch or revision · empty means all branches");
-                        bidi_view::field(ui, &mut state.history_reference, |edit| edit.hint_text("All branches").desired_width(f32::INFINITY));
-                        ui.label("Repository-relative file or folder");
-                        bidi_view::field(ui, &mut state.history_path, |edit| edit.hint_text("All files").desired_width(f32::INFINITY));
-                        let (mut apply, mut reset, mut active) = (false, false, false);
-                        ui.horizontal_wrapped(|ui| {
-                            apply = controls::compact_button(ui, "Apply scope").clicked();
-                            reset = controls::compact_button(ui, "All history").clicked();
-                            active = controls::compact_button_enabled(ui, "Active file", active_path.is_some()).clicked();
+                        ui.label("Branch or revision");
+                        bidi_view::field(ui, &mut state.history_reference, |edit| {
+                            edit.hint_text("All branches").desired_width(f32::INFINITY)
                         });
+                        ui.label("Repository-relative file or folder");
+                        bidi_view::field(ui, &mut state.history_path, |edit| {
+                            edit.hint_text("All files").desired_width(f32::INFINITY)
+                        });
+                        let (apply, reset, active) = ui
+                            .horizontal_wrapped(|ui| {
+                                let apply =
+                                    controls::secondary_button(ui, "Apply scope", true).clicked();
+                                let reset =
+                                    controls::secondary_button(ui, "All history", true).clicked();
+                                let active = controls::secondary_button(
+                                    ui,
+                                    "Active file",
+                                    active_path.is_some(),
+                                )
+                                .clicked();
+                                (apply, reset, active)
+                            })
+                            .inner;
                         if apply {
-                            state.scope = HistoryScope { reference: (!state.history_reference.trim().is_empty()).then(|| state.history_reference.trim().into()), path: (!state.history_path.is_empty()).then(|| PathBuf::from(&state.history_path)) };
+                            let reference = state.history_reference.trim();
+                            state.scope = HistoryScope {
+                                reference: (!reference.is_empty()).then(|| reference.to_owned()),
+                                path: (!state.history_path.is_empty())
+                                    .then(|| PathBuf::from(&state.history_path)),
+                            };
                         }
-                        if reset { state.scope = HistoryScope::default(); state.history_reference.clear(); state.history_path.clear(); }
-                        if apply || reset { self.source_control.clear_review(); self.source_control.error = None; self.source_control.request(ctx, None); }
-                        if active { if let Some(path) = self.git_active_relative_path() { self.git_file_history(ctx, path); } }
+                        if reset {
+                            state.scope = HistoryScope::default();
+                            state.history_reference.clear();
+                            state.history_path.clear();
+                        }
+                        if apply || reset {
+                            self.source_control.clear_review();
+                            self.source_control.error = None;
+                            self.source_control.request(ctx, None);
+                        }
+                        if let Some(path) = active_path.filter(|_| active) {
+                            self.git_file_history(ctx, path);
+                        }
                     });
-                    let scope = &self.source_control.inspection.scope;
-                    if scope != &HistoryScope::default() {
-                        ui.add(egui::Label::new(RichText::new(format!("{} · {}", scope.reference.as_deref().unwrap_or("All branches"), scope.path.as_ref().map_or("All files".into(), |p| p.display().to_string()))).small().color(self.theme.accent.color())).wrap());
-                    }
+                let scope = &self.source_control.inspection.scope;
+                if scope != &HistoryScope::default() {
+                    let description = format!(
+                        "{} · {}",
+                        scope.reference.as_deref().unwrap_or("All branches"),
+                        scope.path
+                            .as_ref()
+                            .map_or_else(|| "All files".into(), |path| path.display().to_string())
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&description).small().color(self.theme.accent.color()),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&description);
                 }
-                View::Compare => {
-                    let state = &mut self.source_control.inspection;
-                    let entered = revision_input(ui, "Base", &mut state.compare_base, snapshot) | revision_input(ui, "Head", &mut state.compare_head, snapshot);
-                    ui.checkbox(&mut state.merge_base, "Changes since common ancestor").on_hover_text("Show what Head introduced since the branches diverged. Turn off to compare their current contents directly.");
-                    let mut apply = entered;
-                    let mut swapped = false;
-                    ui.horizontal_wrapped(|ui| {
-                        if controls::compact_button(ui, "Swap").clicked() { std::mem::swap(&mut state.compare_base, &mut state.compare_head); swapped = true; }
-                        apply |= controls::primary_button(ui, &self.theme, "Compare", !state.compare_base.trim().is_empty() && !state.compare_head.trim().is_empty()).clicked();
-                    });
-                    let changed = state.comparison.as_ref() != Some(&Query::Compare { base: state.compare_base.trim().into(), head: state.compare_head.trim().into(), merge_base: state.merge_base });
-                    if changed && !apply && !swapped { ui.label(RichText::new("Inputs changed · Compare to update").small().color(self.theme.warning.color())); }
-                    if (apply || swapped) && !state.compare_base.trim().is_empty() && !state.compare_head.trim().is_empty() { let (base, head) = (state.compare_base.trim().to_owned(), state.compare_head.trim().to_owned()); self.git_start_comparison(ctx, base, head); }
-                }
-                View::Blame => {
-                    let state = &mut self.source_control.inspection;
-                    ui.label("Repository-relative file");
-                    bidi_view::field(ui, &mut state.blame_path, |edit| edit.hint_text("src/main.rs").desired_width(f32::INFINITY));
-                    revision_input(ui, "Revision", &mut state.blame_reference, snapshot);
-                    let (mut apply, mut active) = (false, false);
-                    ui.horizontal_wrapped(|ui| {
-                        apply = controls::primary_button(ui, &self.theme, "Show line history", !state.blame_path.is_empty() && !state.blame_reference.trim().is_empty()).clicked();
-                        active = controls::compact_button_enabled(ui, "Active file", active_path.is_some()).clicked();
-                    });
-                    if apply {
-                        state.blame = Some(Query::Blame { path: PathBuf::from(&state.blame_path), reference: state.blame_reference.trim().into() });
-                        self.source_control.clear_review(); self.source_control.error = None; self.source_control.request(ctx, None);
-                    }
-                    if active { if let Some(path) = self.git_active_relative_path() { self.git_line_history(ctx, path); } }
-                    ui.add(egui::Label::new("Saved commits only. Select a commit ID to inspect the change.").wrap());
-                }
-                _ => (),
             }
+            View::Compare => {
+                let state = &mut self.source_control.inspection;
+                let entered_base = revision_input(ui, "Base", &mut state.compare_base, snapshot);
+                let entered_head = revision_input(ui, "Head", &mut state.compare_head, snapshot);
+                ui.checkbox(&mut state.merge_base, "Changes since common ancestor")
+                    .on_hover_text("Show what Head introduced since the branches diverged. Turn off to compare their current contents directly.");
+                let ready =
+                    !state.compare_base.trim().is_empty() && !state.compare_head.trim().is_empty();
+                let (apply, swapped) = ui
+                    .horizontal_wrapped(|ui| {
+                        let apply = ux::primary_button(ui, "Compare", ready)
+                            .clicked();
+                        let swapped = controls::secondary_button(ui, "Swap", true).clicked();
+                        (apply || entered_base || entered_head, swapped)
+                    })
+                    .inner;
+                if swapped {
+                    std::mem::swap(&mut state.compare_base, &mut state.compare_head);
+                }
+                let base = state.compare_base.trim();
+                let head = state.compare_head.trim();
+                let changed = state.comparison.as_ref()
+                    != Some(&Query::Compare {
+                        base: base.into(),
+                        head: head.into(),
+                        merge_base: state.merge_base,
+                    });
+                if changed && !apply && !swapped {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Inputs changed · Compare to update")
+                                .small()
+                                .color(self.theme.warning.color()),
+                        )
+                        .wrap(),
+                    );
+                }
+                if (apply || swapped) && ready {
+                    let (base, head) = (base.to_owned(), head.to_owned());
+                    self.git_start_comparison(ctx, base, head);
+                }
+            }
+            View::Blame => {
+                let state = &mut self.source_control.inspection;
+                ui.label("Repository-relative file");
+                bidi_view::field(ui, &mut state.blame_path, |edit| {
+                    edit.hint_text("src/main.rs").desired_width(f32::INFINITY)
+                });
+                revision_input(ui, "Revision", &mut state.blame_reference, snapshot);
+                let (apply, active) = ui
+                    .horizontal_wrapped(|ui| {
+                        let apply = ux::primary_button(ui, "Show line history",
+                            !state.blame_path.is_empty()
+                                && !state.blame_reference.trim().is_empty(),
+                        )
+                        .clicked();
+                        let active =
+                            controls::secondary_button(ui, "Active file", active_path.is_some())
+                                .clicked();
+                        (apply, active)
+                    })
+                    .inner;
+                if apply {
+                    state.blame = Some(Query::Blame {
+                        path: PathBuf::from(&state.blame_path),
+                        reference: state.blame_reference.trim().into(),
+                    });
+                    self.source_control.clear_review();
+                    self.source_control.error = None;
+                    self.source_control.request(ctx, None);
+                }
+                if let Some(path) = active_path.filter(|_| active) {
+                    self.git_line_history(ctx, path);
+                }
+                ui.add(
+                    egui::Label::new("Saved commits only. Select a commit ID to inspect the change.")
+                        .wrap(),
+                );
+            }
+            _ => (),
         });
     }
     pub(super) fn git_inspection_sidebar(
@@ -451,7 +540,7 @@ impl HeditApp {
         }
         if self.source_control.view == View::Recovery {
             ui.add(egui::Label::new("The reflog records local branch movements. Recover a commit by giving it a new branch.").wrap());
-            if controls::destructive_button(
+            if ux::destructive_button(
                 ui,
                 &self.theme,
                 "Undo last commit…",
@@ -477,19 +566,22 @@ impl HeditApp {
                 self.git_action(ctx, Operation::Fetch);
             }
             if snapshot.upstream_missing || snapshot.upstream.is_empty() {
-                ui.label("The upstream is unavailable. Fetch or choose a tracking branch.");
-                return;
-            }
-            ui.add(egui::Label::new(format!("{} ↔ {}", snapshot.branch, snapshot.upstream)).wrap());
-            ui.label("Counts use the last fetched references.");
-            if !snapshot.push_remote.is_empty() {
                 ui.add(
-                    egui::Label::new(format!(
-                        "Push destination · {}",
-                        snapshot.push_destination()
-                    ))
+                    egui::Label::new(
+                        "The upstream is unavailable. Fetch or choose a tracking branch.",
+                    )
                     .wrap(),
                 );
+                return;
+            }
+            let tracking = format!("{} ↔ {}", snapshot.branch, snapshot.upstream);
+            ui.add(egui::Label::new(RichText::new(&tracking).strong()).truncate())
+                .on_hover_text(&tracking);
+            ui.add(egui::Label::new("Counts use the last fetched references.").wrap());
+            if !snapshot.push_remote.is_empty() {
+                let destination = format!("Push destination · {}", snapshot.push_destination());
+                ui.add(egui::Label::new(&destination).truncate())
+                    .on_hover_text(&destination);
             }
         }
         if self.source_control.view == View::StashPreview {
@@ -518,8 +610,7 @@ impl HeditApp {
                     {
                         self.git_action(ctx, Operation::ApplyStash(stash.oid.clone()));
                     }
-                    if controls::destructive_button(ui, &self.theme, "Drop stash…", true).clicked()
-                    {
+                    if ux::destructive_button(ui, &self.theme, "Drop stash…", true).clicked() {
                         self.git_confirm(
                             "Drop stash",
                             format!("Permanently drop {}: {}?", stash.name, stash.subject),
@@ -580,7 +671,7 @@ impl HeditApp {
                     && snapshot.oid == result.head
                     && snapshot.behind > 0;
                 ui.horizontal_wrapped(|ui| {
-                    if controls::compact_button(ui, "Compare files").clicked() {
+                    if controls::secondary_button(ui, "Compare files", true).clicked() {
                         self.git_start_comparison(ctx, upstream.clone(), "HEAD".into());
                     }
                     for (label, rebase) in
@@ -680,42 +771,67 @@ impl HeditApp {
             Data::Tags(tags) => {
                 for tag in tags.iter().filter(|t| matches_filter(&t.name, &filter)) {
                     ui.push_id(&tag.name, |ui| {
+                        ui.separator();
+                        ui.add(egui::Label::new(RichText::new(&tag.name).strong()).truncate())
+                            .on_hover_text(&tag.name);
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(&tag.name);
-                            ui.menu_button("…", |ui| {
-                                if let Some(oid) = &tag.commit {
-                                    if ui.button("Inspect commit").clicked() {
-                                        self.git_inspect_commit(ctx, oid.clone());
+                            if let Some(oid) = &tag.commit {
+                                if controls::secondary_button(ui, "Inspect commit", true).clicked()
+                                {
+                                    self.git_inspect_commit(ctx, oid.clone());
+                                }
+                            }
+                            let actions = controls::secondary_button(ui, "Tag actions", true);
+                            egui::Popup::menu(&actions)
+                                .style(ux::menu_style)
+                                .show(|ui| {
+                                    if let Some(oid) = &tag.commit {
+                                        if controls::secondary_button(ui, "Compare with HEAD", true)
+                                            .clicked()
+                                        {
+                                            self.git_start_comparison(
+                                                ctx,
+                                                oid.clone(),
+                                                "HEAD".into(),
+                                            );
+                                            ui.close();
+                                        }
+                                        if controls::secondary_button(ui, "Branch here…", true)
+                                            .clicked()
+                                        {
+                                            self.git_name_at(NamedAction::Branch(oid.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                    if controls::secondary_button(ui, "Copy tag name", true)
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(tag.name.clone());
                                         ui.close();
                                     }
-                                    if ui.button("Compare with HEAD").clicked() {
-                                        self.git_start_comparison(ctx, oid.clone(), "HEAD".into());
+                                    ui.separator();
+                                    if ux::destructive_button(
+                                        ui,
+                                        &self.theme,
+                                        "Delete local tag…",
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.git_confirm(
+                                            "Delete local tag",
+                                            format!(
+                                                "Delete {} locally? The remote tag stays in place.",
+                                                tag.name
+                                            ),
+                                            Operation::DeleteTag {
+                                                name: tag.name.clone(),
+                                                expected: tag.object.clone(),
+                                            },
+                                        );
                                         ui.close();
                                     }
-                                    if ui.button("Branch here…").clicked() {
-                                        self.git_name_at(NamedAction::Branch(oid.clone()));
-                                        ui.close();
-                                    }
-                                }
-                                if ui.button("Copy tag name").clicked() {
-                                    ui.ctx().copy_text(tag.name.clone());
-                                    ui.close();
-                                }
-                                if ui.button("Delete local tag…").clicked() {
-                                    self.git_confirm(
-                                        "Delete local tag",
-                                        format!(
-                                            "Delete {} locally? The remote tag stays in place.",
-                                            tag.name
-                                        ),
-                                        Operation::DeleteTag {
-                                            name: tag.name.clone(),
-                                            expected: tag.object.clone(),
-                                        },
-                                    );
-                                    ui.close();
-                                }
-                            });
+                                });
                         });
                     });
                 }
@@ -729,19 +845,22 @@ impl HeditApp {
                 }) {
                     ui.push_id(&entry.selector, |ui| {
                         ui.add(egui::Label::new(RichText::new(&entry.subject).strong()).wrap());
-                        ui.label(
-                            RichText::new(format!("{} · {}", entry.selector, entry.date))
-                                .small()
-                                .color(self.theme.muted.color()),
-                        );
+                        let metadata =
+                            format!("{} · {} · {}", &entry.oid[..8], entry.selector, entry.date);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&metadata)
+                                    .small()
+                                    .color(self.theme.muted.color()),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&metadata);
                         ui.horizontal_wrapped(|ui| {
-                            if controls::compact_button(ui, &entry.oid[..8])
-                                .on_hover_text("Inspect this commit")
-                                .clicked()
-                            {
+                            if controls::secondary_button(ui, "Inspect commit", true).clicked() {
                                 self.git_inspect_commit(ctx, entry.oid.clone());
                             }
-                            if controls::compact_button(ui, "Recover branch…").clicked() {
+                            if controls::secondary_button(ui, "Recover branch…", true).clicked() {
                                 self.git_name_at(NamedAction::Branch(entry.oid.clone()));
                             }
                         });
@@ -899,43 +1018,103 @@ impl HeditApp {
     }
 }
 fn revision_input(ui: &mut egui::Ui, label: &str, value: &mut String, snapshot: &Snapshot) -> bool {
-    let mut entered = false;
+    const PICKER_LABEL: &str = "Choose revision";
+
     ui.label(label);
-    ui.horizontal(|ui| {
-        let width = (ui.available_width() - 38.0).max(60.0);
-        let input = bidi_view::field(ui, value, |edit| edit.desired_width(width));
-        entered = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        ui.push_id(label, |ui| {
-            let picker = ui.menu_button("…", |ui| {
-                if ui.button("HEAD").clicked() {
-                    *value = "HEAD".into();
-                    ui.close();
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        for branch in &snapshot.branches {
-                            if ui
-                                .selectable_label(*value == branch.reference, &branch.name)
-                                .clicked()
-                            {
-                                *value = branch.reference.clone();
-                                ui.close();
-                            }
+    let width = ui.available_width();
+    let remaining = width - controls::action_width(ui, PICKER_LABEL) - ui.spacing().item_spacing.x;
+    let font = egui::TextStyle::Body.resolve(ui.style()).size;
+    let inline = remaining >= 8.0 * font;
+    ui.horizontal_wrapped(|ui| {
+        let field_width = if inline {
+            remaining - ui.spacing().button_padding.x
+        } else {
+            f32::INFINITY
+        };
+        let input = bidi_view::field(ui, value, |edit| edit.desired_width(field_width));
+        let entered = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if !inline {
+            ui.end_row();
+        }
+        let picker = controls::secondary_button(ui, PICKER_LABEL, true);
+        picker.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                ui.is_enabled(),
+                format!("Choose {label}"),
+            )
+        });
+        egui::Popup::menu(&picker).style(ux::menu_style).show(|ui| {
+            ui.set_width(width.min(320.0));
+            if ui.button("HEAD").clicked() {
+                *value = "HEAD".into();
+                ui.close();
+            }
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for branch in &snapshot.branches {
+                        if ui
+                            .add(
+                                egui::Button::selectable(*value == branch.reference, &branch.name)
+                                    .truncate(),
+                            )
+                            .on_hover_text(&branch.reference)
+                            .clicked()
+                        {
+                            *value = branch.reference.clone();
+                            ui.close();
                         }
-                    });
-            });
-            picker
-                .response
-                .on_hover_text(format!("Choose {label} revision"))
-                .widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::Button,
-                        ui.is_enabled(),
-                        format!("Choose {label} revision"),
-                    )
+                    }
                 });
         });
-    });
-    entered
+        entered
+    })
+    .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::markdown_tests::text_rect;
+
+    #[test]
+    fn revision_picker_stays_visible_at_large_type_in_a_narrow_sidebar() {
+        for (width, inline) in [(212.0, false), (380.0, true)] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 360.0),
+                )),
+                ..Default::default()
+            };
+            let mut bounds = egui::Rect::NOTHING;
+            let mut value = format!("refs/heads/{}", "long-branch-".repeat(12));
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Panel::left("test-revision-picker")
+                    .exact_size(width)
+                    .show(ui, |ui| {
+                        for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                            ui.style_mut()
+                                .text_styles
+                                .insert(style, FontId::proportional(20.0));
+                        }
+                        bounds = ui.max_rect();
+                        revision_input(ui, "Base", &mut value, &Snapshot::default());
+                    });
+            });
+            output.textures_delta.clear();
+            let picker = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    text_rect(&shape.shape, "Choose revision")
+                        .filter(|text| shape.clip_rect.contains_rect(*text))
+                })
+                .expect("revision picker label is fully visible");
+            assert!(bounds.contains_rect(picker));
+            assert_eq!(picker.left() > bounds.center().x, inline);
+        }
+    }
 }

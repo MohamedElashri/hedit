@@ -154,7 +154,11 @@ fn collect(source: &Source, trust: &GitTrust, cancel: Arc<AtomicBool>) -> Page {
     }
     if !source.git_available {
         page.issues
-            .push("Connect to the trusted SSH workspace to show Git history.".into());
+            .push(if hedit_core::backend::is_remote(&source.path) {
+                "Connect to the trusted SSH workspace to show Git history.".into()
+            } else {
+                "Enable Automatic local Git in Settings to show Git history.".into()
+            });
     } else if let Some(parent) = source.path.parent() {
         let git = trust.runner(cancel);
         if let Some((root, path)) = git.discover(parent).ok().and_then(|root| {
@@ -169,7 +173,7 @@ fn collect(source: &Source, trust: &GitTrust, cancel: Arc<AtomicBool>) -> Page {
                 }
             } else {
                 page.issues
-                    .push("Trust this repository in Source Control to show Git history.".into());
+                    .push("Open this repository in Source Control to show Git history.".into());
             }
             page.repository = Some((root, permitted));
         }
@@ -289,46 +293,17 @@ impl HeditApp {
             panel.exact_size(ux::scm_row_height(ui))
         };
         panel.show(ui, |ui| {
-            ux::scm_row(ui, |ui| {
-                let icon = if expanded {
-                    hedit::icons::Icon::ChevronDown
-                } else {
-                    hedit::icons::Icon::ChevronRight
-                };
-                let size = egui::Vec2::splat(12.0);
-                let texture = icon.texture(ui.ctx(), size.x);
-                if ui
-                    .add(
-                        egui::Button::image_and_text(
-                            egui::Image::new((texture.id(), size)).tint(self.theme.muted.color()),
-                            RichText::new("Timeline").small().strong(),
-                        )
-                        .small()
-                        .frame(false),
-                    )
-                    .clicked()
-                {
-                    self.explorer.timeline.expanded = !expanded;
-                    if expanded {
-                        self.explorer.timeline.invalidate();
-                    }
-                    ui.ctx().request_repaint();
-                }
+            let (toggle, refresh) = timeline_header(ui, expanded, self.theme.muted.color());
+            if toggle.clicked() {
+                self.explorer.timeline.expanded = !expanded;
                 if expanded {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let refresh = ux::scm_icon_action(
-                            ui,
-                            ux::SCM_INLINE_ACTION_SIZE,
-                            hedit::icons::Icon::Refresh,
-                            "Refresh Timeline",
-                            true,
-                        );
-                        if refresh.clicked() {
-                            self.explorer.timeline.invalidate();
-                        }
-                    });
+                    self.explorer.timeline.invalidate();
                 }
-            });
+                ui.ctx().request_repaint();
+            }
+            if refresh.is_some_and(|action| action.clicked()) {
+                self.explorer.timeline.invalidate();
+            }
             if expanded && self.explorer.timeline.expanded {
                 self.timeline_contents(ui);
             }
@@ -336,6 +311,7 @@ impl HeditApp {
     }
 
     fn timeline_contents(&mut self, ui: &mut egui::Ui) {
+        ux::flat_actions(ui);
         let active = self.active();
         let Some(path) = active.page.info.path.as_ref().map(PathBuf::from) else {
             let state = &mut self.explorer.timeline;
@@ -345,10 +321,14 @@ impl HeditApp {
             ui.label("Open a file to see its Timeline.");
             return;
         };
-        let git_available = self.workspace.remote.as_ref().is_none_or(|remote| {
-            let (connected, trusted, _, _) = remote.status();
-            connected && trusted
-        });
+        let git_available =
+            self.workspace
+                .remote
+                .as_ref()
+                .map_or(self.settings.automatic_local_git, |remote| {
+                    let (connected, trusted, _, _) = remote.status();
+                    connected && trusted
+                });
         let saved_revision = (!active.page.info.dirty).then_some(active.page.info.revision);
         let compare_saved = !active.follow && !active.page.info.paged;
         let source = Source {
@@ -427,16 +407,19 @@ impl HeditApp {
                         Entry::Saved(_) => {
                             let label = format!("Saved version {version_number} - {when}");
                             version_number -= 1;
-                            (
-                                ready && compare_saved,
-                                label,
-                                "Compare this saved version with the editor".into(),
-                            )
+                            let detail =
+                                format!("{label}\nCompare this saved version with the editor");
+                            (ready && compare_saved, label, detail)
                         }
                     };
                     let row = ui.add_enabled(enabled, egui::Button::new(label).small().truncate());
                     controls::focus_outline(ui, &row);
-                    if row.on_hover_text(detail).clicked() {
+                    let row = if enabled {
+                        row.on_hover_text(detail)
+                    } else {
+                        row.on_disabled_hover_text(detail)
+                    };
+                    if row.clicked() {
                         picked = Some(entry.clone());
                     }
                 }
@@ -482,9 +465,64 @@ impl HeditApp {
     }
 }
 
+fn timeline_header(
+    ui: &mut egui::Ui,
+    expanded: bool,
+    color: egui::Color32,
+) -> (egui::Response, Option<egui::Response>) {
+    egui::Sides::new()
+        .height(ux::scm_row_height(ui))
+        .shrink_left()
+        .truncate()
+        .show(
+            ui,
+            |ui| ux::section_toggle(ui, "Timeline", "Timeline", expanded, true, color),
+            |ui| {
+                expanded.then(|| {
+                    ux::scm_icon_action(
+                        ui,
+                        ux::scm_inline_action_size(ui),
+                        hedit::icons::Icon::Refresh,
+                        "Refresh Timeline",
+                        true,
+                    )
+                })
+            },
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_timeline_header_keeps_toggle_and_refresh_reachable() {
+        let ctx = egui::Context::default();
+        hedit::ui_style::apply(&ctx, 20.0, hedit::ui_style::Density::Comfortable);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(104.0, 100.0));
+        for expanded in [false, true] {
+            let _ = crate::app::tests::run_pass(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        let (toggle, refresh) = timeline_header(ui, expanded, egui::Color32::WHITE);
+                        assert!(screen.expand(1.0).contains_rect(toggle.interact_rect));
+                        assert!(toggle.interact_rect.is_positive());
+                        assert_eq!(refresh.is_some(), expanded);
+                        if let Some(refresh) = refresh {
+                            assert!(screen.expand(1.0).contains_rect(refresh.interact_rect));
+                            assert!(refresh.interact_rect.is_positive());
+                            assert!(toggle.interact_rect.right() <= refresh.interact_rect.left());
+                        }
+                    });
+                },
+            );
+        }
+    }
 
     #[test]
     fn timeline_combines_saves_with_trusted_commits_across_a_rename() {

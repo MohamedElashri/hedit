@@ -131,12 +131,17 @@ impl ReviewTabs {
             .any(|tab| tab.root == root && tab.selection == *selection)
     }
 
-    pub(super) fn follow_preview(&mut self, selection: &Selection) {
+    pub(super) fn follow_preview(&mut self, selection: Option<&Selection>) {
         if let Some(tab) = self
             .preview
             .as_mut()
             .filter(|tab| Some(&**tab) == self.active.as_ref())
         {
+            let Some(selection) = selection else {
+                self.preview = None;
+                self.active = None;
+                return;
+            };
             tab.selection = selection.clone();
             if self.pinned.contains(tab) || self.kept.contains(tab) {
                 self.active = self.preview.take();
@@ -273,24 +278,26 @@ impl HeditApp {
                     location.display().to_string()
                 };
                 let response = response.on_hover_text(hint);
-                response.context_menu(|ui| {
-                    if preview && ui.button("Keep Open").clicked() {
-                        action = Some(Action::Keep(tab.clone()));
-                        ui.close();
-                    }
-                    if !pinned && ui.button("Pin Diff").clicked() {
-                        action = Some(Action::Pin(tab.clone()));
-                        ui.close();
-                    }
-                    if pinned && ui.button("Unpin Diff").clicked() {
-                        action = Some(Action::Unpin(tab.clone()));
-                        ui.close();
-                    }
-                    if ui.button("Close Diff").clicked() {
-                        action = Some(Action::Close(tab.clone()));
-                        ui.close();
-                    }
-                });
+                egui::Popup::context_menu(&response)
+                    .style(ux::menu_style)
+                    .show(|ui| {
+                        if preview && ui.button("Keep Open").clicked() {
+                            action = Some(Action::Keep(tab.clone()));
+                            ui.close();
+                        }
+                        if !pinned && ui.button("Pin Diff").clicked() {
+                            action = Some(Action::Pin(tab.clone()));
+                            ui.close();
+                        }
+                        if pinned && ui.button("Unpin Diff").clicked() {
+                            action = Some(Action::Unpin(tab.clone()));
+                            ui.close();
+                        }
+                        if ui.button("Close Diff").clicked() {
+                            action = Some(Action::Close(tab.clone()));
+                            ui.close();
+                        }
+                    });
                 if response.double_clicked() && preview {
                     action = Some(Action::Keep(tab.clone()));
                 } else if response.clicked() {

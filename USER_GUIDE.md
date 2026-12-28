@@ -579,12 +579,14 @@ Leave the keys out or use `null` to follow the app appearance.
 
 ## Source Control
 
-Open **Source Control** with **Ctrl+Shift+G**. Hedit uses Git 2.30+ and your
-configured credentials, signing, and hooks. **Trust Git Repository** allows
-status, diffs, and badges and may run repository-configured programs. Use
-**Trust for This Window** for temporary access or **More Actions → Revoke
-Git Trust** to remove a saved approval. Approval persists across restarts.
-Replacing the repository or Git directory requires approval again.
+Open **Source Control** with **Ctrl+Shift+G**. Enable **Automatic local Git** in
+**User Settings** to use Git across local repositories. The setting is off by
+default. With it on, Hedit uses Git 2.30+ and your configured credentials,
+signing, and hooks. Even background status and badge refreshes can run programs
+configured by a repository. SSH Git follows the SSH workspace's execution trust.
+Switch between **Changes**, **History**, **Branches**, and **Stashes** from the
+sidebar. On a narrow sidebar, use the **View** menu above the commit controls.
+Git progress, errors, and output appear at the bottom of the active Source Control pane.
 
 ```text
 Changes  ── stage ──▶  Staged Changes  ── commit ──▶  History
@@ -594,16 +596,16 @@ Changes  ── stage ──▶  Staged Changes  ── commit ──▶  Histor
 | Task | Where |
 | --- | --- |
 | Preview or keep a diff | Click a file to preview it. Double-click to keep it. **Pin Diff** protects the tab from bulk close. |
-| Stage files, hunks, or lines | Use plus/minus, drag files between lists, or stage from a diff. Ctrl-click selects multiple files, Shift-click selects a range. Filtered bulk actions use matching files. |
-| Read a diff | Choose **Inline** or **Side by Side**, step through hunks, or open the Accessible Diff Viewer with **F7**. **Edit beside diff** opens the working file. |
+| Stage files, hunks, or lines | Use **Stage all** or **Unstage all** for a group, or the plus and minus on individual files. You can also drag files between groups or stage from a diff. Ctrl-click selects multiple files, Shift-click selects a range, and **Stage matches** stages the filtered files. |
+| Read a diff | Choose **Inline** or **Side by Side**, step through hunks, or open the Accessible Diff Viewer with **F7**. Use **File tools > Edit beside diff** to open the working file next to the review. |
 | Commit | Enter a message and choose **Commit** or **Ctrl+Enter**. Leave it empty for the full editor. The arrow shows amend, push, and sync options. |
-| Branches or worktrees | Use the status-bar branch selector or **More Actions → Branch**. Local worktrees require Git 2.36+. |
-| Publish, fetch, or sync | Use the status bar or **More Actions**. Sync pulls with fast-forward only, then pushes. Use **Reconcile with upstream** to choose merge or rebase. |
+| Branches or worktrees | Open **Branches** to switch, track, or manage branches. If a branch is checked out in another local worktree, use **Open** beside it to open that worktree. You can also switch branches from the status bar. Local worktrees require Git 2.36+. |
+| Publish, fetch, or sync | Use the status bar or **More Actions**. To fetch from one remote, open **Branches** and choose **Fetch** beside its name under **Remotes**. Sync pulls with fast-forward only, then pushes. Use **Reconcile with upstream** to choose merge or rebase. |
 | Review history | Expand a commit in **Source Control Graph** for file diffs. **Open Commit Details** opens the full commit. Explorer **Timeline** shows file history. |
 | Stash | Use **Stash options**. **Apply** keeps the stash. **Pop** removes it after successful application. |
-| Discard or undo | **Discard Changes** starts on Cancel and backs up the affected text. **Undo Last Commit** leaves the changes staged. |
+| Discard or undo | Choose the **Discard Changes** undo-arrow icon on a tracked file under **Unstaged Changes** or in its review. The confirmation starts on Cancel. Confirming backs up the working version before restoring it from the index. **Undo Last Commit** leaves the changes staged. |
 | Change repositories | Use **More Actions** to open or clone. Expand **Repositories** to switch between attached projects. |
-| Close a repository | Choose **Close Repository** in Source Control's **More Actions** menu. The folder and file tabs stay open. Reopen the repository from the same menu or open its folder again. |
+| Close a repository | Choose **Close Repository** in Source Control's **More Actions** menu. The repository stays closed after restarting hedit. The folder and file tabs stay open. Reopen the repository from the same menu or open its folder again. |
 
 <!-- docs-screenshot docs/images/git.png | Source Control with a syntax-colored file diff -->
 

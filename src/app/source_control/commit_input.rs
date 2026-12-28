@@ -269,7 +269,7 @@ impl HeditApp {
         ui.horizontal(|ui| {
             ui.strong("Commit Message");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                commit = controls::primary_button(ui, &self.theme, "Commit", ready).clicked();
+                commit = ux::primary_button(ui, "Commit", ready).clicked();
                 cancel = controls::secondary_button(ui, "Cancel", true).clicked();
             });
         });
