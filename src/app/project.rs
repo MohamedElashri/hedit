@@ -338,17 +338,14 @@ impl HeditApp {
             {
                 self.refresh_folder();
             }
-            if controls::close_button(
-                ui,
-                &format!(
-                    "Hide folder sidebar · {}",
-                    self.shortcut_text(Command::FolderSidebar)
-                ),
-            )
-            .clicked()
-            {
+            let close = if self.workspace.folders.is_empty() {
+                "Hide folder sidebar"
+            } else {
+                Command::CloseFolder.label()
+            };
+            if controls::close_button(ui, close).clicked() {
                 self.settings.show_folders = false;
-                self.sync_folder_view();
+                self.close_folder();
             }
         });
         if !self.settings.show_folders {
