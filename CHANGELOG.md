@@ -2,15 +2,6 @@
 
 ## [Unreleased]
 
-### Changed
-
-- Remove the top-right Save button. Save from the File menu or with the keyboard shortcut.
-
-### Fixed
-
-- Keep the editor caret and Explorer file list steady during saves.
-- Avoid rebuilding workspace watches after saves that leave the folder structure intact.
-
 ## [0.9.1] - 2026-12-27
 
 ### Changed
