@@ -3172,6 +3172,91 @@ fn background_refresh_keeps_navigation_live_and_repository_actions_disabled() {
 }
 
 #[test]
+fn status_bar_loads_git_summary_and_upgrades_for_review() {
+    let (_directory, ctx, mut app, git) = fixture_untrusted();
+    let root = app.source_control.root.clone().unwrap();
+    git.command(&root, &["branch", "feature/status"]).unwrap();
+    git.command(&root, &["stash", "push", "-m", "Review-only stash"])
+        .unwrap();
+    std::fs::write(root.join("main.rs"), "Current working tree edit\n").unwrap();
+    git.command(&root, &["remote", "add", "origin", "unused-remote"])
+        .unwrap();
+    git.command(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+        .unwrap();
+    git.command(&root, &["branch", "--set-upstream-to=origin/main", "main"])
+        .unwrap();
+
+    app.leave_review();
+    app.sidebar = workbench_navigation::Sidebar::Files;
+    app.settings.show_status_bar = true;
+    app.trust_git_repository(&ctx);
+    finish_git(&ctx, &mut app);
+
+    let snapshot = app.source_control.snapshot.as_ref().unwrap();
+    assert!(app.source_control.snapshot_is_summary);
+    assert_eq!(snapshot.branch, "main");
+    assert_eq!(snapshot.upstream, "origin/main");
+    assert_eq!(snapshot.push_remote, "origin");
+    assert_eq!(snapshot.files.len(), 1);
+    assert!(snapshot.commits.is_empty() && snapshot.graph.is_empty());
+    assert!(snapshot.stashes.is_empty() && snapshot.worktrees.is_empty());
+
+    app.source_control.last_refresh = Instant::now() - Duration::from_secs(16);
+    app.poll_source_control(&ctx);
+    assert!(
+        app.source_control.pending,
+        "status-only refresh did not start"
+    );
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot_is_summary);
+    assert!(app
+        .source_control
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .commits
+        .is_empty());
+
+    click_label(&ctx, &mut app, "main");
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(visible(&output, "Find a branch…"));
+    assert!(visible(&output, "feature/status"));
+    assert!(visible(&output, "origin/main"));
+    assert!(app.source_control.snapshot_is_summary);
+
+    app.activate_review();
+    finish_git(&ctx, &mut app);
+    let snapshot = app.source_control.snapshot.as_ref().unwrap();
+    assert!(!app.source_control.snapshot_is_summary);
+    assert_eq!(snapshot.commits[0].subject, "Read project notes");
+    assert!(snapshot.stashes[0].subject.contains("Review-only stash"));
+}
+
+#[test]
+fn hidden_git_diff_survives_status_only_refresh() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    let selection = Selection {
+        path: "main.rs".into(),
+        original: None,
+        kind: DiffKind::Working,
+    };
+    app.source_control.select(&ctx, selection.clone());
+    finish_git(&ctx, &mut app);
+    let diff = app.source_control.diff.clone().unwrap();
+    app.leave_review();
+    app.sidebar = workbench_navigation::Sidebar::Files;
+    app.settings.show_status_bar = true;
+    app.source_control.last_refresh = Instant::now() - Duration::from_secs(16);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.snapshot_is_summary);
+    assert_eq!(app.source_control.selection.as_ref(), Some(&selection));
+    assert!(Arc::ptr_eq(
+        app.source_control.diff.as_ref().unwrap(),
+        &diff
+    ));
+}
+
+#[test]
 fn compact_branch_picker_switches_branches_and_keeps_common_actions_discoverable() {
     let (_directory, ctx, mut app, git) = fixture();
     let root = app.source_control.root.clone().unwrap();
