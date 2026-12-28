@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-28
+
 ### Changed
 
 - Add direct Source Control navigation for Changes, History, Branches, and Stashes, with a compact view menu at narrow widths.
