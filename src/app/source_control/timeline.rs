@@ -385,6 +385,7 @@ impl HeditApp {
                         &state.removed_folders,
                         &state.explicit_roots,
                         &state.discovered_roots,
+                        &state.closed_roots,
                     )
             });
         let mut picked = None;
