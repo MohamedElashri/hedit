@@ -216,6 +216,42 @@ fn advanced_find_replace_all_and_editorconfig_save_keep_backend_and_undo_togethe
 }
 
 #[test]
+fn identical_advanced_replacement_preserves_clean_documents_and_revisions() {
+    let directory = tempfile::tempdir().unwrap();
+    let cases = [
+        ("small.txt", "needle\n".to_owned(), false),
+        (
+            "paged.txt",
+            format!("needle\n{}", "long filler line\n".repeat(130_000)),
+            true,
+        ),
+    ];
+    for (name, text, paged) in cases {
+        let path = directory.path().join(name);
+        std::fs::write(&path, &text).unwrap();
+        let (mut workspace, _) =
+            Workspace::restore(directory.path().join(format!("{name}-session"))).unwrap();
+        let mut document = Document::open(workspace.editor.id(), &path).unwrap();
+        let page = document.page(0).unwrap();
+        let revision = page.info.revision;
+        let shown = page.text.clone();
+        assert_eq!(page.info.paged, paged);
+        assert!(!page.info.dirty);
+        workspace.add(document, page).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = HeditApp::from_context(&ctx, None, workspace, vec![], vec![]);
+        app.query = "needle".into();
+        app.replacement = "needle".into();
+        app.replace_advanced(true);
+        assert_eq!(app.active().page.text, shown);
+        assert!(!app.active().page.info.dirty);
+        assert_eq!(app.active().page.info.revision, revision);
+        assert_eq!(app.error.is_some(), paged);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+}
+
+#[test]
 fn editorconfig_can_remove_final_newlines_on_save() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(

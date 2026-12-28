@@ -88,7 +88,6 @@ impl Tasks {
                 }
                 | Call::File {
                     query: FsQuery::List
-                        | FsQuery::QuickOpen { .. }
                         | FsQuery::Entry
                         | FsQuery::Read { .. }
                         | FsQuery::SourceSnapshot

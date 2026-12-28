@@ -1965,7 +1965,6 @@ dependencies = [
  "eframe",
  "egui_commonmark",
  "egui_extras",
- "encoding_rs",
  "getrandom 0.4.4",
  "hedit-broker",
  "hedit-core",

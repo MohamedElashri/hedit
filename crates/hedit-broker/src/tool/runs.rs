@@ -350,18 +350,6 @@ impl Runs {
         })
     }
 
-    /// The caller supplies the pinned, user-authorized snapshot. This path
-    /// makes a bounded binary projection, without opening a source path.
-    pub fn prepare_viewer(
-        self: &Arc<Self>,
-        image: Image,
-        snapshot: File,
-        cancel: &AtomicBool,
-        deadline: Instant,
-    ) -> io::Result<ViewerRun> {
-        self.prepare_viewer_checked(image, snapshot, cancel, deadline, || Ok(()))
-    }
-
     pub fn prepare_selected_viewer(
         self: &Arc<Self>,
         image: Image,

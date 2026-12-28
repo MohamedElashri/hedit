@@ -61,13 +61,6 @@ pub fn command_for_pinned_file(path: &Path, file: &File) -> std::process::Comman
     Command::new(path)
 }
 
-/// Open or create an append-only regular file without following a final symlink.
-pub fn open_append_regular_nofollow(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.append(true).create(true);
-    open_private_regular(path, &mut options)
-}
-
 /// Open a session lock for exclusive locking, creating it only if requested.
 pub fn open_regular_lock(path: &Path, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
