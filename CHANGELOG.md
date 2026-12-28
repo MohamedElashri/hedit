@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep removed Explorer repositories detached when Git discovery finishes late. Use Close Repository in Source Control to detach a repository while keeping its folder and files open.
+
 ## [0.9.1] - 2026-12-27
 
 ### Changed

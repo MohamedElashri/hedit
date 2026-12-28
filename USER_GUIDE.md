@@ -603,6 +603,7 @@ Changes  ── stage ──▶  Staged Changes  ── commit ──▶  Histor
 | Stash | Use **Stash options**. **Apply** keeps the stash. **Pop** removes it after successful application. |
 | Discard or undo | **Discard Changes** starts on Cancel and backs up the affected text. **Undo Last Commit** leaves the changes staged. |
 | Change repositories | Use **More Actions** to open or clone. Expand **Repositories** to switch between attached projects. |
+| Close a repository | Choose **Close Repository** in Source Control's **More Actions** menu. The folder and file tabs stay open. Reopen the repository from the same menu or open its folder again. |
 
 <!-- docs-screenshot docs/images/git.png | Source Control with a syntax-colored file diff -->
 
