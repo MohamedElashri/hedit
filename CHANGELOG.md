@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-28
+
 ### Fixed
 
 - Close open folders and their Git repositories when clicking the X in the Files sidebar.
