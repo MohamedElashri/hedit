@@ -304,17 +304,23 @@ impl LayoutCache {
             self.entry = Some(entry);
             return galley;
         }
-        let runs = if let Some(custom) = &self.custom {
-            self.entry
-                .as_ref()
-                .filter(|entry| {
-                    custom_matches(entry) && entry.galley.job.text == text && entry.theme == *theme
-                })
-                .and_then(|entry| entry.runs.clone())
-                .or_else(|| Some(Arc::new(custom.highlight(text, theme))))
-        } else {
-            self.grammar_runs(ui.ctx(), text, language, theme)
-        };
+        // A retained layout already owns the completed syntax colors. Reuse
+        // them even when the pane's parser last highlighted a different tab.
+        // Lexer-only layouts still check for a completed background highlight.
+        let runs = self
+            .entry
+            .as_ref()
+            .filter(|entry| {
+                entry.language == language
+                    && entry.theme == *theme
+                    && custom_matches(entry)
+                    && entry.galley.job.text == text
+            })
+            .and_then(|entry| entry.runs.clone())
+            .or_else(|| match &self.custom {
+                Some(custom) => Some(Arc::new(custom.highlight(text, theme))),
+                None => self.grammar_runs(ui.ctx(), text, language, theme),
+            });
         let pixels_per_point = ui.ctx().pixels_per_point();
         // egui can recreate the font atlas when fonts change or it fills up.
         // A galley's texture coordinates belong to that particular atlas.
@@ -588,6 +594,39 @@ mod tests {
                 assert!(!cache.inactive.iter().any(|(key, _)| key.0 == 1));
             });
         });
+    }
+
+    #[test]
+    fn warm_rust_tabs_reuse_completed_grammar_and_layout_across_frames() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let font = Font {
+            size: 14.0,
+            line_height: None,
+        };
+        let first = "fn first() { let number = 1; }\n".repeat(900);
+        let second = "fn second() { let name = \"example\"; }\n".repeat(900);
+        let mut cache = LayoutCache::default();
+        let mut render = |key, text: &str| {
+            cache.activate((key, 0));
+            let _ = crate::app::tests::run_pass(&ctx, Default::default(), |ctx| {
+                egui::CentralPanel::default().show_in_context(ctx, |ui| {
+                    cache.layout(ui, text, Language::Rust, font, 800.0, &theme);
+                });
+            });
+            let entry = cache.entry.as_ref().unwrap();
+            assert!(entry.runs.is_some());
+            Arc::clone(entry)
+        };
+        let original_first = render(1, &first);
+        let original_second = render(2, &second);
+        assert!(Arc::ptr_eq(&original_first, &render(1, &first)));
+        assert!(Arc::ptr_eq(&original_second, &render(2, &second)));
+
+        let edited = first.replacen("number", "value", 1);
+        let entry = render(1, &edited);
+        assert!(!Arc::ptr_eq(&original_first, &entry));
+        assert_eq!(entry.galley.job.text, edited);
     }
 
     #[test]
