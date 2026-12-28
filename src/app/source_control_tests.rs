@@ -4628,6 +4628,45 @@ fn stage_and_commit_respects_the_filter_and_rechecks_the_confirmation() {
 }
 
 #[test]
+fn closing_folders_from_explorer_clears_source_control_and_keeps_unsaved_text() {
+    let (_directory, ctx, mut app, _git) = fixture();
+    let root = app.source_control.root.clone().unwrap();
+    let file = root.join("main.rs");
+    app.open(&ctx, Some(file.clone()));
+    finish_app_job(&mut app, &ctx);
+    let active = app.workspace.active;
+    let before = app.active().page.text.clone();
+    app.workspace.open[active]
+        .page
+        .text
+        .push_str("// unsaved\n");
+    app.workspace.edit(active, &before).unwrap();
+    app.execute(&ctx, Command::FocusExplorer);
+    ctx.enable_accesskit();
+
+    let output = frame(&ctx, &mut app, vec![]);
+    let bounds = accessible_node(&output, "Close all folders")
+        .bounds()
+        .unwrap();
+    let position = egui::pos2(
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    );
+    click_at(&ctx, &mut app, position, egui::vec2(1280.0, 820.0));
+
+    assert!(!app.settings.show_folders);
+    assert!(app.workspace.folders.is_empty());
+    app.show_git_sidebar(&ctx);
+    finish_git(&ctx, &mut app);
+    assert!(app.source_control.root.is_none());
+    assert!(app.source_control.repos.is_empty());
+    assert!(app.source_control.snapshot.is_none());
+    assert_eq!(app.active().page.info.path.as_deref(), file.to_str());
+    assert!(app.active().page.info.dirty);
+    assert!(app.active().page.text.ends_with("// unsaved\n"));
+}
+
+#[test]
 fn closing_the_workspace_folder_removes_scm_even_with_an_open_file_and_a_pending_refresh() {
     let (_directory, ctx, mut app, _git) = fixture();
     let root = app.source_control.root.clone().unwrap();
