@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-28
+
 ### Fixed
 
 - Close a Git repository when its root folder is removed from Explorer, even if a subfolder stays open.
