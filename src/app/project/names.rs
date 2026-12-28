@@ -555,36 +555,34 @@ mod tests {
     #[test]
     fn multiple_roots_search_all_folders_and_distinguish_duplicate_names() {
         let directory = tempfile::tempdir().unwrap();
-        let roots: Vec<_> = ["client/project", "server/project"]
-            .iter()
-            .map(|name| directory.path().join(name))
+        let roots: Vec<_> = ["client", "server"]
+            .into_iter()
+            .map(|name| {
+                let root = directory.path().join(name).join("project");
+                let source = root.join("src");
+                std::fs::create_dir_all(&source).unwrap();
+                std::fs::write(source.join("main.rs"), "").unwrap();
+                root.canonicalize().unwrap()
+            })
             .collect();
-        for root in &roots {
-            std::fs::create_dir_all(root.join("src")).unwrap();
-            std::fs::write(root.join("src/main.rs"), "").unwrap();
-        }
         let mut names = Names::default();
         let results = wait(&mut names, &roots, "srcmain");
         assert_eq!(results.entries.len(), 2);
         assert_ne!(results.entries[0].name, results.entries[1].name);
-        assert!(results
-            .entries
-            .iter()
-            .any(|e| Path::new(&e.name).ends_with("client/project/src/main.rs")));
-        assert!(results
-            .entries
-            .iter()
-            .any(|e| Path::new(&e.name).ends_with("server/project/src/main.rs")));
-        // Search the displayed absolute label: temporary paths can have different
-        // canonical spellings on Windows, and short queries can match random letters.
-        let query = &results
-            .entries
-            .iter()
-            .find(|entry| Path::new(&entry.name).ends_with("server/project/src/main.rs"))
-            .unwrap()
-            .name;
-        let filtered = wait(&mut names, &roots, query);
+        // Duplicate root names use absolute display labels. The catalogue adds
+        // forward slashes to labels, even for verbatim Windows source paths.
+        for root in &roots {
+            let label = format!("{}/src/main.rs", root.display());
+            let path = root.join("src").join("main.rs");
+            assert!(results
+                .entries
+                .iter()
+                .any(|entry| entry.name == label && Path::new(&entry.path) == path));
+        }
+        let query = format!("{}/src/main.rs", roots[1].display());
+        let filtered = wait(&mut names, &roots, &query);
         assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].name, query);
         let mut with_missing = roots.clone();
         with_missing.push(directory.path().join("missing"));
         let results = wait(&mut names, &with_missing, "main");
