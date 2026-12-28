@@ -1,8 +1,12 @@
 //! Bounded native watches. The UI receives a coalesced signal, never a queue of paths.
 use super::*;
 use notify::{event::ModifyKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::{BTreeSet, HashSet};
 use std::sync::{atomic::AtomicU64, mpsc::SyncSender, Mutex};
+use std::{
+    collections::{BTreeSet, HashSet},
+    ops::Bound::{Included, Unbounded},
+    path::Path,
+};
 
 const MAX_DIRECTORIES: usize = 1024;
 const MAX_PATH_BYTES: usize = 1024 * 1024;
@@ -10,6 +14,7 @@ const MAX_SCAN: Duration = Duration::from_secs(2);
 const SETTLE: Duration = Duration::from_millis(180);
 const MAX_DELAY: Duration = Duration::from_secs(1);
 const RESCAN_DELAY: Duration = Duration::from_secs(1);
+const MAX_TOPOLOGY_PATHS: usize = 64;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Configuration {
@@ -92,7 +97,6 @@ impl Configuration {
 struct Signals {
     epoch: AtomicU64,
     events: AtomicU64,
-    topology: AtomicBool,
     catalogue: AtomicBool,
     awake: AtomicBool,
     stop: AtomicBool,
@@ -105,10 +109,70 @@ impl Signals {
         }
     }
 }
+
+fn settle_delay(first: Instant, last: Instant, now: Instant) -> Duration {
+    SETTLE
+        .saturating_sub(now.saturating_duration_since(last))
+        .min(MAX_DELAY.saturating_sub(now.saturating_duration_since(first)))
+}
+
+#[derive(Default)]
+struct TopologyChanges {
+    pending: Option<(Instant, Instant)>,
+    paths: BTreeSet<PathBuf>,
+    rescan: bool,
+}
+
+impl TopologyChanges {
+    fn record(&mut self, paths: &[PathBuf], now: Instant) {
+        self.pending.get_or_insert((now, now)).1 = now;
+        if self.rescan {
+            return;
+        }
+        for path in paths {
+            self.paths.insert(path.clone());
+            if self.paths.len() > MAX_TOPOLOGY_PATHS {
+                break;
+            }
+        }
+        if paths.is_empty() || self.paths.len() > MAX_TOPOLOGY_PATHS {
+            self.rescan = true;
+            self.paths.clear();
+        }
+    }
+
+    fn delay(&self, now: Instant, last_scan: Instant) -> Option<Duration> {
+        self.pending.map(|(first, last)| {
+            settle_delay(first, last, now)
+                .max(RESCAN_DELAY.saturating_sub(now.saturating_duration_since(last_scan)))
+        })
+    }
+
+    fn needs_scan(&self, watched: &BTreeSet<PathBuf>, limited: bool) -> bool {
+        self.rescan
+            || self.paths.iter().any(|path| {
+                if watched
+                    .range::<Path, _>((Included(path.as_path()), Unbounded))
+                    .next()
+                    .is_some_and(|directory| directory.starts_with(path))
+                {
+                    return true;
+                }
+                // A regular file or a staging directory gone by now does not
+                // change which directories need watches when coverage is complete.
+                match std::fs::symlink_metadata(path) {
+                    Ok(metadata) => metadata.is_dir(),
+                    Err(error) => limited || error.kind() != std::io::ErrorKind::NotFound,
+                }
+            })
+    }
+}
+
 #[derive(Default)]
 struct Mailbox {
     request: (u64, Configuration),
     status: Option<(u64, String)>,
+    topology: TopologyChanges,
 }
 struct Worker {
     tx: SyncSender<()>,
@@ -159,9 +223,7 @@ impl State {
         let Some((first, last)) = self.pending else {
             return false;
         };
-        let due = SETTLE
-            .saturating_sub(now.saturating_duration_since(last))
-            .min(MAX_DELAY.saturating_sub(now.saturating_duration_since(first)));
+        let due = settle_delay(first, last, now);
         if !due.is_zero() {
             ctx.request_repaint_after(due);
             return false;
@@ -209,11 +271,11 @@ impl State {
         }
         let worker = self.worker.as_ref().unwrap();
         worker.signals.epoch.store(self.epoch, Ordering::Release);
-        worker
-            .mailbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .request = (self.epoch, configuration.clone());
+        {
+            let mut mailbox = worker.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            mailbox.request = (self.epoch, configuration.clone());
+            mailbox.topology = TopologyChanges::default();
+        }
         let _ = worker.tx.try_send(());
         self.configuration = Some(configuration);
         self.status = "Starting automatic refresh…".into();
@@ -324,37 +386,46 @@ fn run(
     let mut active: Option<RecommendedWatcher> = None;
     let mut epoch = 0;
     let mut last_scan = Instant::now() - RESCAN_DELAY;
+    let mut watched = BTreeSet::new();
+    let mut limited = false;
     loop {
-        let wait = if signals.topology.load(Ordering::Acquire) {
-            rx.recv_timeout(RESCAN_DELAY.saturating_sub(last_scan.elapsed()))
-                .map(|_| ())
-                .or_else(|e| {
-                    if matches!(e, mpsc::RecvTimeoutError::Timeout) {
-                        Ok(())
-                    } else {
-                        Err(e)
-                    }
-                })
+        let delay = {
+            let mailbox = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            if mailbox.request.0 != epoch {
+                Some(Duration::ZERO)
+            } else {
+                mailbox.topology.delay(Instant::now(), last_scan)
+            }
+        };
+        let wait = if let Some(delay) = delay {
+            rx.recv_timeout(delay).map(|_| ()).or_else(|e| {
+                if matches!(e, mpsc::RecvTimeoutError::Timeout) {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            })
         } else {
             rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         };
         if wait.is_err() || signals.stop.load(Ordering::Acquire) {
             break;
         }
-        let (wanted, configuration) = mailbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .request
-            .clone();
-        let reconfigure = epoch != wanted;
-        if !reconfigure
-            && (!signals.topology.load(Ordering::Acquire) || last_scan.elapsed() < RESCAN_DELAY)
-        {
+        let (wanted, configuration, changes) = {
+            let mut mailbox = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            if mailbox.request.0 == epoch
+                && mailbox.topology.delay(Instant::now(), last_scan) != Some(Duration::ZERO)
+            {
+                continue;
+            }
+            let (wanted, configuration) = mailbox.request.clone();
+            (wanted, configuration, std::mem::take(&mut mailbox.topology))
+        };
+        if epoch == wanted && !changes.needs_scan(&watched, limited) {
             continue;
         }
         let configuration = configuration.normalized();
         epoch = wanted;
-        signals.topology.store(false, Ordering::Release);
         let current = || {
             !signals.stop.load(Ordering::Acquire) && signals.epoch.load(Ordering::Acquire) == wanted
         };
@@ -362,6 +433,7 @@ fn run(
         let wake = ctx.clone();
         let callback_configuration = configuration.clone();
         let sender = tx.clone();
+        let changes = mailbox.clone();
         let mut next = match RecommendedWatcher::new(
             move |event: notify::Result<Event>| {
                 if signal.epoch.load(Ordering::Acquire) != wanted
@@ -369,8 +441,8 @@ fn run(
                 {
                     return;
                 }
-                let (structural, catalogue) = match event {
-                    Ok(event) if interesting(&event, &callback_configuration) => {
+                let (structural, catalogue): (Option<&[PathBuf]>, bool) = match &event {
+                    Ok(event) if interesting(event, &callback_configuration) => {
                         let needs_rescan = event.need_rescan();
                         let namespace = event.paths.is_empty()
                             || event
@@ -378,25 +450,40 @@ fn run(
                                 .iter()
                                 .any(|path| callback_configuration.namespace_relevant(path));
                         let catalogue = needs_rescan || (topology(event.kind) && namespace);
-                        let structural = needs_rescan
-                            || (topology(event.kind)
-                                && (namespace
-                                    || event.paths.iter().any(|p| {
-                                        callback_configuration
-                                            .metadata
-                                            .iter()
-                                            .any(|m| p == std::path::Path::new(m))
-                                    })));
+                        let structural = if needs_rescan {
+                            Some(&[][..])
+                        } else if topology(event.kind)
+                            && (namespace
+                                || event.paths.iter().any(|p| {
+                                    callback_configuration
+                                        .metadata
+                                        .iter()
+                                        .any(|m| p == Path::new(m))
+                                }))
+                        {
+                            Some(if matches!(event.kind, EventKind::Any | EventKind::Other) {
+                                &[][..]
+                            } else {
+                                &event.paths[..]
+                            })
+                        } else {
+                            None
+                        };
                         (structural, catalogue)
                     }
                     Ok(_) => return,
-                    Err(_) => (true, true),
+                    Err(_) => (Some(&[]), true),
                 };
                 if catalogue {
                     signal.catalogue.store(true, Ordering::Release);
                 }
-                if structural {
-                    signal.topology.store(true, Ordering::Release);
+                if let Some(paths) = structural {
+                    let mut mailbox = changes.lock().unwrap_or_else(|e| e.into_inner());
+                    if mailbox.request.0 != wanted {
+                        return;
+                    }
+                    mailbox.topology.record(paths, Instant::now());
+                    drop(mailbox);
                     let _ = sender.try_send(());
                 }
                 signal.changed(&wake);
@@ -431,6 +518,8 @@ fn run(
         } else {
             format!("Automatic refresh: {} folders", plan.directories.len())
         };
+        watched = plan.directories;
+        limited = plan.limited || failed > 0;
         mailbox.lock().unwrap_or_else(|e| e.into_inner()).status = Some((wanted, status));
         signals.catalogue.store(true, Ordering::Release);
         signals.changed(&ctx);
@@ -622,6 +711,49 @@ mod tests {
             &configuration
         ));
     }
+
+    #[test]
+    fn settled_file_saves_keep_the_current_directory_watches() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let existing = root.join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        let watched = BTreeSet::from([root.clone(), existing.clone()]);
+        let file = root.join("file.txt");
+        std::fs::write(&file, "saved\n").unwrap();
+        let staging = root.join(".hedit-save-test");
+        let now = Instant::now();
+        let mut changes = TopologyChanges::default();
+        changes.record(&[file, staging.clone()], now);
+        assert_eq!(changes.delay(now, now - RESCAN_DELAY), Some(SETTLE));
+        assert!(!changes.needs_scan(&watched, false));
+
+        // A directory kept for recovery must still get watched.
+        std::fs::create_dir(&staging).unwrap();
+        assert!(changes.needs_scan(&watched, false));
+
+        // A directory that disappeared can have watches attached to its old inode.
+        let mut changes = TopologyChanges::default();
+        std::fs::remove_dir(&existing).unwrap();
+        changes.record(&[existing], now);
+        assert!(changes.needs_scan(&watched, false));
+    }
+
+    #[test]
+    fn topology_batches_rescan_for_unknown_or_over_budget_events() {
+        let now = Instant::now();
+        let mut pathless = TopologyChanges::default();
+        pathless.record(&[], now);
+        assert!(pathless.needs_scan(&BTreeSet::new(), false));
+
+        let mut overflowing = TopologyChanges::default();
+        for n in 0..=MAX_TOPOLOGY_PATHS {
+            overflowing.record(&[PathBuf::from(n.to_string())], now);
+        }
+        assert!(overflowing.paths.is_empty());
+        assert!(overflowing.needs_scan(&BTreeSet::new(), false));
+    }
+
     #[test]
     fn plans_include_root_and_file_parents_and_do_not_follow_directory_symlinks() {
         let dir = tempfile::tempdir().unwrap();

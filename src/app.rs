@@ -1918,9 +1918,13 @@ impl HeditApp {
                         self.plugin_services
                             .note_save(buffer.page.info.id, buffer.page.info.revision);
                     }
-                    self.refresh_folder();
-                    if new_path && self.active().view.id == id {
-                        self.apply_format_preferences();
+                    if new_path {
+                        self.refresh_folder();
+                        if self.active().view.id == id {
+                            self.apply_format_preferences();
+                        }
+                    } else {
+                        self.explorer.badges.invalidate();
                     }
                     self.notice = "File saved.".into();
                     self.changed();
@@ -2780,10 +2784,13 @@ impl HeditApp {
             vec![]
         };
         let mut word_menu_at = None;
-        let editable = focused
-            && !self.jobs.is_running()
+        let saving_document = self.saving_document();
+        let accepts_input = focused
+            && (!self.jobs.is_running() || saving_document)
             && !self.notebooks.dirty(active_view)
             && self.editor_input_enabled();
+        let editable = accepts_input && !saving_document;
+        let saving = accepts_input && saving_document;
         let find_matches = self.find_highlights_for(ctx, pane_id, index);
         let mut editor_view = if focused {
             panes::CursorView::take_source(&mut self.workspace.open[index])
@@ -3107,12 +3114,12 @@ impl HeditApp {
                             index: projection.is_identity().then(|| source_index.clone()),
                         };
                         // Keep the hit target live for the first click into another split.
-                        // Only the focused pane may mutate the shared document.
-                        let mut background_text = projection.text.as_str();
-                        let text: &mut dyn egui::TextBuffer = if focused {
+                        // Keep the focused editor selectable while the save holds the document.
+                        let mut read_only_text = projection.text.as_str();
+                        let text: &mut dyn egui::TextBuffer = if focused && !saving {
                             &mut editor_text
                         } else {
-                            &mut background_text
+                            &mut read_only_text
                         };
                         let edit = egui::TextEdit::multiline(text)
                             .paint_selection(false)
@@ -3129,7 +3136,7 @@ impl HeditApp {
                                 f32::INFINITY
                             })
                             .layouter(&mut layouter)
-                            .interactive(editable || !focused);
+                            .interactive(editable || saving || !focused);
                         // Asking again resets egui's key filter, and the next
                         // arrow or Tab press would move focus out of the editor.
                         if focused && self.focus_editor && !ctx.memory(|m| m.has_focus(id)) {
@@ -3221,6 +3228,24 @@ impl HeditApp {
                         accessible_tabs::publish(ctx, id, &projection, &output.galley);
                         if !bidi_rows.any() && output.response.has_focus() {
                             if let Some(range) = &output.cursor_range {
+                                // egui skips the caret for read-only buffers.
+                                if saving && ctx.input(|input| input.focused) {
+                                    let caret =
+                                        egui::text_selection::text_cursor_state::cursor_rect(
+                                            &output.galley,
+                                            &range.primary,
+                                            row_height,
+                                        )
+                                        .translate(
+                                            output.galley_pos.to_vec2()
+                                                - egui::vec2(output.galley.rect.left(), 0.0),
+                                        );
+                                    egui::text_selection::visuals::paint_cursor_end(
+                                        ui.painter(),
+                                        ui.visuals(),
+                                        caret,
+                                    );
+                                }
                                 ui.painter().set(
                                     selection_background,
                                     egui::Shape::Vec(
@@ -5750,7 +5775,7 @@ mod tests {
     }
 
     #[test]
-    fn saving_across_a_busy_frame_restores_editor_focus_without_stealing_it() {
+    fn saving_across_a_busy_frame_keeps_editor_focus_without_stealing_it() {
         for split in [false, true] {
             for redirect in [false, true] {
                 let directory = tempfile::tempdir().unwrap();
@@ -5773,10 +5798,10 @@ mod tests {
                 let document = app.workspace.editor.get(app.active().view.id).unwrap();
                 let guard = document.lock().unwrap();
                 app.execute(&ctx, Command::Save);
-                // A slow disk or SSH round trip disables the editor for at
-                // least one frame; instant saves can hide the lost focus.
+                // Hold a real save across a frame to exercise slow writes.
                 frame(&ctx, &mut app, vec![]);
                 assert!(app.jobs.is_running());
+                assert!(ctx.memory(|m| m.has_focus(editor_id)));
                 if redirect {
                     app.goto_open = true;
                     app.goto_focus = true;

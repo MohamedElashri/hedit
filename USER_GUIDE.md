@@ -105,7 +105,7 @@ restores the previous version. Choose **Restart hedit** or **Later**.
 | --- | --- |
 | Create or name a note | **Ctrl+N**; **File → Name unsaved file…** gives it a title |
 | Open | **Ctrl+O**, drag files/folders into the window, or `hedit .` |
-| Save the active file | Press **Ctrl+S** or use **Save** at the right of the menu bar when space allows. The button highlights unsaved changes. |
+| Save the active file | Choose **Save** from the **File** menu or press **Ctrl+S** (**Cmd+S** on macOS). |
 | Switch files | **Ctrl+P** searches; **Ctrl+Tab** visits recent tabs; **Ctrl+PageUp/PageDown** steps through tabs |
 | Organize tabs | Drag to reorder; right-click to pin, copy a path, reveal, or close other tabs |
 | Preview a file | Single-click in the sidebar; double-click, pin, or edit to keep it |

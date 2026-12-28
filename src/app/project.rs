@@ -452,6 +452,20 @@ impl HeditApp {
         if tree.missing.is_empty() && self.project.create.is_none() {
             self.explorer.last_complete_tree = Some(tree.clone());
         }
+        // Keep the previous rows visible while listings for the same tree reload.
+        let previous = self
+            .explorer
+            .last_complete_tree
+            .as_ref()
+            .filter(|previous| {
+                !tree.missing.is_empty()
+                    && previous.current_with(
+                        &self.workspace.folders,
+                        &self.project.expanded,
+                        options,
+                    )
+            })
+            .cloned();
         if let Some(draft) = self.project.create.as_mut() {
             if !tree.missing.is_empty()
                 && ui.memory(|m| m.has_focus(egui::Id::unique(explorer::ENTRY_NAME_ID)))
@@ -472,6 +486,7 @@ impl HeditApp {
             }
             self.project.request_listing(ui.ctx(), path);
         }
+        let tree = previous.unwrap_or(tree);
         if self
             .project
             .reveal

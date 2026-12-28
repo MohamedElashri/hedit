@@ -104,6 +104,13 @@ pub(super) fn run<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, Stri
 }
 
 impl HeditApp {
+    pub(super) fn saving_document(&self) -> bool {
+        self.notifications
+            .pending_save
+            .as_ref()
+            .is_some_and(|(id, _)| self.jobs.owns(*id))
+    }
+
     pub(super) fn job(
         &mut self,
         ctx: &egui::Context,

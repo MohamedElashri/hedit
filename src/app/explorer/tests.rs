@@ -40,6 +40,55 @@ fn fixture() -> (tempfile::TempDir, egui::Context, HeditApp, PathBuf) {
     settle(&ctx, &mut app);
     (dir, ctx, app, root)
 }
+
+#[test]
+fn saving_keeps_existing_explorer_rows_visible() {
+    let (_dir, ctx, mut app, root) = fixture();
+    app.settings.auto_refresh_workspace = false;
+    let path = root.join("alpha.txt");
+    app.open(&ctx, Some(path.clone()));
+    finish_app_job(&mut app, &ctx);
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![egui::Event::Text("saved ".into())]);
+    settle(&ctx, &mut app);
+
+    let sibling_row = |output: &egui::FullOutput| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "beta.txt" => Some((
+                text.pos,
+                text.opacity_factor,
+                text.fallback_color,
+                text.override_text_color,
+            )),
+            _ => None,
+        })
+    };
+    let before = sibling_row(&frame(&ctx, &mut app, vec![])).unwrap();
+    let document = app.workspace.editor.get(app.active().view.id).unwrap();
+    let guard = document.lock().unwrap();
+    app.execute(&ctx, Command::Save);
+    let saving = frame(&ctx, &mut app, vec![]);
+    assert!(app.jobs.is_running());
+    drop(guard);
+    finish_app_job(&mut app, &ctx);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "saved alpha contents\n"
+    );
+    let saved = frame(&ctx, &mut app, vec![]);
+    // The atomic write can also trigger a directory watcher notification.
+    app.project.invalidate();
+    let refreshing = frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        [&saving, &saved, &refreshing].map(sibling_row),
+        [Some(before); 3],
+    );
+    assert!(!saving
+        .shapes
+        .iter()
+        .any(|shape| { crate::app::tests::text_rect(&shape.shape, "Cancel").is_some() }));
+}
+
 #[test]
 fn keyboard_navigation_and_typeahead_do_not_edit_the_document() {
     let (_dir, ctx, mut app, root) = fixture();

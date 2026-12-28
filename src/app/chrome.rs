@@ -58,6 +58,10 @@ impl HeditApp {
         let remote = self.workspace.remote.clone();
         let status = remote.as_deref().map(super::remote::MenuStatus::from);
         self.top_menu_bar(root, status.as_ref());
+        // Keep the workbench steady while the save gates other actions.
+        if self.saving_document() {
+            root.visuals_mut().disabled_alpha = 1.0;
+        }
         self.status_bar(root);
         self.activity_bar(root);
         self.buffer_sidebar(root);
@@ -307,9 +311,6 @@ impl HeditApp {
                             menu_opener = Some(response.id);
                         }
                     }
-                    if app.toolbar_save(ui) {
-                        action = Some(Command::Save);
-                    }
                 });
             });
         if self.open_menu != open_menu {
@@ -323,41 +324,6 @@ impl HeditApp {
                 self.execute(&ctx, command);
             }
         }
-    }
-
-    fn toolbar_save(&self, ui: &mut egui::Ui) -> bool {
-        // Give the menus and SSH connection controls priority on narrow windows.
-        let remaining = ui.available_size_before_wrap().x;
-        if remaining < controls::ACTION_WIDTH + ui.spacing().item_spacing.x
-            || self.closing
-            || self.distraction_free
-            || self.transient_overlay_open()
-        {
-            return false;
-        }
-        let enabled = self.command_enabled(Command::Save);
-        let label = Command::Save.label();
-        let id = self.active().view.id;
-        // A release after switching documents must not save the new tab.
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .id_salt(("toolbar-save", id))
-                .max_rect(ui.available_rect_before_wrap())
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-            |ui| {
-                if self.active().page.info.dirty || self.notebooks.dirty(id) {
-                    controls::primary_button(ui, &self.theme, label, enabled)
-                } else {
-                    ui.visuals_mut().widgets.inactive.weak_bg_fill = self.theme.elevated.color();
-                    ui.visuals_mut().widgets.active.bg_stroke =
-                        egui::Stroke::new(1.0, self.theme.accent.color());
-                    controls::secondary_button(ui, label, enabled)
-                }
-            },
-        )
-        .inner
-        .on_hover_text(self.shortcut_text(Command::Save))
-        .clicked()
     }
 
     fn menu_band(
@@ -464,7 +430,7 @@ impl HeditApp {
                         ui.set_clip_rect(ui.clip_rect().intersect(leading));
                         ui.set_min_height(metrics.control);
                         self.notification_button(ui);
-                        if self.jobs.is_running() {
+                        if self.jobs.is_running() && !self.saving_document() {
                             ui.spinner();
                             if controls::compact_button(ui, "Cancel").clicked() {
                                 self.jobs.cancel();
