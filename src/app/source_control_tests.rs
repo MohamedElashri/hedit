@@ -4237,15 +4237,14 @@ fn stash_preview_opens_a_read_only_staged_diff_in_git_review() {
 fn removing_one_of_two_folders_in_the_same_repository_keeps_source_control_attached() {
     let (_directory, ctx, mut app, _git) = fixture();
     let root = app.source_control.root.clone().unwrap();
+    let folder = app.workspace.folders[0].path.clone();
     let nested = root.join("nested");
     std::fs::create_dir(&nested).unwrap();
     app.set_folder(hedit::folder::read_directory(nested.clone()).unwrap());
     finish_git(&ctx, &mut app);
 
-    app.workspace
-        .folders
-        .retain(|folder| Path::new(&folder.path) != root);
-    app.git_folders_removed([root.clone()]);
+    app.workspace.folders.retain(|entry| entry.path != folder);
+    app.git_folders_removed([PathBuf::from(folder)]);
     finish_git(&ctx, &mut app);
     assert_eq!(app.source_control.root.as_deref(), Some(root.as_path()));
     assert_eq!(app.source_control.repos, vec![root]);
@@ -4259,6 +4258,7 @@ fn removing_one_of_two_folders_in_the_same_repository_keeps_source_control_attac
 fn removing_outer_folder_during_discovery_detaches_its_repository() {
     let (_directory, ctx, mut app, git) = fixture();
     let root = app.source_control.root.clone().unwrap();
+    let folder = app.workspace.folders[0].path.clone();
     let nested = root.join("nested");
     std::fs::create_dir(&nested).unwrap();
     git.command(&nested, &["init", "-b", "main"]).unwrap();
@@ -4266,10 +4266,8 @@ fn removing_outer_folder_during_discovery_detaches_its_repository() {
 
     // Explorer has added a folder whose own Git root is not known yet.
     app.set_folder(hedit::folder::read_directory(nested.clone()).unwrap());
-    app.workspace
-        .folders
-        .retain(|folder| Path::new(&folder.path) != root);
-    app.git_folders_removed([root]);
+    app.workspace.folders.retain(|entry| entry.path != folder);
+    app.git_folders_removed([PathBuf::from(folder)]);
     finish_git(&ctx, &mut app);
 
     assert_eq!(app.source_control.repos, vec![nested.clone()]);
@@ -4307,6 +4305,7 @@ fn removing_a_missing_alias_discards_its_queued_discovery() {
 fn close_repository_in_source_control_keeps_folder_and_files_open() {
     let (_directory, ctx, mut app, _git) = fixture();
     let root = app.source_control.root.clone().unwrap();
+    let folder = app.workspace.folders[0].path.clone();
     let file = root.join("main.rs");
     app.open(&ctx, Some(file.clone()));
     finish_app_job(&mut app, &ctx);
@@ -4324,8 +4323,12 @@ fn close_repository_in_source_control_keeps_folder_and_files_open() {
     assert!(app.source_control.root.is_none());
     assert!(app.source_control.diff_tabs.is_empty());
     assert!(!app.source_control.review_tab);
-    assert_eq!(app.workspace.folders[0].path, root.to_str().unwrap());
-    assert_eq!(app.active().page.info.path.as_deref(), file.to_str());
+    assert_eq!(app.workspace.folders.len(), 1);
+    assert_eq!(app.workspace.folders[0].path, folder);
+    assert_eq!(
+        std::fs::canonicalize(app.active().page.info.path.as_deref().unwrap()).unwrap(),
+        file.canonicalize().unwrap()
+    );
     assert_eq!(app.source_control.drafts[&root], "Keep draft");
 
     app.set_folder(hedit::folder::read_directory(root.clone()).unwrap());
