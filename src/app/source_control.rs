@@ -169,6 +169,7 @@ struct Reply {
     stage_review: Option<(StageRequest, Result<git::StageReview, String>)>,
     root: Option<PathBuf>,
     snapshot: Result<Option<Snapshot>, String>,
+    snapshot_is_summary: bool,
     selection: Option<Selection>,
     requested_selection: Option<Selection>,
     diff: Option<Result<Diff, String>>,
@@ -252,6 +253,7 @@ pub(super) struct SourceControl {
     graph_reference: Option<String>,
     graph_details: Option<Arc<GraphDetails>>,
     snapshot: Option<Arc<Snapshot>>,
+    snapshot_is_summary: bool,
     change_groups: ChangeGroups,
     change_selection: ChangeSelection,
     discard_review: Option<Selection>,
@@ -293,11 +295,16 @@ fn snapshot(
     trust: &GitTrust,
     root: &Path,
     limit: usize,
+    summary: bool,
 ) -> Result<Option<Snapshot>, String> {
     if !trust.permits(root) {
         return Ok(None);
     }
-    git.snapshot(root, limit).map(Some)
+    if summary {
+        git.local_status_snapshot(root).map(Some)
+    } else {
+        git.snapshot(root, limit).map(Some)
+    }
 }
 
 impl SourceControl {
@@ -412,6 +419,7 @@ impl Default for SourceControl {
             graph_reference: None,
             graph_details: None,
             snapshot: None,
+            snapshot_is_summary: false,
             change_groups: ChangeGroups::default(),
             change_selection: ChangeSelection::default(),
             discard_review: None,
@@ -509,8 +517,12 @@ impl SourceControl {
             .as_ref()
             .map_or(0, |snapshot| snapshot.files.len())
     }
+    fn reviewing(&self) -> bool {
+        self.open || self.review_selected || self.sidebar_visible
+    }
     pub(super) fn due(&self) -> Option<Duration> {
-        let reviewing = self.open || self.review_selected || self.sidebar_visible;
+        let reviewing = self.reviewing();
+        let needs_review = reviewing && self.snapshot_is_summary;
         if (reviewing || (self.status_visible && self.snapshot.is_some()))
             && !self.pending
             && self
@@ -518,9 +530,9 @@ impl SourceControl {
                 .as_deref()
                 .is_some_and(|root| self.trust.permits(root))
             && self.prompt.is_none()
-            && !self.ux.branch_menu_open
+            && (!self.ux.branch_menu_open || needs_review)
         {
-            Some(if self.refresh {
+            Some(if self.refresh || needs_review {
                 Duration::ZERO
             } else {
                 Duration::from_secs(if reviewing { 4 } else { 15 })
@@ -531,7 +543,10 @@ impl SourceControl {
         }
     }
     fn request(&mut self, ctx: &egui::Context, operation: Option<Operation>) {
-        self.request_with_discovery(ctx, operation, None, vec![]);
+        self.request_with_discovery(ctx, operation, None, vec![], false);
+    }
+    fn refresh_visible_snapshot(&mut self, ctx: &egui::Context) {
+        self.request_with_discovery(ctx, None, None, vec![], !self.reviewing());
     }
     fn request_with_discovery(
         &mut self,
@@ -539,6 +554,7 @@ impl SourceControl {
         operation: Option<Operation>,
         after: Option<Operation>,
         directories: Vec<PathBuf>,
+        summary: bool,
     ) {
         if self.pending {
             self.refresh = true;
@@ -551,6 +567,12 @@ impl SourceControl {
         if !initializing && !self.trust.permits(&directory) {
             return;
         }
+        // SSH keeps its existing snapshot request. Explicit and staged actions
+        // still need the complete result and any pending review details.
+        let summary = summary
+            && operation.is_none()
+            && self.stage_request.is_none()
+            && !hedit_core::backend::is_remote(&directory);
         self.pending = true;
         self.refresh = false;
         self.ux.activity = operation.as_ref().map(|op| ux::action_text(op).running);
@@ -564,16 +586,16 @@ impl SourceControl {
         let git = trust.runner(self.cancel.clone());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        let selection = self.selection.clone();
+        let selection = (!summary).then(|| self.selection.clone()).flatten();
         let keep_comparison = selection
             .as_ref()
             .is_some_and(|selection| self.diff_tabs.keeps_comparison(&directory, selection));
         let raw_notebook = self.raw_notebook.clone();
-        let commit = self.commit.clone();
+        let commit = (!summary).then(|| self.commit.clone()).flatten();
         let patches = self.commit_patches.request(commit.as_deref());
         let limit = self.limit;
-        let query = self.inspection_query();
-        let reconciling = self.view == View::Reconcile;
+        let query = (!summary).then(|| self.inspection_query()).flatten();
+        let reconciling = !summary && self.view == View::Reconcile;
         let show_graph =
             self.sidebar_visible && self.view == View::Changes && !self.ux.graph_collapsed;
         let graph_reference = self.graph_reference.clone();
@@ -625,7 +647,7 @@ impl SourceControl {
             let snapshot = discovered
                 .as_ref()
                 .map_err(Clone::clone)
-                .and_then(|root| snapshot(&git, &trust, root, limit));
+                .and_then(|root| snapshot(&git, &trust, root, limit, summary));
             let ready = snapshot.as_ref().ok().and_then(Option::as_ref);
             let recent_messages = ready
                 .filter(|state| {
@@ -734,6 +756,7 @@ impl SourceControl {
                 stage_review,
                 root,
                 snapshot,
+                snapshot_is_summary: summary,
                 selection,
                 requested_selection,
                 diff,
@@ -786,6 +809,7 @@ impl SourceControl {
         self.inspection = inspect::State::default();
         self.ux = ux::State::default();
         self.snapshot = None;
+        self.snapshot_is_summary = false;
         self.graph_reference = None;
         self.graph_details = None;
         self.change_groups = ChangeGroups::default();
@@ -1007,7 +1031,7 @@ impl HeditApp {
             Ok(Some(grant)) => {
                 self.source_control.trust.insert(root, grant);
                 self.explorer.badges.invalidate();
-                self.source_control.request(ctx, None);
+                self.source_control.refresh_visible_snapshot(ctx);
             }
             Ok(None) if self.source_control.trust.permits(&root) => {
                 self.source_control.trust.retain(|trusted| trusted != root);
@@ -1086,11 +1110,12 @@ impl HeditApp {
         }
         let mut seen = BTreeSet::new();
         directories.retain(|directory| seen.insert(directory.clone()));
+        let summary = quiet && !self.source_control.reviewing();
         if self.source_control.snapshot.is_some() {
             self.source_control
-                .request_with_discovery(ctx, None, None, directories);
+                .request_with_discovery(ctx, None, None, directories, summary);
         } else if !directories.is_empty() {
-            self.discover_source_control(ctx, directories, quiet);
+            self.discover_source_control(ctx, directories, quiet, summary);
         }
     }
     fn discover_source_control(
@@ -1098,6 +1123,7 @@ impl HeditApp {
         ctx: &egui::Context,
         directories: Vec<PathBuf>,
         quiet: bool,
+        summary: bool,
     ) {
         if self.source_control.pending {
             return;
@@ -1122,8 +1148,10 @@ impl HeditApp {
             let root = repository
                 .map(|(_, root)| root.clone())
                 .or_else(|| directories.first().filter(|_| roots.is_empty()).cloned());
+            let summary = summary
+                && repository.is_some_and(|(_, root)| !hedit_core::backend::is_remote(root));
             let snapshot = match repository {
-                Some((_, root)) => snapshot(&git, &trust, root, 200),
+                Some((_, root)) => snapshot(&git, &trust, root, 200, summary),
                 None => error.map_or(Ok(None), Err),
             };
             let _ = tx.send(Some(Reply {
@@ -1132,6 +1160,7 @@ impl HeditApp {
                 stage_review: None,
                 root,
                 snapshot,
+                snapshot_is_summary: summary,
                 selection: None,
                 requested_selection: None,
                 diff: None,
@@ -1183,7 +1212,7 @@ impl HeditApp {
             let snapshot = discovered
                 .as_ref()
                 .map_err(Clone::clone)
-                .and_then(|root| snapshot(&git, &trust, root, 200));
+                .and_then(|root| snapshot(&git, &trust, root, 200, false));
             let root = discovered.unwrap_or(directory);
             let _ = tx.send(Some(Reply {
                 repositories: vec![],
@@ -1191,6 +1220,7 @@ impl HeditApp {
                 stage_review: None,
                 root: Some(root),
                 snapshot,
+                snapshot_is_summary: false,
                 selection: None,
                 requested_selection: None,
                 diff: None,
@@ -1288,15 +1318,15 @@ impl HeditApp {
         if !removed.is_empty() {
             self.git_folders_removed(removed);
         }
+        self.source_control.sidebar_visible = self.git_sidebar_visible();
+        self.source_control.status_visible =
+            self.settings.show_status_bar && !self.distraction_free;
         self.poll_git_trust(ctx);
         if self.source_control.snapshot.is_some() && self.source_control.trust_required().is_some()
         {
             self.source_control
                 .set_root(self.source_control.root.clone());
         }
-        self.source_control.sidebar_visible = self.git_sidebar_visible();
-        self.source_control.status_visible =
-            self.settings.show_status_bar && !self.distraction_free;
         if !self.source_control.status_visible {
             self.source_control.ux.branch_menu_open = false;
         }
@@ -1421,6 +1451,10 @@ impl HeditApp {
                         .rows
                         .retain(|row| selected_change(&snapshot, row).is_some());
                     state.snapshot = Some(Arc::new(snapshot));
+                    state.snapshot_is_summary = reply.snapshot_is_summary;
+                    if reply.snapshot_is_summary {
+                        continue;
+                    }
                     if let Some(messages) = reply.recent_messages {
                         state.commit_input.load_messages(messages);
                     }
@@ -1479,6 +1513,7 @@ impl HeditApp {
                 Ok(Some(_)) => {}
                 Err(error) => {
                     state.snapshot = None;
+                    state.snapshot_is_summary = false;
                     state.change_groups = ChangeGroups::default();
                     state.selection = None;
                     state.diff = None;
@@ -1564,7 +1599,7 @@ impl HeditApp {
         self.restore_git_trust(ctx);
         self.poll_git_repository_overview(ctx);
         if self.source_control.due() == Some(Duration::ZERO) {
-            self.source_control.request(ctx, None);
+            self.source_control.refresh_visible_snapshot(ctx);
         }
     }
     fn git_unsaved(&self, paths: Option<&[PathBuf]>) -> Vec<String> {
@@ -1687,7 +1722,7 @@ impl HeditApp {
             return;
         }
         self.source_control
-            .request_with_discovery(ctx, Some(operation), after, vec![]);
+            .request_with_discovery(ctx, Some(operation), after, vec![], false);
     }
     fn git_confirm(&mut self, title: &str, detail: String, operation: Operation) {
         self.git_confirm_then(title, detail, operation, None);
@@ -1730,6 +1765,10 @@ impl HeditApp {
                 self.git_repository_overview(ui, ctx);
                 if !self.source_control.open {
                     self.git_activity(ui);
+                }
+                if self.source_control.snapshot_is_summary {
+                    ui.label("Loading Source Control…");
+                    return;
                 }
                 let pending = self.source_control.pending || self.jobs.is_running() || self.closing;
                 let Some(snapshot) = self.source_control.snapshot.clone() else {
@@ -2960,6 +2999,10 @@ impl HeditApp {
     }
     pub(super) fn source_control_contents(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
+        if self.source_control.snapshot_is_summary {
+            ui.label("Loading Git review…");
+            return;
+        }
         if self.git_review_shows_commit_editor() {
             self.git_commit_editor(ui, ctx);
             return;
@@ -3941,13 +3984,14 @@ impl HeditApp {
                     .map(|r| format!("Cloned repository into {}", r.display()))
                     .map_err(Clone::clone),
             );
-            let snapshot = cloned.and_then(|root| snapshot(&scoped_git, &trust, &root, 200));
+            let snapshot = cloned.and_then(|root| snapshot(&scoped_git, &trust, &root, 200, false));
             let _ = tx.send(Some(Reply {
                 repositories: vec![],
                 explicit_repository: true,
                 stage_review: None,
                 root,
                 snapshot,
+                snapshot_is_summary: false,
                 selection: None,
                 requested_selection: None,
                 diff: None,

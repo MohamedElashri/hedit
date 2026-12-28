@@ -381,6 +381,18 @@ impl Git {
         if let Some(result) = self.remote(crate::backend::task::git::snapshot(root, limit)) {
             return result;
         }
+        self.repository_snapshot(root, Some(limit))
+    }
+
+    /// Read local working-tree and branch information without loading review data.
+    pub fn local_status_snapshot(&self, root: &Path) -> Result<Snapshot> {
+        if crate::backend::is_remote(root) {
+            return Err("A local Git repository is required.".into());
+        }
+        self.repository_snapshot(root, None)
+    }
+
+    fn repository_snapshot(&self, root: &Path, review_limit: Option<usize>) -> Result<Snapshot> {
         self.require_root(root)?;
         let mut snapshot = self.read_status(root, &["--branch", "--ahead-behind"])?;
         snapshot.root = root.to_owned();
@@ -420,6 +432,10 @@ impl Git {
             .map(str::to_owned)
             .collect();
         snapshot.remote_branches = self.remote_branches(root, &snapshot)?;
+        snapshot.operation = self.operation_in_progress(root)?.map(str::to_owned);
+        let Some(limit) = review_limit else {
+            return Ok(snapshot);
+        };
         snapshot.stashes = self.stashes(root)?;
         snapshot.worktrees = self.worktrees(root)?;
         if !snapshot.unborn {
@@ -435,7 +451,6 @@ impl Git {
                 };
             snapshot.graph = history_graph(&snapshot.commits);
         }
-        snapshot.operation = self.operation_in_progress(root)?.map(str::to_owned);
         Ok(snapshot)
     }
     fn stashes(&self, root: &Path) -> Result<Vec<Stash>> {
