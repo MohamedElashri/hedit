@@ -84,6 +84,7 @@ pub(super) struct LanguageServers {
     configuration_tickets: BTreeMap<String, u64>,
     last_result_ticket: u64,
     snapshots: Vec<Snapshot>,
+    snapshot_texts: HashMap<u64, (u64, Arc<str>)>,
     observed: Option<(Vec<Snapshot>, Instant)>,
     diagnostics: BTreeMap<PathBuf, Vec<Diagnostics>>,
     problem_rows: Option<Arc<Vec<ProblemRow>>>,
@@ -214,6 +215,11 @@ impl LanguageServers {
             && !buffer.page.info.paged
             && buffer.page.info.path.as_deref() == Some(key.path.as_str()))
         .then(|| tokens.clone())
+    }
+
+    fn clear_snapshots(&mut self) {
+        self.snapshots.clear();
+        self.snapshot_texts.clear();
     }
 
     fn clear_semantics(&mut self) {
@@ -415,7 +421,7 @@ impl HeditApp {
         self.languages.configuration_tickets.clear();
         self.languages.last_result_ticket = 0;
         self.languages.listed = false;
-        self.languages.snapshots.clear();
+        self.languages.clear_snapshots();
         self.languages.pending.clear();
         self.languages.statuses.clear();
         if let Err(e) = self.languages.send(Operation::List, Intent::List) {
@@ -496,7 +502,7 @@ impl HeditApp {
         match result {
             Ok(grant) if !self.closing && self.language_scope(&root) == Some(*grant.proof()) => {
                 trust.insert(root, grant);
-                self.languages.snapshots.clear();
+                self.languages.clear_snapshots();
                 self.languages.observed = None;
             }
             Ok(_) => {}
@@ -558,13 +564,13 @@ impl HeditApp {
             .take(32)
             .collect()
     }
-    fn sync_language_documents(&mut self, force: bool) -> Result<(), String> {
+    fn sync_language_documents(&mut self, force: bool) -> Result<bool, String> {
         if !self.languages.listed || self.languages.installed.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let snapshots = self.language_snapshots();
         if snapshots == self.languages.snapshots {
-            return Ok(());
+            return Ok(false);
         }
         let changed = self
             .languages
@@ -586,8 +592,9 @@ impl HeditApp {
                     .as_ref()
                     .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(150)))
         {
-            return Ok(());
+            return Ok(true);
         }
+        let mut texts = HashMap::with_capacity(snapshots.len());
         let documents = snapshots
             .iter()
             .filter_map(|key| {
@@ -595,20 +602,33 @@ impl HeditApp {
                     .open
                     .iter()
                     .find(|b| b.view.id == key.id)
-                    .map(|b| Document {
-                        path: key.path.clone(),
-                        root: key.root.clone(),
-                        language: key.language.clone(),
-                        revision: key.revision,
-                        text: b.page.text.clone(),
-                        dirty: key.dirty,
+                    .map(|buffer| {
+                        let source = buffer.page.text.as_str();
+                        let text = self
+                            .languages
+                            .snapshot_texts
+                            .get(&key.id)
+                            .filter(|(revision, text)| {
+                                *revision == key.revision && text.as_ref() == source
+                            })
+                            .map_or_else(|| Arc::from(source), |(_, text)| Arc::clone(text));
+                        texts.insert(key.id, (key.revision, text.clone()));
+                        Document {
+                            path: key.path.clone(),
+                            root: key.root.clone(),
+                            language: key.language.clone(),
+                            revision: key.revision,
+                            text,
+                            dirty: key.dirty,
+                        }
                     })
             })
             .collect();
         self.languages
             .send(Operation::Sync { documents }, Intent::Sync)?;
         self.languages.snapshots = snapshots;
-        Ok(())
+        self.languages.snapshot_texts = texts;
+        Ok(false)
     }
     pub(super) fn poll_language_servers(&mut self, ctx: &egui::Context) {
         // Escape in this input batch wins over a response already waiting in
@@ -648,13 +668,11 @@ impl HeditApp {
             }
         }
         self.prune_stale_diagnostics();
-        let _ = self.sync_language_documents(false);
+        let retry_sync = self.sync_language_documents(false).unwrap_or(true);
         self.schedule_semantics();
         self.request_inlays();
         self.poll_signature_help(ctx);
-        if !self.languages.installed.is_empty()
-            && self.languages.snapshots != self.language_snapshots()
-        {
+        if retry_sync {
             ctx.request_repaint_after(Duration::from_millis(160));
         }
     }
@@ -836,7 +854,7 @@ impl HeditApp {
                     }
                 }
                 if status.state == "Failed" {
-                    self.languages.snapshots.clear();
+                    self.languages.clear_snapshots();
                 }
                 if status.state != "Running" {
                     self.languages.clear_semantics();
@@ -932,7 +950,7 @@ impl HeditApp {
                                     self.languages.listed = true;
                                     // A CLI or another window may have changed
                                     // the available servers since our last sync.
-                                    self.languages.snapshots.clear();
+                                    self.languages.clear_snapshots();
                                     self.languages.last_completion = None;
                                 }
                                 Err(e) => self.report_language_error(
@@ -975,7 +993,7 @@ impl HeditApp {
                                 }
                             }
                             self.languages.progress.clear();
-                            self.languages.snapshots.clear();
+                            self.languages.clear_snapshots();
                             self.languages.last_completion = None;
                             if let Err(e) = self.languages.send(Operation::List, Intent::List) {
                                 self.report_language_error(e, Some("List language servers".into()));
@@ -984,6 +1002,9 @@ impl HeditApp {
                         _ => (),
                     },
                     Err(e) => {
+                        if matches!(intent, Intent::Sync) && self.workspace.remote.is_some() {
+                            self.languages.clear_snapshots();
+                        }
                         self.languages.progress.clear();
                         let context = match intent {
                             Intent::List => Some("List language servers".into()),
@@ -1800,7 +1821,7 @@ impl HeditApp {
         self.languages.configuration_tickets.clear();
         self.languages.pending.clear();
         self.languages.progress.clear();
-        self.languages.snapshots.clear();
+        self.languages.clear_snapshots();
         self.languages.statuses.clear();
         self.languages.diagnostics.clear();
         self.languages.problem_rows = None;

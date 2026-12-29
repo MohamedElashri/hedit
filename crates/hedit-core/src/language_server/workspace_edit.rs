@@ -120,7 +120,7 @@ pub fn prepare(
             );
         }
         let original = if let Some(doc) = snapshot {
-            doc.text.clone()
+            doc.text.to_string()
         } else {
             let doc = crate::document::Document::open(0, &path)?;
             if doc
@@ -307,7 +307,7 @@ mod tests {
     fn absent_edits_and_oversized_documents_fail_without_writes() {
         let (_dir, root, mut doc) = fixture();
         assert!(prepare(json!({}), Encoding::Utf8, &root, &[]).is_err());
-        doc.text = "x".repeat(crate::document::SMALL_LIMIT as usize + 1);
+        doc.text = "x".repeat(crate::document::SMALL_LIMIT as usize + 1).into();
         assert!(prepare(
             json!({"changes":{text::uri(&doc.path).unwrap():[edit(0,0,"x")]}}),
             Encoding::Utf8,
@@ -368,7 +368,7 @@ mod missing_file_boundary_tests {
             root: root.clone(),
             language: "rust".into(),
             revision: 1,
-            text: String::new(),
+            text: "".into(),
             dirty: true,
         };
         assert!(prepare(edit(&path), Encoding::Utf8, &root, &[document]).is_err());
@@ -386,7 +386,7 @@ mod missing_file_boundary_tests {
             root: root.clone(),
             language: "rust".into(),
             revision: 1,
-            text: String::new(),
+            text: "".into(),
             dirty: true,
         };
         assert!(prepare(edit(&path), Encoding::Utf8, &root, &[document]).is_err());

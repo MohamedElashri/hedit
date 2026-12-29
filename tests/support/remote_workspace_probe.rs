@@ -527,7 +527,7 @@ fn run() -> Result<(), String> {
         assert!(fixes[1].preview.is_none());
         let mut large = document;
         large.revision = 2;
-        large.text = "x".repeat(100_000);
+        large.text = "x".repeat(100_000).into();
         service.submit(
             5,
             Operation::Sync {

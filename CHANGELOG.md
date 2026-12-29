@@ -6,6 +6,14 @@
 
 - Reduce package size by omitting raw fonts and dictionary data already embedded in hedit. Their licenses still ship with the guides.
 - Validate PDF tile pixels once before sending them to the editor.
+- Speed up repeated advanced Find in paged files and bracket matching in the editor.
+- Reduce copying during language-server sync and SSH editing.
+- Refresh Git status and push targets with fewer subprocesses.
+- Reuse language-server configuration and project lookups, and send changed documents when a remote helper supports incremental snapshots.
+
+### Fixed
+
+- Refresh cached paged Find results when an external rewrite preserves the file modification time.
 
 ## [0.9.5] - 2026-12-28
 

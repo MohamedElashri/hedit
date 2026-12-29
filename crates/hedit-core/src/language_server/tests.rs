@@ -521,10 +521,13 @@ fn service_drives_open_change_save_features_and_filters_old_diagnostics() {
     assert!(records
         .iter()
         .any(|v| v["method"] == "textDocument/didChange"
-            && v["params"]["contentChanges"][0]["range"]["end"]["character"] == 2));
+            && v["params"]["contentChanges"][0] == json!({
+                "range": {"start": {"line": 0, "character": 2}, "end": {"line": 0, "character": 2}},
+                "text": "o\u{1f600}\r\n",
+            })));
     assert!(records
         .iter()
-        .any(|v| v["method"] == "textDocument/didSave" && v["params"]["text"] == d.text));
+        .any(|v| v["method"] == "textDocument/didSave" && v["params"]["text"] == d.text.as_ref()));
 }
 #[test]
 fn reopening_a_document_resets_its_server_lifecycle_before_reusing_versions() {
@@ -744,7 +747,7 @@ fn service_rejects_oversized_snapshots_and_duplicate_documents() {
             }
         )
         .is_err());
-    d.text = "a".repeat(MAX_DOCUMENT + 1);
+    d.text = "a".repeat(MAX_DOCUMENT + 1).into();
     assert!(service
         .submit(2, Operation::Sync { documents: vec![d] })
         .is_err());

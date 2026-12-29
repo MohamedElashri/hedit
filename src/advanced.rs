@@ -484,12 +484,25 @@ pub fn matching_bracket(text: &str, cursor: usize, limit: usize) -> Option<(usiz
     } else {
         cursor
     };
+    matching_bracket_at(text, cursor, at, limit)
+}
+
+/// Match a bracket when `at` is the known byte offset of the character cursor.
+/// This avoids walking the prefix when the caller already has an index.
+pub fn matching_bracket_at(
+    text: &str,
+    cursor: usize,
+    at: usize,
+    limit: usize,
+) -> Option<(usize, usize)> {
+    let (before, after) = text.split_at_checked(at)?;
     let candidates = [
-        text[..at]
+        before
             .chars()
             .next_back()
-            .map(|c| (c, cursor - 1, at - c.len_utf8())),
-        text[at..].chars().next().map(|c| (c, cursor, at)),
+            .zip(cursor.checked_sub(1))
+            .map(|(c, index)| (c, index, at - c.len_utf8())),
+        after.chars().next().map(|c| (c, cursor, at)),
     ];
     for (c, index, offset) in candidates.into_iter().flatten() {
         if let Some(i) = OPENERS.iter().position(|&o| o == c) {
@@ -500,7 +513,7 @@ pub fn matching_bracket(text: &str, cursor: usize, limit: usize) -> Option<(usiz
                 } else if current == CLOSERS[i] {
                     depth -= 1;
                     if depth == 0 {
-                        return Some((index, index + n));
+                        return index.checked_add(n).map(|other| (index, other));
                     }
                 }
             }
@@ -513,7 +526,7 @@ pub fn matching_bracket(text: &str, cursor: usize, limit: usize) -> Option<(usiz
                 } else if current == OPENERS[i] {
                     depth -= 1;
                     if depth == 0 {
-                        return Some((index, index - n));
+                        return index.checked_sub(n).map(|other| (index, other));
                     }
                 }
             }

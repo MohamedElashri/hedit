@@ -1800,7 +1800,7 @@ impl Connection {
         self: &Arc<Self>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> hedit_core::language_server::Service {
-        use hedit_core::language_server::{Event, Operation};
+        use hedit_core::language_server::{Document, Event, Operation, SyncDocument};
         static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
         let (epoch, session) = {
             let state = self.state.lock().unwrap();
@@ -1813,6 +1813,8 @@ impl Connection {
             id,
         };
         let mut started = false;
+        let mut reuse = false;
+        let mut baseline: Option<(u64, Vec<Document>)> = None;
         hedit_core::language_server::Service::bridge(
             move |operation: Option<(u64, Operation)>| {
                 let connection = &stream.connection;
@@ -1829,13 +1831,55 @@ impl Connection {
                 if let Some((ticket, mut operation)) = operation {
                     operation
                         .map_paths(|path| connection.relative(path).map(wire_path::from_bytes))?;
-                    stream.call(Request::Language {
-                        session: session.clone(),
-                        epoch,
-                        stream: id,
-                        ticket,
-                        operation,
-                    })?;
+                    let submit = |operation| {
+                        stream.call(Request::Language {
+                            session: session.clone(),
+                            epoch,
+                            stream: id,
+                            ticket,
+                            operation,
+                        })
+                    };
+                    if let Operation::Sync { documents } = &operation {
+                        let delta = baseline.as_ref().and_then(|(base, previous)| {
+                            let mut reused = false;
+                            let documents = documents
+                                .iter()
+                                .map(|document| {
+                                    if let Some(index) =
+                                        previous.iter().position(|old| old == document)
+                                    {
+                                        reused = true;
+                                        SyncDocument::Reuse(index as u8)
+                                    } else {
+                                        SyncDocument::Changed(document.clone())
+                                    }
+                                })
+                                .collect();
+                            reused.then_some(Operation::SyncDelta {
+                                base: *base,
+                                documents,
+                            })
+                        });
+                        let reply = if let Some(delta) = delta {
+                            match submit(delta)? {
+                                Response::Value { value } if value["languageSyncFull"] == true => {
+                                    submit(operation.clone())?
+                                }
+                                reply => reply,
+                            }
+                        } else {
+                            submit(operation.clone())?
+                        };
+                        if !matches!(reply, Response::Pong {}) {
+                            return Err(
+                                "Invalid remote language-server synchronization reply.".into()
+                            );
+                        }
+                        baseline = reuse.then(|| (ticket, documents.clone()));
+                    } else {
+                        submit(operation)?;
+                    }
                 }
                 let Response::Value { value } =
                     stream.call(Request::LanguagePoll { epoch, stream: id })?
@@ -1844,6 +1888,15 @@ impl Connection {
                 };
                 let mut events: Vec<Event> =
                     serde_json::from_value(value).map_err(|e| e.to_string())?;
+                for event in &events {
+                    if let Event::Result { result, .. } = event {
+                        match result {
+                            Ok(value) if value["languageSyncReuse"] == true => reuse = true,
+                            Err(_) => baseline = None,
+                            _ => (),
+                        }
+                    }
+                }
                 for event in &mut events {
                     let map = |path: &mut PathBuf| -> Result<(), String> {
                         let relative = path

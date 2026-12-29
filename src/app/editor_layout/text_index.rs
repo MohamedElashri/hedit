@@ -134,6 +134,11 @@ impl TextIndex {
     pub fn lines(&self) -> usize {
         self.lines.len()
     }
+
+    pub fn line_breaks(&self, start: usize, end: usize) -> usize {
+        self.line_at(end).saturating_sub(self.line_at(start))
+    }
+
     fn line_at(&self, cursor: usize) -> usize {
         self.lines
             .partition_point(|line| line.1 <= cursor)
@@ -301,6 +306,22 @@ mod tests {
         ];
         assert_eq!(index.selection_counts(primary, &additional), Some((6, 2)));
         assert_eq!(index.selection_counts(Selection::caret(8), &[]), None);
+    }
+
+    #[test]
+    fn indexed_line_breaks_match_newline_counts_at_fold_boundaries() {
+        let text = "a\r\n\u{1f980}\n\nend";
+        let index = TextIndex::new(text);
+        for start in 0..=index.chars {
+            for end in start..=index.chars {
+                let expected = text
+                    .chars()
+                    .skip(start)
+                    .take(end - start)
+                    .filter(|c| *c == '\n');
+                assert_eq!(index.line_breaks(start, end), expected.count());
+            }
+        }
     }
     #[test]
     fn incremental_edits_match_unicode_reference() {

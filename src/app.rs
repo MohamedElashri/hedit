@@ -3291,12 +3291,7 @@ impl HeditApp {
                             if !position.intersects(ui.clip_rect()) {
                                 continue;
                             }
-                            let lines = old[hedit::advanced::byte(&old, fold.start)
-                                ..hedit::advanced::byte(&old, fold.end)]
-                                .bytes()
-                                .filter(|c| *c == b'\n')
-                                .count()
-                                .max(1);
+                            let lines = source_index.line_breaks(fold.start, fold.end).max(1);
                             let button = egui::Rect::from_min_size(
                                 position.left_top(),
                                 egui::vec2(140.0, position.height()),
@@ -3392,8 +3387,7 @@ impl HeditApp {
                             }
                         }
                         if self.settings.match_brackets && primary.start() == primary.end() {
-                            let pair =
-                                hedit::advanced::matching_bracket(&old, primary.head, 100_000);
+                            let pair = self.projections[pane_id].matching_bracket(primary.head);
                             for at in pair.into_iter().flat_map(|(a, b)| [a, b]) {
                                 let display = projection.display(at);
                                 if projection.source(display) != at {

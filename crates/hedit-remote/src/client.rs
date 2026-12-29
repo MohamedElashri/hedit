@@ -229,7 +229,8 @@ impl SshTarget {
 }
 
 struct Job {
-    envelopes: Vec<Envelope>,
+    first_id: u64,
+    frames: Vec<Vec<u8>>,
     reply: SyncSender<Result<Response>>,
 }
 
@@ -359,12 +360,17 @@ impl Client {
         // Register each batch's expected replies before writing. A bulk
         // reader can send the next request while earlier replies are in flight.
         thread::spawn(move || {
-            for Job { envelopes, reply } in rx {
-                let ids: Vec<_> = envelopes.iter().map(|envelope| envelope.id).collect();
+            for Job {
+                first_id,
+                frames,
+                reply,
+            } in rx
+            {
+                let ids = first_id..first_id + frames.len() as u64;
                 if read.send((ids, reply)).is_err()
-                    || envelopes
+                    || frames
                         .iter()
-                        .any(|envelope| protocol::write_frame(&mut input, envelope).is_err())
+                        .any(|frame| protocol::write_encoded_frame(&mut input, frame).is_err())
                 {
                     break;
                 }
@@ -473,17 +479,10 @@ impl Client {
             Request::Content { document } => Some(*document),
             _ => None,
         };
-        let response = if protocol::encode(&Envelope {
-            version: VERSION,
-            id: self.next,
-            request: request.clone(),
-        })
-        .is_ok()
-        {
-            let mut requests = vec![request];
-            requests.extend(Self::controls(&mut schedule));
-            let controls = 1..requests.len();
-            self.exchange(requests, controls, &mut schedule)?
+        let response = if let Ok(frame) = encode_request(self.next, &request) {
+            let requests = Self::controls(&mut schedule);
+            let controls = 1..1 + requests.len();
+            self.exchange(Some(frame), requests, controls, &mut schedule)?
                 .pop()
                 .ok_or(Error::Protocol)??
         } else {
@@ -577,7 +576,7 @@ impl Client {
                         offset: offset as u64,
                     }),
             );
-            for response in self.exchange(requests, 0..controls, schedule)? {
+            for response in self.exchange(None, requests, 0..controls, schedule)? {
                 append_chunk(&mut bytes, length, response?)?;
             }
         }
@@ -609,14 +608,20 @@ impl Client {
                         return Err(Error::Limit);
                     }
                     if controls != 0 {
-                        pending.push_back(DownloadReply::Controls(self.queue(requests)?, controls));
+                        pending.push_back(DownloadReply::Controls(
+                            self.queue(None, requests)?,
+                            controls,
+                        ));
                     }
                 }
                 while chunks < NOTEBOOK_DOWNLOAD_WINDOW && next < length {
-                    let replies = self.queue(vec![Request::Download {
-                        id,
-                        offset: next as u64,
-                    }])?;
+                    let replies = self.queue(
+                        None,
+                        vec![Request::Download {
+                            id,
+                            offset: next as u64,
+                        }],
+                    )?;
                     pending.push_back(DownloadReply::Chunk(replies));
                     next += protocol::CHUNK_BYTES;
                     chunks += 1;
@@ -655,36 +660,35 @@ impl Client {
         self.frames(vec![request])?.pop().ok_or(Error::Protocol)
     }
     fn frames(&mut self, requests: Vec<Request>) -> Result<Vec<Response>> {
-        self.exchange(requests, 0..0, &mut None)?
+        self.exchange(None, requests, 0..0, &mut None)?
             .into_iter()
             .collect()
     }
 
-    fn queue(&mut self, requests: Vec<Request>) -> Result<Replies> {
+    fn queue(&mut self, first: Option<Vec<u8>>, requests: Vec<Request>) -> Result<Replies> {
         if self.failed {
             return Err(Error::Unavailable);
         }
-        if requests.is_empty() || requests.len() > 4 {
+        let count = requests.len() + usize::from(first.is_some());
+        if !(1..=4).contains(&count) {
             return Err(Error::Limit);
         }
-        let mut envelopes = Vec::new();
-        for request in requests {
-            let id = self.next;
-            self.next = self.next.checked_add(1).ok_or(Error::Limit)?;
-            let envelope = Envelope {
-                version: VERSION,
-                id,
-                request,
-            };
-            protocol::encode(&envelope).map_err(|_| Error::Limit)?;
-            envelopes.push(envelope);
+        let first_id = self.next;
+        let next = first_id.checked_add(count as u64).ok_or(Error::Limit)?;
+        let mut frames = Vec::with_capacity(count);
+        frames.extend(first);
+        let remaining_ids = first_id + frames.len() as u64..next;
+        for (id, request) in remaining_ids.zip(requests) {
+            frames.push(encode_request(id, &request).map_err(|_| Error::Limit)?);
         }
-        let (tx, rx) = mpsc::sync_channel(envelopes.len());
+        self.next = next;
+        let (tx, rx) = mpsc::sync_channel(count);
         self.tx
             .as_ref()
             .ok_or(Error::Unavailable)?
             .try_send(Job {
-                envelopes,
+                first_id,
+                frames,
                 reply: tx,
             })
             .map_err(|_| Error::Busy)?;
@@ -696,17 +700,18 @@ impl Client {
 
     fn exchange(
         &mut self,
+        first: Option<Vec<u8>>,
         requests: Vec<Request>,
         control_range: Range<usize>,
         schedule: &mut Option<&mut dyn DownloadSchedule>,
     ) -> Result<Vec<Result<Response>>> {
-        let total = requests.len();
+        let total = requests.len() + usize::from(first.is_some());
         let mut controls = control_range.len();
         let result = (|| {
             if controls > 2 {
                 return Err(Error::Limit);
             }
-            let replies = self.queue(requests)?;
+            let replies = self.queue(first, requests)?;
             let mut responses = Vec::new();
             let mut control_replies = Vec::new();
             for index in 0..total {
@@ -744,6 +749,14 @@ impl Client {
         }
         result
     }
+}
+
+fn encode_request(id: u64, request: &Request) -> std::io::Result<Vec<u8>> {
+    protocol::encode(&Envelope {
+        version: VERSION,
+        id,
+        request,
+    })
 }
 
 fn append_chunk(bytes: &mut Vec<u8>, length: usize, reply: Response) -> Result<()> {
@@ -957,6 +970,7 @@ time.sleep(10)
         let mut client = Client::spawn(command).unwrap();
         assert!(matches!(
             client.exchange(
+                None,
                 vec![Request::Ping {}, Request::ProcessInput {
                     id: 1,
                     bytes: vec![255; 8192]
