@@ -401,6 +401,7 @@ impl Git {
         snapshot.root = root.to_owned();
         // Include occupancy in the same ref query used by the status bar.
         // Emitting a marker keeps worktree paths containing newlines out of this format.
+        // Include push metadata only for HEAD to keep large ref listings bounded.
         let refs = self.command(
             root,
             &[
@@ -408,8 +409,9 @@ impl Git {
                 "--sort=refname",
                 concat!(
                     "--format=%(refname:short)%00%(refname)%00%(objectname)%00",
-                    "%(upstream)%00%(HEAD)%00%(symref)%00%(if)%(worktreepath)%(then)occupied%(end)%00",
-                    "%(push:remotename)%00%(push:remoteref)%00%(push)%00%(upstream:remotename)",
+                    "%(upstream)%00%(HEAD)%00%(symref)%00%(if)%(worktreepath)%(then)occupied%(end)",
+                    "%(if:equals=*)%(HEAD)%(then)%00%(push:remotename)%00%(push:remoteref)%00",
+                    "%(push)%00%(upstream:remotename)%(end)",
                 ),
                 "refs/heads",
                 "refs/remotes",
