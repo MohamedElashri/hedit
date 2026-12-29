@@ -1663,7 +1663,7 @@ fn change_status_marks_distinguish_staged_and_working_rows_in_both_layouts() {
             })
         };
         let discard_buttons: Vec<_> = discard_icon_bounds(&output).collect();
-        assert_eq!(discard_buttons.len(), 3);
+        assert_eq!(discard_buttons.len(), 4);
         for (file, status) in [
             ("new.rs", "A"),
             ("new.rs", "M"),
@@ -1682,7 +1682,7 @@ fn change_status_marks_distinguish_staged_and_working_rows_in_both_layouts() {
                                 name.right() < discard.left()
                                     && discard.right() < action.left()
                                     && (name.center().y - discard.center().y).abs() < 3.0
-                            }) == matches!(status, "M" | "D")
+                            }) == matches!(status, "M" | "D" | "U")
                     })
                 })),
                 "Wrong file actions between {file} and {status} (tree view: {tree_view})"
@@ -1849,7 +1849,7 @@ fn discarding_the_only_change_for_a_file_closes_its_diff_preview() {
 }
 
 #[test]
-fn source_control_actions_keep_their_dimensions_when_outlined() {
+fn source_control_commit_is_filled_and_remote_actions_are_outlined() {
     let (_directory, ctx, mut app, _git) = fixture();
     ctx.enable_accesskit();
     let root = app.source_control.root.as_ref().unwrap();
@@ -1885,12 +1885,12 @@ fn source_control_actions_keep_their_dimensions_when_outlined() {
     let inline = target(&output, "Stage Changes");
     assert_eq!(inline.size(), egui::Vec2::splat(20.0));
     assert!(inline.left() > first.right() && inline.right() < bounds("M").left());
-    let painted_frame = |output: &egui::FullOutput| {
+    let painted_frame = |output: &egui::FullOutput, button: egui::Rect| {
         output.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Rect(rect)
-                if rect.rect.contains(primary.center())
-                    && (rect.rect.width() - primary.width()).abs() < 3.0
-                    && (rect.rect.height() - primary.height()).abs() < 3.0
+                if rect.rect.contains(button.center())
+                    && (rect.rect.width() - button.width()).abs() < 3.0
+                    && (rect.rect.height() - button.height()).abs() < 3.0
                     && (rect.fill.a() > 0 || rect.stroke.color.a() > 0) =>
             {
                 Some((rect.fill, rect.stroke))
@@ -1898,7 +1898,9 @@ fn source_control_actions_keep_their_dimensions_when_outlined() {
             _ => None,
         })
     };
-    assert!(painted_frame(&output).is_none());
+    let (fill, stroke) = painted_frame(&output, primary).expect("commit fill");
+    assert_eq!(fill, app.theme.accent.color());
+    assert_eq!(stroke, egui::Stroke::NONE);
     frame(
         &ctx,
         &mut app,
@@ -1906,9 +1908,18 @@ fn source_control_actions_keep_their_dimensions_when_outlined() {
     );
     let hovered = frame(&ctx, &mut app, vec![]);
     assert_eq!(target(&hovered, "Commit"), primary);
-    let (fill, stroke) = painted_frame(&hovered).expect("hover outline");
+    let (fill, stroke) = painted_frame(&hovered, primary).expect("commit hover fill");
+    assert_ne!(fill, app.theme.accent.color());
+    assert_eq!(stroke, egui::Stroke::NONE);
+
+    Arc::make_mut(app.source_control.snapshot.as_mut().unwrap())
+        .files
+        .clear();
+    let output = frame(&ctx, &mut app, vec![]);
+    let publish = target(&output, "Publish Branch");
+    let (fill, stroke) = painted_frame(&output, publish).expect("publish outline");
     assert_eq!(fill, egui::Color32::TRANSPARENT);
-    assert_eq!(stroke.color, app.theme.accent.color());
+    assert_eq!(stroke.color, app.theme.border.color());
 }
 
 #[test]
@@ -3991,8 +4002,8 @@ fn diverged_branches_and_operation_banners_offer_actions_that_can_succeed() {
     snapshot.operation = None;
     snapshot.files.clear();
     let output = frame(&ctx, &mut app, vec![]);
-    assert!(visible(&output, "Reconcile Branch 3↓ 2↑"));
-    assert!(!accessible_node(&output, "Reconcile Branch 3↓ 2↑").is_disabled());
+    assert!(visible(&output, "Sync Changes 3↓ 2↑"));
+    assert!(!accessible_node(&output, "Sync Changes 3↓ 2↑").is_disabled());
 }
 
 #[test]
@@ -4204,6 +4215,7 @@ fn tag_remote_and_clone_forms_work_by_keyboard_and_preserve_repository_drafts() 
     app.source_control.prompt = Some(Prompt::Remote {
         name: "origin".into(),
         url: String::new(),
+        publish: None,
     });
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![egui::Event::Text("mirror".into())]);

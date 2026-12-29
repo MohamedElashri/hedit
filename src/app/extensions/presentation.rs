@@ -5,6 +5,7 @@ use crate::plugin_runtime::{
     service::{Action, ResultSet},
 };
 use eframe::egui;
+use hedit::theme::Theme;
 fn rows(ui: &mut egui::Ui, id: &str, count: usize, mut row: impl FnMut(&mut egui::Ui, usize)) {
     egui::ScrollArea::vertical()
         .id_salt(id)
@@ -58,6 +59,7 @@ pub(super) fn indexed_page(ui: &mut egui::Ui, text: &str, page: &mut usize, page
 
 pub(super) fn render(
     ui: &mut egui::Ui,
+    theme: &Theme,
     result: &ResultSet,
     document: &str,
     revision: &str,
@@ -172,7 +174,7 @@ pub(super) fn render(
                 let valid = value.valid()
                     && value.same_type(&prompt.default)
                     && (prompt.choices.is_empty() || prompt.choices.contains(value));
-                if controls::secondary_button(ui, "Submit", valid).clicked() {
+                if controls::primary_button(ui, theme, "Submit", valid).clicked() {
                     chosen = Some(Action::Callback {
                         name: prompt.name.clone(),
                         value: value.clone(),

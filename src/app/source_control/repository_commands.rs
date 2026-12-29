@@ -101,6 +101,7 @@ impl RepositoryPrompt {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
+        theme: &Theme,
         first: bool,
         submit: bool,
     ) -> controls::Choice {
@@ -161,7 +162,7 @@ impl RepositoryPrompt {
             }
         };
         ui.add_space(10.0);
-        ux::dialog_buttons(ui, button, ready, entered || submit)
+        controls::dialog_buttons(ui, theme, button, ready, entered || submit)
     }
 
     pub(super) fn operation(&self) -> Operation {
@@ -330,7 +331,7 @@ impl HeditApp {
                 ui.set_width(git_menu_width(ui));
                 for remote in remotes {
                     let name = format!("{}/{}", remote.remote, remote.name);
-                    if git_menu_item(ui, egui::Button::new(&name), true)
+                    if controls::destructive_menu_item(ui, &self.theme, &name, true)
                         .on_hover_text(&name)
                         .clicked()
                     {

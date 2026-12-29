@@ -1208,10 +1208,7 @@ impl HeditApp {
                 let open =
                     controls::primary_button(ui, &self.theme, "Open file", !self.jobs.is_running())
                         .clicked();
-                (
-                    open,
-                    controls::secondary_button(ui, "Cancel", true).clicked(),
-                )
+                (open, controls::cancel_button(ui).clicked())
             })
             .inner
         });

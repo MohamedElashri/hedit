@@ -57,7 +57,7 @@ impl WorkspacePicker {
         }));
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context) -> Outcome {
+    pub(super) fn show(&mut self, ctx: &egui::Context, theme: &Theme) -> Outcome {
         if let Some(result) = remote_worker_result(&mut self.pending, "SSH folder preview") {
             self.focus = true;
             match result {
@@ -152,12 +152,12 @@ impl WorkspacePicker {
                     .directory
                     .as_ref()
                     .is_some_and(|directory| directory.path == self.input);
-                if controls::secondary_button(ui, "Open workspace", ready && matching_preview)
+                if controls::primary_button(ui, theme, "Open workspace", ready && matching_preview)
                     .clicked()
                 {
                     action = Some(Action::Open);
                 }
-                cancel = controls::secondary_button(ui, "Cancel", true).clicked();
+                cancel = controls::cancel_button(ui).clicked();
             });
             (action, cancel)
         });

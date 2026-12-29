@@ -1079,11 +1079,7 @@ impl HeditApp {
                 let trust = connected
                     && !trusted
                     && controls::secondary_button(ui, "Trust SSH workspace…", true).clicked();
-                (
-                    run,
-                    trust,
-                    controls::secondary_button(ui, "Cancel", true).clicked(),
-                )
+                (run, trust, controls::cancel_button(ui).clicked())
             },
         );
         let (run, trust, cancel) = modal.inner;
@@ -1231,8 +1227,12 @@ impl HeditApp {
         }
         self.sync_remote_hosts(ctx, Instant::now());
         if let Some(mut import) = self.remote_ui.import_hosts.take() {
-            let (cancel, imports) =
-                import.show(ctx, &self.remote_ui.hosts.aliases, self.remote_ui.ready());
+            let (cancel, imports) = import.show(
+                ctx,
+                &self.theme,
+                &self.remote_ui.hosts.aliases,
+                self.remote_ui.ready(),
+            );
             if let Some(imports) = imports {
                 if let Some(mut catalog) = self.remote_ui.catalog.clone() {
                     match catalog.set_imports(imports) {
@@ -1264,7 +1264,7 @@ impl HeditApp {
             }
         }
         if let Some(mut picker) = self.remote_ui.workspace_picker.take() {
-            match picker.show(ctx) {
+            match picker.show(ctx, &self.theme) {
                 workspace_picker::Outcome::Browsing => {
                     self.remote_ui.workspace_picker = Some(picker)
                 }
@@ -1377,7 +1377,7 @@ impl HeditApp {
             let outcome = remote
                 .as_ref()
                 .map_or(folder_picker::Outcome::Closed, |remote| {
-                    browser.show(ctx, remote)
+                    browser.show(ctx, remote, &self.theme)
                 });
             match outcome {
                 folder_picker::Outcome::Browsing => (),

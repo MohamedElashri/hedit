@@ -541,7 +541,14 @@ impl HeditApp {
                                     export = Some(theme.clone());
                                     ui.close();
                                 }
-                                if ui.button("Move to trash").clicked() {
+                                if controls::destructive_menu_item(
+                                    ui,
+                                    &self.theme,
+                                    "Move to trash",
+                                    true,
+                                )
+                                .clicked()
+                                {
                                     delete = Some(path.clone());
                                     ui.close();
                                 }
@@ -755,7 +762,7 @@ impl HeditApp {
                 {
                     save = Some((name.clone(), None));
                 }
-                cancel = controls::secondary_button(ui, "Cancel", true).clicked();
+                cancel = controls::cancel_button(ui).clicked();
             });
             if cancel {
                 self.appearance.save_name = None;

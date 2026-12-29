@@ -391,8 +391,13 @@ impl HeditApp {
                         });
                         let (apply, reset, active) = ui
                             .horizontal_wrapped(|ui| {
-                                let apply =
-                                    controls::secondary_button(ui, "Apply scope", true).clicked();
+                                let apply = controls::primary_button(
+                                    ui,
+                                    &self.theme,
+                                    "Apply scope",
+                                    true,
+                                )
+                                .clicked();
                                 let reset =
                                     controls::secondary_button(ui, "All history", true).clicked();
                                 let active = controls::secondary_button(
@@ -454,7 +459,7 @@ impl HeditApp {
                     !state.compare_base.trim().is_empty() && !state.compare_head.trim().is_empty();
                 let (apply, swapped) = ui
                     .horizontal_wrapped(|ui| {
-                        let apply = ux::primary_button(ui, "Compare", ready)
+                        let apply = controls::primary_button(ui, &self.theme, "Compare", ready)
                             .clicked();
                         let swapped = controls::secondary_button(ui, "Swap", true).clicked();
                         (apply || entered_base || entered_head, swapped)
@@ -495,7 +500,7 @@ impl HeditApp {
                 revision_input(ui, "Revision", &mut state.blame_reference, snapshot);
                 let (apply, active) = ui
                     .horizontal_wrapped(|ui| {
-                        let apply = ux::primary_button(ui, "Show line history",
+                        let apply = controls::primary_button(ui, &self.theme, "Show line history",
                             !state.blame_path.is_empty()
                                 && !state.blame_reference.trim().is_empty(),
                         )
@@ -540,7 +545,7 @@ impl HeditApp {
         }
         if self.source_control.view == View::Recovery {
             ui.add(egui::Label::new("The reflog records local branch movements. Recover a commit by giving it a new branch.").wrap());
-            if ux::destructive_button(
+            if controls::destructive_button(
                 ui,
                 &self.theme,
                 "Undo last commit…",
@@ -610,7 +615,8 @@ impl HeditApp {
                     {
                         self.git_action(ctx, Operation::ApplyStash(stash.oid.clone()));
                     }
-                    if ux::destructive_button(ui, &self.theme, "Drop stash…", true).clicked() {
+                    if controls::destructive_button(ui, &self.theme, "Drop stash…", true).clicked()
+                    {
                         self.git_confirm(
                             "Drop stash",
                             format!("Permanently drop {}: {}?", stash.name, stash.subject),
@@ -810,7 +816,7 @@ impl HeditApp {
                                         ui.close();
                                     }
                                     ui.separator();
-                                    if ux::destructive_button(
+                                    if controls::destructive_button(
                                         ui,
                                         &self.theme,
                                         "Delete local tag…",

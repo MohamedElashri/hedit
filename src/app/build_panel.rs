@@ -810,10 +810,7 @@ impl HeditApp {
                     review.plan.action,
                     !self.jobs.is_running(),
                 );
-                (
-                    run.clicked(),
-                    controls::secondary_button(ui, "Cancel", true).clicked(),
-                )
+                (run.clicked(), controls::cancel_button(ui).clicked())
             });
         let (run, cancel) = modal.inner;
         if run {
