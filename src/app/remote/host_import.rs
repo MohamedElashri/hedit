@@ -26,6 +26,7 @@ impl ImportHosts {
     pub(super) fn show(
         &mut self,
         ctx: &egui::Context,
+        theme: &hedit::theme::Theme,
         aliases: &[String],
         ready: bool,
     ) -> (bool, Option<HostImports>) {
@@ -82,11 +83,12 @@ impl ImportHosts {
             });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                let selected = controls::secondary_button(ui, "Show selected", ready).clicked();
+                let selected =
+                    controls::primary_button(ui, theme, "Show selected", ready).clicked();
                 let all = controls::secondary_button(ui, "Show all hosts", ready)
                     .on_hover_text("Include SSH aliases added to your configuration later.")
                     .clicked();
-                let cancel = controls::secondary_button(ui, "Cancel", true).clicked();
+                let cancel = controls::cancel_button(ui).clicked();
                 let imports = if selected {
                     Some(HostImports::Selected(self.selected.clone()))
                 } else {

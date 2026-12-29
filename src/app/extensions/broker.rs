@@ -397,6 +397,7 @@ impl HeditApp {
                             ui.heading(&context.command);
                             action = presentation::render(
                                 ui,
+                                &self.theme,
                                 result,
                                 &context.package.snapshot.document,
                                 &context.package.snapshot.revision,

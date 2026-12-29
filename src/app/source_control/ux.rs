@@ -54,58 +54,6 @@ pub(super) fn menu_button<'a, R>(
     egui::InnerResponse::new(inner.map(|menu| menu.inner), response)
 }
 
-fn primary_action<'a>(
-    ui: &mut egui::Ui,
-    enabled: bool,
-    content: impl FnOnce(&egui::Ui, egui::Color32) -> egui::Button<'a>,
-) -> egui::Response {
-    let button = content(ui, ui.visuals().strong_text_color());
-    let response = ui.add_enabled(enabled, button);
-    controls::focus_outline(ui, &response);
-    response
-}
-
-pub(super) fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    controls::wrap_action(ui, label);
-    primary_action(ui, enabled, |_, _| {
-        egui::Button::new(RichText::new(label).strong())
-            .min_size(egui::vec2(controls::ACTION_WIDTH, 0.0))
-    })
-}
-
-pub(super) fn dialog_buttons(
-    ui: &mut egui::Ui,
-    label: &str,
-    enabled: bool,
-    enter: bool,
-) -> controls::Choice {
-    controls::dialog_buttons_with(ui, enter, |ui| primary_button(ui, label, enabled))
-}
-
-pub(super) fn destructive_button(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    label: &str,
-    enabled: bool,
-) -> egui::Response {
-    controls::wrap_action(ui, label);
-    let preferred = if [theme.background, theme.elevated, theme.surface]
-        .into_iter()
-        .all(|background| Theme::contrast(theme.error, background) >= 4.5)
-    {
-        theme.error.color()
-    } else {
-        ui.visuals().text_color()
-    };
-    let response = ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).color(preferred))
-            .min_size(egui::vec2(controls::ACTION_WIDTH, 0.0)),
-    );
-    controls::focus_outline(ui, &response);
-    response
-}
-
 fn primary_height(ui: &egui::Ui) -> f32 {
     hedit::ui_style::Metrics::for_ui(ui).control.max(28.0)
 }
@@ -434,6 +382,11 @@ pub(super) fn action_text(op: &Operation) -> ActionText {
         Operation::Publish { .. } => ("Publishing branch…", "Branch published", "Publish branch"),
         Operation::AddRemote { .. } => ("Adding remote…", "Remote added", "Add remote"),
         Operation::RemoveRemote(_) => ("Removing remote…", "Remote removed", "Remove remote"),
+        Operation::DiscardUntracked { .. } => (
+            "Removing untracked file…",
+            "Untracked file removed",
+            "Discard changes",
+        ),
         Operation::Discard { .. } => (
             "Restoring file…",
             "Working file restored",
@@ -895,12 +848,13 @@ impl HeditApp {
                             ui.close();
                         }
                     }
-                    if ui
-                        .add_enabled(
-                            available && snapshot.can_undo,
-                            egui::Button::new("Undo Last Commit…"),
-                        )
-                        .clicked()
+                    if controls::destructive_menu_item(
+                        ui,
+                        &self.theme,
+                        "Undo Last Commit…",
+                        available && snapshot.can_undo,
+                    )
+                    .clicked()
                     {
                         self.git_confirm(
                             "Undo Last Commit",
@@ -945,6 +899,7 @@ impl HeditApp {
                     self.source_control.prompt = Some(Prompt::Remote {
                         name: "origin".into(),
                         url: String::new(),
+                        publish: None,
                     });
                     ui.close();
                 }
@@ -1210,17 +1165,14 @@ impl HeditApp {
 
         if snapshot.unborn
             || snapshot.branch == "(detached)"
-            || snapshot.remotes.is_empty()
+            || (!primary && snapshot.remotes.is_empty())
             || snapshot.operation.is_some()
         {
             return;
         }
         let publish = snapshot.upstream.is_empty() || snapshot.upstream_missing;
-        let diverged = snapshot.ahead > 0 && snapshot.behind > 0;
         let action = if publish {
             "Publish Branch"
-        } else if diverged {
-            "Reconcile Branch"
         } else {
             "Sync Changes"
         };
@@ -1243,13 +1195,7 @@ impl HeditApp {
         } else {
             ""
         };
-        let icon = if publish {
-            Icon::Remote
-        } else if diverged {
-            Icon::Split
-        } else {
-            Icon::Refresh
-        };
+        let icon = if publish { Icon::Remote } else { Icon::Refresh };
         let button = |ui: &egui::Ui, foreground| {
             let image = scm_icon(ui, icon, foreground);
             if title.is_empty() {
@@ -1262,21 +1208,20 @@ impl HeditApp {
             format!("Upstream branch missing. Publish {}", snapshot.branch)
         } else if publish {
             format!("Publish {}", snapshot.branch)
-        } else if diverged {
-            format!(
-                "Branches have diverged. Review incoming and outgoing commits for {}",
-                snapshot.upstream
-            )
         } else {
             format!("Sync Changes with {}. {counts}", snapshot.upstream)
         };
         let response = if primary {
-            primary_action(ui, !pending, |ui, color| {
-                button(ui, color)
+            let response = ui.add_enabled(
+                !pending,
+                button(ui, ui.visuals().strong_text_color())
                     .frame(true)
+                    .stroke(egui::Stroke::new(1.0, self.theme.border.color()))
                     .min_size(egui::vec2(ui.available_width(), primary_height(ui)))
-                    .truncate()
-            })
+                    .truncate(),
+            );
+            controls::focus_outline(ui, &response);
+            response
         } else {
             let button = button(ui, ui.visuals().text_color()).frame(true);
             git_menu_item(ui, button, !pending)
@@ -1287,6 +1232,34 @@ impl HeditApp {
         });
         let response = response.on_hover_text(tooltip);
         if publish {
+            let operation = |remote: &str| Operation::Publish {
+                remote: remote.to_owned(),
+                branch: snapshot.branch.clone(),
+            };
+            let add_remote = || Prompt::Remote {
+                name: if snapshot.remotes.is_empty() {
+                    "origin".into()
+                } else {
+                    String::new()
+                },
+                url: String::new(),
+                publish: Some(snapshot.branch.clone()),
+            };
+            match snapshot.remotes.as_slice() {
+                [] => {
+                    if response.clicked() {
+                        self.source_control.prompt = Some(add_remote());
+                    }
+                    return;
+                }
+                [remote] => {
+                    if response.clicked() {
+                        self.git_action(ctx, operation(remote));
+                    }
+                    return;
+                }
+                _ => {}
+            }
             egui::Popup::menu(&response)
                 .style(menu_style)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -1304,35 +1277,23 @@ impl HeditApp {
                                     .on_hover_text(remote)
                                     .clicked()
                                 {
-                                    self.git_action(
-                                        ctx,
-                                        Operation::Publish {
-                                            remote: remote.clone(),
-                                            branch: snapshot.branch.clone(),
-                                        },
-                                    );
+                                    self.git_action(ctx, operation(remote));
                                     ui.close();
                                 }
+                            }
+                            if git_menu_item(ui, egui::Button::new("Add Remote..."), true).clicked()
+                            {
+                                self.source_control.prompt = Some(add_remote());
+                                ui.close();
                             }
                         });
                 });
         } else if response.clicked() {
-            if diverged {
-                if !self.git_sidebar_visible() {
-                    self.show_git_sidebar(ctx);
-                }
-                self.git_open_reconciliation(ctx);
-            } else {
-                self.git_confirm(
-                    "Sync Changes",
-                    format!(
-                        "Pull from {} and push to {}?",
-                        snapshot.upstream,
-                        snapshot.push_destination()
-                    ),
-                    Operation::Sync,
-                );
-            }
+            self.git_confirm(
+                "Sync Changes",
+                format!("Pull from and push to {}?", snapshot.upstream),
+                Operation::Sync,
+            );
         }
     }
 
@@ -1529,12 +1490,10 @@ impl HeditApp {
             .files
             .iter()
             .any(|file| file.staged() || file.working() || file.conflict);
-        let remote =
-            !snapshot.remotes.is_empty() && !snapshot.unborn && snapshot.branch != "(detached)";
+        let remote = !snapshot.unborn && snapshot.branch != "(detached)";
         ui.add_space(4.0);
         if !has_changes
             && !self.source_control.amend
-            && self.source_control.draft.trim().is_empty()
             && snapshot.operation.is_none()
             && remote
             && (snapshot.upstream.is_empty()
@@ -1563,7 +1522,7 @@ impl HeditApp {
             let can_continue =
                 snapshot.operation.is_some() && !snapshot.files.iter().any(|file| file.conflict);
             let enabled = ready && (self.source_control.can_commit() || can_continue);
-            let commit = primary_action(ui, enabled, |ui, text| {
+            let commit = controls::primary_action(ui, &self.theme, enabled, |ui, text| {
                 egui::Button::image_and_text(
                     scm_icon(ui, Icon::Check, text),
                     RichText::new(label).strong().color(text),
@@ -1593,7 +1552,7 @@ impl HeditApp {
             let choices = ui
                 .scope(|ui| {
                     ui.spacing_mut().button_padding.x = 4.0;
-                    primary_action(ui, ready, |ui, foreground| {
+                    controls::primary_action(ui, &self.theme, ready, |ui, foreground| {
                         egui::Button::image(scm_icon(ui, Icon::ChevronDown, foreground))
                             .small()
                             .frame(true)
@@ -1607,7 +1566,9 @@ impl HeditApp {
             let choices = choices.on_hover_text("Commit Actions");
             egui::Popup::menu(&choices).style(menu_style).show(|ui| {
                 if let Some(operation) = &snapshot.operation {
-                    if ui.button("Abort Operation…").clicked() {
+                    if controls::destructive_menu_item(ui, &self.theme, "Abort Operation…", true)
+                        .clicked()
+                    {
                         self.git_confirm(
                             "Abort Git Operation",
                             "Restore the state Git recorded before the operation?".into(),
@@ -1636,23 +1597,13 @@ impl HeditApp {
                     self.git_submit_current_message(ctx);
                     ui.close();
                 }
-                let can_push = snapshot.can_push();
-                let has_message = !self.source_control.draft.trim().is_empty();
-                for (label, after) in [
-                    ("Commit & Push", Operation::Push),
-                    ("Commit & Sync", Operation::Sync),
+                let can_sync = !snapshot.upstream.is_empty() && !snapshot.upstream_missing;
+                for (label, after, available) in [
+                    ("Commit & Push", Operation::Push, snapshot.can_push()),
+                    ("Commit & Sync", Operation::Sync, can_sync),
                 ] {
                     if ui
-                        .add_enabled(
-                            can_push
-                                && has_message
-                                && has_changes
-                                && (!matches!(after, Operation::Sync)
-                                    || (!snapshot.upstream.is_empty()
-                                        && !snapshot.upstream_missing
-                                        && snapshot.behind == 0)),
-                            egui::Button::new(label),
-                        )
+                        .add_enabled(available && has_changes, egui::Button::new(label))
                         .clicked()
                     {
                         self.source_control.amend = false;
@@ -1887,7 +1838,14 @@ impl HeditApp {
             ui.add(egui::Label::new(RichText::new(title).size(17.0)).wrap());
             ui.add_space(8.0);
             if let Some(first) = queue.first() {
-                if primary_button(ui, "Review changes", !self.source_control.pending).clicked() {
+                if controls::primary_button(
+                    ui,
+                    &self.theme,
+                    "Review changes",
+                    !self.source_control.pending,
+                )
+                .clicked()
+                {
                     self.source_control.select(ctx, first.clone());
                 }
             } else {

@@ -700,7 +700,15 @@ impl HeditApp {
             ),
             ("Delete…", quality::FileOperation::Delete),
         ] {
-            if ui.button(label).clicked() {
+            let response = if matches!(
+                operation,
+                quality::FileOperation::Trash | quality::FileOperation::Delete
+            ) {
+                controls::destructive_menu_item(ui, &self.theme, label, true)
+            } else {
+                ui.button(label)
+            };
+            if response.clicked() {
                 if operation == quality::FileOperation::Rename {
                     self.start_explorer_entry(ui.ctx(), path.to_owned(), directory, true);
                 } else {

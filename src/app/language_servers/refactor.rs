@@ -140,12 +140,13 @@ impl HeditApp {
                         input.request_focus();
                         draft.focus = false;
                     }
-                    submit = ui
-                        .add_enabled(
-                            !draft.name.trim().is_empty(),
-                            egui::Button::new("Preview rename"),
-                        )
-                        .clicked()
+                    submit = controls::primary_button(
+                        ui,
+                        &self.theme,
+                        "Preview rename",
+                        !draft.name.trim().is_empty(),
+                    )
+                    .clicked()
                         || (input.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
                     ui.weak("Review all text changes before applying.");
                 });
@@ -240,7 +241,7 @@ impl HeditApp {
                     if !current {
                         ui.colored_label(self.theme.warning.color(), "The editor changed. Request a fresh preview.");
                     }
-                    apply = ui.add_enabled(current && !self.jobs.is_running() && !self.closing, egui::Button::new("Apply all text changes")).clicked();
+                    apply = controls::primary_button(ui, &self.theme, "Apply all text changes", current && !self.jobs.is_running() && !self.closing).clicked();
                 });
             if open && apply {
                 self.apply_refactor(ctx, review);

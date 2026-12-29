@@ -859,6 +859,114 @@ fn local_remote_publish_fetch_and_fast_forward_pull_work_without_force() {
 }
 
 #[test]
+fn sync_rebases_and_pushes_to_a_differently_named_upstream() {
+    let (directory, git) = repo();
+    let root = directory.path();
+    write(root, "base.txt", "base\n");
+    stage(&git, root, "base.txt");
+    commit(&git, root, "Base");
+    let remote = tempfile::tempdir().unwrap();
+    git.command(remote.path(), &["init", "--bare", "-b", "shared"])
+        .unwrap();
+    git.command(
+        root,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    )
+    .unwrap();
+    git.command(root, &["push", "-u", "origin", "main:shared"])
+        .unwrap();
+    let peer = repo().0;
+    git.command(
+        peer.path(),
+        &["pull", remote.path().to_str().unwrap(), "shared"],
+    )
+    .unwrap();
+    write(peer.path(), "incoming.txt", "incoming\n");
+    stage(&git, peer.path(), "incoming.txt");
+    commit(&git, peer.path(), "Incoming");
+    git.command(
+        peer.path(),
+        &["push", remote.path().to_str().unwrap(), "main:shared"],
+    )
+    .unwrap();
+    write(root, "outgoing.txt", "outgoing\n");
+    stage(&git, root, "outgoing.txt");
+    commit(&git, root, "Outgoing");
+    git.command(root, &["config", "pull.rebase", "true"])
+        .unwrap();
+    git.command(root, &["config", "push.default", "simple"])
+        .unwrap();
+
+    git.execute(root, &Operation::Sync).unwrap();
+
+    let state = git.snapshot(root, 10).unwrap();
+    assert_eq!(state.upstream, "origin/shared");
+    assert_eq!((state.ahead, state.behind), (0, 0));
+    assert_eq!(state.commits[0].subject, "Outgoing");
+    assert_eq!(state.commits[1].subject, "Incoming");
+    assert_eq!(
+        git.resolve_commit(remote.path(), "refs/heads/shared")
+            .unwrap(),
+        state.oid
+    );
+    assert!(git
+        .resolve_commit(remote.path(), "refs/heads/main")
+        .is_err());
+}
+
+#[test]
+fn discard_untracked_checks_for_changes_and_newly_staged_files_before_removal() {
+    let (directory, git) = repo();
+    let root = directory.path();
+    let backup = tempfile::tempdir().unwrap();
+    let name = "new [binary].dat";
+    let path = root.join(name);
+    let selection = select(name, DiffKind::Untracked);
+    let original = [0, 1, 2, 255];
+    let changed = [0, 8, 2, 255];
+    let operation = |backup: &Path| Operation::DiscardUntracked {
+        path: selection.path.clone(),
+        expected: git.diff(root, &selection).unwrap().discard_token.unwrap(),
+        backup: backup.to_owned(),
+        prefer_trash: false,
+    };
+
+    std::fs::write(&path, original).unwrap();
+    let stale = operation(backup.path());
+    std::fs::write(&path, changed).unwrap();
+    assert!(git
+        .execute(root, &stale)
+        .unwrap_err()
+        .contains("file changed"));
+
+    let staged = operation(backup.path());
+    stage(&git, root, name);
+    assert!(git.execute(root, &staged).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), changed);
+    assert!(std::fs::read_dir(backup.path()).unwrap().next().is_none());
+    git.execute(root, &Operation::Unstage(vec![name.into()]))
+        .unwrap();
+    write(root, "unrelated.txt", "keep me\n");
+    let invalid_backup = operation(&root.join("unrelated.txt"));
+    assert!(git.execute(root, &invalid_backup).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), changed);
+    git.execute(root, &operation(backup.path())).unwrap();
+
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("unrelated.txt")).unwrap(),
+        "keep me\n"
+    );
+    let saved = std::fs::read_dir(backup.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(std::fs::read(saved).unwrap(), changed);
+}
+
+#[test]
 fn cancellation_does_not_touch_the_worktree_or_index() {
     let (directory, git) = repo();
     write(directory.path(), "file.txt", "kept\n");
@@ -1973,6 +2081,7 @@ fn oversized_git_output_is_rejected_without_losing_repository_state() {
 fn divergent_local_remotes_reject_pull_and_push_without_rewriting_either_side() {
     let (directory, git) = repo();
     let root = directory.path();
+    git.command(root, &["config", "pull.ff", "only"]).unwrap();
     write(root, "file", "base\n");
     stage(&git, root, "file");
     commit(&git, root, "Base");

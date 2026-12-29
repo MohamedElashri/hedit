@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Distinguish primary, secondary, destructive, and cancel actions across themes, including file and Git menus.
+- Give Commit a filled button and Publish Branch and Sync Changes an outline.
+- Publish directly to a single remote, or choose or add a remote when needed.
+- Sync with the configured upstream branch using Git's pull settings, including when its branch name differs from the local branch.
+- Offer Discard Changes for untracked files and move confirmed removals to Trash or keep a backup.
+
 ### Fixed
 
 - Shape Arabic consistently in Markdown Source, Split, Preview, and editor controls, keeping tashkeel attached and mixed-direction text readable.

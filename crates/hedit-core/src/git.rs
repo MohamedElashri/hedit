@@ -728,29 +728,10 @@ impl Git {
             }
             DiffKind::Untracked => {
                 let path = safe_path(root, &selection.path)?;
-                let bytes = match read_worktree_preview(&path) {
-                    Ok(bytes) => bytes,
-                    Err(e) if unavailable_preview(&e) => {
-                        return Ok(Diff::message("New file. Preview is unavailable for folders, links, or files larger than 2 MiB."));
-                    }
-                    Err(e) => return Err(e.to_string()),
-                };
-                if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
-                    return Ok(Diff::message(
-                        "New binary file. Use Stage file to include it in the next commit.",
-                    ));
-                }
-                let text = String::from_utf8(bytes).unwrap();
-                let mut patch = String::from("New file\n");
-                patch.push_str(&format!("@@ -0,0 +1,{} @@\n", text.lines().count()));
-                for line in text.split_inclusive('\n') {
-                    patch.push('+');
-                    patch.push_str(line);
-                }
-                if !text.is_empty() && !text.ends_with('\n') {
-                    patch.push_str("\n\\ No newline at end of file\n");
-                }
-                return Ok(Diff::parse(patch, false));
+                let (bytes, token) = untracked_file(&path)?;
+                let mut diff = untracked_diff(bytes.as_deref());
+                diff.discard_token = token;
+                return Ok(diff);
             }
             DiffKind::Working => (),
             DiffKind::Conflict => unreachable!(),
@@ -1240,11 +1221,7 @@ impl Git {
                 args(&["push"])
             }
             Operation::Sync => {
-                let pull = self.execute(root, &Operation::Pull)?;
-                let push = self
-                    .execute(root, &Operation::Push)
-                    .map_err(|error| format!("Pull completed. Push failed.\n{error}"))?;
-                return Ok(format!("{pull}\n{push}"));
+                return self.sync(root);
             }
             Operation::Publish {
                 remote: name,
@@ -1273,6 +1250,9 @@ impl Git {
                 }
                 let path = safe_path(root, &selection.path)?;
                 let saved = backup_file(&path, backup)?;
+                if self.diff(root, selection)?.patch != *expected {
+                    return Err("The file changed while it was being backed up.".into());
+                }
                 self.checked(
                     root,
                     &path_args(
@@ -1287,6 +1267,12 @@ impl Git {
                     |path| format!("Working file restored. Backup: {}", path.display()),
                 ));
             }
+            Operation::DiscardUntracked {
+                path,
+                expected,
+                backup,
+                prefer_trash,
+            } => return self.discard_untracked(root, path, expected, backup, *prefer_trash),
             Operation::DiscardLines {
                 selection,
                 expected,
@@ -1362,6 +1348,101 @@ impl Git {
         };
         self.operation_output(root, &arguments, input.as_deref(), remote)
     }
+    fn sync(&self, root: &Path) -> Result<String> {
+        let branch = self.command(root, &["symbolic-ref", "--quiet", "HEAD"])?;
+        let branch = branch.trim_end_matches(['\r', '\n']);
+        let upstream = self.command(
+            root,
+            &[
+                "for-each-ref",
+                "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)",
+                branch,
+            ],
+        )?;
+        let fields: Vec<_> = upstream
+            .trim_end_matches(['\r', '\n'])
+            .split('\0')
+            .collect();
+        let [remote, target, tracking] = fields.as_slice() else {
+            return Err("Set an upstream before syncing this branch.".into());
+        };
+        if remote.is_empty() || target.is_empty() || tracking.is_empty() {
+            return Err("Set an upstream before syncing this branch.".into());
+        }
+        let pull =
+            self.operation_output(root, &args(&["pull", "--", remote, target]), None, true)?;
+        let outgoing = self
+            .command(
+                root,
+                &["rev-list", "-1", &format!("{tracking}..{branch}"), "--"],
+            )
+            .map_err(|error| {
+                format!("Pull completed. Could not check outgoing commits.\n{error}")
+            })?;
+        if outgoing.trim().is_empty() {
+            return Ok(pull);
+        }
+        let push = self
+            .operation_output(
+                root,
+                &args(&["push", "--", remote, &format!("{branch}:{target}")]),
+                None,
+                true,
+            )
+            .map_err(|error| format!("Pull completed. Push failed.\n{error}"))?;
+        Ok(format!("{pull}\n{push}"))
+    }
+
+    fn discard_untracked(
+        &self,
+        root: &Path,
+        relative: &Path,
+        expected: &str,
+        backup: &Path,
+        prefer_trash: bool,
+    ) -> Result<String> {
+        let path = safe_path(root, relative)?;
+        let relative = relative.to_owned();
+        let check = || -> Result<()> {
+            let listed = self.checked(
+                root,
+                &path_args(
+                    &["ls-files", "--others", "--exclude-standard", "-z"],
+                    std::slice::from_ref(&relative),
+                )?,
+                None,
+                false,
+            )?;
+            if listed
+                .strip_suffix(&[0])
+                .map(os_path)
+                .transpose()?
+                .as_deref()
+                != Some(relative.as_os_str())
+                || untracked_file(&path)?.1.as_deref() != Some(expected)
+            {
+                return Err(
+                    "The untracked file changed. Refresh and review it before discarding.".into(),
+                );
+            }
+            Ok(())
+        };
+        check()?;
+        if prefer_trash {
+            match crate::folder::trash_path(&path) {
+                Ok(()) => return Ok("Untracked file moved to the system Trash.".into()),
+                Err(_) => check()?,
+            }
+        }
+        let saved = backup_file(&path, backup)?.ok_or("The untracked file no longer exists.")?;
+        check()?;
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "Untracked file removed. Backup: {}",
+            saved.display()
+        ))
+    }
+
     fn operation_output(
         &self,
         root: &Path,
@@ -1532,6 +1613,73 @@ fn read_worktree_preview(path: &Path) -> io::Result<Vec<u8>> {
     }
     let file = crate::file_io::open_regular_nofollow(path)?;
     crate::file_io::read_bounded(file, PREVIEW_LIMIT)
+}
+
+fn untracked_file(path: &Path) -> Result<(Option<Vec<u8>>, Option<String>)> {
+    let metadata = path.symlink_metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Ok((None, None));
+    }
+    let bytes = if metadata.len() > PREVIEW_LIMIT {
+        None
+    } else {
+        match read_worktree_preview(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if unavailable_preview(&e) => None,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    // Large files use the entry metadata so previewing them stays bounded.
+    let token = untracked_token(&metadata, bytes.as_deref())?;
+    Ok((bytes, Some(token)))
+}
+
+fn untracked_diff(bytes: Option<&[u8]>) -> Diff {
+    let Some(bytes) = bytes else {
+        return Diff::message(
+            "New file. Preview is unavailable for folders, links, or files larger than 2 MiB.",
+        );
+    };
+    let Some(text) = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|_| !bytes.contains(&0))
+    else {
+        return Diff::message("New binary file. Use Stage file to include it in the next commit.");
+    };
+    let mut patch = format!("New file\n@@ -0,0 +1,{} @@\n", text.lines().count());
+    for line in text.split_inclusive('\n') {
+        patch.push('+');
+        patch.push_str(line);
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        patch.push_str("\n\\ No newline at end of file\n");
+    }
+    Diff::parse(patch, false)
+}
+
+fn untracked_token(metadata: &std::fs::Metadata, bytes: Option<&[u8]>) -> Result<String> {
+    let modified = metadata.modified().map_err(|e| e.to_string())?;
+    let mut token = format!("{}:{modified:?}", metadata.len());
+    #[cfg(unix)]
+    {
+        use std::{fmt::Write as _, os::unix::fs::MetadataExt};
+        let _ = write!(
+            token,
+            ":{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        );
+    }
+    if let Some(bytes) = bytes {
+        use std::fmt::Write as _;
+        token.push(':');
+        for byte in Sha256::digest(bytes) {
+            let _ = write!(token, "{byte:02x}");
+        }
+    }
+    Ok(token)
 }
 
 fn unavailable_preview(error: &io::Error) -> bool {
@@ -1810,6 +1958,10 @@ impl DiffKind {
     pub fn read_only(&self) -> bool {
         matches!(self, Self::Commit(_) | Self::Compare { .. })
     }
+
+    pub fn can_discard(&self) -> bool {
+        matches!(self, Self::Working | Self::Untracked)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Selection {
@@ -1951,6 +2103,14 @@ pub enum Operation {
         #[serde(with = "crate::wire_path")]
         backup: PathBuf,
     },
+    DiscardUntracked {
+        #[serde(with = "crate::wire_path")]
+        path: PathBuf,
+        expected: String,
+        #[serde(with = "crate::wire_path")]
+        backup: PathBuf,
+        prefer_trash: bool,
+    },
     DiscardLines {
         selection: Selection,
         expected: String,
@@ -1990,6 +2150,7 @@ impl Operation {
                 | Self::Pull
                 | Self::Sync
                 | Self::Discard { .. }
+                | Self::DiscardUntracked { .. }
                 | Self::DiscardLines { .. }
                 | Self::Resolve { .. }
         )
@@ -2105,6 +2266,8 @@ pub struct DiffLine {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Diff {
     pub patch: String,
+    #[serde(default)]
+    pub discard_token: Option<String>,
     pub lines: Vec<DiffLine>,
     pub hunks: Vec<(usize, usize)>,
     pub applicable: bool,

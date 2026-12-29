@@ -147,9 +147,14 @@ impl FolderPicker {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context, remote: &Connection) -> Outcome {
+    pub(super) fn show(
+        &mut self,
+        ctx: &egui::Context,
+        remote: &Connection,
+        theme: &Theme,
+    ) -> Outcome {
         self.poll();
-        match self.controls(ctx) {
+        match self.controls(ctx, theme) {
             Some(Action::Navigate(path)) => self.navigate(ctx, remote, path),
             Some(Action::BrowsePath) => {
                 let path = if self.path.trim_end_matches('/')
@@ -179,7 +184,7 @@ impl FolderPicker {
         Outcome::Browsing
     }
 
-    fn controls(&mut self, ctx: &egui::Context) -> Option<Action> {
+    fn controls(&mut self, ctx: &egui::Context, theme: &Theme) -> Option<Action> {
         let ready = self.pending.is_none();
         let input_id = egui::Id::unique("ssh-folder-picker-path");
         let focused = ctx.memory(|memory| memory.has_focus(input_id));
@@ -297,10 +302,10 @@ impl FolderPicker {
                 ui.label(error);
             }
             ui.horizontal_wrapped(|ui| {
-                if controls::secondary_button(ui, "Add Folder", can_add).clicked() {
+                if controls::primary_button(ui, theme, "Add Folder", can_add).clicked() {
                     action = Some(Action::AddFolder);
                 }
-                if controls::secondary_button(ui, "Cancel", true).clicked() {
+                if controls::cancel_button(ui).clicked() {
                     action = Some(Action::Close);
                 }
             });
@@ -377,7 +382,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                if let Some(action) = picker.controls(ctx) {
+                if let Some(action) = picker.controls(ctx, &Theme::default()) {
                     result = Some(action);
                 }
             },
@@ -480,7 +485,7 @@ mod tests {
                     screen_rect: Some(screen),
                     ..Default::default()
                 },
-                |ctx| assert!(picker.controls(ctx).is_none()),
+                |ctx| assert!(picker.controls(ctx, &Theme::default()).is_none()),
             )
         };
         for _ in 0..3 {
