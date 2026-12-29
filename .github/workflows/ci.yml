@@ -42,6 +42,7 @@ jobs:
     uses: ./.github/workflows/native-tools.yml
     with:
       validate_linux_arm64: ${{ inputs.validate_linux_arm64 || false }}
+      primary_platforms_covered: true
 
   windows:
     name: Windows
@@ -76,8 +77,16 @@ jobs:
         run: make clippy
       - name: Tests
         run: make test
-      - name: Tests without terminal support
-        run: cargo test --locked --no-default-features
+      - name: Compile all targets and test terminal integration without the terminal feature
+        if: github.event_name == 'pull_request'
+        run: |
+          cargo check --locked --no-default-features --all-targets
+          umask 077
+          cargo test --locked --no-default-features --bin hedit -- \
+            app::terminal_tests:: app::workbench_panel::
+      - name: Full tests without terminal support
+        if: github.event_name != 'pull_request'
+        run: umask 077 && cargo test --locked --no-default-features
 
   # macOS runs alongside Linux, so platform differences show up before a release.
   macos:

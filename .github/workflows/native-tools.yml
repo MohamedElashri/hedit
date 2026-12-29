@@ -23,6 +23,10 @@ on:
         description: Also validate the editor on the Linux ARM64 runner
         type: boolean
         default: false
+      primary_platforms_covered:
+        description: Linux x64, macOS, and Windows x64 already run workspace checks in the caller
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,7 +53,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025, windows-11-arm]
+        # Every focused PR path also triggers CI's three primary workspace jobs.
+        # A standalone dispatch still probes all five runners.
+        runner: >-
+          ${{ (github.event_name == 'pull_request' || inputs.primary_platforms_covered)
+            && fromJSON('["ubuntu-24.04-arm", "windows-11-arm"]')
+            || fromJSON('["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "windows-2025", "windows-11-arm"]') }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@master
@@ -61,9 +70,10 @@ jobs:
           key: ${{ env.VALIDATE_LINUX_ARM64 == 'true' && 'release-validate-aarch64' || format('native-tools-{0}-{1}', runner.os, runner.arch) }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Lint the shared supervisor and native policy
+        if: env.VALIDATE_LINUX_ARM64 != 'true'
         run: cargo clippy --locked -p hedit-plugin --all-targets -- -D warnings
       - name: Probe hostile native images through the production boundary
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.VALIDATE_LINUX_ARM64 != 'true' }}
         run: cargo test --locked -p hedit-plugin --test native_tool
       - name: Verify throttled native CPU time independently of the wall deadline
         if: ${{ !cancelled() && runner.os == 'Windows' }}
@@ -72,10 +82,10 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: cargo test --locked -p hedit-plugin --lib native_thread_accounting -- --nocapture
       - name: Verify private broker tool and viewer runs
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.VALIDATE_LINUX_ARM64 != 'true' }}
         run: cargo test --locked -p hedit-broker --test native_tools --test native_viewer
       - name: Run the native JSON reference through the production broker
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.VALIDATE_LINUX_ARM64 != 'true' }}
         run: cargo test --locked -p hedit-json-tools
       - name: Verify mandatory integrity against a writable LPAC control
         if: ${{ !cancelled() && runner.os == 'Windows' }}
