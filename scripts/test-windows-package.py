@@ -74,6 +74,12 @@ class WindowsPackage(unittest.TestCase):
                     self.assertEqual(bundle.read(prefix + relative), (packager.ROOT / relative).read_bytes())
                 self.assertTrue(all(name.startswith(prefix) and '\\' not in name for name in bundle.namelist()))
                 self.assertNotIn(prefix + 'install.sh', bundle.namelist())
+                self.assertFalse(any(name.startswith(prefix + 'assets/fonts/')
+                                     for name in bundle.namelist()))
+                for name in ['en_US.aff', 'en_US.dic']:
+                    self.assertNotIn(prefix + 'assets/dictionaries/' + name, bundle.namelist())
+                self.assertEqual(bundle.read(prefix + 'assets/licenses/Noto-Sans-OFL.txt'),
+                                 (packager.ROOT / 'assets/licenses/Noto-Sans-OFL.txt').read_bytes())
                 examples = {name[len(prefix):] for name in bundle.namelist()
                             if name.startswith(prefix + 'examples/')}
                 self.assertEqual(examples, {'examples/cuda/vector_add.cu'} |

@@ -278,6 +278,7 @@ impl HeditApp {
                 self.find_open = false;
                 self.replace_open = false;
                 self.find_focus = false;
+                self.quality.clear_paged_find();
                 self.focus_editor = true;
             }
             Overlay::Build => self.hide_panel(),

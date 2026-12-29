@@ -172,8 +172,8 @@ pub fn read_directory(path: PathBuf) -> Result<FolderListing, String> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QuickOpen<P = String> {
-    pub entries: Vec<FolderEntry<P>>,
+pub struct QuickOpen {
+    pub entries: Vec<FolderEntry>,
     pub truncated: bool,
     pub skipped_directories: u64,
 }
@@ -265,15 +265,6 @@ pub fn fuzzy_score(path: &str, query: &str) -> Option<i64> {
     }
 }
 
-pub fn quick_open(root: PathBuf, query: &str) -> Result<QuickOpen, String> {
-    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
-    path_string(&root)?;
-    if !root.is_dir() {
-        return Err("Choose a folder to search.".into());
-    }
-    quick_open_roots(&[root], query)
-}
-
 /// Label paths with their root when several folders are open. Equal root names
 /// use full paths so results from unrelated projects remain distinguishable.
 pub fn display_path(roots: &[PathBuf], path: &Path) -> String {
@@ -301,112 +292,6 @@ pub fn display_path(roots: &[PathBuf], path: &Path) -> String {
         .join(relative)
         .to_string_lossy()
         .into_owned()
-}
-
-/// Search all roots with a shared entry, time and result budget. Traversal is
-/// breadth-first so a large first root does not immediately starve later roots.
-pub fn quick_open_roots(roots: &[PathBuf], query: &str) -> Result<QuickOpen, String> {
-    if let Some(first) = roots.first() {
-        if let Some(result) = crate::backend::file(crate::backend::task::file::quick_open(
-            first,
-            roots.to_vec(),
-            query.into(),
-        )) {
-            return result;
-        }
-    }
-
-    let query = query.to_lowercase().replace('\\', "/");
-    let mut skipped_directories = 0;
-    let mut unique_roots = std::collections::HashSet::new();
-    let roots: Vec<_> = roots
-        .iter()
-        .filter_map(|root| {
-            let root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            if root.to_str().is_none() {
-                skipped_directories += 1;
-                None
-            } else if unique_roots.insert(root.clone()) {
-                Some(root)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let mut directories: std::collections::VecDeque<_> = roots.iter().cloned().collect();
-    let mut visited_directories = std::collections::HashSet::new();
-    let mut visited_files = std::collections::HashSet::new();
-    let mut best: Vec<(i64, FolderEntry)> = Vec::new();
-    let mut visited = 0;
-    let started = std::time::Instant::now();
-    let mut truncated = false;
-    'scan: while let Some(directory) = directories.pop_front() {
-        if !visited_directories.insert(directory.clone()) {
-            continue;
-        }
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(_) => {
-                skipped_directories += 1;
-                continue;
-            }
-        };
-        for entry in entries {
-            if visited >= 50_000 || started.elapsed().as_millis() >= 1000 {
-                truncated = true;
-                break 'scan;
-            }
-            visited += 1;
-            let Ok(entry) = entry else {
-                skipped_directories += 1;
-                continue;
-            };
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if path.to_str().is_none() {
-                truncated = true;
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if kind.is_dir() {
-                if excluded(&name, true) {
-                    continue;
-                }
-                directories.push_back(path);
-            } else if (kind.is_file() || (kind.is_symlink() && path.is_file()))
-                && !excluded(&name, false)
-            {
-                if !visited_files.insert(path.clone()) {
-                    continue;
-                }
-                let relative = display_path(&roots, &path);
-                if let Some(score) = fuzzy_score(&relative, &query) {
-                    let entry = FolderEntry {
-                        name: relative,
-                        path: path.to_string_lossy().into_owned(),
-                        is_directory: false,
-                        is_symlink: kind.is_symlink(),
-                    };
-                    let candidate = (score, entry);
-                    let index = best.partition_point(|prior| {
-                        prior.0 > candidate.0
-                            || (prior.0 == candidate.0 && prior.1.name <= candidate.1.name)
-                    });
-                    if index < 80 {
-                        best.insert(index, candidate);
-                        best.truncate(80);
-                    }
-                }
-            }
-        }
-    }
-    Ok(QuickOpen {
-        entries: best.into_iter().map(|(_, entry)| entry).collect(),
-        truncated,
-        skipped_directories,
-    })
 }
 
 fn leaf_name(name: &str) -> Result<&str, String> {

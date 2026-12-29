@@ -4,12 +4,19 @@
 
 ### Changed
 
+- Reduce package size by omitting raw fonts and dictionary data already embedded in hedit. Their licenses still ship with the guides.
+- Validate PDF tile pixels once before sending them to the editor.
+- Speed up repeated advanced Find in paged files and bracket matching in the editor.
+- Reduce copying during language-server sync and SSH editing.
+- Refresh Git status and push targets with fewer subprocesses.
+- Reuse language-server configuration and project lookups, and send changed documents when a remote helper supports incremental snapshots.
 - Prepare CSV and TSV previews in the background so editing can continue while large tables are parsed and sorted.
 - Reduce repeated SSH reply encoding and disk reads when searching unopened files on the remote host.
 - Reduce repeated layout work while scrolling Markdown Preview and updating spelling, tabs, and Sticky Scope.
 
 ### Fixed
 
+- Refresh cached paged Find results when an external rewrite preserves the file modification time.
 - Skip unchanged files when building SSH folder replacement plans, even when the preview budget is nearly full.
 
 ## [0.9.5] - 2026-12-28

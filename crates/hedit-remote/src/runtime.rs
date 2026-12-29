@@ -6,6 +6,10 @@ use crate::{
     protocol::{self, Error, Request, Response, Result},
 };
 use hedit_core::backend::{Call, FsQuery, GitQuery, TaskReply};
+use hedit_core::language_server::{
+    Document as LanguageDocument, Operation as LanguageOperation, Service as LanguageService,
+    SyncDocument,
+};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -75,6 +79,30 @@ impl Drop for Process {
         }
     }
 }
+struct LanguageStream {
+    service: LanguageService,
+    baseline: Option<(u64, Vec<LanguageDocument>)>,
+}
+
+fn expand_language_sync(
+    previous: &[LanguageDocument],
+    documents: &[SyncDocument],
+) -> Result<Vec<LanguageDocument>> {
+    if documents.len() > 32 {
+        return Err(Error::Limit);
+    }
+    documents
+        .iter()
+        .map(|document| match document {
+            SyncDocument::Reuse(index) => previous
+                .get(usize::from(*index))
+                .cloned()
+                .ok_or(Error::Conflict),
+            SyncDocument::Changed(document) => Ok(document.clone()),
+        })
+        .collect()
+}
+
 pub struct Runtime {
     pub token: String,
     epoch: u64,
@@ -84,7 +112,7 @@ pub struct Runtime {
     next: u64,
     jobs: HashMap<u64, Job>,
     processes: HashMap<u64, Process>,
-    languages: HashMap<(u64, u64), hedit_core::language_server::Service>,
+    languages: HashMap<(u64, u64), LanguageStream>,
     uploads: HashMap<(u64, u64), (usize, Vec<u8>)>,
     downloads: HashMap<(u64, u64), Vec<u8>>,
     git_lock: Arc<Mutex<()>>,
@@ -671,7 +699,29 @@ impl Runtime {
                     path: journal.root_path()?,
                     state: journal.state_path().to_owned(),
                 };
-                let mut operation = operation.clone();
+                let key = (connection, *stream);
+                let mut operation = match operation {
+                    LanguageOperation::SyncDelta { base, documents } => {
+                        let Some((_, previous)) = self
+                            .languages
+                            .get(&key)
+                            .and_then(|stream| stream.baseline.as_ref())
+                            .filter(|(ticket, _)| ticket == base)
+                        else {
+                            return Ok(Response::Value {
+                                value: serde_json::json!({"languageSyncFull":true}),
+                            });
+                        };
+                        LanguageOperation::Sync {
+                            documents: expand_language_sync(previous, documents)?,
+                        }
+                    }
+                    operation => operation.clone(),
+                };
+                let baseline = match &operation {
+                    LanguageOperation::Sync { documents } => Some((*ticket, documents.clone())),
+                    _ => None,
+                };
                 match &operation {
                     hedit_core::language_server::Operation::Sync { documents } => {
                         for document in documents {
@@ -696,22 +746,29 @@ impl Runtime {
                     })
                     .map_err(|_| Error::Permission)?;
                 operation.validate().map_err(|_| Error::Limit)?;
-                let key = (connection, *stream);
                 if !self.languages.contains_key(&key) {
                     if self.languages.len() >= 4 {
                         return Err(Error::Limit);
                     }
                     self.languages.insert(
                         key,
-                        hedit_core::language_server::Service::start(
-                            journal.state_path().join("language-servers"),
-                            Arc::new(|| {}),
-                        ),
+                        LanguageStream {
+                            service: LanguageService::start(
+                                journal.state_path().join("language-servers"),
+                                Arc::new(|| {}),
+                            ),
+                            baseline: None,
+                        },
                     );
                 }
-                self.languages[&key]
+                let stream = self.languages.get_mut(&key).unwrap();
+                stream
+                    .service
                     .submit(*ticket, operation)
                     .map_err(|_| Error::Busy)?;
+                if baseline.is_some() {
+                    stream.baseline = baseline;
+                }
                 Ok(Response::Pong {})
             })()),
             Request::LanguagePoll { epoch, stream } => Some((|| {
@@ -722,7 +779,7 @@ impl Runtime {
                 let events = self
                     .languages
                     .get(&(connection, *stream))
-                    .map(|s| s.poll())
+                    .map(|s| s.service.poll())
                     .unwrap_or_default();
                 Ok(Response::Value {
                     value: serde_json::to_value(events).map_err(|_| Error::Protocol)?,
@@ -1097,7 +1154,7 @@ fn execute(
                 &text,
             )?))
         }
-        Call::File { path, query } => files.call(&path, query, &cancel),
+        Call::File { path, query } => files.call(&path, query),
         Call::Search {
             roots,
             filter,
@@ -1759,6 +1816,145 @@ mod tests {
         assert!(runtime.languages.is_empty());
     }
     #[test]
+    fn language_delta_reuses_only_the_named_baseline_and_rechecks_workspace_paths() {
+        let (_temp, mut journal, mut runtime, epoch) = language_fixture();
+        runtime
+            .handle(&mut journal, 1, &Request::Trust { epoch, allow: true })
+            .unwrap()
+            .unwrap();
+        let session = journal.session().to_owned();
+        let submit = |journal: &mut Journal, runtime: &mut Runtime, stream, ticket, operation| {
+            runtime
+                .handle(
+                    journal,
+                    1,
+                    &Request::Language {
+                        session: session.clone(),
+                        epoch,
+                        stream,
+                        ticket,
+                        operation,
+                    },
+                )
+                .unwrap()
+        };
+        let first = LanguageDocument {
+            path: "main.rs".into(),
+            root: "".into(),
+            language: "rust".into(),
+            revision: 1,
+            text: "x".repeat(100_000).into(),
+            dirty: true,
+        };
+        let second = LanguageDocument {
+            path: "two.rs".into(),
+            text: "old".into(),
+            ..first.clone()
+        };
+        std::fs::write(journal.root_path().unwrap().join(&second.path), "old").unwrap();
+        assert!(matches!(
+            submit(
+                &mut journal,
+                &mut runtime,
+                1,
+                1,
+                LanguageOperation::Sync {
+                    documents: vec![first.clone(), second.clone()],
+                }
+            ),
+            Ok(Response::Pong {})
+        ));
+
+        let edited = LanguageDocument {
+            revision: 2,
+            text: "new".into(),
+            ..second
+        };
+        let delta = LanguageOperation::SyncDelta {
+            base: 1,
+            documents: vec![
+                SyncDocument::Changed(edited.clone()),
+                SyncDocument::Reuse(0),
+            ],
+        };
+        let encoded = protocol::encode(&delta).unwrap();
+        assert!(encoded.len() < 1024);
+        let delta: LanguageOperation = serde_json::from_slice(&encoded).unwrap();
+        assert!(matches!(
+            submit(&mut journal, &mut runtime, 2, 2, delta.clone()),
+            Ok(Response::Value { value }) if value["languageSyncFull"] == true
+        ));
+        assert!(matches!(
+            submit(&mut journal, &mut runtime, 1, 2, delta.clone()),
+            Ok(Response::Pong {})
+        ));
+        assert_eq!(
+            runtime.languages[&(1, 1)].baseline,
+            Some((2, vec![edited.clone(), first.clone()]))
+        );
+        assert!(matches!(
+            submit(&mut journal, &mut runtime, 1, 3, delta),
+            Ok(Response::Value { value }) if value["languageSyncFull"] == true
+        ));
+        assert!(matches!(
+            submit(
+                &mut journal,
+                &mut runtime,
+                1,
+                3,
+                LanguageOperation::SyncDelta {
+                    base: 2,
+                    documents: vec![SyncDocument::Reuse(2)],
+                }
+            ),
+            Err(Error::Conflict)
+        ));
+        std::fs::remove_file(journal.root_path().unwrap().join(&first.path)).unwrap();
+        assert!(submit(
+            &mut journal,
+            &mut runtime,
+            1,
+            3,
+            LanguageOperation::SyncDelta {
+                base: 2,
+                documents: vec![SyncDocument::Reuse(1)],
+            }
+        )
+        .is_err());
+
+        // Omitted paths close, and a full retry is accepted on a fresh stream.
+        assert!(matches!(
+            submit(
+                &mut journal,
+                &mut runtime,
+                1,
+                4,
+                LanguageOperation::SyncDelta {
+                    base: 2,
+                    documents: vec![SyncDocument::Reuse(0)],
+                }
+            ),
+            Ok(Response::Pong {})
+        ));
+        assert_eq!(
+            runtime.languages[&(1, 1)].baseline,
+            Some((4, vec![edited.clone()]))
+        );
+        assert!(matches!(
+            submit(
+                &mut journal,
+                &mut runtime,
+                2,
+                2,
+                LanguageOperation::Sync {
+                    documents: vec![edited],
+                }
+            ),
+            Ok(Response::Pong {})
+        ));
+    }
+
+    #[test]
     fn language_operations_and_large_snapshots_use_the_bounded_transfer_protocol() {
         use hedit_core::language_server::{Document, Operation};
         let (_temp, mut journal, mut runtime, epoch) = language_fixture();
@@ -1777,7 +1973,7 @@ mod tests {
                     root: "".into(),
                     language: "rust".into(),
                     revision: 1,
-                    text: "x".repeat(100_000),
+                    text: "x".repeat(100_000).into(),
                     dirty: true,
                 }],
             },

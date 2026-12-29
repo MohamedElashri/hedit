@@ -1,4 +1,5 @@
 use hedit::{build, git};
+use regex::Regex;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -20,9 +21,9 @@ fn git_ok(root: &Path, args: &[&str]) {
 
 #[test]
 fn build_message_survives_a_missing_optional_column() {
-    let found = build::locations(
+    let found = build::locations_with_regex(
         "notes.c:18: warning message",
-        r"^(.+?):(\d+)(?::(\d+))?: (.*)$",
+        &Regex::new(r"^(.+?):(\d+)(?::(\d+))?: (.*)$").unwrap(),
         Path::new("src"),
         0,
     );
@@ -33,9 +34,9 @@ fn build_message_survives_a_missing_optional_column() {
 
 #[test]
 fn build_regex_keeps_spaces_in_a_captured_filename() {
-    let found = build::locations(
+    let found = build::locations_with_regex(
         " notes.c :18:2: warning",
-        r"^(.+?):(\d+):(\d+): (.*)$",
+        &Regex::new(r"^(.+?):(\d+):(\d+): (.*)$").unwrap(),
         Path::new("src"),
         0,
     );
@@ -84,9 +85,9 @@ fn nvcc_diagnostics_resolve_paths_containing_parentheses() {
         .iter()
         .find(|system| system.name.starts_with("CUDA"))
         .unwrap();
-    let rows = hedit::build::locations(
+    let rows = hedit::build::locations_with_regex(
         "results (draft)/kernel.cu(12): error: expected ;",
-        &system.file_regex,
+        &Regex::new(&system.file_regex).unwrap(),
         std::path::Path::new("."),
         0,
     );
@@ -105,9 +106,9 @@ fn gcc_diagnostics_without_a_column_keep_the_location_and_message() {
         .iter()
         .find(|system| system.name == "C (gcc)")
         .unwrap();
-    let rows = hedit::build::locations(
+    let rows = hedit::build::locations_with_regex(
         "src/main.c:27: warning: missing include",
-        &system.file_regex,
+        &Regex::new(&system.file_regex).unwrap(),
         std::path::Path::new("."),
         0,
     );
@@ -123,9 +124,9 @@ fn colored_diagnostics_do_not_include_display_codes_in_paths_or_messages() {
         .into_iter()
         .find(|system| system.name == "C (gcc)")
         .unwrap();
-    let rows = hedit::build::locations(
+    let rows = hedit::build::locations_with_regex(
         "\x1b[01msrc/main.c:2:3:\x1b[m \x1b[31merror:\x1b[m bad",
-        &system.file_regex,
+        &Regex::new(&system.file_regex).unwrap(),
         std::path::Path::new("."),
         0,
     );

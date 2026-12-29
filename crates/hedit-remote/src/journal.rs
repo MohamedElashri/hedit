@@ -40,7 +40,7 @@ struct Change {
     before_format: (String, bool),
     after_format: (String, bool),
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Document {
     info: DocumentInfo,
     text: String,
@@ -50,26 +50,61 @@ struct Document {
     saved_logical: u64,
 }
 
+#[derive(Clone, Copy)]
+enum ChangeKind {
+    Edit,
+    Undo,
+    Redo,
+}
+
+struct PreparedChange {
+    kind: ChangeKind,
+    change: Change,
+    range: std::ops::Range<usize>,
+    revision: u64,
+    bytes: u64,
+}
+
+impl PreparedChange {
+    fn logical(&self) -> u64 {
+        match self.kind {
+            ChangeKind::Undo => self.change.before_version,
+            _ => self.change.after_version,
+        }
+    }
+
+    fn format(&self) -> &(String, bool) {
+        match self.kind {
+            ChangeKind::Undo => &self.change.before_format,
+            _ => &self.change.after_format,
+        }
+    }
+
+    fn inserted(&self) -> &str {
+        match self.kind {
+            ChangeKind::Undo => &self.change.removed,
+            _ => &self.change.inserted,
+        }
+    }
+}
+
 fn byte(text: &str, index: u64) -> Result<usize> {
     let index = usize::try_from(index).map_err(|_| Error::Limit)?;
-    if index == text.chars().count() {
-        return Ok(text.len());
-    }
     text.char_indices()
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(text.len()))
         .nth(index)
-        .map(|(i, _)| i)
         .ok_or(Error::Conflict)
 }
 
 impl Document {
-    fn edit(&mut self, start: u64, end: u64, text: &str) -> Result<Change> {
-        if start > end || text.len() > MAX_INSERT {
-            return Err(Error::Limit);
-        }
-        let (a, z) = (byte(&self.text, start)?, byte(&self.text, end)?);
-        self.edit_bytes(a as u64, z as u64, text)
-    }
-    fn edit_bytes(&mut self, start: u64, end: u64, text: &str) -> Result<Change> {
+    fn prepare_edit(
+        &self,
+        start: u64,
+        end: u64,
+        text: &str,
+        revision: u64,
+    ) -> Result<PreparedChange> {
         let (a, z) = (
             usize::try_from(start).map_err(|_| Error::Limit)?,
             usize::try_from(end).map_err(|_| Error::Limit)?,
@@ -81,66 +116,112 @@ impl Document {
         {
             return Err(Error::Conflict);
         }
-        if self.text.len() - (z - a) + text.len() > MAX_DOCUMENT {
+        let bytes = self.text.len() - (z - a) + text.len();
+        if bytes > MAX_DOCUMENT {
             return Err(Error::Limit);
         }
-        let change = Change {
-            start,
-            removed: Arc::from(&self.text[a..z]),
-            inserted: Arc::from(text),
-            before_version: self.logical,
-            after_version: self.info.revision + 1,
-            before_format: (self.info.encoding.clone(), self.info.bom),
-            after_format: (self.info.encoding.clone(), self.info.bom),
-        };
-        self.text.replace_range(a..z, text);
-        self.logical = change.after_version;
-        Ok(change)
+        Ok(PreparedChange {
+            kind: ChangeKind::Edit,
+            change: Change {
+                start,
+                removed: Arc::from(&self.text[a..z]),
+                inserted: Arc::from(text),
+                before_version: self.logical,
+                after_version: revision,
+                before_format: (self.info.encoding.clone(), self.info.bom),
+                after_format: (self.info.encoding.clone(), self.info.bom),
+            },
+            range: a..z,
+            revision,
+            bytes: bytes as u64,
+        })
     }
-    fn apply(&mut self, action: &Action) -> Result<()> {
+
+    fn prepare(&self, action: &Action) -> Result<PreparedChange> {
+        let revision = self.info.revision.checked_add(1).ok_or(Error::Limit)?;
         match action {
             Action::Edit { start, end, text } => {
-                let change = self.edit(*start, *end, text)?;
-                self.undo.push(change);
-                self.redo.clear();
+                if start > end || text.len() > MAX_INSERT {
+                    return Err(Error::Limit);
+                }
+                let a = byte(&self.text, *start)?;
+                let z = a + byte(&self.text[a..], end - start)?;
+                self.prepare_edit(a as u64, z as u64, text, revision)
             }
             Action::EditBytes { start, end, text } => {
-                let change = self.edit_bytes(*start, *end, text)?;
-                self.undo.push(change);
-                self.redo.clear();
+                self.prepare_edit(*start, *end, text, revision)
             }
-            Action::Undo {} => {
-                let change = self.undo.last().cloned().ok_or(Error::Conflict)?;
-                // Undo may restore more than MAX_INSERT bytes after a large deletion.
-                self.replace_history(&change, true)?;
-                self.undo.pop();
-                self.redo.push(change);
-            }
-            Action::Redo {} => {
-                let change = self.redo.last().cloned().ok_or(Error::Conflict)?;
-                self.replace_history(&change, false)?;
-                self.redo.pop();
-                self.undo.push(change);
+            Action::Undo {} | Action::Redo {} => {
+                let (kind, pending) = if matches!(action, Action::Undo {}) {
+                    (ChangeKind::Undo, &self.undo)
+                } else {
+                    (ChangeKind::Redo, &self.redo)
+                };
+                let change = pending.last().ok_or(Error::Conflict)?;
+                let (from, to) = match kind {
+                    ChangeKind::Undo => (&change.inserted, &change.removed),
+                    _ => (&change.removed, &change.inserted),
+                };
+                let a = usize::try_from(change.start).map_err(|_| Error::Corrupt)?;
+                let z = a.checked_add(from.len()).ok_or(Error::Corrupt)?;
+                if self.text.get(a..z) != Some(from.as_ref()) {
+                    return Err(Error::Corrupt);
+                }
+                let bytes = self.text.len() - from.len() + to.len();
+                if bytes > MAX_DOCUMENT {
+                    return Err(Error::Corrupt);
+                }
+                Ok(PreparedChange {
+                    kind,
+                    change: change.clone(),
+                    range: a..z,
+                    revision,
+                    bytes: bytes as u64,
+                })
             }
             Action::Format { encoding, bom } => {
                 let encoding = hedit_core::text_encoding::canonical(encoding)
-                    .map_err(|_| Error::Unsupported)?
-                    .to_string();
-                hedit_core::text_encoding::encode(&self.text, &encoding, *bom)
                     .map_err(|_| Error::Unsupported)?;
-                self.undo.push(Change {
-                    start: 0,
-                    removed: Arc::from(""),
-                    inserted: Arc::from(""),
-                    before_version: self.logical,
-                    after_version: self.info.revision + 1,
-                    before_format: (self.info.encoding.clone(), self.info.bom),
-                    after_format: (encoding.clone(), *bom),
-                });
-                self.logical = self.info.revision + 1;
-                self.info.encoding = encoding;
-                self.info.bom = *bom;
+                hedit_core::text_encoding::encode(&self.text, encoding, *bom)
+                    .map_err(|_| Error::Unsupported)?;
+                Ok(PreparedChange {
+                    kind: ChangeKind::Edit,
+                    change: Change {
+                        start: 0,
+                        removed: Arc::from(""),
+                        inserted: Arc::from(""),
+                        before_version: self.logical,
+                        after_version: revision,
+                        before_format: (self.info.encoding.clone(), self.info.bom),
+                        after_format: (encoding.to_owned(), *bom),
+                    },
+                    range: 0..0,
+                    revision,
+                    bytes: self.text.len() as u64,
+                })
+            }
+        }
+    }
+
+    fn publish(&mut self, prepared: PreparedChange) {
+        self.text
+            .replace_range(prepared.range.clone(), prepared.inserted());
+        self.logical = prepared.logical();
+        let (encoding, bom) = prepared.format();
+        self.info.encoding.clone_from(encoding);
+        self.info.bom = *bom;
+        match prepared.kind {
+            ChangeKind::Edit => {
+                self.undo.push(prepared.change);
                 self.redo.clear();
+            }
+            ChangeKind::Undo => {
+                self.undo.pop();
+                self.redo.push(prepared.change);
+            }
+            ChangeKind::Redo => {
+                self.redo.pop();
+                self.undo.push(prepared.change);
             }
         }
         while self.undo.len() > 256
@@ -160,38 +241,9 @@ impl Document {
                 break;
             }
         }
-        self.info.revision = self.info.revision.checked_add(1).ok_or(Error::Limit)?;
-        self.info.bytes = self.text.len() as u64;
+        self.info.revision = prepared.revision;
+        self.info.bytes = prepared.bytes;
         self.info.dirty = self.logical != self.saved_logical;
-        Ok(())
-    }
-    fn replace_history(&mut self, change: &Change, undo: bool) -> Result<()> {
-        let (from, to) = if undo {
-            (&change.inserted, &change.removed)
-        } else {
-            (&change.removed, &change.inserted)
-        };
-        let a = usize::try_from(change.start).map_err(|_| Error::Corrupt)?;
-        let z = a.checked_add(from.len()).ok_or(Error::Corrupt)?;
-        if self.text.get(a..z) != Some(from.as_ref())
-            || self.text.len() - from.len() + to.len() > MAX_DOCUMENT
-        {
-            return Err(Error::Corrupt);
-        }
-        self.text.replace_range(a..z, to);
-        let format = if undo {
-            &change.before_format
-        } else {
-            &change.after_format
-        };
-        self.info.encoding = format.0.clone();
-        self.info.bom = format.1;
-        self.logical = if undo {
-            change.before_version
-        } else {
-            change.after_version
-        };
-        Ok(())
     }
 }
 
@@ -1153,10 +1205,11 @@ impl Journal {
                 return Err(Error::Corrupt);
             }
             let action: Action = serde_json::from_slice(&payload).map_err(|_| Error::Corrupt)?;
-            doc.apply(&action).map_err(|_| Error::Corrupt)?;
-            if doc.info.bytes != size {
+            let prepared = doc.prepare(&action).map_err(|_| Error::Corrupt)?;
+            if prepared.bytes != size {
                 return Err(Error::Corrupt);
             }
+            doc.publish(prepared);
         }
         let (logical, saved): (i64, u64) = db
             .query_row(
@@ -1242,11 +1295,11 @@ impl Journal {
             prior.bytes = size;
             return Ok(prior);
         }
-        let mut next = self.load(id)?.clone();
-        if next.info.revision != base || sequence != base + 1 {
+        let doc = self.load(id)?;
+        if doc.info.revision != base || sequence != base + 1 {
             return Err(Error::Conflict);
         }
-        next.apply(action)?;
+        let prepared = doc.prepare(action)?;
         let cost = payload.len() as u64 + 512;
         if self.used()?.saturating_add(cost) > MAX_JOURNAL {
             self.compact(id)?;
@@ -1254,6 +1307,7 @@ impl Journal {
                 return Err(Error::Limit);
             }
         }
+        let (encoding, bom) = prepared.format();
         let tx = self.db.transaction().map_err(storage)?;
         tx.execute(
             "INSERT INTO edits VALUES(?1,?2,?3,?4,?5,?6)",
@@ -1263,7 +1317,7 @@ impl Journal {
                 sql(base)?,
                 payload,
                 digest.as_slice(),
-                sql(next.info.bytes)?
+                sql(prepared.bytes)?
             ],
         )
         .map_err(storage)?;
@@ -1271,11 +1325,11 @@ impl Journal {
             "UPDATE documents SET sequence=?1,bytes=?2,encoding=?4,bom=?5,logical=?6 WHERE id=?3",
             params![
                 sql(sequence)?,
-                sql(next.info.bytes)?,
+                sql(prepared.bytes)?,
                 sql(id)?,
-                next.info.encoding,
-                next.info.bom,
-                sql(next.logical)?
+                encoding,
+                bom,
+                sql(prepared.logical())?
             ],
         )
         .map_err(storage)?;
@@ -1286,8 +1340,13 @@ impl Journal {
         tx.commit().map_err(storage)?;
         #[cfg(feature = "test-faults")]
         fault_gate("after_commit");
-        let info = next.info.clone();
-        self.documents.insert(id, next);
+        // Keep the loaded document immutable until its journal entry commits.
+        let doc = self
+            .documents
+            .get_mut(&id)
+            .expect("prepared document is loaded");
+        doc.publish(prepared);
+        let info = doc.info.clone();
         if sequence.is_multiple_of(512) {
             let _ = self.compact(id);
         }
@@ -1295,15 +1354,16 @@ impl Journal {
     }
 
     pub fn compact(&mut self, id: u64) -> Result<()> {
-        let doc = self.load(id)?.clone();
-        let payload = crate::protocol::encode_limit(&doc, crate::protocol::MAX_VALUE)
+        let doc = self.load(id)?;
+        let revision = doc.info.revision;
+        let payload = crate::protocol::encode_limit(doc, crate::protocol::MAX_VALUE)
             .map_err(|_| Error::Limit)?;
         let digest = Sha256::digest(&payload);
         let tx = self.db.transaction().map_err(storage)?;
-        tx.execute("INSERT INTO snapshots(document,sequence,payload,digest) VALUES(?1,?2,?3,?4) ON CONFLICT(document) DO UPDATE SET sequence=excluded.sequence,payload=excluded.payload,digest=excluded.digest",params![sql(id)?,sql(doc.info.revision)?,payload,digest.as_slice()]).map_err(storage)?;
+        tx.execute("INSERT INTO snapshots(document,sequence,payload,digest) VALUES(?1,?2,?3,?4) ON CONFLICT(document) DO UPDATE SET sequence=excluded.sequence,payload=excluded.payload,digest=excluded.digest",params![sql(id)?,sql(revision)?,payload,digest.as_slice()]).map_err(storage)?;
         tx.execute(
             "DELETE FROM edits WHERE document=?1 AND sequence<=?2",
-            params![sql(id)?, sql(doc.info.revision.saturating_sub(256))?],
+            params![sql(id)?, sql(revision.saturating_sub(256))?],
         )
         .map_err(storage)?;
         tx.execute("UPDATE state SET used=(SELECT COALESCE(sum(length(baseline)+length(path)+512),0) FROM documents)+(SELECT COALESCE(sum(length(payload)+512),0) FROM edits)+(SELECT COALESCE(sum(length(payload)+128),0) FROM snapshots)+(SELECT COALESCE(sum(length(path)+256),0) FROM operations)",[]).map_err(storage)?;
@@ -1477,7 +1537,12 @@ mod tests {
             .db
             .execute_batch("DROP TRIGGER notebook_edit_fail")
             .unwrap();
+        let original_allocation = journal.load(doc).unwrap().text.as_ptr();
         journal.apply(doc, 1, 0, &action).unwrap();
+        assert_eq!(
+            journal.load(doc).unwrap().text.as_ptr(),
+            original_allocation
+        );
         // Drop the worker state before handing the receipt to the client.
         drop(journal);
         let mut journal = Journal::open(&path.join("state")).unwrap();

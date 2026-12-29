@@ -1,5 +1,5 @@
 //! Managed files are private to hedit. External executables are never removed.
-use super::error;
+use super::{cache, error};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,7 +8,10 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -370,6 +373,9 @@ pub struct Installed {
     pub id: String,
     pub registration: Registration,
 }
+#[derive(Default)]
+pub(super) struct RegistrationCache(BTreeMap<String, (cache::Version, Arc<Registration>)>);
+
 #[derive(Clone)]
 pub struct Manager {
     root: PathBuf,
@@ -424,6 +430,49 @@ impl Manager {
         }
     }
     pub fn list(&self) -> Result<Vec<Installed>, String> {
+        Ok(self
+            .list_with(|id| self.read(id))?
+            .into_iter()
+            .map(|(id, registration)| Installed { id, registration })
+            .collect())
+    }
+
+    pub(super) fn list_cached(
+        &self,
+        cache: &mut RegistrationCache,
+    ) -> Result<Vec<(String, Arc<Registration>)>, String> {
+        let mut next = BTreeMap::new();
+        let registrations = self.list_with(|id| {
+            let Some((path, file)) = self.open_registration(id)? else {
+                return Ok(None);
+            };
+            let current = cache::file(&file);
+            if let Some((version, registration)) = cache
+                .0
+                .get(id)
+                .filter(|(version, _)| Some(*version) == current)
+            {
+                next.insert(id.to_owned(), (*version, registration.clone()));
+                return Ok(Some(registration.clone()));
+            }
+            let registration = Arc::new(Self::read_registration(
+                id,
+                &path,
+                file.try_clone().map_err(error)?,
+            )?);
+            if let Some(version) = current.filter(|&version| cache::file(&file) == Some(version)) {
+                next.insert(id.to_owned(), (version, registration.clone()));
+            }
+            Ok(Some(registration))
+        })?;
+        cache.0 = next;
+        Ok(registrations)
+    }
+
+    fn list_with<T>(
+        &self,
+        mut load: impl FnMut(&str) -> Result<Option<T>, String>,
+    ) -> Result<Vec<(String, T)>, String> {
         if !self.root.exists() {
             return Ok(vec![]);
         }
@@ -436,31 +485,42 @@ impl Manager {
             if Self::validate_id(&id).is_err() || !entry.file_type().map_err(error)?.is_dir() {
                 continue;
             }
-            if let Some(registration) = self.read(&id)? {
-                entries.push(Installed { id, registration });
+            if let Some(registration) = load(&id)? {
+                entries.push((id, registration));
             }
             if entries.len() > 128 {
                 return Err("Too many registered language servers.".into());
             }
         }
-        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(entries)
     }
-    pub fn read(&self, id: &str) -> Result<Option<Registration>, String> {
+
+    fn open_registration(&self, id: &str) -> Result<Option<(PathBuf, File)>, String> {
         let path = self.directory(id)?.join("server.json");
         match crate::file_io::open_regular_nofollow(&path) {
             Ok(file) => {
                 crate::private_io::verify_state_file(&file).map_err(error)?;
-                let data = crate::file_io::read_bounded(file, 1024 * 1024).map_err(error)?;
-                let registration: Registration = serde_json::from_slice(&data)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                validate(&registration)?;
-                validate_registration_id(id, &registration)?;
-                Ok(Some(registration))
+                Ok(Some((path, file)))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(error(e)),
         }
+    }
+
+    fn read_registration(id: &str, path: &Path, file: File) -> Result<Registration, String> {
+        let data = crate::file_io::read_bounded(file, 1024 * 1024).map_err(error)?;
+        let registration: Registration =
+            serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+        validate(&registration)?;
+        validate_registration_id(id, &registration)?;
+        Ok(registration)
+    }
+
+    pub fn read(&self, id: &str) -> Result<Option<Registration>, String> {
+        self.open_registration(id)?
+            .map(|(path, file)| Self::read_registration(id, &path, file))
+            .transpose()
     }
     pub fn configure(&self, id: &str, registration: Registration) -> Result<(), String> {
         self.configure_inner(id, registration, false)
@@ -1674,6 +1734,36 @@ mod tests {
             writer.add_symlink("link", "/etc/passwd", options).unwrap();
         }
         writer.finish().unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cached_registration_reloads_after_external_atomic_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = Manager::new(temp.path().join("servers"));
+        let external = Manager::new(manager.root().to_owned());
+        let registration = Registration {
+            languages: vec!["rust".into()],
+            ..Default::default()
+        };
+        manager.configure("fixture", registration.clone()).unwrap();
+        let mut cache = RegistrationCache::default();
+        let first = manager.list_cached(&mut cache).unwrap();
+        let unchanged = manager.list_cached(&mut cache).unwrap();
+        assert!(Arc::ptr_eq(&first[0].1, &unchanged[0].1));
+
+        external
+            .configure(
+                "fixture",
+                Registration {
+                    languages: vec!["python".into()],
+                    ..registration
+                },
+            )
+            .unwrap();
+        let changed = manager.list_cached(&mut cache).unwrap();
+        assert_eq!(changed[0].1.languages, ["python"]);
+        assert!(!Arc::ptr_eq(&first[0].1, &changed[0].1));
     }
 
     #[test]

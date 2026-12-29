@@ -221,10 +221,10 @@ pub enum Request {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Envelope {
+pub struct Envelope<R = Request> {
     pub version: u32,
     pub id: u64,
-    pub request: Request,
+    pub request: R,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

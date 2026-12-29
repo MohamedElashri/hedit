@@ -3289,12 +3289,7 @@ impl HeditApp {
                             if !position.intersects(ui.clip_rect()) {
                                 continue;
                             }
-                            let lines = old[hedit::advanced::byte(&old, fold.start)
-                                ..hedit::advanced::byte(&old, fold.end)]
-                                .bytes()
-                                .filter(|c| *c == b'\n')
-                                .count()
-                                .max(1);
+                            let lines = source_index.line_breaks(fold.start, fold.end).max(1);
                             let button = egui::Rect::from_min_size(
                                 position.left_top(),
                                 egui::vec2(140.0, position.height()),
@@ -3390,8 +3385,7 @@ impl HeditApp {
                             }
                         }
                         if self.settings.match_brackets && primary.start() == primary.end() {
-                            let pair =
-                                hedit::advanced::matching_bracket(&old, primary.head, 100_000);
+                            let pair = self.projections[pane_id].matching_bracket(primary.head);
                             for at in pair.into_iter().flat_map(|(a, b)| [a, b]) {
                                 let display = projection.display(at);
                                 if projection.source(display) != at {
@@ -7075,9 +7069,10 @@ mod tests {
                         "[Finished in 1.4s with exit code 1] · 2 locations; F4 jumps to the next"
                             .into();
                     app.build.output = "vector_add.cu(6): error: identifier \"i2\" is undefined\nvector_add.cu(17): warning: variable \"x\" was declared but never referenced\n2 errors detected in the compilation of \"vector_add.cu\".\n[Finished in 1.4s with exit code 1]".into();
-                    app.build.locations = hedit::build::locations(
+                    let regex = regex::Regex::new(&hedit::build::defaults()[0].file_regex).unwrap();
+                    app.build.locations = hedit::build::locations_with_regex(
                         &app.build.output,
-                        &hedit::build::defaults()[0].file_regex,
+                        &regex,
                         std::path::Path::new("examples/cuda"),
                         0,
                     );

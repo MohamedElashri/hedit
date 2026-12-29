@@ -486,6 +486,7 @@ impl HeditApp {
         }
         let live: std::collections::HashSet<_> =
             self.workspace.open.iter().map(|b| b.view.id).collect();
+        self.quality.retain_paged_find(|id| live.contains(&id));
         self.tab_cycle.sync_open(&self.workspace.open, &live);
         self.fold_cache.retain(|id| live.contains(&id));
         self.sticky_scopes.retain(|id| live.contains(&id));

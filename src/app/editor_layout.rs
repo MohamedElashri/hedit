@@ -467,6 +467,24 @@ mod tests {
     use hedit::workspace::Workspace;
 
     #[test]
+    fn indexed_bracket_matches_follow_the_caret_and_source_edits() {
+        let mut cache = ProjectionCache::default();
+        let source = "\u{3bb}(\u{1f980})";
+        cache.source_index(source);
+        assert_eq!(cache.matching_bracket(1), Some((1, 3)));
+        assert_eq!(cache.matching_bracket(1), Some((1, 3)));
+        assert_eq!(cache.matching_bracket(usize::MAX), Some((3, 1)));
+
+        let edited = "\u{3bb}[\u{1f980})";
+        cache.source_index(edited);
+        assert!(cache.bracket_match.is_none());
+        assert_eq!(cache.matching_bracket(usize::MAX), None);
+        assert_eq!(cache.bracket_match.as_ref().unwrap().cursor, 4);
+        cache.commit_source_index(source, Arc::new(TextIndex::new(source)));
+        assert_eq!(cache.matching_bracket(usize::MAX), Some((3, 1)));
+    }
+
+    #[test]
     fn typing_reuses_the_committed_source_index_in_the_editing_pane() {
         let directory = tempfile::tempdir().unwrap();
         let (mut workspace, _) = Workspace::restore(directory.path().into()).unwrap();
@@ -848,6 +866,7 @@ mod tests {
 pub(super) struct ProjectionCache {
     source: String,
     index: Option<Arc<text_index::TextIndex>>,
+    bracket_match: Option<BracketMatch>,
     generation: u64,
     entry: Option<(
         u64,
@@ -856,6 +875,12 @@ pub(super) struct ProjectionCache {
         Arc<hedit::advanced::Projection>,
     )>,
 }
+
+struct BracketMatch {
+    cursor: usize,
+    pair: Option<(usize, usize)>,
+}
+
 impl ProjectionCache {
     pub(super) fn source_index(&mut self, text: &str) -> Arc<text_index::TextIndex> {
         if let Some(index) = &mut self.index {
@@ -876,7 +901,24 @@ impl ProjectionCache {
         self.index = Some(index);
     }
 
+    pub(super) fn matching_bracket(&mut self, cursor: usize) -> Option<(usize, usize)> {
+        let index = self.index.as_ref()?;
+        let cursor = cursor.min(index.chars);
+        if let Some(cached) = self
+            .bracket_match
+            .as_ref()
+            .filter(|cached| cached.cursor == cursor)
+        {
+            return cached.pair;
+        }
+        let at = index.byte(&self.source, cursor);
+        let pair = hedit::advanced::matching_bracket_at(&self.source, cursor, at, 100_000);
+        self.bracket_match = Some(BracketMatch { cursor, pair });
+        pair
+    }
+
     fn set_source(&mut self, text: &str) {
+        self.bracket_match = None;
         if self.source.capacity() > text.len().saturating_mul(2).max(64 * 1024) {
             self.source = text.to_owned();
         } else {

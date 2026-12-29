@@ -45,12 +45,12 @@ fn markdown_inline_code_uses_the_surrounding_type_size() {
 #[test]
 fn markdown_wrapped_code_keeps_the_surrounding_line_spacing() {
     let code = "inline code ".repeat(30);
+    let (_directory, ctx, mut app) = fixture(&format!("`{code}`"));
+    app.execute(&ctx, Command::MarkdownPreview);
     for font_size in [14.0, 22.0, 29.0] {
         for scale in [1.0, 1.5, 2.0] {
-            let (_directory, ctx, mut app) = fixture(&format!("`{code}`"));
             ctx.set_pixels_per_point(scale);
             app.settings.font_size = font_size;
-            app.execute(&ctx, Command::MarkdownPreview);
             let size = egui::vec2(720.0, 1600.0);
             for _ in 0..4 {
                 frame_size(&ctx, &mut app, vec![], size);

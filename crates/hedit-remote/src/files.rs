@@ -5,7 +5,7 @@ use crate::{
 };
 use hedit_core::{
     backend::{FsQuery, SourceSnapshot, TaskReply},
-    folder::{FolderEntry, FolderListing, QuickOpen},
+    folder::{FolderEntry, FolderListing},
     search,
     wire_path::WirePath,
 };
@@ -129,7 +129,7 @@ impl Files {
     fn walk(
         &self,
         roots: &[PathBuf],
-        filter: Option<&search::RemoteFilenameFilter>,
+        filter: &search::RemoteFilenameFilter,
         cancel: &AtomicBool,
     ) -> Result<(Vec<PathBuf>, bool)> {
         let mut queue = roots.to_vec();
@@ -154,19 +154,15 @@ impl Files {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            for (index, entry) in entries.enumerate() {
+            for entry in entries {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Error::Unavailable);
-                }
-                if filter.is_none() && index >= LISTING_LIMIT {
-                    truncated = true;
-                    break;
                 }
                 if visited >= 60000 || Instant::now() > deadline {
                     truncated = true;
                     break 'walk;
                 }
-                visited += usize::from(filter.is_some());
+                visited += 1;
                 let Ok(Some((name, is_directory))) = entry else {
                     continue;
                 };
@@ -176,7 +172,7 @@ impl Files {
                     truncated = true;
                     continue;
                 }
-                if !is_directory && filter.is_some_and(|filter| !filter.matches(bytes)) {
+                if !is_directory && !filter.matches(bytes) {
                     continue;
                 }
                 path_bytes = path_bytes.saturating_add(bytes.len());
@@ -250,44 +246,10 @@ impl Files {
         next.sync_all().map_err(|_| Error::Storage)?;
         self.actual(target)
     }
-    pub fn call(
-        &self,
-        path: &Path,
-        query: FsQuery,
-        cancel: &AtomicBool,
-    ) -> std::result::Result<TaskReply, String> {
+    pub fn call(&self, path: &Path, query: FsQuery) -> std::result::Result<TaskReply, String> {
         let run = (|| -> Result<TaskReply> {
             Ok(match query {
                 FsQuery::List => TaskReply::FolderListing(self.listing(path)?),
-                FsQuery::QuickOpen { roots, query } => {
-                    let (paths, walk_truncated) = self.walk(&roots, None, cancel)?;
-                    let mut matches = paths
-                        .into_iter()
-                        .filter_map(|p| {
-                            hedit_core::folder::fuzzy_score(&p.to_string_lossy(), &query)
-                                .map(|score| (score, p))
-                        })
-                        .collect::<Vec<_>>();
-                    matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-                    let truncated = walk_truncated || matches.len() > 2000;
-                    matches.truncate(2000);
-                    let entries = matches
-                        .into_iter()
-                        .map(|(_, p)| {
-                            Ok(FolderEntry {
-                                name: p.to_string_lossy().into_owned(),
-                                path: WirePath(self.actual(&p)?),
-                                is_directory: false,
-                                is_symlink: false,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    TaskReply::QuickOpen(QuickOpen {
-                        entries,
-                        truncated,
-                        skipped_directories: 0,
-                    })
-                }
                 FsQuery::Entry => {
                     let bytes = Self::relative(path)?;
                     if bytes.is_empty() {
@@ -397,7 +359,7 @@ impl Files {
         let mut remaining = protocol::MAX_VALUE - 1024;
         let mut matched_text = 0;
         let (paths, walk_truncated) = self
-            .walk(roots, Some(filter), cancel)
+            .walk(roots, filter, cancel)
             .map_err(|e| e.to_string())?;
         result.truncated = walk_truncated;
         for path in paths {

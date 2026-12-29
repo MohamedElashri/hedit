@@ -80,6 +80,13 @@ class Imports(unittest.TestCase):
             '\nUse `[example](sample-missing.md)` as syntax.\n\n'
             '```html\n<img src="sample-missing.png">\n```\n'), '')
 
+    def test_source_link_check_counts_duplicate_headings_outside_fences(self):
+        source = ('\n## Fixture heading ##\n~~~markdown\n## Fixture heading\n~~~\n'
+                  '## Fixture heading\n\n[second](#fixture-heading-1)\n')
+        self.assertEqual(self.check_source_with(source), '')
+        self.assertIn('missing section #fixture-heading-2',
+                      self.check_source_with(source + '[third](#fixture-heading-2)\n'))
+
     def test_source_link_check_validates_used_reference_links(self):
         error = self.check_source_with('\n[Preview][example]\n\n[example]: sample-missing.png\n')
         self.assertIn('missing sample-missing.png', error)

@@ -4,7 +4,7 @@ use rustix::fs::{self as sys, Mode, OFlags};
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, Metadata},
-    io::{Read, Seek},
+    io::Seek,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
@@ -554,47 +554,6 @@ pub(crate) fn stamp(m: &Metadata) -> Stamp {
         m.ctime(),
         m.ctime_nsec(),
     )
-}
-
-pub fn read_source(root: &File, bytes: &[u8]) -> Result<String> {
-    let parts = components(&path(bytes)?, false)?;
-    let mut dir = root.try_clone().map_err(|_| Error::Storage)?;
-    for p in &parts[..parts.len() - 1] {
-        dir = open_dir(&dir, p)?;
-    }
-    let mut file: File = sys::openat(
-        &dir,
-        parts.last().ok_or(Error::Permission)?,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(|_| Error::Permission)?;
-    let initial = file.metadata().map_err(|_| Error::Storage)?;
-    if !initial.is_file() {
-        return Err(Error::Permission);
-    }
-    if initial.len() > MAX_DOCUMENT as u64 {
-        return Err(Error::Limit);
-    }
-    let mut first = Vec::new();
-    (&mut file)
-        .take(MAX_DOCUMENT as u64 + 1)
-        .read_to_end(&mut first)
-        .map_err(|_| Error::Storage)?;
-    if first.len() > MAX_DOCUMENT {
-        return Err(Error::Limit);
-    }
-    file.rewind().map_err(|_| Error::Storage)?;
-    let mut second = Vec::new();
-    (&mut file)
-        .take(MAX_DOCUMENT as u64 + 1)
-        .read_to_end(&mut second)
-        .map_err(|_| Error::Storage)?;
-    if stamp(&initial) != stamp(&file.metadata().map_err(|_| Error::Storage)?) || first != second {
-        return Err(Error::Conflict);
-    }
-    String::from_utf8(first).map_err(|_| Error::Unsupported)
 }
 
 pub fn verify_peer(stream: &UnixStream) -> Result<()> {

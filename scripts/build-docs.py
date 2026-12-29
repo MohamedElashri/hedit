@@ -13,35 +13,12 @@ from urllib.parse import quote, unquote, urlsplit
 import xml.etree.ElementTree as ET
 import zipfile
 
-from docs_links import PROSE_LINK, markdown_lines, srcset_candidates
+from docs_links import PROSE_LINK, headings, markdown_lines, srcset_candidates
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / 'website'
 OUTPUT = ROOT / 'target/docs-site'
 REPOSITORY = 'https://github.com/MohamedElashri/hedit'
-
-
-def headings(text):
-    """Read ATX headings outside code fences, with GitHub-style source anchors."""
-    records, counts, fence = [], {}, None
-    for number, line in enumerate(text.splitlines()):
-        marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line)
-        if marker:
-            run, tail = marker.groups()
-            if fence is None:
-                fence = (run[0], len(run))
-            elif run[0] == fence[0] and len(run) >= fence[1] and not tail.strip():
-                fence = None
-            continue
-        match = re.match(r'^(#{1,6}) (.+?)(?: +#+)?$', line)
-        if fence or not match:
-            continue
-        level, title = len(match[1]), match[2]
-        slug = re.sub(r'[^\w\- ]', '', title.lower()).replace(' ', '-')
-        count = counts.get(slug, 0)
-        counts[slug] = count + 1
-        records.append((number, level, title, f'{slug}-{count}' if count else slug))
-    return records
 
 
 def extract(text, page):

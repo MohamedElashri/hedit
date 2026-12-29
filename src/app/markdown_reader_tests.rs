@@ -19,13 +19,12 @@ fn markdown_inline_fractions_share_the_text_baseline_and_leave_room_below() {
         r"\sum_{i=1}^{n} x_i",
         r"\begin{bmatrix} a & b \\ c & d \end{bmatrix}",
     ] {
+        let source =
+            format!("A paragraph above.\n\nBefore ${equation}$ after.\n\nThe next paragraph.\n");
+        let (_directory, ctx, mut app) = fixture(&source);
+        app.execute(&ctx, Command::MarkdownPreview);
         for theme in [Theme::default(), Theme::paper()] {
-            let source = format!(
-                "A paragraph above.\n\nBefore ${equation}$ after.\n\nThe next paragraph.\n"
-            );
-            let (_directory, ctx, mut app) = fixture(&source);
             app.set_theme(&ctx, theme);
-            app.execute(&ctx, Command::MarkdownPreview);
             let output = finish_media(&ctx, &mut app, 1);
             let baselines = app.markdown.media.baselines();
             let (image, baseline) = output
