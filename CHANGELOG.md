@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-29
+
 ### Changed
 
 - Reduce package size by omitting raw fonts and dictionary data already embedded in hedit. Their licenses still ship with the guides.
@@ -13,6 +15,7 @@
 - Prepare CSV and TSV previews in the background so editing can continue while large tables are parsed and sorted.
 - Reduce repeated SSH reply encoding and disk reads when searching unopened files on the remote host.
 - Reduce repeated layout work while scrolling Markdown Preview and updating spelling, tabs, and Sticky Scope.
+- Update latex-rust, notify, plist, rustix, and zip.
 
 ### Fixed
 
