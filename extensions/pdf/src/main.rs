@@ -129,7 +129,11 @@ fn serve(
                 draws += 1;
                 match raster::tile(page, &cache, &tile) {
                     Ok(rgba) => {
-                        wire::write_tile(output, id, &tile, &rgba)?;
+                        let Ok(reply) = wire::TileReply::new(id, &tile, &rgba) else {
+                            reject(output, id, WorkerError::RenderFailed)?;
+                            continue;
+                        };
+                        reply.write(output)?;
                         output.flush()?;
                     }
                     Err(error) => reject(output, id, error)?,

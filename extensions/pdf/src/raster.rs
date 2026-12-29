@@ -106,8 +106,5 @@ pub(super) fn tile<'a>(
     for row in pixmap.data_as_u8_slice()[start..end].chunks_exact(stride) {
         rgba.extend_from_slice(&row[left..left + count]);
     }
-    if !wire::opaque(&rgba) {
-        return Err(WorkerError::RenderFailed);
-    }
     Ok(rgba)
 }

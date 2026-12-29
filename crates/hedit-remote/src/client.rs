@@ -80,12 +80,6 @@ impl SshTarget {
         ))
     }
 
-    /// Run application-owned bootstrap code using exactly the RPC SSH policy.
-    /// Callers must quote any data interpolated into the remote command.
-    pub fn command_for(&self, remote_command: &str) -> Result<Command> {
-        self.command_for_with_auth(remote_command, false)
-    }
-
     /// Allow keyboard-interactive SSH only when the caller supplies a local
     /// askpass program. The remaining transport policy is identical.
     pub fn command_for_with_auth(
@@ -285,15 +279,7 @@ impl Client {
         Self::spawn(target.command()?)
     }
 
-    pub fn connect_detailed(target: &SshTarget) -> std::result::Result<Self, String> {
-        Self::connect_with_session(target).map(|(client, _)| client)
-    }
-
     /// Connect and return the recovery session from the validated handshake.
-    pub fn connect_with_session(target: &SshTarget) -> std::result::Result<(Self, String), String> {
-        Self::connect_with_session_using(target, false, |_| Ok(()))
-    }
-
     pub fn connect_with_session_using(
         target: &SshTarget,
         interactive: bool,
