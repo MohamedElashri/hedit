@@ -54,8 +54,11 @@ The Documentation workflow checks and publishes the site.
 Use **Windows build** in Actions to build and smoke-test a portable ZIP on demand.
 The native probes, PDF worker, and Windows plugin workflows run on PRs that
 change their code or build inputs. Dispatch them manually for workflow-only changes.
-Linux app checks and live SSH tests share a dependency cache. A package preview
-on `main` can warm package dependencies for future release tags.
+Linux app checks and live SSH tests share a dependency cache. On pull requests,
+Linux compiles every app target without the terminal feature and tests terminal
+and workbench behavior in that build. Scheduled, manual, and release CI run the
+full suite without the terminal feature. A package preview on `main` can warm
+package dependencies for future release tags.
 
 | Command | Scope |
 | --- | --- |
@@ -262,9 +265,11 @@ offline author resources are included in every platform package; see
 | Author fixtures and signed distribution | `cargo test --locked --test lua_plugin_runtime --test plugin_sdk --test plugin_distribution` |
 | Save conflicts and access restrictions | `cargo test --locked --test save_security` |
 
-The native tool probes run on macOS, Linux x86-64/ARM64 and Windows x64/ARM64.
-Pull requests run the focused matrix when its crates, build inputs, or
-fixtures change. Scheduled, manual, and release CI run the full matrix.
+The macOS, Linux x86-64, and Windows x64 workspace suites run the native tool
+probes. The focused workflow adds Linux and Windows ARM64 when its crates,
+build inputs, or fixtures change. Dispatch **Native tool probes** on its own
+to run the focused checks on all five runners. Release CI also runs the Linux
+ARM64 workspace suite.
 The Windows Lua workflow also executes the shipped example from an extracted
 package. `HEDIT_LUA_TEST_WORKER` selects a worker only in tests; production ignores
 it. Follow the [broker validation guide](docs/plugin-broker.md#external-tools-and-validation)
