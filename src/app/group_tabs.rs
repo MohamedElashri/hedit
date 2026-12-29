@@ -64,7 +64,7 @@ impl HeditApp {
         }
         let split = self.panes.mode != 0;
         let metrics = hedit::ui_style::Metrics::for_ui(ui);
-        self.tab_strip.sync(ui, &self.workspace);
+        self.tab_strip.sync(ui, &self.workspace, self.generation);
         // The single strip is already in workspace order. Only split groups need a mapping.
         let indices = split.then(|| self.tab_strip.group_indices(&self.group_tab_ids(group)));
         let group_id = self.panes.group_id(group);

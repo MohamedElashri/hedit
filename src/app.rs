@@ -400,7 +400,7 @@ pub struct HeditApp {
     live_find: find_live::LiveFind,
     row_indexes: [row_index::Cache; panes::MAX_GROUPS],
     minimaps: [minimap::Cache; panes::MAX_GROUPS],
-    sticky_scopes: [sticky_scope::Cache; panes::MAX_GROUPS],
+    sticky_scopes: sticky_scope::Caches,
     markdown: markdown::Markdown,
     notebooks: notebooks::Workbench,
     tables: table_preview::Previews,
@@ -2767,13 +2767,11 @@ impl HeditApp {
         let mut toggle_blame = false;
         let mut spell_choice = None;
         let active_view = self.workspace.open[index].view.id;
-        let misspelled: Vec<std::ops::Range<usize>> = if self.settings.spell_check {
-            self.misspellings(active_view)
-                .map(<[_]>::to_vec)
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
+        let misspelled = self
+            .settings
+            .spell_check
+            .then(|| self.misspellings(active_view))
+            .flatten();
         let mut word_menu_at = None;
         let saving_document = self.saving_document();
         let accepts_input = focused
@@ -3066,7 +3064,7 @@ impl HeditApp {
         };
         let sticky = self.settings.show_sticky_scope
             && !self.distraction_free
-            && self.sticky_scopes[pane_id].refresh(buffer);
+            && self.sticky_scopes.refresh(buffer, &mut self.fold_cache);
         let mut sticky_top = None;
         let mut fold_click: Option<(hedit::advanced::Fold, bool)> = None;
         let mut git_hunk_click = None;
@@ -3815,7 +3813,9 @@ impl HeditApp {
                             }
                         }
                         // Misspelled words on screen get a red underline.
-                        if !misspelled.is_empty() {
+                        if let Some(misspelled) =
+                            misspelled.as_ref().filter(|ranges| !ranges.is_empty())
+                        {
                             let clip = ui.clip_rect();
                             let top = output
                                 .galley
@@ -3832,7 +3832,8 @@ impl HeditApp {
                                 .0;
                             let painter = ui.painter();
                             let stroke = egui::Stroke::new(1.2_f32, self.theme.error.color());
-                            for range in &misspelled {
+                            let source = projection.source(top)..projection.source(bottom);
+                            for range in spell_check::overlaps(misspelled, source) {
                                 let (a, b) = (
                                     projection.display(range.start),
                                     projection.display(range.end),
@@ -4156,7 +4157,8 @@ impl HeditApp {
             return;
         }
         if let Some(line) = sticky_top.and_then(|top| {
-            self.sticky_scopes[pane_id].show(
+            self.sticky_scopes.show(
+                active_view,
                 ui,
                 editor_area.intersect(scroll_output.inner_rect),
                 top,

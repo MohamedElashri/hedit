@@ -6,6 +6,7 @@
 
 - Prepare CSV and TSV previews in the background so editing can continue while large tables are parsed and sorted.
 - Reduce repeated SSH reply encoding and disk reads when searching unopened files on the remote host.
+- Reduce repeated layout work while scrolling Markdown Preview and updating spelling, tabs, and Sticky Scope.
 
 ### Fixed
 

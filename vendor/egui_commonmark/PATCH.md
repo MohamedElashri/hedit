@@ -15,6 +15,9 @@ quotes, alerts, tables, code fences, and equations. Tree preparation limits
 recursion; excessively nested containers fall back to readable inline content.
 Comments have no layout footprint. `<br>` inserts a break; other HTML stays
 literal. The optional scrollable API wraps the same renderer in a scroll area.
+In Markdown Preview, measured offscreen plain paragraphs reuse their geometry.
+The full renderer handles rich blocks, split scrolling, anchors, selection, and
+accessibility. The pane drops cached geometry when the document or font atlas changes.
 
 Tables measure intrinsic content widths and distribute available space between
 minimum and preferred column widths. Each row shares the same top-aligned cell

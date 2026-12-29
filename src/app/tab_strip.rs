@@ -152,11 +152,21 @@ pub(super) struct Cache {
     index_by_id: HashMap<u64, usize>,
     offsets: Vec<f32>,
     group_offsets: Vec<f32>,
-    style: Option<(egui::FontId, f32, f32)>,
+    style: Option<StripStyle>,
+    synced: Option<(u64, u64)>,
     last_active: Option<Reveal>,
     dirty: bool,
     font_refresh: u8,
     height: f32,
+}
+
+#[derive(PartialEq)]
+struct StripStyle {
+    font: egui::FontId,
+    measured_font_size: f32,
+    scale: f32,
+    icon_spacing: f32,
+    close_width: f32,
 }
 
 #[derive(PartialEq)]
@@ -294,12 +304,25 @@ impl Cache {
         // egui installs new definitions on the next pass. Refresh both passes,
         // including offscreen tabs, before returning to cached geometry.
         self.font_refresh = 2;
+        self.synced = None;
     }
-    pub fn sync(&mut self, ui: &egui::Ui, workspace: &Workspace) {
+    pub fn sync(&mut self, ui: &egui::Ui, workspace: &Workspace, generation: u64) {
         let metrics = hedit::ui_style::Metrics::for_ui(ui);
         self.height = metrics.tab;
-        let font = ui.style().text_styles[&egui::TextStyle::Button].clone();
-        let style = (font, ui.ctx().pixels_per_point(), ui.spacing().icon_spacing);
+        let style = StripStyle {
+            font: ui.style().text_styles[&egui::TextStyle::Button].clone(),
+            measured_font_size: metrics.font,
+            scale: ui.ctx().pixels_per_point(),
+            icon_spacing: ui.spacing().icon_spacing,
+            close_width: metrics.control,
+        };
+        let key = (ui.ctx().cumulative_pass_nr(), generation);
+        if self.synced == Some(key) && self.style.as_ref() == Some(&style) {
+            if self.dirty {
+                self.rebuild_offsets();
+            }
+            return;
+        }
         let restyle = self.style.as_ref() != Some(&style) || self.font_refresh > 0;
         self.font_refresh = self.font_refresh.saturating_sub(1);
         let locations = (self.entries.len() != workspace.open.len()
@@ -392,17 +415,22 @@ impl Cache {
         }
         self.entries.truncate(workspace.open.len());
         if changed {
-            self.offsets.clear();
-            self.offsets.push(0.0);
-            for entry in &self.entries {
-                self.offsets
-                    .push(self.offsets.last().copied().unwrap() + entry.width + 2.0);
-            }
+            self.rebuild_offsets();
         }
         if restyle {
             self.last_active = None;
         }
         self.style = Some(style);
+        self.synced = Some(key);
+    }
+
+    fn rebuild_offsets(&mut self) {
+        self.offsets.clear();
+        self.offsets.push(0.0);
+        for entry in &self.entries {
+            self.offsets
+                .push(self.offsets.last().copied().unwrap() + entry.width + 2.0);
+        }
         self.dirty = false;
     }
     pub fn button(
@@ -420,7 +448,7 @@ impl Cache {
             color,
             muted,
             italics,
-            self.style.as_ref().map_or(13.0, |s| s.0.size),
+            self.style.as_ref().map_or(13.0, |s| s.font.size),
         );
         egui::Button::image_and_text(entry.icon.image(ui, muted), title)
             .frame(false)
@@ -533,7 +561,7 @@ mod tests {
         let _ = crate::app::tests::run_pass(&ctx, Default::default(), |ctx| {
             egui::CentralPanel::default().show_in_context(ctx, |ui| {
                 let mut cache = Cache::default();
-                cache.sync(ui, &workspace);
+                cache.sync(ui, &workspace, 0);
                 let ids: Vec<_> = workspace.open.iter().map(|b| b.view.id).collect();
                 let indices = cache.group_indices(&ids);
                 assert_eq!(indices, [0, 1, 2, 3, 4, 5, 6]);
@@ -558,6 +586,29 @@ mod tests {
                 assert!(empty.visible.is_empty());
                 assert_eq!(empty.track.width(), 0.0);
                 assert_eq!(cache.last_active.as_ref().unwrap().position, 2);
+            });
+        });
+    }
+
+    #[test]
+    fn tab_metadata_resyncs_after_an_action_and_measurements_reach_later_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut workspace, _) = Workspace::restore(dir.path().join("session")).unwrap();
+        workspace.new_buffer().unwrap();
+        let ctx = egui::Context::default();
+        let _ = crate::app::tests::run_pass(&ctx, Default::default(), |ctx| {
+            egui::CentralPanel::default().show_in_context(ctx, |ui| {
+                let mut cache = Cache::default();
+                cache.sync(ui, &workspace, 0);
+                let width = cache.width();
+                assert!(cache.measured(0, cache.entries[0].width + 10.0));
+                cache.sync(ui, &workspace, 0);
+                assert_eq!(cache.width(), width + 10.0);
+                workspace.open.swap(0, 1);
+                workspace.open[0].view.pinned = true;
+                cache.sync(ui, &workspace, 1);
+                assert_eq!(cache.entries[0].id, workspace.open[0].view.id);
+                assert!(cache.entries[0].pinned);
             });
         });
     }
