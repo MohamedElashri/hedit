@@ -618,6 +618,7 @@ pub(super) fn show(
             let snapshot = ready.context.snapshot();
             action = super::super::presentation::render(
                 ui,
+                &app.theme,
                 &ready.result,
                 &snapshot.document,
                 &snapshot.revision,

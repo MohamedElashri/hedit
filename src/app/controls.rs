@@ -367,10 +367,30 @@ pub(super) fn compact_button_enabled(
 }
 
 pub(super) fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    neutral_button(ui, label, enabled, true)
+}
+
+pub(super) fn cancel_button(ui: &mut egui::Ui) -> egui::Response {
+    neutral_button(ui, "Cancel", true, false)
+}
+
+fn neutral_button(ui: &mut egui::Ui, label: &str, enabled: bool, outlined: bool) -> egui::Response {
     wrap_action(ui, label);
     // Keep the same scope as a primary action when emphasis changes.
     ui.add_enabled_ui(enabled, |ui| {
-        let response = ui.add(action_button(label));
+        let style = ui.ctx().global_style();
+        let widgets = &mut ui.visuals_mut().widgets;
+        // A popup can have a flat menu style. Explicit actions still get a frame.
+        *widgets = style.visuals.widgets.clone();
+        widgets.noninteractive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        widgets.active.weak_bg_fill = widgets.hovered.weak_bg_fill;
+        let button = action_button(label).frame(true);
+        let response = ui.add(if outlined {
+            button
+        } else {
+            button.stroke(egui::Stroke::NONE)
+        });
         focus_outline(ui, &response);
         response
     })
@@ -384,17 +404,57 @@ pub(super) fn destructive_button(
     enabled: bool,
 ) -> egui::Response {
     wrap_action(ui, label);
+    destructive_action(ui, theme, action_button(label), enabled)
+}
+
+pub(super) fn destructive_menu_item(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    destructive_action(ui, theme, egui::Button::new(label).truncate(), enabled)
+}
+
+fn destructive_action(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    button: egui::Button<'_>,
+    enabled: bool,
+) -> egui::Response {
     ui.add_enabled_ui(enabled, |ui| {
         if ui.is_enabled() {
-            let widgets = &mut ui.visuals_mut().widgets;
-            widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme.error.color());
-            widgets.hovered.bg_stroke = widgets.inactive.bg_stroke;
-            widgets.hovered.weak_bg_fill = theme
-                .surface
-                .color()
-                .lerp_to_gamma(theme.error.color(), 0.12);
+            let error = if Theme::contrast(theme.error, theme.surface) < 1.5 {
+                if theme.dark {
+                    Theme::default().error
+                } else {
+                    Theme::paper().error
+                }
+            } else {
+                theme.error
+            };
+            let visuals = ui.visuals_mut();
+            visuals.override_text_color = None;
+            let widgets = &mut visuals.widgets;
+            for (state, mix) in [
+                (&mut widgets.inactive, 0.15),
+                (&mut widgets.hovered, 0.23),
+                (&mut widgets.active, 0.30),
+            ] {
+                let fill = theme.surface.color().lerp_to_gamma(error.color(), mix);
+                let background = rgb(fill);
+                let text = readable_text(theme, error, background);
+                let border = if Theme::contrast(error, background) >= 1.5 {
+                    error.color()
+                } else {
+                    text
+                };
+                state.weak_bg_fill = fill;
+                state.bg_stroke = egui::Stroke::new(1.0, border);
+                state.fg_stroke.color = text;
+            }
         }
-        let response = ui.add(action_button(label));
+        let response = ui.add(button.frame(true));
         focus_outline(ui, &response);
         response
     })
@@ -426,7 +486,7 @@ pub(super) fn primary_action<'a>(
         } else {
             theme.muted
         };
-        let button = content(ui, text.color());
+        let button = content(ui, text.color()).frame(true);
         if !ui.is_enabled() {
             return ui.add(button.fill(theme.elevated.color()));
         }
@@ -434,8 +494,7 @@ pub(super) fn primary_action<'a>(
         // Keep the label stable, even for custom accents near the contrast limit.
         let accent = theme.accent.color();
         let mut pressed = accent.lerp_to_gamma(text.color(), 0.18);
-        let background = hedit::theme::Rgb::new(pressed.r(), pressed.g(), pressed.b());
-        if Theme::contrast(text, background) < 4.5 {
+        if Theme::contrast(text, rgb(pressed)) < 4.5 {
             let opposite = if text.color() == egui::Color32::WHITE {
                 egui::Color32::BLACK
             } else {
@@ -450,7 +509,13 @@ pub(super) fn primary_action<'a>(
             (&mut widgets.active, pressed),
         ] {
             state.weak_bg_fill = fill;
-            state.bg_stroke = egui::Stroke::NONE;
+            state.bg_stroke = if Theme::contrast(rgb(fill), theme.surface) < 1.3
+                || Theme::contrast(rgb(fill), theme.sidebar_background()) < 1.3
+            {
+                egui::Stroke::new(1.0, text.color())
+            } else {
+                egui::Stroke::NONE
+            };
         }
         let response = ui.add(button);
         if response.has_focus() {
@@ -464,6 +529,10 @@ pub(super) fn primary_action<'a>(
         response
     })
     .inner
+}
+
+fn rgb(color: egui::Color32) -> hedit::theme::Rgb {
+    hedit::theme::Rgb::new(color.r(), color.g(), color.b())
 }
 
 /// The close button for panels, bars and banners: an × drawn like the one in
@@ -524,7 +593,7 @@ pub(super) fn review_buttons(
     confirm: impl FnOnce(&mut egui::Ui) -> egui::Response,
 ) -> Choice {
     ui.horizontal_wrapped(|ui| {
-        let cancel = secondary_button(ui, "Cancel", true);
+        let cancel = cancel_button(ui);
         if first {
             cancel.request_focus();
         }
@@ -567,10 +636,7 @@ pub(super) fn dialog_buttons_with(
             if confirm.clicked() || (confirm.enabled() && enter) {
                 choice = Choice::Confirm;
             }
-            if secondary_button(ui, "Cancel", true)
-                .on_hover_text("Esc")
-                .clicked()
-            {
+            if cancel_button(ui).on_hover_text("Esc").clicked() {
                 choice = Choice::Cancel;
             }
         })
@@ -680,7 +746,7 @@ mod tests {
                         |ui| {
                             primary_button(ui, &theme, "Run task", false);
                             secondary_button(ui, "Trust SSH workspace…", true);
-                            secondary_button(ui, "Cancel", true);
+                            cancel_button(ui);
                         },
                     );
                 },
@@ -759,6 +825,102 @@ mod tests {
         assert_ne!(idle, hover);
         assert_ne!(hover, pressed);
         assert_ne!(idle, pressed);
+    }
+
+    #[test]
+    fn popup_action_roles_stay_distinct_across_themes_and_pointer_states() {
+        let mut custom = Theme::default();
+        custom.accent = custom.surface;
+        custom.error = custom.surface;
+        for theme in hedit::theme::builtins().iter().chain([&custom]) {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let draw = |events| {
+                let mut buttons = None;
+                let out = run(&ctx, events, |ui| {
+                    // Some popups start from a flat menu style.
+                    ui.visuals_mut().button_frame = false;
+                    buttons = Some([
+                        primary_button(ui, theme, "Save", true),
+                        secondary_button(ui, "Save as", true),
+                        destructive_button(ui, theme, "Discard", true),
+                        cancel_button(ui),
+                        destructive_menu_item(ui, theme, "Trash", true),
+                    ]);
+                });
+                let buttons = buttons.unwrap();
+                let frames = buttons.each_ref().map(|button| {
+                    out.shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Rect(r)
+                                if r.rect.center().distance(button.rect.center()) < 0.1
+                                    && (r.rect.size() - button.rect.size()).length() < 1.0 =>
+                            {
+                                Some((r.fill, r.stroke))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or((egui::Color32::TRANSPARENT, egui::Stroke::NONE))
+                });
+                let warning_text = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(text) if text.galley.text() == "Discard" => {
+                            let color = text.galley.job.sections[0].format.color;
+                            Some(text.override_text_color.unwrap_or(
+                                if color == egui::Color32::PLACEHOLDER {
+                                    text.fallback_color
+                                } else {
+                                    color
+                                },
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(
+                    Theme::contrast(rgb(warning_text), rgb(frames[2].0)) >= 4.5,
+                    "{}",
+                    theme.name
+                );
+                (buttons.map(|button| button.rect), frames)
+            };
+            let (rects, idle) = draw(vec![]);
+            let [save, alternate, discard, cancel, trash] = idle;
+            assert_eq!(save.0, theme.accent.color(), "{}", theme.name);
+            assert_eq!(alternate.0, egui::Color32::TRANSPARENT, "{}", theme.name);
+            assert!(alternate.1.width > 0.0, "{}", theme.name);
+            assert!(
+                discard.0.is_opaque() && discard.1.width > 0.0,
+                "{}",
+                theme.name
+            );
+            assert_ne!(save, discard, "{}", theme.name);
+            assert_eq!(cancel, (egui::Color32::TRANSPARENT, egui::Stroke::NONE));
+            assert_eq!(trash, discard, "{}", theme.name);
+            assert!(rects[4].width() < rects[2].width(), "{}", theme.name);
+            if theme.accent == theme.surface {
+                assert!(save.1.width > 0.0, "{}", theme.name);
+            }
+
+            let pos = rects[2].center();
+            let (hover_rects, hover) = draw(vec![egui::Event::PointerMoved(pos)]);
+            let (pressed_rects, pressed) = draw(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]);
+            assert_eq!(rects, hover_rects);
+            assert_eq!(rects, pressed_rects);
+            for frame in [hover[2], pressed[2]] {
+                assert!(frame.0.is_opaque() && frame.1.width > 0.0, "{}", theme.name);
+            }
+            assert_ne!(discard.0, hover[2].0, "{}", theme.name);
+            assert_ne!(hover[2].0, pressed[2].0, "{}", theme.name);
+        }
     }
 
     #[test]

@@ -666,12 +666,13 @@ impl HeditApp {
                         ui.close();
                     }
                     if selection.kind == DiffKind::Working
-                        && ui
-                            .add_enabled(
-                                !pending,
-                                egui::Button::new("Discard Changes in Selection..."),
-                            )
-                            .clicked()
+                        && controls::destructive_menu_item(
+                            ui,
+                            &self.theme,
+                            "Discard Changes in Selection...",
+                            !pending,
+                        )
+                        .clicked()
                     {
                         let lines = if selected {
                             self.source_control.selected_lines.iter().copied().collect()

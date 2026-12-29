@@ -98,6 +98,7 @@ impl Services {
                                 };
                                 if let Some(action) = super::super::presentation::render(
                                     ui,
+                                    &app.theme,
                                     &ready.output.result,
                                     &ready.output.document,
                                     &ready.output.revision,

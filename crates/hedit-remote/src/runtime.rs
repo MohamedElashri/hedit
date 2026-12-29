@@ -1261,13 +1261,25 @@ fn execute(
             if !matches!(query, GitQuery::Clone(_)) {
                 let _ = files.directory(&path).map_err(|e| e.to_string())?;
             }
-            if let GitQuery::Execute(
-                hedit_core::git::Operation::Discard { backup, .. }
-                | hedit_core::git::Operation::DiscardLines { backup, .. }
-                | hedit_core::git::Operation::Resolve { backup, .. },
-            ) = &mut query
-            {
-                *backup = files.state.join("git-backups");
+            if let GitQuery::Execute(operation) = &mut query {
+                use hedit_core::git::Operation;
+                let backup = match operation {
+                    Operation::Discard { backup, .. }
+                    | Operation::DiscardLines { backup, .. }
+                    | Operation::Resolve { backup, .. } => Some(backup),
+                    Operation::DiscardUntracked {
+                        backup,
+                        prefer_trash,
+                        ..
+                    } => {
+                        *prefer_trash = false;
+                        Some(backup)
+                    }
+                    _ => None,
+                };
+                if let Some(backup) = backup {
+                    *backup = files.state.join("git-backups");
+                }
             }
             query.run(&files.actual(&path).map_err(|e| e.to_string())?, cancel)
         }

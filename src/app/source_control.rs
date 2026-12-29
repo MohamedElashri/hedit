@@ -62,6 +62,7 @@ pub(super) enum Prompt {
     Remote {
         name: String,
         url: String,
+        publish: Option<String>,
     },
 }
 struct StageRequest {
@@ -649,7 +650,8 @@ impl SourceControl {
                 let message = result?;
                 if let Some(after) = after {
                     let next = git.execute(&directory, &after).map_err(|error| {
-                        format!("Commit created. The next Git action failed.\n{error}")
+                        let completed = ux::action_text(&op).done;
+                        format!("{completed}. The next Git action failed.\n{error}")
                     })?;
                     Ok(format!("{message}\n{next}"))
                 } else {
@@ -2283,7 +2285,7 @@ impl HeditApp {
             _ => ("M", "Modified"),
         };
         let color = status_color(code, &self.theme);
-        let show_discard = kind == DiffKind::Working;
+        let show_discard = kind.can_discard();
         ui.push_id((&file.path, format!("{kind:?}")), |ui| {
             ux::scm_row(ui, |ui| {
                 let spacing = ux::SCM_ACTION_GAP;
@@ -2494,10 +2496,14 @@ impl HeditApp {
                             ui.close();
                         }
                         if show_discard
-                            && ui
-                                .add_enabled(enabled, egui::Button::new(ux::DISCARD_CHANGES))
-                                .on_disabled_hover_text("Wait for the current Git action")
-                                .clicked()
+                            && controls::destructive_menu_item(
+                                ui,
+                                &self.theme,
+                                ux::DISCARD_CHANGES,
+                                enabled,
+                            )
+                            .on_disabled_hover_text("Wait for the current Git action")
+                            .clicked()
                         {
                             discard = true;
                             ui.close();
@@ -2594,27 +2600,61 @@ impl HeditApp {
             return;
         }
         let state = &self.source_control;
-        if selection.kind != DiffKind::Working
+        if !selection.kind.can_discard()
             || state.selection.as_ref() != Some(selection)
             || state.prompt.is_some()
         {
             return;
         }
-        let Some(diff) = state.diff.as_ref().filter(|diff| !diff.patch.is_empty()) else {
+        let Some(diff) = state.diff.as_ref() else {
             return;
         };
-        self.git_confirm(
-            "Discard working changes",
-            format!(
-                "Restore {} from the index? The current file is backed up before it is replaced.",
-                selection.path.display()
-            ),
-            Operation::Discard {
-                selection: selection.clone(),
-                expected: diff.patch.clone(),
-                backup: self.workspace.store.directory().join("git-backups"),
-            },
-        );
+        let backup = self.workspace.store.directory().join("git-backups");
+        let (title, detail, operation) = if selection.kind == DiffKind::Untracked {
+            let Some(token) = &diff.discard_token else {
+                self.source_control.report_error(
+                    &mut self.notifications,
+                    "Only regular untracked files can be discarded here.".into(),
+                );
+                return;
+            };
+            let prefer_trash = self.workspace.remote.is_none();
+            let recovery = if prefer_trash {
+                "The file goes to the system Trash if available. Otherwise, hedit keeps a backup."
+            } else {
+                "A backup will be kept on the SSH host."
+            };
+            (
+                "Discard untracked file",
+                format!(
+                    "Remove {} from the working tree? {recovery}",
+                    selection.path.display()
+                ),
+                Operation::DiscardUntracked {
+                    path: selection.path.clone(),
+                    expected: token.clone(),
+                    backup,
+                    prefer_trash,
+                },
+            )
+        } else {
+            if diff.patch.is_empty() {
+                return;
+            }
+            (
+                "Discard working changes",
+                format!(
+                    "Restore {} from the index? The current file is backed up before it is replaced.",
+                    selection.path.display()
+                ),
+                Operation::Discard {
+                    selection: selection.clone(),
+                    expected: diff.patch.clone(),
+                    backup,
+                },
+            )
+        };
+        self.git_confirm(title, detail, operation);
     }
 
     fn git_graph_commits(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snapshot: &Snapshot) {
@@ -3075,6 +3115,7 @@ impl HeditApp {
             self.source_control.prompt = Some(Prompt::Remote {
                 name: "origin".into(),
                 url: String::new(),
+                publish: None,
             });
         }
     }
@@ -3140,7 +3181,10 @@ impl HeditApp {
             );
             ui.close();
         }
-        if !branch.current && !branch.remote && ui.button("Delete branch…").clicked() {
+        if !branch.current
+            && !branch.remote
+            && controls::destructive_menu_item(ui, &self.theme, "Delete branch…", true).clicked()
+        {
             self.git_confirm(
                 "Delete branch",
                 format!(
@@ -3164,7 +3208,7 @@ impl HeditApp {
             None
         };
         ui.horizontal_wrapped(|ui| {
-            if ux::primary_button(ui, "Stash changes…", blocked.is_none())
+            if controls::primary_button(ui, &self.theme, "Stash changes…", blocked.is_none())
                 .on_disabled_hover_text(blocked.unwrap_or_default())
                 .clicked()
             {
@@ -3205,7 +3249,7 @@ impl HeditApp {
                     {
                         self.git_action(ctx, Operation::ApplyStash(stash.oid.clone()));
                     }
-                    if ux::destructive_button(ui, &self.theme, "Drop…", true).clicked() {
+                    if controls::destructive_button(ui, &self.theme, "Drop…", true).clicked() {
                         self.git_confirm(
                             "Drop stash",
                             format!("Permanently drop {}: {}?", stash.name, stash.subject),
@@ -3289,7 +3333,8 @@ impl HeditApp {
                                 Operation::CherryPick(oid.clone()),
                             );
                         }
-                        if ux::destructive_button(ui, &self.theme, "Revert…", true).clicked() {
+                        if controls::destructive_button(ui, &self.theme, "Revert…", true).clicked()
+                        {
                             self.git_confirm(
                                 "Revert commit",
                                 format!("Create a new commit that reverses {}?", &oid[..8]),
@@ -3539,7 +3584,7 @@ impl HeditApp {
             ) {
                 self.git_stage_file_button(ui, ctx, selection, !pending && stage_ready);
             }
-            if selection.kind == DiffKind::Working
+            if selection.kind.can_discard()
                 && ux::git_discard_button(
                     ui,
                     hedit::ui_style::Metrics::for_ui(ui).control,
@@ -3684,7 +3729,13 @@ impl HeditApp {
             &selection,
             pending,
             diff.as_ref().is_some_and(|diff| diff.conflict.is_none()),
-            diff.as_ref().is_some_and(|diff| !diff.patch.is_empty()),
+            diff.as_ref().is_some_and(|diff| {
+                if selection.kind == DiffKind::Untracked {
+                    diff.discard_token.is_some()
+                } else {
+                    !diff.patch.is_empty()
+                }
+            }),
         );
         let Some(diff) = diff else {
             ui.label(if self.source_control.pending {
@@ -3915,7 +3966,7 @@ impl HeditApp {
                 submit
             });
             choice = match &mut prompt {
-                Prompt::Repository(prompt) => prompt.show(ui, ctx, first, submit),
+                Prompt::Repository(prompt) => prompt.show(ui, ctx, &self.theme, first, submit),
                 Prompt::Confirm {
                     detail,
                     operation: op,
@@ -3936,6 +3987,7 @@ impl HeditApp {
                         let label = ux::action_text(op).confirm;
                         match op {
                             Operation::Discard { .. }
+                            | Operation::DiscardUntracked { .. }
                             | Operation::DiscardLines { .. }
                             | Operation::DropStash { .. }
                             | Operation::DeleteTag { .. }
@@ -3943,9 +3995,9 @@ impl HeditApp {
                             | Operation::RemoveRemote(_)
                             | Operation::Resolve { .. }
                             | Operation::Abort(_) => {
-                                ux::destructive_button(ui, &self.theme, label, true)
+                                controls::destructive_button(ui, &self.theme, label, true)
                             }
-                            _ => ux::primary_button(ui, label, true),
+                            _ => controls::primary_button(ui, &self.theme, label, true),
                         }
                     })
                 }
@@ -3960,7 +4012,7 @@ impl HeditApp {
                     );
                     let ready = !name.trim().is_empty();
                     ui.add_space(10.0);
-                    ux::dialog_buttons(ui, "Create", ready, entered || submit)
+                    controls::dialog_buttons(ui, &self.theme, "Create", ready, entered || submit)
                 }
                 Prompt::Named {
                     action,
@@ -3983,7 +4035,13 @@ impl HeditApp {
                         }
                     }
                     let ready = !name.trim().is_empty() && (!tag || !message.trim().is_empty());
-                    ux::dialog_buttons(ui, action.button(), ready, submit || (entered && !tag))
+                    controls::dialog_buttons(
+                        ui,
+                        &self.theme,
+                        action.button(),
+                        ready,
+                        submit || (entered && !tag),
+                    )
                 }
                 Prompt::Clone { url, destination } => {
                     ui.label("Repository URL or local path");
@@ -3999,9 +4057,9 @@ impl HeditApp {
                         next,
                     );
                     let ready = !url.trim().is_empty() && !destination.trim().is_empty();
-                    ux::dialog_buttons(ui, "Clone", ready, entered || submit)
+                    controls::dialog_buttons(ui, &self.theme, "Clone", ready, entered || submit)
                 }
-                Prompt::Remote { name, url } => {
+                Prompt::Remote { name, url, publish } => {
                     ui.label("Remote name");
                     let next =
                         git_prompt_input(ui, ctx, name, "git-remote-name", "Remote name", first);
@@ -4009,7 +4067,12 @@ impl HeditApp {
                     let entered =
                         git_prompt_input(ui, ctx, url, "git-remote-url", "Remote URL", next);
                     let ready = !name.trim().is_empty() && !url.trim().is_empty();
-                    ux::dialog_buttons(ui, "Add remote", ready, entered || submit)
+                    let label = if publish.is_some() {
+                        "Add Remote and Publish"
+                    } else {
+                        "Add remote"
+                    };
+                    controls::dialog_buttons(ui, &self.theme, label, ready, entered || submit)
                 }
             };
         });
@@ -4038,12 +4101,15 @@ impl HeditApp {
                 self.git_clone(ctx, url.trim().into(), PathBuf::from(destination.trim()));
                 return;
             }
-            Prompt::Remote { name, url } => (
+            Prompt::Remote { name, url, publish } => (
                 Operation::AddRemote {
                     name: name.trim().into(),
                     url: url.trim().into(),
                 },
-                None,
+                publish.as_ref().map(|branch| Operation::Publish {
+                    remote: name.trim().into(),
+                    branch: branch.clone(),
+                }),
             ),
         };
         self.git_action_then(ctx, op, after);

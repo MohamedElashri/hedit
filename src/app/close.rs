@@ -337,7 +337,7 @@ impl HeditApp {
                     if discard.clicked() {
                         choice = Some(Choice::Discard);
                     }
-                    if controls::secondary_button(ui, "Cancel", true).clicked() {
+                    if controls::cancel_button(ui).clicked() {
                         choice = Some(Choice::Cancel);
                     }
                 });
