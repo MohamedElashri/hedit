@@ -238,21 +238,34 @@ impl Runtime {
                     || job.result.lock().is_ok_and(|result| result.is_none()))
         });
     }
-    pub fn reply(&mut self, connection: u64, response: Result<Response>) -> Result<Response> {
-        let response = response?;
-        // Download slices already fit a reply even after base64 encoding.
-        // The socket writer still enforces the frame limit.
-        if matches!(&response, Response::Bytes { bytes, .. } if bytes.len() <= protocol::CHUNK_BYTES)
-        {
-            return Ok(response);
-        }
-        // Reserve the outer Reply envelope as well as the response payload.
-        let budget = protocol::MAX_FRAME - 512;
-        if !matches!(&response, Response::Buffer { text, .. } if text.len() > budget)
-            && protocol::encode(&response).is_ok_and(|bytes| bytes.len() <= budget)
-        {
-            return Ok(response);
-        }
+    pub fn reply(
+        &mut self,
+        connection: u64,
+        id: u64,
+        result: Result<Response>,
+    ) -> std::io::Result<Vec<u8>> {
+        let result = match result {
+            // Download slices already fit a reply even after base64 encoding.
+            Ok(response) if !matches!(&response, Response::Bytes { bytes, .. } if bytes.len() <= protocol::CHUNK_BYTES) =>
+            {
+                if !matches!(&response, Response::Buffer { text, .. } if text.len() > protocol::INLINE_REPLY_BYTES)
+                {
+                    if let Ok(bytes) = protocol::encode_inline_reply(id, &response) {
+                        return Ok(bytes);
+                    }
+                }
+                self.transfer(connection, response)
+            }
+            result => result,
+        };
+        protocol::encode(&protocol::Reply {
+            version: protocol::VERSION,
+            id,
+            result,
+        })
+    }
+
+    fn transfer(&mut self, connection: u64, response: Response) -> Result<Response> {
         if let Response::Buffer { info, text } = response {
             if text.len() > protocol::MAX_DOCUMENT || text.len() as u64 != info.bytes {
                 return Err(Error::Limit);
@@ -1209,20 +1222,58 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     #[test]
+    fn inline_reply_matches_the_wire_envelope_at_the_payload_limit() {
+        let escaped = "\n\0\"\u{00e9}";
+        let value = |text| Response::Value {
+            value: serde_json::Value::String(text),
+        };
+        let overhead = protocol::encode(&value(escaped.into())).unwrap().len();
+        let text = format!(
+            "{escaped}{}",
+            "x".repeat(protocol::INLINE_REPLY_BYTES - overhead)
+        );
+        let response = value(text.clone());
+        assert_eq!(
+            protocol::encode(&response).unwrap().len(),
+            protocol::INLINE_REPLY_BYTES
+        );
+        let expected = protocol::encode(&protocol::Reply {
+            version: protocol::VERSION,
+            id: u64::MAX,
+            result: Ok(response.clone()),
+        })
+        .unwrap();
+        let mut runtime = Runtime::default();
+        let bytes = runtime.reply(1, u64::MAX, Ok(response)).unwrap();
+        assert!(
+            bytes == expected,
+            "inline reply must match the existing encoder"
+        );
+        let mut frame = Vec::new();
+        protocol::write_encoded_frame(&mut frame, &bytes).unwrap();
+        let reply: protocol::Reply = protocol::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.id, u64::MAX);
+        assert!(matches!(reply.result, Ok(Response::Value { value }) if value == text));
+
+        let bytes = runtime.reply(1, u64::MAX, Ok(value(text + "x"))).unwrap();
+        let reply: protocol::Reply = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(reply.result, Ok(Response::Transfer { .. })));
+    }
+
+    #[test]
     fn near_limit_response_reserves_space_for_its_reply_envelope() {
         let mut runtime = Runtime::default();
         let response = Response::Value {
             value: serde_json::json!("x".repeat(protocol::MAX_FRAME - 128)),
         };
         assert!(protocol::encode(&response).is_ok());
-        let response = runtime.reply(1, Ok(response)).unwrap();
-        assert!(matches!(response, Response::Transfer { .. }));
-        let reply = protocol::Reply {
-            version: protocol::VERSION,
-            id: u64::MAX,
-            result: Ok(response),
-        };
-        assert!(protocol::encode(&reply).is_ok());
+        let reply = runtime.reply(1, u64::MAX, Ok(response)).unwrap();
+        let reply: protocol::Reply = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply.id, u64::MAX);
+        assert_eq!(reply.version, protocol::VERSION);
+        assert!(matches!(reply.result, Ok(Response::Transfer { .. })));
     }
     fn language_fixture() -> (tempfile::TempDir, Journal, Runtime, u64) {
         use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
