@@ -1002,6 +1002,9 @@ impl HeditApp {
                         _ => (),
                     },
                     Err(e) => {
+                        if matches!(intent, Intent::Sync) && self.workspace.remote.is_some() {
+                            self.languages.clear_snapshots();
+                        }
                         self.languages.progress.clear();
                         let context = match intent {
                             Intent::List => Some("List language servers".into()),
