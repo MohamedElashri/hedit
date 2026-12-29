@@ -135,12 +135,15 @@ impl Git {
         if self.cancel.load(Ordering::Relaxed) {
             return Err("Git operation cancelled.".into());
         }
-        // A file avoids pipe deadlocks with hooks/filters that write before reading stdin.
-        let mut stdin = tempfile::tempfile().map_err(|e| e.to_string())?;
-        if let Some(input) = input {
-            stdin.write_all(input).map_err(|e| e.to_string())?;
-        }
-        stdin.rewind().map_err(|e| e.to_string())?;
+        let stdin = if let Some(input) = input {
+            // A file avoids pipe deadlocks with hooks/filters that write before reading stdin.
+            let mut file = tempfile::tempfile().map_err(|e| e.to_string())?;
+            file.write_all(input).map_err(|e| e.to_string())?;
+            file.rewind().map_err(|e| e.to_string())?;
+            Stdio::from(file)
+        } else {
+            Stdio::null()
+        };
         let mut command = Command::new("git");
         command.args(["--no-pager", "-c", "color.ui=false"]);
         if matches!(invocation, Invocation::Passive) && args == ["rev-parse", "--show-toplevel"] {
@@ -193,7 +196,7 @@ impl Git {
             .env_remove("GIT_GLOB_PATHSPECS")
             .env_remove("GIT_NOGLOB_PATHSPECS")
             .env_remove("GIT_ICASE_PATHSPECS")
-            .stdin(Stdio::from(stdin))
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         match invocation {
@@ -398,6 +401,7 @@ impl Git {
         snapshot.root = root.to_owned();
         // Include occupancy in the same ref query used by the status bar.
         // Emitting a marker keeps worktree paths containing newlines out of this format.
+        // Include push metadata only for HEAD to keep large ref listings bounded.
         let refs = self.command(
             root,
             &[
@@ -406,39 +410,51 @@ impl Git {
                 concat!(
                     "--format=%(refname:short)%00%(refname)%00%(objectname)%00",
                     "%(upstream)%00%(HEAD)%00%(symref)%00%(if)%(worktreepath)%(then)occupied%(end)",
+                    "%(if:equals=*)%(HEAD)%(then)%00%(push:remotename)%00%(push:remoteref)%00",
+                    "%(push)%00%(upstream:remotename)%(end)",
                 ),
                 "refs/heads",
                 "refs/remotes",
             ],
         )?;
+        let mut current_push = None;
         snapshot.branches = refs
             .lines()
             .filter_map(|line| {
-                let fields: Vec<_> = line.split('\0').collect();
-                let [short, reference, oid, upstream, head, symbolic, worktree] = fields.as_slice()
-                else {
-                    return None;
-                };
+                let mut fields = line.split('\0');
+                let (short, reference, oid) = (fields.next()?, fields.next()?, fields.next()?);
+                let (upstream, head, symbolic) = (fields.next()?, fields.next()?, fields.next()?);
+                let worktree = fields.next()?;
                 if !symbolic.is_empty() {
                     return None;
                 }
-                let current = *head == "*";
+                let current = head == "*";
+                if current {
+                    current_push = Some(PushRef {
+                        branch: reference,
+                        upstream,
+                        remote: fields.next()?,
+                        remote_ref: fields.next()?,
+                        tracking: fields.next()?,
+                        upstream_remote: fields.next()?,
+                    });
+                }
                 Some(Branch {
                     name: reference
                         .strip_prefix("refs/heads/")
                         .or_else(|| reference.strip_prefix("refs/remotes/"))
                         .unwrap_or(short)
                         .into(),
-                    reference: (*reference).into(),
-                    oid: (*oid).into(),
-                    upstream: (*upstream).into(),
+                    reference: reference.into(),
+                    oid: oid.into(),
+                    upstream: upstream.into(),
                     current,
                     remote: reference.starts_with("refs/remotes/"),
-                    checked_out_elsewhere: !current && *worktree == "occupied",
+                    checked_out_elsewhere: !current && worktree == "occupied",
                 })
             })
             .collect();
-        if let Some(current) = snapshot.branches.iter().find(|branch| branch.current) {
+        if let Some(current) = current_push {
             let (remote, reference, tracking) = self.push_target(root, current)?;
             snapshot.push_remote = remote;
             snapshot.push_ref = reference;
@@ -508,18 +524,16 @@ impl Git {
     fn push_target(
         &self,
         root: &Path,
-        branch: &Branch,
+        push: PushRef<'_>,
     ) -> Result<(String, String, Option<String>)> {
-        let push = self.command(root, &[
-            "for-each-ref",
-            "--format=%(push:remotename)%00%(push:remoteref)%00%(push)%00%(upstream:remotename)",
-            &branch.reference,
-        ])?;
-        let mut fields = push.trim_end_matches(['\r', '\n']).split('\0');
-        let remote = fields.next().unwrap_or_default();
-        let remote_ref = fields.next().unwrap_or_default();
-        let tracking = fields.next().unwrap_or_default();
-        let upstream_remote = fields.next().unwrap_or_default();
+        let PushRef {
+            branch,
+            remote,
+            remote_ref,
+            tracking,
+            upstream_remote,
+            ..
+        } = push;
         if !tracking.is_empty() {
             return Ok((remote.into(), tracking.into(), Some(tracking.into())));
         }
@@ -544,7 +558,7 @@ impl Git {
             {
                 return Ok((remote.into(), String::new(), None));
             }
-            branch.reference.clone()
+            branch.to_owned()
         };
         let fetch = config("--get-all", &format!("remote.{remote}.fetch"))?;
         let tracking = configured_tracking_ref(&fetch, &target);
@@ -1604,6 +1618,16 @@ fn os_path(bytes: &[u8]) -> Result<OsString> {
     String::from_utf8(bytes.to_vec())
         .map(OsString::from)
         .map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Copy)]
+struct PushRef<'a> {
+    branch: &'a str,
+    upstream: &'a str,
+    remote: &'a str,
+    remote_ref: &'a str,
+    tracking: &'a str,
+    upstream_remote: &'a str,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
