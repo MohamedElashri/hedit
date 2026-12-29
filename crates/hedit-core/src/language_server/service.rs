@@ -1,4 +1,5 @@
 use super::{
+    cache,
     client::{Client, ClientSettings},
     manager::{self, Manager, Registration},
     text::{self, Encoding, Position},
@@ -23,7 +24,7 @@ pub type WorkspaceLease = Arc<dyn Fn(&Path) -> Option<ExecutionLease> + Send + S
 type WorkspaceAuthority = dyn Fn(&Path) -> Option<WorkspaceLease> + Send + Sync;
 pub(super) const WORKSPACE_TRUST_ENDED: &str = "Language server workspace trust ended.";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     pub path: PathBuf,
     pub root: PathBuf,
@@ -31,6 +32,13 @@ pub struct Document {
     pub revision: u64,
     pub text: Arc<str>,
     pub dirty: bool,
+}
+/// A complete SSH snapshot can refer back to a document in its named baseline.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SyncDocument {
+    Reuse(u8),
+    Changed(Document),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Feature {
@@ -97,6 +105,11 @@ pub enum Operation {
     Sync {
         documents: Vec<Document>,
     },
+    /// A negotiated SSH operation expanded before workspace validation.
+    SyncDelta {
+        base: u64,
+        documents: Vec<SyncDocument>,
+    },
     Request {
         path: PathBuf,
         revision: u64,
@@ -142,6 +155,9 @@ impl Operation {
                     d.root = map(&d.root)?;
                 }
             }
+            Self::SyncDelta { .. } => {
+                return Err("Expand the SSH snapshot before mapping paths.".into())
+            }
             Self::Request { path, .. } | Self::Rename { path, .. } => *path = map(path)?,
             Self::Configure { registration, .. } => {
                 registration.workspaces = std::mem::take(&mut registration.workspaces)
@@ -180,6 +196,9 @@ impl Operation {
                         return Err("Invalid LSP document snapshot.".into());
                     }
                 }
+            }
+            Self::SyncDelta { .. } => {
+                return Err("Expand the SSH snapshot before validation.".into())
             }
             Self::Configure { id, registration } => {
                 Manager::validate_id(id)?;
@@ -308,6 +327,8 @@ impl Service {
             };
             let mut worker = Worker {
                 manager: Manager::new(root),
+                registrations: Default::default(),
+                markers: Default::default(),
                 sessions: HashMap::new(),
                 documents: vec![],
                 failed: HashSet::new(),
@@ -509,6 +530,8 @@ struct Session {
 }
 struct Worker {
     manager: Manager,
+    registrations: manager::RegistrationCache,
+    markers: ProjectMarkers,
     sessions: HashMap<(String, PathBuf), Session>,
     documents: Vec<Document>,
     failed: HashSet<(String, PathBuf)>,
@@ -702,7 +725,7 @@ impl Worker {
                     }));
                 }
                 Ok(
-                    json!({"catalog":manager::catalog(),"installed":self.manager.list()?,"directory":self.manager.root()}),
+                    json!({"catalog":manager::catalog(),"installed":self.manager.list()?,"directory":self.manager.root(),"languageSyncReuse":true}),
                 )
             }
             Operation::Detect { id } => {
@@ -752,6 +775,7 @@ impl Worker {
                 self.sync(documents, cancel, emit)?;
                 Ok(json!(true))
             }
+            Operation::SyncDelta { .. } => Err("Invalid local LSP operation.".into()),
             Operation::Stop { id } => {
                 self.stop(&id, emit);
                 self.stopped.insert(id);
@@ -807,25 +831,24 @@ impl Worker {
         cancel: &AtomicBool,
         emit: &impl Fn(Event) -> bool,
     ) -> Result<(), String> {
-        let registered = self.manager.list()?;
+        let registered = self.manager.list_cached(&mut self.registrations)?;
+        self.markers.directories.clear();
         let mut wanted: HashMap<(String, PathBuf), Wanted> = HashMap::new();
         for (index, document) in documents.iter().enumerate() {
-            for entry in &registered {
-                if self.stopped.contains(&entry.id)
-                    || !entry.registration.features.any_enabled()
-                    || !entry.registration.enabled_at(&document.root)
-                    || !entry
-                        .registration
+            for (id, registration) in &registered {
+                if self.stopped.contains(id)
+                    || !registration.features.any_enabled()
+                    || !registration.enabled_at(&document.root)
+                    || !registration
                         .languages
                         .iter()
                         .any(|l| l == &document.language)
-                    || (entry.registration.external.is_none()
-                        && entry.registration.managed.is_none())
+                    || (registration.external.is_none() && registration.managed.is_none())
                 {
                     continue;
                 }
-                let root = project_root(document, &entry.registration.root_markers);
-                let key = (entry.id.clone(), root);
+                let root = project_root(document, &registration.root_markers, &mut self.markers);
+                let key = (id.clone(), root);
                 let existing_lease = wanted
                     .get(&key)
                     .is_some_and(|session| session.leases.contains_key(&document.root));
@@ -858,8 +881,8 @@ impl Worker {
         let priority = |id: &str| {
             registered
                 .iter()
-                .find(|r| r.id == id)
-                .map_or(0, |r| r.registration.priority)
+                .find(|(registered, _)| registered == id)
+                .map_or(0, |(_, registration)| registration.priority)
         };
         keys.sort_by(|a, b| {
             wanted[a].documents[0]
@@ -905,11 +928,7 @@ impl Worker {
                     continue;
                 }
                 emit(Self::status(&key, "Starting", ""));
-                let registration = &registered
-                    .iter()
-                    .find(|r| r.id == key.0)
-                    .unwrap()
-                    .registration;
+                let registration = &registered.iter().find(|(id, _)| *id == key.0).unwrap().1;
                 let settings = ClientSettings {
                     configuration: registration.configuration.clone(),
                     initialization_options: registration
@@ -1096,7 +1115,60 @@ impl Worker {
         }
     }
 }
-fn project_root(document: &Document, custom: &[String]) -> PathBuf {
+#[derive(Default)]
+struct ProjectMarkers {
+    directories: HashMap<PathBuf, Option<cache::Version>>,
+    found: HashMap<PathBuf, (cache::Version, bool)>,
+}
+
+impl ProjectMarkers {
+    fn exists(&mut self, path: PathBuf) -> bool {
+        const LIMIT: usize = 4096;
+        let Some(parent) = path.parent() else {
+            return path.exists();
+        };
+        if self.directories.len() >= LIMIT {
+            self.directories.clear();
+        }
+        let version = *self
+            .directories
+            .entry(parent.to_owned())
+            .or_insert_with(|| cache::directory(parent));
+        let Some(version) = version else {
+            return path.exists();
+        };
+        if let Some((_, found)) = self.found.get(&path).filter(|(prior, _)| *prior == version) {
+            return *found;
+        }
+        let found = match std::fs::symlink_metadata(&path) {
+            // A symlink target can appear or disappear without changing its parent.
+            Ok(metadata) if marker_link(&metadata) => return path.exists(),
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return false,
+        };
+        if self.found.len() >= LIMIT {
+            self.found.clear();
+        }
+        self.found.insert(path, (version, found));
+        found
+    }
+}
+
+fn marker_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn project_root(document: &Document, custom: &[String], cache: &mut ProjectMarkers) -> PathBuf {
     let markers: &[&str] = match document.language.as_str() {
         "rust" => &["Cargo.toml", "rust-project.json"],
         "c" | "cpp" | "cuda" => &["compile_commands.json", "compile_flags.txt", ".clangd"],
@@ -1115,9 +1187,9 @@ fn project_root(document: &Document, custom: &[String]) -> PathBuf {
             break;
         }
         let found = if custom.is_empty() {
-            markers.iter().any(|marker| path.join(marker).exists())
+            markers.iter().any(|marker| cache.exists(path.join(marker)))
         } else {
-            custom.iter().any(|marker| path.join(marker).exists())
+            custom.iter().any(|marker| cache.exists(path.join(marker)))
         };
         if found {
             return path.to_owned();
@@ -1285,6 +1357,7 @@ fn normalize_locations(
         Value::Object(_) => std::slice::from_mut(value),
         _ => return Ok(()),
     };
+    let mut targets = BTreeMap::<PathBuf, Vec<(Position, &mut Value)>>::new();
     for location in locations.iter_mut().take(2000) {
         let uri = location["uri"]
             .as_str()
@@ -1302,32 +1375,61 @@ fn normalize_locations(
             location["heditColumn16"] = json!(range.start.character as u64 + 1);
             continue;
         }
+        targets
+            .entry(path)
+            .or_default()
+            .push((range.start, location));
+    }
+
+    for (path, mut locations) in targets {
         let document = documents
             .get(&path)
             .or_else(|| documents.values().find(|d| text::same_path(&d.path, &path)));
         let loaded = if document.is_some() {
             None
         } else {
-            crate::file_io::open_regular(&path)
-                .and_then(|f| crate::file_io::read_bounded(f, MAX_DOCUMENT as u64))
-                .ok()
-                .and_then(|b| {
-                    crate::text_encoding::decode(&b, crate::text_encoding::detect(&b))
-                        .ok()
-                        .map(|(text, _)| text)
-                })
+            crate::text_encoding::read_detected(&path, MAX_DOCUMENT as u64).ok()
         };
         let source = document.map(|d| d.text.as_ref()).or(loaded.as_deref());
         let Some(source) = source else {
-            location["heditInvalidPosition"] = json!(true);
+            for (_, location) in locations {
+                location["heditInvalidPosition"] = json!(true);
+            }
             continue;
         };
-        match encoding.byte(source, range.start) {
-            Ok(byte) => {
-                let start = source[..byte].rfind('\n').map_or(0, |n| n + 1);
-                location["heditColumn16"] = json!(source[start..byte].encode_utf16().count() + 1);
+        locations.sort_unstable_by_key(|(position, _)| (position.line, position.character));
+        let mut lines = source
+            .split_inclusive('\n')
+            .chain((source.is_empty() || source.ends_with('\n')).then_some(""))
+            .enumerate()
+            .peekable();
+        let mut current = None;
+        let mut chars = "".chars();
+        let (mut width, mut column) = (0, 1);
+        for (position, location) in locations {
+            let line = position.line as usize;
+            if current != Some(line) {
+                while lines.peek().is_some_and(|(index, _)| *index < line) {
+                    lines.next();
+                }
+                let Some((_, text)) = lines.next_if(|(index, _)| *index == line) else {
+                    location["heditInvalidPosition"] = json!(true);
+                    continue;
+                };
+                current = Some(line);
+                chars = hedit_protocol::text::line_content(text).chars();
+                (width, column) = (0, 1);
             }
-            Err(_) => location["heditInvalidPosition"] = json!(true),
+            while width < position.character as usize {
+                let Some(ch) = chars.next() else { break };
+                width += encoding.width(ch);
+                column += ch.len_utf16();
+            }
+            if width == position.character as usize {
+                location["heditColumn16"] = json!(column);
+            } else {
+                location["heditInvalidPosition"] = json!(true);
+            }
         }
     }
     Ok(())
@@ -1391,6 +1493,8 @@ mod tests {
             .unwrap();
         let mut worker = Worker {
             manager,
+            registrations: Default::default(),
+            markers: Default::default(),
             sessions: HashMap::new(),
             documents: vec![],
             failed: HashSet::new(),
@@ -1440,6 +1544,70 @@ mod tests {
         }
     }
     #[test]
+    fn lexical_project_markers_refresh_when_nested_directory_entries_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let parent = root.join("child");
+        std::fs::create_dir_all(parent.join("config")).unwrap();
+        let marker = parent.join("config/project.json");
+        let doc = Document {
+            path: parent.join("main.rs"),
+            root: root.into(),
+            language: "rust".into(),
+            revision: 1,
+            text: "".into(),
+            dirty: false,
+        };
+        let custom = ["config/project.json".into()];
+        let mut cache = ProjectMarkers::default();
+        assert_eq!(project_root(&doc, &custom, &mut cache), root);
+        std::fs::write(&marker, "").unwrap();
+        cache.directories.clear();
+        assert_eq!(project_root(&doc, &custom, &mut cache), parent);
+        std::fs::remove_file(&marker).unwrap();
+        cache.directories.clear();
+        assert_eq!(project_root(&doc, &custom, &mut cache), root);
+    }
+
+    #[test]
+    fn location_columns_are_resolved_in_original_order_across_encodings() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap().join("target.rs");
+        std::fs::write(
+            &path,
+            "a😀c
+éd
+",
+        )
+        .unwrap();
+        let uri = text::uri(&path).unwrap();
+        for (encoding, after_emoji, after_accent, invalid) in
+            [(Encoding::Utf8, 5, 2, 2), (Encoding::Utf32, 2, 1, 4)]
+        {
+            let item = |line, character| {
+                json!({"uri": uri, "range": {
+                    "start":{"line":line,"character":character},"end":{"line":line,"character":character},
+                }})
+            };
+            let mut locations = json!([
+                item(2, 0),
+                item(0, after_emoji),
+                item(0, invalid),
+                item(1, after_accent),
+                item(0, 0),
+                item(3, 0),
+            ]);
+            normalize_locations(&mut locations, encoding, &BTreeMap::new()).unwrap();
+            assert_eq!(locations[0]["heditColumn16"], 1);
+            assert_eq!(locations[1]["heditColumn16"], 4);
+            assert_eq!(locations[2]["heditInvalidPosition"], true);
+            assert_eq!(locations[3]["heditColumn16"], 2);
+            assert_eq!(locations[4]["heditColumn16"], 1);
+            assert_eq!(locations[5]["heditInvalidPosition"], true);
+        }
+    }
+
+    #[test]
     fn project_markers_respect_workspace_boundaries_and_protocol_language_ids() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("workspace");
@@ -1455,10 +1623,21 @@ mod tests {
             dirty: false,
         };
         assert_eq!(
-            project_root(&document, &[".project".into()]),
+            project_root(
+                &document,
+                &[".project".into()],
+                &mut ProjectMarkers::default()
+            ),
             root.join("nested")
         );
-        assert_eq!(project_root(&document, &["outside.marker".into()]), root);
+        assert_eq!(
+            project_root(
+                &document,
+                &["outside.marker".into()],
+                &mut ProjectMarkers::default()
+            ),
+            root
+        );
         assert_eq!(language_id(&document), "javascriptreact");
         document.path.set_extension("TSX");
         document.language = "typescript".into();

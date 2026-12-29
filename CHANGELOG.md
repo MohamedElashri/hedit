@@ -6,6 +6,7 @@
 
 - Speed up repeated advanced Find in paged files and bracket matching in the editor.
 - Reduce copying during language-server sync and SSH editing.
+- Reuse language-server configuration and project lookups, and send changed documents when a remote helper supports incremental snapshots.
 
 ### Fixed
 
