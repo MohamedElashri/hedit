@@ -1009,7 +1009,17 @@ fn f12_jumps_to_a_definition_and_shift_f12_lists_references() {
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![key(Key::F12, Modifiers::NONE)]);
     finish_app_job(&mut app, &ctx);
-    frame(&ctx, &mut app, vec![]);
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Key {
+            key: Key::F12,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
     finish_app_job(&mut app, &ctx);
     assert_eq!(app.active().view.name, "lib.c", "the only definition opens");
     assert_eq!(app.active().view.head, 4, "jump to the UTF-16 definition");
@@ -1017,7 +1027,10 @@ fn f12_jumps_to_a_definition_and_shift_f12_lists_references() {
     app.execute(&ctx, Command::NavBack);
     finish_app_job(&mut app, &ctx);
     assert_eq!(app.active().view.head, 26);
-    app.execute(&ctx, Command::GotoReferences);
+    // Let the reopened editor take focus before delivering the next shortcut.
+    frame(&ctx, &mut app, vec![]);
+    assert!(ctx.memory(|memory| memory.has_focus(app.editor_id())));
+    frame(&ctx, &mut app, vec![key(Key::F12, Modifiers::SHIFT)]);
     finish_app_job(&mut app, &ctx);
     let list = app.pick_list.as_ref().expect("references are listed");
     assert!(list.title.contains("(2)"), "{}", list.title);

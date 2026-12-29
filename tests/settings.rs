@@ -227,17 +227,6 @@ fn fonts_are_found_by_family_name_preferring_the_regular_style() {
 }
 
 #[test]
-#[ignore = "depends on fonts installed on this machine"]
-fn installed_font_lookup() {
-    for name in ["JetBrains Mono", "DejaVu Sans Mono", "Noto Sans Mono"] {
-        println!(
-            "{name}: {:?}",
-            hedit::fonts::find(name, &hedit::fonts::font_dirs())
-        );
-    }
-}
-
-#[test]
 fn retired_keys_load_without_warnings() {
     let (_, warnings) =
         hedit::settings::Settings::parse("{\"update_with_github_cli\": true}").unwrap();

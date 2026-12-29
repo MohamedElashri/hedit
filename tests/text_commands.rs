@@ -116,6 +116,76 @@ fn wrapping_fills_paragraphs_and_keeps_prefixes() {
 }
 
 #[test]
+fn wrapping_one_comment_does_not_flatten_a_separately_indented_comment() {
+    let text = "// alpha beta\n    // gamma delta\n";
+    let batch = t::wrap_lines(text, &[S::caret(4)], 10, 4, &["//"]);
+    assert_eq!(batch.text, "// alpha\n// beta\n    // gamma delta\n");
+}
+
+#[test]
+fn wrapping_a_selection_preserves_paragraphs_and_list_items() {
+    for (text, width, expected) in [
+        (
+            "alpha beta gamma\n\ndelta epsilon zeta\n",
+            10,
+            "alpha beta\ngamma\n\ndelta\nepsilon\nzeta\n",
+        ),
+        (
+            "- aaa bbb ccc\n- ddd eee fff\n",
+            8,
+            "- aaa\n  bbb\n  ccc\n- ddd\n  eee\n  fff\n",
+        ),
+        (
+            "// aaa bbb\n# ccc ddd\n",
+            7,
+            "// aaa\n// bbb\n# ccc\n# ddd\n",
+        ),
+    ] {
+        let batch = t::wrap_lines(
+            text,
+            &[S {
+                anchor: 0,
+                head: text.chars().count(),
+            }],
+            width,
+            4,
+            &["//", "#"],
+        );
+        assert_eq!(batch.text, expected);
+    }
+}
+
+#[test]
+fn wrapping_an_unterminated_crlf_paragraph_keeps_crlf() {
+    let text = "aaa bbb\r\nccc ddd";
+    assert_eq!(
+        t::wrap_lines(text, &[S::caret(0)], 5, 4, &[]).text,
+        "aaa\r\nbbb\r\nccc\r\nddd"
+    );
+}
+
+#[test]
+fn text_commands_keep_crlf_intact_at_either_end_key_position() {
+    for at in [2, 3] {
+        let cursor = [S::caret(at)];
+        assert_eq!(t::transpose("ab\r\ncd", &cursor).text, "ba\r\ncd");
+        assert_eq!(
+            t::delete_to_line_edge("ab\r\ncd", &cursor, true).text,
+            "abcd"
+        );
+        assert_eq!(
+            t::delete_to_line_edge("ab\r\ncd", &cursor, false).text,
+            "\r\ncd"
+        );
+    }
+    assert_eq!(t::transpose("a\r\n", &[S::caret(2)]).text, "a\r\n");
+    assert_eq!(
+        t::toggle_block_comment("\r\n", &[S::caret(1)], "/*", "*/").text,
+        "/**/\r\n"
+    );
+}
+
+#[test]
 fn transpose_swaps_characters_or_rotates_selections() {
     let batch = t::transpose("abc", &[S::caret(1)]);
     assert_eq!(batch.text, "bac");
@@ -130,6 +200,20 @@ fn transpose_swaps_characters_or_rotates_selections() {
     let batch = t::transpose("one, two", &[range(0, 3), range(5, 8)]);
     assert_eq!(batch.text, "two, one");
     assert_eq!(batch.selections, [range(0, 3), range(5, 8)]);
+}
+
+#[test]
+fn case_commands_map_cursors_across_expanding_unicode_characters() {
+    for (text, at, title, expected, cursor) in [
+        ("straße", 6, false, "STRASSE", 7),
+        ("straße", 5, false, "STRASSE", 6),
+        ("ßeta", 1, true, "SSeta", 2),
+        ("İSTANBUL", 1, false, "i\u{307}stanbul", 2),
+    ] {
+        let batch = t::change_case(text, &[S::caret(at)], title);
+        assert_eq!(batch.text, expected);
+        assert_eq!(batch.selections, [S::caret(cursor)], "{text} at {at}");
+    }
 }
 
 #[test]

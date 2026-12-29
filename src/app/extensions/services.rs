@@ -1016,7 +1016,13 @@ mod tests {
             if revoke {
                 assert_eq!(app.active().page.text, "café  \r\n東京");
             } else {
-                assert_eq!(app.active().page.text, "café\r\n東京");
+                assert_eq!(
+                    app.active().page.text,
+                    "café\r\n東京",
+                    "Provider edit did not apply. Error was {:?}. Notice was {:?}.",
+                    app.error,
+                    app.notice
+                );
                 app.execute(&ctx, Command::Undo);
                 crate::app::tests::finish_app_job(&mut app, &ctx);
                 assert_eq!(app.active().page.text, "café  \r\n東京");
