@@ -4,6 +4,8 @@ use std::io::{self, Read, Write};
 
 pub const VERSION: u32 = 16;
 pub const MAX_FRAME: usize = 64 * 1024;
+#[cfg(unix)]
+pub(crate) const INLINE_REPLY_BYTES: usize = MAX_FRAME - 512;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
 pub const MAX_VALUE: usize = 32 * 1024 * 1024;
@@ -424,10 +426,26 @@ fn encode_to<W: Write>(
     Ok(output)
 }
 
+/// Encode the response directly into its reply envelope while applying the
+/// same inline cutoff to the response JSON alone.
+#[cfg(unix)]
+pub(crate) fn encode_inline_reply(id: u64, response: &Response) -> io::Result<Vec<u8>> {
+    let prefix = format!(r#"{{"version":{VERSION},"id":{id},"result":{{"Ok":"#);
+    let mut bytes = encode_to(response, INLINE_REPLY_BYTES, prefix.into_bytes())?.output;
+    bytes.extend_from_slice(b"}}");
+    Ok(bytes)
+}
+
 pub fn write_frame(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
-    let bytes = encode(value)?;
+    write_encoded_frame(out, &encode(value)?)
+}
+
+pub(crate) fn write_encoded_frame(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() || bytes.len() > MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame limit"));
+    }
     out.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    out.write_all(&bytes)?;
+    out.write_all(bytes)?;
     out.flush()
 }
 
