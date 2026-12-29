@@ -1387,6 +1387,57 @@ mod tests {
     }
 
     #[test]
+    fn ssh_search_retains_unchanged_hits_under_a_tight_preview_budget() {
+        use hedit_core::search::{Options, RemoteFilenameFilter};
+        let (_temp, journal, _, _) = language_fixture();
+        let root = journal.root_path().unwrap();
+        let changed_path = root.join("budget-a.rs");
+        let unchanged_path = root.join("budget-b.rs");
+        let mut changed = b"FO".to_vec();
+        changed.resize(5 * 1024 * 1024 / 2, b'\x01');
+        let mut unchanged = b"fo".to_vec();
+        unchanged.resize(2 * 1024 * 1024, b'x');
+        std::fs::write(&changed_path, changed).unwrap();
+        std::fs::write(&unchanged_path, &unchanged).unwrap();
+
+        let files = Files {
+            root: journal.root_file().unwrap(),
+            path: root,
+            state: journal.state_path().to_owned(),
+        };
+        let filter = RemoteFilenameFilter::compile(vec![vec![]], "budget-*.rs").unwrap();
+        let results = files
+            .search(
+                &[PathBuf::new()],
+                &filter,
+                "fo",
+                Some("fo"),
+                &Options {
+                    case_sensitive: false,
+                    ..Default::default()
+                },
+                &HashMap::new(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(!results.truncated);
+        assert_eq!(results.skipped, 0);
+        assert_eq!(results.hits.len(), 2);
+        assert_eq!(results.hits[1].path, unchanged_path);
+        assert_eq!(results.plans.len(), 1);
+        assert_eq!(results.plans[0].path, changed_path);
+        assert!(results.plans[0].after.starts_with("fo"));
+
+        let first = (&results.hits[..1], &results.files[0], results.plans.first());
+        let used = protocol::encoded_size(&first, protocol::MAX_VALUE).unwrap();
+        assert!(protocol::MAX_VALUE - 1024 - used < 2 * unchanged.len());
+        let response = Response::TaskResult {
+            result: Ok(TaskReply::Search(results)),
+        };
+        assert!(protocol::encoded_size(&response, protocol::MAX_VALUE).is_ok());
+    }
+
+    #[test]
     fn search_reply_budget_counts_typed_paths_and_escaped_text() {
         use hedit_core::{search, wire_path};
         let path = wire_path::from_bytes(b"file-\xff".to_vec());

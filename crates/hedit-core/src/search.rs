@@ -12,6 +12,8 @@ use std::{
 pub const MATCH_LIMIT: usize = 20_000;
 pub const FILE_LIMIT: u64 = 16 * 1024 * 1024;
 const REPLACEMENT_LIMIT: usize = 64 * 1024 * 1024;
+const REPLACEMENT_LIMIT_ERROR: &str =
+    "Replacement exceeds the preview limit. Narrow the search or shorten the replacement.";
 /// Memory reserved for one SSH task's immutable open-buffer snapshot.
 #[derive(Default)]
 pub struct RemoteOverlayBudget {
@@ -241,6 +243,9 @@ fn replace_in_scope(
         }
         Ok((hit.range(), captures))
     });
+    if replacement.len() > REPLACEMENT_LIMIT {
+        return Err(REPLACEMENT_LIMIT_ERROR.into());
+    }
     write_replacement(
         text,
         replacement,
@@ -251,6 +256,19 @@ fn replace_in_scope(
 }
 
 pub fn replace_matches(
+    text: &str,
+    replacement: &str,
+    captures: Option<&Regex>,
+    found: &[Range<usize>],
+    limit: usize,
+) -> Result<(String, usize), String> {
+    if replacement.len() > limit {
+        return Err(REPLACEMENT_LIMIT_ERROR.into());
+    }
+    render_replacement_matches(text, replacement, captures, found, limit)
+}
+
+fn render_replacement_matches(
     text: &str,
     replacement: &str,
     captures: Option<&Regex>,
@@ -285,8 +303,17 @@ pub fn changed_replacement(
     if found.is_empty() {
         return Ok(None);
     }
-    let (after, _) = replace_matches(text, replacement, captures, found, limit)?;
-    Ok((after != text).then_some(after))
+    // A no-op needs at most one source-sized buffer and adds no replacement
+    // payload. Keep both of the original limits for an actual edit.
+    let (after, _) =
+        render_replacement_matches(text, replacement, captures, found, limit.max(text.len()))?;
+    if after == text {
+        return Ok(None);
+    }
+    if after.len().max(replacement.len()) > limit {
+        return Err(REPLACEMENT_LIMIT_ERROR.into());
+    }
+    Ok(Some(after))
 }
 
 fn write_replacement<'a>(
@@ -296,13 +323,6 @@ fn write_replacement<'a>(
     found: impl Iterator<Item = Result<(Range<usize>, Option<regex::Captures<'a>>), String>>,
     limit: usize,
 ) -> Result<(String, usize), String> {
-    fn exceeded() -> String {
-        "Replacement exceeds the preview limit. Narrow the search or shorten the replacement."
-            .into()
-    }
-    if replacement.len() > limit {
-        return Err(exceeded());
-    }
     let indices: HashMap<_, _> = regex
         .into_iter()
         .flat_map(Regex::capture_names)
@@ -319,7 +339,7 @@ fn write_replacement<'a>(
             || !text.is_char_boundary(hit.end)
             || out.len().saturating_add(preceding.len()) > limit
         {
-            return Err(exceeded());
+            return Err(REPLACEMENT_LIMIT_ERROR.into());
         }
         out.push_str(preceding);
         if let Some(captures) = captures {
@@ -339,11 +359,11 @@ fn write_replacement<'a>(
                 &mut out,
             );
             if overflow || out.len() > limit {
-                return Err(exceeded());
+                return Err(REPLACEMENT_LIMIT_ERROR.into());
             }
         } else {
             if out.len() + replacement.len() > limit {
-                return Err(exceeded());
+                return Err(REPLACEMENT_LIMIT_ERROR.into());
             }
             out.push_str(replacement);
         }
@@ -351,7 +371,7 @@ fn write_replacement<'a>(
         count += 1;
     }
     if out.len() + text.len() - at > limit {
-        return Err(exceeded());
+        return Err(REPLACEMENT_LIMIT_ERROR.into());
     }
     out.push_str(&text[at..]);
     Ok((out, count))
@@ -1037,6 +1057,29 @@ mod tests {
             "[abcabc]"
         );
         assert!(replace_matches("abc", "[$1$1]", Some(&regex), &hits, 7).is_err());
+    }
+
+    #[test]
+    fn unchanged_replacements_do_not_need_room_in_the_preview_budget() {
+        let text = "fo";
+        let regex = Regex::new("(?P<identity>fo)").unwrap();
+        let hits: Vec<_> = regex.find_iter(text).map(|hit| hit.range()).collect();
+        assert_eq!(
+            changed_replacement(text, "fo", None, &hits, 0).unwrap(),
+            None
+        );
+        assert_eq!(
+            changed_replacement(text, "${identity}", Some(&regex), &hits, 0).unwrap(),
+            None
+        );
+        assert_eq!(
+            changed_replacement(text, "FO", None, &hits, 1).unwrap_err(),
+            REPLACEMENT_LIMIT_ERROR
+        );
+        assert_eq!(
+            changed_replacement(text, "${unknown}x", Some(&regex), &hits, 1).unwrap_err(),
+            REPLACEMENT_LIMIT_ERROR
+        );
     }
 
     #[test]

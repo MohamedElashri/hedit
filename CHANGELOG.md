@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Exclude unchanged files from SSH folder replacement previews.
+- Skip unchanged files when building SSH folder replacement plans, even when the preview budget is nearly full.
 
 ## [0.9.5] - 2026-12-28
 
