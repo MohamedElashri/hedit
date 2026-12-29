@@ -1078,7 +1078,7 @@ impl HeditApp {
                 let button = if horizontal && width < 2.0 * metrics.control {
                     egui::Button::image(icon)
                 } else {
-                    let label = RichText::new(hedit::bidi::display(full_name)).strong();
+                    let label = RichText::new(full_name).strong();
                     egui::Button::image_and_text(icon, label)
                 };
                 git_menu_button(ui, button, !pending, |ui| {
@@ -1147,7 +1147,6 @@ impl HeditApp {
                                     .color(self.theme.muted.color()),
                                 );
                                 for branch in branches {
-                                    let name = hedit::bidi::display(&branch.name);
                                     let occupied = branch_is_occupied(snapshot, branch);
                                     let hint = if occupied {
                                         "Checked out in another worktree. Open it from Source Control."
@@ -1158,7 +1157,7 @@ impl HeditApp {
                                     };
                                     let response = git_menu_item(
                                         ui,
-                                        egui::Button::selectable(branch.current, name),
+                                        egui::Button::selectable(branch.current, &branch.name),
                                         !occupied,
                                     )
                                     .on_hover_text(format!("{}\n{hint}", branch.name))
@@ -1301,8 +1300,7 @@ impl HeditApp {
                         .max_height(240.0)
                         .show(ui, |ui| {
                             for remote in &snapshot.remotes {
-                                let name = hedit::bidi::display(remote);
-                                if git_menu_item(ui, egui::Button::new(name), true)
+                                if git_menu_item(ui, egui::Button::new(remote), true)
                                     .on_hover_text(remote)
                                     .clicked()
                                 {

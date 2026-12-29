@@ -87,9 +87,9 @@ pub trait TextBuffer {
                 Some((idx, _)) => &new_string[..idx],
             };
 
-            ccursor.index += self.insert_text(new_string, ccursor.index);
+            *ccursor += self.insert_text(new_string, ccursor.index);
         } else {
-            ccursor.index += self.insert_text(text_to_insert, ccursor.index);
+            *ccursor += self.insert_text(text_to_insert, ccursor.index);
         }
     }
 
@@ -128,6 +128,7 @@ pub trait TextBuffer {
         CCursor {
             index: min.index,
             prefer_next_row: true,
+            prefer_next_character: false,
         }
     }
 

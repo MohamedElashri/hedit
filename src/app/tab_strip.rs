@@ -3,6 +3,7 @@ use super::*;
 use egui::Color32;
 use hedit::icons::{FileIcon, FILE_ICON_SIZE};
 use std::{collections::HashMap, path::Path};
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 pub(super) struct TabInteraction {
     pub rect: egui::Rect,
@@ -185,6 +186,22 @@ pub(super) struct Layout {
     pub after: f32,
 }
 
+fn tab_title(name: &str, pinned: bool) -> String {
+    let end = name
+        .char_indices()
+        .skip(30)
+        .find_map(|(i, c)| (c.general_category_group() != GeneralCategoryGroup::Mark).then_some(i))
+        .unwrap_or(name.len());
+    let mut title = name[..end].to_owned();
+    if end < name.len() {
+        title.push('…');
+    }
+    if pinned {
+        title.insert_str(0, "◆ ");
+    }
+    title
+}
+
 fn title_job(
     title: &str,
     location: Option<&str>,
@@ -206,7 +223,7 @@ fn title_job(
     );
     if let Some(location) = location {
         job.append(
-            &format!(" · {}", hedit::bidi::display(location)),
+            &format!(" · {location}"),
             0.0,
             egui::TextFormat {
                 font_id: egui::FontId::proportional((font - 1.0).max(10.0)),
@@ -358,15 +375,7 @@ impl Cache {
             {
                 continue;
             }
-            let visual = hedit::bidi::display(&b.view.name);
-            let mut chars = visual.chars();
-            let mut title: String = chars.by_ref().take(30).collect();
-            if chars.next().is_some() {
-                title.push('…');
-            }
-            if b.view.pinned {
-                title.insert_str(0, "◆ ");
-            }
+            let title = tab_title(&b.view.name, b.view.pinned);
             let label = location.as_ref().map_or_else(
                 || b.view.name.clone(),
                 |location| format!("{} · {location}", b.view.name),
@@ -679,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_location_keeps_logical_accessibility_and_visual_shaping() {
+    fn unicode_location_is_preserved_in_the_tab_layout() {
         let hints = location_hints(&[("a", Some("مشروع/a")), ("a", Some("שלום/a"))]);
         assert_eq!(hints[0].as_deref(), Some("مشروع"));
         let job = title_job(
@@ -690,9 +699,18 @@ mod tests {
             true,
             13.0,
         );
-        assert_eq!(job.text, format!("a · {}", hedit::bidi::display("مشروع")));
+        assert_eq!(job.text, "a · مشروع");
         assert_eq!(job.sections[1].format.color, Color32::GRAY);
         assert!(job.sections.iter().all(|s| s.format.italics));
+    }
+
+    #[test]
+    fn tab_title_does_not_truncate_between_an_arabic_letter_and_its_marks() {
+        let prefix = format!("{}بَّ", "a".repeat(29));
+        assert_eq!(
+            tab_title(&format!("{prefix}ت.txt"), false),
+            format!("{prefix}…")
+        );
     }
 
     #[cfg(unix)]

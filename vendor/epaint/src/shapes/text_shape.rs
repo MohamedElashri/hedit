@@ -157,6 +157,7 @@ impl TextShape {
                 glyphs: _, // TODO(emilk): would it make sense to transform these?
                 size,
                 visuals,
+                ..
             } = row;
 
             *size *= transform.scaling;

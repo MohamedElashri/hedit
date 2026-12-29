@@ -534,7 +534,15 @@ fn split_dividers_separate_the_visible_panes_in_both_themes() {
 
 #[test]
 fn tabs_display_rtl_filenames_and_switch_to_the_correct_buffer() {
-    for name in ["ملاحظات.txt", "שלום.txt", "notes-مرحبا.rs"] {
+    fn title_shape<'a>(shape: &'a egui::Shape, name: &str) -> Option<&'a egui::epaint::TextShape> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == name => Some(text),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| title_shape(shape, name)),
+            _ => None,
+        }
+    }
+
+    for name in ["مُلَاحَظَاتٌ.txt", "שלום.txt", "notes-مرحبا.rs"] {
         let (_directory, ctx, mut app) = app();
         app.workspace.name_scratchpad(0, name).unwrap();
         app.workspace.new_buffer().unwrap();
@@ -542,13 +550,18 @@ fn tabs_display_rtl_filenames_and_switch_to_the_correct_buffer() {
             frame_size(&ctx, &mut app, vec![], SIZE);
         }
         let output = frame_size(&ctx, &mut app, vec![], SIZE);
-        let visual = hedit::bidi::display(name);
-        let row = output
+        let title = output
             .shapes
             .iter()
-            .find_map(|s| text_rect(&s.shape, &visual))
+            .find_map(|s| title_shape(&s.shape, name))
             .unwrap();
-        click_at(&ctx, &mut app, row.center(), SIZE);
+        let mut letters = title.galley.rows[0]
+            .glyphs
+            .iter()
+            .filter(|glyph| hedit::bidi::is_rtl(glyph.chr) && glyph.advance_width > 0.0);
+        assert!(letters.next().unwrap().pos.x > letters.next_back().unwrap().pos.x);
+        let rect = title.galley.rect.translate(title.pos.to_vec2());
+        click_at(&ctx, &mut app, rect.center(), SIZE);
         assert_eq!(app.workspace.active, 0);
         assert_eq!(app.active().view.name, name);
         assert!(!output

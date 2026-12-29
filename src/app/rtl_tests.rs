@@ -25,6 +25,8 @@ fn drawn(output: &egui::FullOutput, text: &str) -> (egui::Pos2, Arc<egui::Galley
     output
         .shapes
         .iter()
+        // An untitled tab can also display the first line of this document.
+        .rev()
         .find_map(|clipped| match &clipped.shape {
             egui::Shape::Text(t) if t.galley.text() == text => Some((t.pos, t.galley.clone())),
             _ => None,
@@ -78,6 +80,38 @@ fn clicks_and_arrows_follow_the_text_on_screen() {
 }
 
 #[test]
+fn mixed_arabic_arrows_cross_both_run_boundaries() {
+    for (text, forward, backward) in [
+        ("A مَرْحَبًا B", Key::ArrowRight, Key::ArrowLeft),
+        ("مَرْحَبًا ABC بكم", Key::ArrowLeft, Key::ArrowRight),
+    ] {
+        let (_directory, ctx, mut app) = app_with(text);
+        let length = text.chars().count();
+        for (start, direction, end) in [(Key::Home, forward, length), (Key::End, backward, 0)] {
+            frame(&ctx, &mut app, vec![key(start, Modifiers::NONE)]);
+            let mut x = app.caret_screen.unwrap().left();
+            for _ in 0..length {
+                if app.active().view.head == end {
+                    break;
+                }
+                frame(&ctx, &mut app, vec![key(direction, Modifiers::NONE)]);
+                let next = app.caret_screen.unwrap().left();
+                assert_ne!(x, next, "caret stalled before reaching {end} in {text}");
+                assert_eq!(
+                    next > x,
+                    direction == Key::ArrowRight,
+                    "caret reversed at {} in {text}",
+                    app.active().view.head
+                );
+                x = next;
+            }
+            assert_eq!(app.active().view.head, end);
+        }
+        assert_eq!(app.active().page.text, text);
+    }
+}
+
+#[test]
 fn arabic_paragraphs_follow_the_right_edge_of_the_editor() {
     let text = "English\n\u{0645}\u{0631}\u{062d}\u{0628}\u{0627} 42\n\u{0628}\u{064e}\n";
     let (_directory, ctx, mut app) = app_with(text);
@@ -101,6 +135,29 @@ fn arabic_paragraphs_follow_the_right_edge_of_the_editor() {
     let (_, galley) = drawn(&output, text);
     assert_eq!(galley.rows[1].pos.x, 0.0);
     assert!(galley.rows[1].glyphs[0].pos.x > galley.rows[1].glyphs[4].pos.x);
+}
+
+#[test]
+fn finding_visible_arabic_keeps_the_left_edge_of_the_editor_visible() {
+    let query = "السَّلَامُ";
+    let text = format!("English stays visible\nمَرْحَبًا {query} عَلَيْكُمْ\n");
+    let (_directory, ctx, mut app) = app_with(&text);
+    app.settings.word_wrap = false;
+    ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![key(Key::F, Modifiers::COMMAND)]);
+    frame(&ctx, &mut app, vec![egui::Event::Text(query.into())]);
+    for _ in 0..4 {
+        frame(&ctx, &mut app, vec![]);
+    }
+
+    let start = text[..text.find(query).unwrap()].chars().count();
+    let view = &app.active().view;
+    assert_eq!(
+        (view.anchor, view.head),
+        (start, start + query.chars().count())
+    );
+    assert_eq!(view.scroll_left, 0.0);
 }
 
 /// Draw a whole frame in software, as the GPU would: tessellate the shapes and

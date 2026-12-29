@@ -103,6 +103,7 @@ impl Galley {
     pub(crate) fn column_at(&self, row: usize, x: f32) -> usize {
         let r = &self.rows[row];
         if x.is_finite()
+            && r.bidi().is_none()
             && r.glyphs.len() >= 128
             && *self.cursor_index().monotonic_x[row].get_or_init(|| {
                 let mut previous = f32::NEG_INFINITY;

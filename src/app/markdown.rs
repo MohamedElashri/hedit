@@ -639,7 +639,13 @@ impl HeditApp {
                                                 ui.add_space(
                                                     f32::from(level.saturating_sub(1)) * 12.0,
                                                 );
-                                                if ui.selectable_label(false, title).clicked() {
+                                                let label = bidi_view::prose_galley(
+                                                    ui,
+                                                    RichText::new(title),
+                                                    egui::TextWrapMode::Truncate,
+                                                    ui.available_width(),
+                                                );
+                                                if ui.selectable_label(false, label).clicked() {
                                                     jump = prepared
                                                         .headings
                                                         .iter()

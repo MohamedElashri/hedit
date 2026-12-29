@@ -178,6 +178,8 @@ impl GalleyCache {
                 sections: Vec::new(),
                 break_on_newline: job.break_on_newline,
                 halign: job.halign,
+                text_direction: job.text_direction,
+                align_rtl: job.align_rtl,
                 justify: job.justify,
                 first_row_min_height: if is_first_paragraph {
                     job.first_row_min_height

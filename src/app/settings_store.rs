@@ -574,19 +574,28 @@ fn set_fonts(
     terminal: Option<Arc<egui::FontData>>,
     ui_font: Option<Arc<egui::FontData>>,
 ) {
+    const ARABIC: &str = "noto-arabic";
+    const ARABIC_STRONG: &str = "reader-arabic-semibold";
+    let arabic = include_bytes!("../../assets/fonts/NotoSansArabic.ttf");
     let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .font_data
+        .insert(ARABIC.into(), Arc::new(egui::FontData::from_static(arabic)));
     fonts.font_data.insert(
-        "terminal-arabic".into(),
-        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
-            "../../assets/fonts/NotoSansArabic.ttf"
-        ))),
+        ARABIC_STRONG.into(),
+        Arc::new(
+            egui::FontData::from_static(arabic).tweak(egui::epaint::text::FontTweak {
+                coords: egui::epaint::text::VariationCoords::new([(b"wght", 600.0)]),
+                ..Default::default()
+            }),
+        ),
     );
     for family in [egui::FontFamily::Monospace, egui::FontFamily::Proportional] {
         fonts
             .families
             .entry(family)
             .or_default()
-            .push("terminal-arabic".into());
+            .push(ARABIC.into());
     }
     // Keep a terminal family independent of editor font changes.
     let mut terminal_family = fonts.families[&egui::FontFamily::Monospace].clone();
@@ -621,26 +630,30 @@ fn set_fonts(
             "../../assets/fonts/NotoSansSymbols-Regular.ttf"
         ))),
     );
-    for (family, name, bytes) in [
+    for (family, name, bytes, arabic_fallback) in [
         (
             "hedit-reader",
             "reader-regular",
             include_bytes!("../../assets/fonts/NotoSans-Regular.ttf").as_slice(),
+            ARABIC,
         ),
         (
             "hedit-reader-strong",
             "reader-semibold",
             include_bytes!("../../assets/fonts/NotoSans-SemiBold.ttf").as_slice(),
+            ARABIC_STRONG,
         ),
         (
             "hedit-reader-emphasis",
             "reader-italic",
             include_bytes!("../../assets/fonts/NotoSans-Italic.ttf").as_slice(),
+            ARABIC,
         ),
         (
             "hedit-reader-strong-emphasis",
             "reader-semibold-italic",
             include_bytes!("../../assets/fonts/NotoSans-SemiBoldItalic.ttf").as_slice(),
+            ARABIC_STRONG,
         ),
     ] {
         fonts.font_data.insert(
@@ -648,6 +661,8 @@ fn set_fonts(
             std::sync::Arc::new(egui::FontData::from_static(bytes)),
         );
         let mut fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        fallback.retain(|name| name != ARABIC);
+        fallback.insert(0, arabic_fallback.into());
         fallback.insert(0, "reader-symbols".into());
         fallback.insert(0, name.into());
         fonts

@@ -54,6 +54,7 @@ fn linear_hit(galley: &Galley, pos: Vec2) -> CCursor {
         return CCursor {
             index: CharIndex(linear_start(galley, galley.rows.len())),
             prefer_next_row: true,
+            prefer_next_character: false,
         };
     }
     let mut best = f32::INFINITY;
@@ -67,6 +68,7 @@ fn linear_hit(galley: &Galley, pos: Vec2) -> CCursor {
             cursor = CCursor {
                 index: CharIndex(linear_start(galley, i) + column),
                 prefer_next_row: column < row.glyphs.len(),
+                prefer_next_character: false,
             };
             if within {
                 break;
@@ -112,6 +114,7 @@ fn compare(galley: &Galley) {
             let cursor = CCursor {
                 index: CharIndex(at),
                 prefer_next_row,
+                prefer_next_character: false,
             };
             let expected = linear_layout(galley, cursor);
             assert_eq!(galley.layout_from_cursor(cursor), expected);
@@ -373,6 +376,7 @@ fn incremental_layout_edits_rebuild_cursor_metadata_at_start_middle_and_end() {
                 let c = CCursor {
                     index: CharIndex(index),
                     prefer_next_row,
+                    prefer_next_character: false,
                 };
                 assert_eq!(g.layout_from_cursor(c), linear_layout(&g, c));
             }

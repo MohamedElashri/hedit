@@ -1,6 +1,7 @@
 //! TextEdit sees expanded tabs. Present one character per tab to AccessKit,
 //! preserving the display run IDs used by the layout and selection code.
-use eframe::egui::{self, accesskit, Context, Galley, Id};
+use eframe::egui::{self, accesskit, epaint::text::CharIndex, Context, Galley, Id};
+use egui::text_selection::accesskit_text::{text_run_position, text_run_ranges};
 use hedit::advanced::Projection;
 
 const CHUNK: usize = u8::MAX as usize;
@@ -12,13 +13,18 @@ enum Cell {
     Padding,
 }
 
-fn visit(id: Id, projection: &Projection, galley: &Galley, mut run: impl FnMut(Id, &[Cell])) {
+fn visit(
+    id: Id,
+    projection: &Projection,
+    galley: &Galley,
+    mut run: impl FnMut(Id, usize, usize, &[Cell]),
+) {
     let mut tabs = projection.displayed_tabs(galley.text()).peekable();
     let mut start = 0;
     for (row_index, row) in galley.rows.iter().enumerate() {
-        let n = row.char_count_including_newline().0;
-        for offset in (0..n).step_by(CHUNK) {
-            let end = start + (n - offset).min(CHUNK);
+        for (index, (range, _)) in text_run_ranges(row).enumerate() {
+            let offset = range.start;
+            let end = start + range.len();
             let Some(tab) = tabs.peek() else { return };
             if tab.start < end {
                 let mut cells = [Cell::Text; CHUNK];
@@ -43,8 +49,10 @@ fn visit(id: Id, projection: &Projection, galley: &Galley, mut run: impl FnMut(I
                     tabs.next();
                 }
                 run(
-                    id.with(row_index).with(offset / CHUNK),
-                    &cells[..end - start],
+                    id.with(row_index).with(index),
+                    row_index,
+                    offset,
+                    &cells[..range.len()],
                 );
             }
             start = end;
@@ -59,7 +67,7 @@ pub(super) fn publish(ctx: &Context, id: Id, projection: &Projection, galley: &G
     let mut selection = ctx
         .accesskit_node_builder(id, |n| n.text_selection().copied())
         .flatten();
-    visit(id, projection, galley, |run, cells| {
+    visit(id, projection, galley, |run, _, _, cells| {
         let logical = |index: usize| {
             cells[..index.min(cells.len())]
                 .iter()
@@ -128,14 +136,15 @@ pub(super) fn input(ctx: &Context, id: Id, projection: &Projection, galley: &Gal
             let Some(accesskit::ActionData::SetTextSelection(s)) = &mut request.data else {
                 continue;
             };
-            visit(id, projection, galley, |run, cells| {
-                for pos in [&mut s.anchor, &mut s.focus] {
+            let mut display = [s.anchor, s.focus];
+            visit(id, projection, galley, |run, row, offset, cells| {
+                for (pos, out) in [s.anchor, s.focus].into_iter().zip(&mut display) {
                     if pos.node == run.accesskit_id() {
                         let mut visible = cells
                             .iter()
                             .enumerate()
                             .filter(|(_, c)| **c != Cell::Padding);
-                        pos.character_index = if pos.character_index == 0 {
+                        let column = if pos.character_index == 0 {
                             visible.next().map_or(cells.len(), |(i, _)| i)
                         } else {
                             match visible.nth(pos.character_index - 1) {
@@ -144,9 +153,11 @@ pub(super) fn input(ctx: &Context, id: Id, projection: &Projection, galley: &Gal
                                 None => cells.len(),
                             }
                         };
+                        *out = text_run_position(id, galley, row, CharIndex(offset + column));
                     }
                 }
             });
+            [s.anchor, s.focus] = display;
         }
     });
 }

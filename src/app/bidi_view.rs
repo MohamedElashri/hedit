@@ -1,14 +1,8 @@
-//! Draw right-to-left text in a laid-out galley: joined Arabic letters and
-//! bidirectional reordering, with carets, selections, and clicks to match.
-//!
-//! egui lays text out left to right, one glyph per character. The text stays
-//! in logical order, so editing, copying, and searching are unchanged; only
-//! the glyphs of lines with right-to-left text move to their visual places.
-//! Rows of those lines then need these helpers for anything positional,
-//! because egui assumes glyph x positions grow with the character index.
+//! Use native bidirectional rows for editor carets, selections, and hit testing.
+//! The galley keeps source text and glyph slots in logical character order.
 use eframe::egui::{
     self,
-    epaint::text::{CharIndex, FontsView, PlacedRow, Row},
+    epaint::text::{CharIndex, FontsView, PlacedRow, TextDirection, TextWrapping},
     text::Galley,
 };
 use hedit::bidi;
@@ -39,19 +33,6 @@ impl BidiRows {
     }
 }
 
-/// The rows of each line (paragraph) of `galley`.
-fn lines(galley: &Galley) -> Vec<Range<usize>> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    for (i, row) in galley.rows.iter().enumerate() {
-        if row.ends_with_newline || i + 1 == galley.rows.len() {
-            lines.push(start..i + 1);
-            start = i + 1;
-        }
-    }
-    lines
-}
-
 /// How each line's base direction is chosen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Base {
@@ -73,35 +54,38 @@ impl Base {
     }
 }
 
-/// Join and reorder the right-to-left lines of `galley`, returning it (a copy
-/// when anything changed) and the directions of its rows.
+impl Base {
+    pub(super) fn direction(self) -> TextDirection {
+        match self {
+            Self::Auto => TextDirection::Auto,
+            Self::Ltr => TextDirection::LeftToRight,
+        }
+    }
+}
+
 pub(super) fn apply(
     fonts: &mut FontsView<'_>,
     galley: Arc<Galley>,
     base: Base,
 ) -> (Arc<Galley>, BidiRows) {
-    if galley.elided {
-        return (galley, BidiRows::default());
-    }
     reorder_galley(fonts, galley, base)
 }
 
-/// Layout read-only prose with the same bidi ordering as the editor. Clipped
-/// labels can reorder just their visible glyphs because they have no caret.
+/// Layout read-only prose with the same shaping and direction as the editor.
 pub(super) fn prose_galley(
     ui: &egui::Ui,
     text: egui::RichText,
     wrap: egui::TextWrapMode,
     width: f32,
 ) -> Arc<Galley> {
-    let rtl = bidi::has_rtl(text.text());
-    let galley =
-        egui::WidgetText::from(text).into_galley(ui, Some(wrap), width, egui::TextStyle::Body);
-    if rtl {
-        ui.fonts_mut(|fonts| reorder_galley(fonts, galley, Base::Auto).0)
-    } else {
-        galley
-    }
+    let mut job = Arc::unwrap_or_clone(egui::WidgetText::from(text).into_layout_job(
+        ui.style(),
+        egui::TextStyle::Body.into(),
+        ui.text_valign(),
+    ));
+    job.wrap = TextWrapping::from_wrap_mode_and_width(wrap, width);
+    job.text_direction = TextDirection::Auto;
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
 pub(super) fn reorder_galley(
@@ -109,70 +93,27 @@ pub(super) fn reorder_galley(
     galley: Arc<Galley>,
     base: Base,
 ) -> (Arc<Galley>, BidiRows) {
-    if !bidi::has_rtl(galley.text()) {
+    let galley = if galley.job.text_direction != base.direction() && bidi::has_rtl(galley.text()) {
+        let mut job = (*galley.job).clone();
+        job.text_direction = base.direction();
+        fonts.layout_job(job)
+    } else {
+        galley
+    };
+    if !galley.rows.iter().any(|row| row.bidi().is_some()) {
         return (galley, BidiRows::default());
     }
-    let mut galley = (*galley).clone();
-    let mut dirs = vec![None; galley.rows.len()];
-    let pixels_per_point = galley.pixels_per_point;
-    let mut byte_offset = 0;
-    for rows in lines(&galley) {
-        let chars: Vec<char> = galley.rows[rows.clone()]
-            .iter()
-            .flat_map(|row| row.glyphs.iter().map(|g| g.chr))
-            .collect();
-        let text: String = chars.iter().collect();
-        let paragraph_byte = byte_offset;
-        byte_offset += text.len() + usize::from(galley.rows[rows.end - 1].ends_with_newline);
-        if !bidi::has_rtl(&text) {
-            continue;
-        }
-        let line = bidi::Line::with_base(&text, (base == Base::Ltr).then_some(false));
-        let shaped = bidi::shape(&chars);
-        let mut start = 0;
-        let mut byte = paragraph_byte;
-        let job = &galley.job;
-        let mut section = job.sections.partition_point(|s| s.byte_range.end.0 <= byte);
-        for r in rows {
-            let row = Arc::make_mut(&mut galley.rows[r].row);
-            let mut formats = Vec::with_capacity(row.glyphs.len());
-            for glyph in &row.glyphs {
-                while section + 1 < job.sections.len()
-                    && byte >= job.sections[section].byte_range.end.0
-                {
-                    section += 1;
-                }
-                formats.push(&job.sections[section.min(job.sections.len() - 1)].format);
-                byte += glyph.chr.len_utf8();
-            }
-            let count = row.glyphs.len();
-            let rtl = line.row_rtl(start, start + count);
-            let quads: Vec<bool> = row.glyphs.iter().map(|g| !g.uv_rect.is_nothing()).collect();
-            let hidden: Vec<bool> = (0..count).map(|i| shaped[start + i].hidden).collect();
-            substitute(fonts, &formats, row, &shaped[start..start + count], &rtl);
-            for (glyph, hidden) in row.glyphs.iter_mut().zip(&hidden) {
-                if *hidden {
-                    glyph.advance_width = 0.0;
-                }
-            }
-            let mut x = 0.0;
-            for i in line.visual(start, start + count) {
-                let glyph = &mut row.glyphs[i - start];
-                glyph.pos.x = x;
-                x += glyph.advance_width;
-            }
-            row.size.x = x.max(0.0);
-            retessellate(row, &formats, &quads, &hidden, pixels_per_point);
-            dirs[r] = Some(RowDirs {
-                rtl,
-                base_rtl: line.base_rtl(),
-            });
-            start += count;
-        }
-    }
-    update_bounds(&mut galley);
-    galley.invalidate_cursor_index();
-    (Arc::new(galley), BidiRows { rows: dirs })
+    let rows = galley
+        .rows
+        .iter()
+        .map(|row| {
+            row.bidi().map(|bidi| RowDirs {
+                rtl: bidi.rtl.clone(),
+                base_rtl: bidi.base_rtl,
+            })
+        })
+        .collect();
+    (galley, BidiRows { rows })
 }
 
 fn update_bounds(galley: &mut Galley) {
@@ -201,106 +142,6 @@ pub(super) fn align_prose(galley: &mut Arc<Galley>, bidi: &BidiRows, right_edge:
     }
     update_bounds(galley);
     galley.invalidate_cursor_index();
-}
-
-/// Swap glyphs for their joined forms, and mirror brackets in right-to-left
-/// runs, when the font has the replacement.
-fn substitute(
-    fonts: &mut FontsView<'_>,
-    formats: &[&egui::TextFormat],
-    row: &mut Row,
-    shaped: &[bidi::Shaped],
-    rtl: &[bool],
-) {
-    let mut wanted: Vec<(egui::FontId, String, Vec<usize>)> = Vec::new();
-    for (i, glyph) in row.glyphs.iter().enumerate() {
-        let shape = shaped[i];
-        let target = if rtl[i] {
-            bidi::mirror(shape.glyph).unwrap_or(shape.glyph)
-        } else {
-            shape.glyph
-        };
-        if shape.hidden || target == glyph.chr {
-            continue;
-        }
-        let font = &formats[i].font_id;
-        if !fonts.has_glyph(font, target) {
-            continue;
-        }
-        match wanted.iter_mut().find(|(f, _, _)| f == font) {
-            Some((_, text, indices)) => {
-                text.push(target);
-                indices.push(i);
-            }
-            None => wanted.push((font.clone(), target.to_string(), vec![i])),
-        }
-    }
-    for (font, text, indices) in wanted {
-        let laid = fonts.layout_no_wrap(text, font, egui::Color32::WHITE);
-        let Some(source) = laid.rows.first() else {
-            continue;
-        };
-        for (glyph, &i) in source.glyphs.iter().zip(&indices) {
-            row.glyphs[i].uv_rect = glyph.uv_rect;
-            row.glyphs[i].advance_width = glyph.advance_width;
-            row.glyphs[i].is_color = glyph.is_color;
-        }
-    }
-}
-
-/// Move each glyph's quad in the row's mesh to its new place and texture.
-/// Glyphs keep the vertices egui gave them, four per drawn glyph in order.
-fn retessellate(
-    row: &mut Row,
-    formats: &[&egui::TextFormat],
-    quads: &[bool],
-    hidden: &[bool],
-    pixels_per_point: f32,
-) {
-    let round = |v: f32| (v * pixels_per_point).round() / pixels_per_point;
-    let mesh = &mut row.visuals.mesh;
-    for (i, glyph) in row.glyphs.iter().enumerate() {
-        if !quads[i] {
-            continue;
-        }
-        let vertex = glyph.first_vertex as usize;
-        let Some(vertices) = mesh.vertices.get_mut(vertex..vertex + 4) else {
-            break;
-        };
-        if hidden[i] || glyph.uv_rect.is_nothing() {
-            let at = vertices[0].pos;
-            for v in vertices.iter_mut() {
-                v.pos = at;
-            }
-            continue;
-        }
-        let uv = glyph.uv_rect;
-        let mut left_top = glyph.pos + uv.offset;
-        left_top.x = round(left_top.x);
-        left_top.y = round(left_top.y);
-        let rect = egui::Rect::from_min_size(left_top, uv.size);
-        let texture = egui::Rect::from_min_max(
-            egui::pos2(uv.min[0] as f32, uv.min[1] as f32),
-            egui::pos2(uv.max[0] as f32, uv.max[1] as f32),
-        );
-        let slant = if formats[i].italics {
-            rect.height() * 0.25 * egui::Vec2::X
-        } else {
-            egui::Vec2::ZERO
-        };
-        let corners = [
-            (rect.left_top() + slant, texture.left_top()),
-            (rect.right_top() + slant, texture.right_top()),
-            (rect.left_bottom(), texture.left_bottom()),
-            (rect.right_bottom(), texture.right_bottom()),
-        ];
-        for (v, (pos, uv)) in vertices.iter_mut().zip(corners) {
-            v.pos = pos;
-            v.uv = uv;
-        }
-    }
-    row.visuals.mesh_bounds = mesh.calc_bounds();
-    row.visuals.mesh_cache.invalidate();
 }
 
 /// The x of a caret before character `column` of `row`, relative to the
@@ -341,37 +182,10 @@ fn leading(row: &PlacedRow, dirs: &RowDirs, i: usize) -> f32 {
         }
 }
 
-/// Where a caret before `column` also belongs when the characters on either
-/// side run in different directions: the start of the next character. GTK
-/// shows this second place as a half-height caret.
-pub(super) fn split_caret_x(row: &PlacedRow, dirs: Option<&RowDirs>, column: usize) -> Option<f32> {
-    let dirs = dirs?;
-    if column == 0 || column >= row.glyphs.len() || dirs.rtl[column - 1] == dirs.rtl[column] {
-        return None;
-    }
-    let other = leading(row, dirs, column);
-    ((other - caret_x(row, Some(dirs), column)).abs() > 0.5).then_some(other)
-}
-
-/// Every screen position of each caret in `row`, as (column, x).
-fn caret_places(row: &PlacedRow, dirs: &RowDirs) -> Vec<(usize, f32)> {
-    (0..=row.glyphs.len())
-        .flat_map(|c| {
-            std::iter::once((c, caret_x(row, Some(dirs), c)))
-                .chain(split_caret_x(row, Some(dirs), c).map(|x| (c, x)))
-        })
-        .collect()
-}
-
 /// The row of `galley` holding character `index`, and the column within it.
 fn locate(galley: &Galley, index: usize) -> (usize, usize) {
     let cursor = galley.layout_from_cursor(egui::text::CCursor::new(index));
     (cursor.row, cursor.column.0)
-}
-
-/// The character index where `row` starts.
-fn row_start(galley: &Galley, row: usize) -> usize {
-    galley.row_start(row)
 }
 
 /// The caret before character `index`, relative to the galley.
@@ -496,114 +310,8 @@ pub(super) fn hit(galley: &Galley, bidi: &BidiRows, pos: egui::Vec2) -> Option<u
 
 fn hit_cursor(galley: &Galley, bidi: &BidiRows, pos: egui::Vec2) -> Option<egui::text::CCursor> {
     let row = row_at(galley, pos.y);
-    let dirs = bidi.row(row)?;
-    let r = &galley.rows[row];
-    let column = caret_places(r, dirs)
-        .into_iter()
-        .min_by(|a, b| (a.1 - pos.x).abs().total_cmp(&(b.1 - pos.x).abs()))
-        .map_or(0, |(c, _)| c);
-    Some(
-        galley.cursor_from_layout(egui::epaint::text::cursor::LayoutCursor {
-            row,
-            column: CharIndex(column),
-        }),
-    )
-}
-
-/// Collapse a selection without taking an extra arrow step. Within one visual
-/// row use its left/right edge; across rows retain document-order endpoints.
-pub(super) fn visual_selection_edge(
-    galley: &Galley,
-    bidi: &BidiRows,
-    anchor: usize,
-    head: usize,
-    right: bool,
-) -> usize {
-    if locate(galley, anchor).0 == locate(galley, head).0 {
-        let a = caret_rect(galley, bidi, anchor).left();
-        let h = caret_rect(galley, bidi, head).left();
-        if a != h {
-            return if (a > h) == right { anchor } else { head };
-        }
-    }
-    if right {
-        anchor.max(head)
-    } else {
-        anchor.min(head)
-    }
-}
-
-/// Where the caret at `index` goes with Left or Right in a row with
-/// right-to-left text, moving by what is on screen. `None` leaves the key to
-/// the usual logical movement.
-pub(super) fn visual_step(
-    galley: &Galley,
-    bidi: &BidiRows,
-    index: usize,
-    right: bool,
-) -> Option<usize> {
-    let (row, column) = locate(galley, index);
-    let dirs = bidi.row(row)?;
-    let r = &galley.rows[row];
-    let here = caret_x(r, Some(dirs), column);
-    let candidates = caret_places(r, dirs).into_iter().filter_map(|(c, x)| {
-        let ahead = if right {
-            x > here + 0.5
-        } else {
-            x < here - 0.5
-        };
-        (c != column && ahead).then_some((c, (x - here).abs()))
-    });
-    let start = row_start(galley, row);
-    match candidates.min_by(|a, b| a.1.total_cmp(&b.1)) {
-        Some((c, _)) => Some(start + c),
-        // At the edge of a right-to-left line, Right leaves through its start
-        // and Left through its end; left-to-right lines move as usual.
-        None if dirs.base_rtl && right => Some(start.saturating_sub(1)),
-        None if dirs.base_rtl => {
-            let end = start + r.char_count_including_newline().0;
-            Some(end.min(galley.cursor_index().end.start))
-        }
-        None => None,
-    }
-}
-
-/// Correct pure RTL AccessKit runs after TextEdit built its generic LTR nodes.
-/// Positions are measured from the right edge when the run reads right to left.
-pub(super) fn accessibility(ctx: &egui::Context, id: egui::Id, galley: &Galley, bidi: &BidiRows) {
-    if ctx.accesskit_node_builder(id, |_| ()).is_none() {
-        return;
-    }
-    for (index, dirs) in bidi.rows.iter().enumerate() {
-        let Some(dirs) = dirs else {
-            continue;
-        };
-        if dirs.rtl.is_empty() || !dirs.rtl.iter().all(|rtl| *rtl) {
-            continue;
-        }
-        let row = &galley.rows[index];
-        let mut positions: Vec<f32> = row
-            .glyphs
-            .iter()
-            .map(|g| row.size.x - g.pos.x - g.advance_width)
-            .collect();
-        if row.ends_with_newline {
-            positions.push(row.size.x);
-        }
-        // Match egui's fixed-size AccessKit text runs.
-        for (part, positions) in positions.chunks(u8::MAX as usize).enumerate() {
-            let origin = positions[0];
-            ctx.accesskit_node_builder(id.with(index).with(part), |node| {
-                node.set_text_direction(egui::accesskit::TextDirection::RightToLeft);
-                node.set_character_positions(
-                    positions
-                        .iter()
-                        .map(|pos| *pos - origin)
-                        .collect::<Vec<_>>(),
-                );
-            });
-        }
-    }
+    bidi.row(row)?;
+    Some(galley.cursor_at_row_x(row, pos.x))
 }
 
 /// How the editor draws its caret and selection.
@@ -686,16 +394,23 @@ pub(super) fn interact(
             return;
         }
     }
-    let caret = cursor_rect(&galley, bidi, range.primary).translate(origin.to_vec2());
+    let caret = galley
+        .pos_from_cursor(range.primary)
+        .translate(origin.to_vec2());
     ui.painter()
         .vline(caret.left(), caret.y_range(), look.caret);
     let cursor = galley.layout_from_cursor(range.primary);
-    if let Some(x) = split_caret_x(
-        &galley.rows[cursor.row],
-        bidi.row(cursor.row),
-        cursor.column.0,
-    ) {
-        let x = origin.x + x;
+    if let Some((row, split)) = galley
+        .rows
+        .get(cursor.row)
+        .and_then(|row| row.split_caret_x(cursor.column).map(|split| (row, split)))
+    {
+        let secondary = if range.primary.prefer_next_character {
+            row.x_offset(cursor.column)
+        } else {
+            split
+        };
+        let x = origin.x + row.pos.x + secondary;
         let half = egui::Rangef::new(caret.center().y, caret.bottom());
         ui.painter().vline(
             x,
@@ -881,26 +596,12 @@ fn move_field_cursor(ctx: &egui::Context, id: egui::Id, galley: &Galley, bidi: &
     let Some(mut range) = state.cursor.char_range() else {
         return;
     };
-    let right = key == egui::Key::ArrowRight;
-    let head = range.primary.index.0;
-    let next = if !modifiers.shift && !range.is_empty() {
-        Some(visual_selection_edge(
-            galley,
-            bidi,
-            range.secondary.index.0,
-            head,
-            right,
-        ))
-    } else {
-        visual_step(galley, bidi, head, right)
-    };
-    if let Some(next) = next {
+    if bidi
+        .row(galley.layout_from_cursor(range.primary).row)
+        .is_some()
+        && range.on_key_press(ctx.os(), galley, &modifiers, key)
+    {
         ctx.input_mut(|input| input.consume_key(modifiers, key));
-        range.primary = egui::text::CCursor::new(next);
-        range.h_pos = None;
-        if !modifiers.shift {
-            range.secondary = range.primary;
-        }
         state.cursor.set_char_range(Some(range));
         state.store(ctx, id);
     }
@@ -1014,7 +715,6 @@ fn show_field(
             let rows = 0..output.galley.rows.len();
             interact(ui, &mut output, &bidi, background, rows, look);
             output.state.clone().store(ui.ctx(), output.response.id);
-            accessibility(ui.ctx(), output.response.id, &output.galley, &bidi);
         }
         let layout = bidi.any().then(|| (Arc::clone(&output.galley), bidi));
         (output, layout)
@@ -1058,6 +758,70 @@ mod tests {
         let state = egui::TextEdit::load_state(&ctx, id).unwrap();
         assert_eq!(state.cursor.char_range().unwrap().primary.index.0, 2);
         assert_eq!(text, arabic);
+    }
+
+    #[test]
+    fn singleline_arrows_keep_the_visual_side_of_a_split_caret() {
+        let ctx = egui::Context::default();
+        super::super::settings_store::set_editor_font(&ctx, None);
+        let id = egui::Id::unique("mixed-arabic-singleline");
+        let mut text = "A مَرْحَبًا B".to_owned();
+        let length = text.chars().count();
+        let mut frame = |events| {
+            super::super::tests::run_pass(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        prose_field(ui, &mut text, |edit| edit.id(id));
+                    });
+                },
+            )
+        };
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        frame(vec![]);
+        let output = frame(vec![super::super::tests::key(
+            egui::Key::Home,
+            egui::Modifiers::NONE,
+        )]);
+        let galley = &output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == "A مَرْحَبًا B" => {
+                    Some(shape)
+                }
+                _ => None,
+            })
+            .unwrap()
+            .galley;
+        let mut x = galley.pos_from_cursor(galley.begin()).left();
+        let mut used_split = false;
+        let mut reached_end = false;
+        for _ in 0..length {
+            frame(vec![super::super::tests::key(
+                egui::Key::ArrowRight,
+                egui::Modifiers::NONE,
+            )]);
+            let cursor = egui::TextEdit::load_state(&ctx, id)
+                .unwrap()
+                .cursor
+                .char_range()
+                .unwrap()
+                .primary;
+            let next = galley.pos_from_cursor(cursor).left();
+            assert!(next > x, "caret stalled or reversed at {}", cursor.index.0);
+            used_split |= cursor.prefer_next_character;
+            if cursor.index.0 == length {
+                reached_end = true;
+                break;
+            }
+            x = next;
+        }
+        assert!(used_split && reached_end);
     }
 
     #[test]
@@ -1222,8 +986,28 @@ mod tests {
             Some(3)
         );
         // Right from after س (its left edge) goes to before it (its right edge).
-        let next = visual_step(&galley, &bidi, 4, true).unwrap();
-        assert_eq!(next, 3);
+        let before = egui::text::CCursor::new(4);
+        let mut range = egui::text::CCursorRange::one(before);
+        assert!(range.on_key_press(
+            egui::os::OperatingSystem::Nix,
+            &galley,
+            &egui::Modifiers::NONE,
+            egui::Key::ArrowRight,
+        ));
+        assert_eq!(range.primary.index.0, 3);
+        assert!(range.primary.prefer_next_character);
+        assert!(
+            galley.pos_from_cursor(range.primary).left() > galley.pos_from_cursor(before).left()
+        );
+        let mut selection = egui::text::CCursorRange::two(before, range.primary);
+        assert!(selection.on_key_press(
+            egui::os::OperatingSystem::Nix,
+            &galley,
+            &egui::Modifiers::NONE,
+            egui::Key::ArrowRight,
+        ));
+        assert_eq!(selection.single(), Some(range.primary));
+        assert!(selection.primary.prefer_next_character);
         // A selection of the whole word is one span.
         assert_eq!(range_rects(&galley, &bidi, 3, 7).len(), 1);
         // Selecting "b س" crosses a direction change: two spans.

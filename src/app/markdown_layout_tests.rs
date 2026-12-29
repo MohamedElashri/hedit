@@ -60,7 +60,11 @@ fn markdown_wrapped_code_keeps_the_surrounding_line_spacing() {
             let line_height = font_size.clamp(10.0, 32.0) * 1.6;
             assert!(code.rows.len() > 2);
             for row in &code.rows {
-                assert!((row.rect().height() - line_height).abs() <= 1.0, "code-only rows must retain prose spacing at scale {scale}: {} versus {line_height}", row.rect().height());
+                assert!(
+                    (row.rect().height() - line_height).abs() <= 1.0,
+                    "code-only rows must retain prose spacing at scale {scale}: {} versus {line_height}",
+                    row.rect().height()
+                );
                 assert!(
                     (row.pos.y + row.glyphs[0].logical_rect().center().y - row.rect().center().y)
                         .abs()
@@ -193,10 +197,72 @@ fn markdown_table_footnotes_stay_in_the_text_flow() {
         14.0,
         egui::vec2(1280.0, 1100.0),
     );
+    let galley = &text(&output, "Beforenote after").galley;
+    assert_eq!(galley.rows.len(), 1, "footnotes must stay on the same row");
     assert!(
-        (text(&output, "Before").pos.y - text(&output, " after").pos.y).abs() <= 1.0,
-        "footnotes must not split a short cell across rows"
+        galley.job.sections[1].format.font_id.size < galley.job.sections[0].format.font_id.size
     );
+    assert_eq!(galley.job.sections[1].format.valign, egui::Align::TOP);
+}
+
+#[test]
+fn markdown_arabic_inline_media_does_not_cover_text() {
+    let source = "قَبْلَ $x+1$ بَيْنَ ![صُورَةٌ](marker.png) بَعْدَ\n";
+    let (directory, ctx, mut app) = fixture(source);
+    image::RgbaImage::from_pixel(40, 18, image::Rgba([80, 120, 160, 255]))
+        .save(directory.path().join("marker.png"))
+        .unwrap();
+    app.execute(&ctx, Command::MarkdownPreview);
+    super::markdown_tests::finish_media(&ctx, &mut app, 1);
+    let size = egui::vec2(1280.0, 900.0);
+    let uri = format!("hedit-markdown://{}/marker.png", app.active().view.id);
+    let start = Instant::now();
+    let image = loop {
+        frame_size(&ctx, &mut app, vec![], size);
+        if let Ok(egui::load::TexturePoll::Ready { texture }) = ctx.try_load_texture(
+            &uri,
+            egui::TextureOptions::LINEAR,
+            egui::load::SizeHint::default(),
+        ) {
+            break texture.id;
+        }
+        assert!(start.elapsed() < Duration::from_secs(3), "image must load");
+        thread::sleep(Duration::from_millis(5));
+    };
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    let textures = app.markdown.media.textures();
+    let mut bounds: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(rect) if rect.fill_texture_id() == image => Some(rect.rect),
+            egui::Shape::Mesh(mesh)
+                if mesh.texture_id == image || textures.contains_key(&mesh.texture_id) =>
+            {
+                Some(mesh.vertices.iter().fold(egui::Rect::NOTHING, |bounds, v| {
+                    bounds.union(egui::Rect::from_min_max(v.pos, v.pos))
+                }))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bounds.len(), 2, "expected the equation and local image");
+    let mut text_top = None;
+    for label in ["قَبْلَ ", " بَيْنَ ", " بَعْدَ"] {
+        let shape = text(&output, label);
+        let row = &shape.galley.rows[0];
+        let origin = shape.pos.to_vec2() + row.pos.to_vec2();
+        let rect = row.glyphs.iter().fold(egui::Rect::NOTHING, |bounds, g| {
+            bounds.union(g.logical_rect().translate(origin))
+        });
+        let top = text_top.get_or_insert(rect.top());
+        assert!((rect.top() - *top).abs() <= 1.0, "{label} must stay inline");
+        bounds.push(rect);
+    }
+    bounds.sort_by(|left, right| left.left().total_cmp(&right.left()));
+    for pair in bounds.windows(2) {
+        assert!(pair[0].right() <= pair[1].left() + 1.0, "overlap: {pair:?}");
+    }
 }
 
 #[test]
@@ -281,7 +347,9 @@ fn markdown_tables_size_short_columns_and_reserve_wrapped_row_height() {
         "a two-word table must not stretch to page width"
     );
     let long = "Words that wrap within one cell and must never overlap the next row. ".repeat(3);
-    let source = format!("| First | Second | Third |\n| --- | --- | --- |\n| Top | {long} | Side |\n| Next | Below | End |\n\nAfter table.\n");
+    let source = format!(
+        "| First | Second | Third |\n| --- | --- | --- |\n| Top | {long} | Side |\n| Next | Below | End |\n\nAfter table.\n"
+    );
     for (font, size) in [
         (14.0, egui::vec2(1280.0, 1600.0)),
         (22.0, egui::vec2(720.0, 2000.0)),
@@ -336,7 +404,9 @@ fn markdown_tables_honor_column_alignment_and_keep_empty_cells() {
 fn markdown_table_alignment_is_shared_by_short_and_long_rows() {
     let long =
         "A long description that should stay in its own column and share the header alignment.";
-    let source = format!("| Option | Description | Default |\n| :--- | :---: | ---: |\n| `font_size` | {long} | `14` |\n| A longer option name | Short | 123 |\n");
+    let source = format!(
+        "| Option | Description | Default |\n| :--- | :---: | ---: |\n| `font_size` | {long} | `14` |\n| A longer option name | Short | 123 |\n"
+    );
     let output = render(&source, 14.0, egui::vec2(1280.0, 1100.0));
     let center = |label| {
         let shape = text(&output, label);
@@ -349,6 +419,27 @@ fn markdown_table_alignment_is_shared_by_short_and_long_rows() {
         center(long)
     );
     assert!((center("Short") - center(long)).abs() <= 1.0);
+}
+
+#[test]
+fn markdown_arabic_table_defaults_to_reading_direction_but_honors_alignment() {
+    let output = render(
+        "| العُنْوَانُ الطَّوِيلُ | وَصْفٌ طَوِيلٌ |\n| --- | :--- |\n| سَطْرٌ | خَطٌّ |\n",
+        14.0,
+        egui::vec2(1280.0, 1100.0),
+    );
+    let bounds = |label| {
+        let shape = text(&output, label);
+        let row = &shape.galley.rows[0];
+        let origin = shape.pos.to_vec2() + row.pos.to_vec2();
+        row.glyphs
+            .iter()
+            .fold(egui::Rect::NOTHING, |bounds, glyph| {
+                bounds.union(glyph.logical_rect().translate(origin))
+            })
+    };
+    assert!((bounds("العُنْوَانُ الطَّوِيلُ").right() - bounds("سَطْرٌ").right()).abs() <= 1.0);
+    assert!((bounds("وَصْفٌ طَوِيلٌ").left() - bounds("خَطٌّ").left()).abs() <= 1.0);
 }
 
 #[test]

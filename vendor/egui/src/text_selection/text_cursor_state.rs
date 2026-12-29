@@ -354,6 +354,7 @@ pub fn ccursor_next_word(text: &str, ccursor: CCursor) -> CCursor {
     CCursor {
         index: next_word_boundary_char_index(text, ccursor.index),
         prefer_next_row: false,
+        prefer_next_character: false,
     }
 }
 
@@ -361,6 +362,7 @@ fn ccursor_next_line(text: &str, ccursor: CCursor) -> CCursor {
     CCursor {
         index: next_line_boundary_char_index(text.chars(), ccursor.index),
         prefer_next_row: false,
+        prefer_next_character: false,
     }
 }
 
@@ -371,6 +373,7 @@ pub fn ccursor_previous_word(text: &str, ccursor: CCursor) -> CCursor {
     CCursor {
         index: num_chars - boundary.min(num_chars),
         prefer_next_row: true,
+        prefer_next_character: false,
     }
 }
 
@@ -380,6 +383,7 @@ fn ccursor_previous_line(text: &str, ccursor: CCursor) -> CCursor {
     CCursor {
         index: num_chars - boundary,
         prefer_next_row: true,
+        prefer_next_character: false,
     }
 }
 
@@ -415,7 +419,12 @@ fn next_word_boundary_char_index(text: &str, cursor_ci: CharIndex) -> CharIndex 
 }
 
 fn all_word_chars(text: &str) -> bool {
-    text.chars().all(is_word_char)
+    if text.is_ascii() {
+        return text.chars().all(is_word_char);
+    }
+    // A letter with combining marks still participates in word navigation.
+    text.graphemes(true)
+        .all(|grapheme| grapheme.chars().next().is_some_and(is_word_char))
 }
 
 fn next_line_boundary_char_index(
@@ -561,6 +570,15 @@ mod test {
         assert_eq!(ccursor_next_word(text, CCursor::new(3)).index.0, 7);
         assert_eq!(ccursor_next_word(text, CCursor::new(7)).index.0, 11);
         assert_eq!(ccursor_next_word(text, CCursor::new(11)).index.0, 11);
+    }
+
+    #[test]
+    fn arabic_word_navigation_and_selection_include_combining_marks() {
+        let text = "x \u{0627}\u{064e}\u{0628}";
+        assert_eq!(ccursor_next_word(text, CCursor::new(1)).index.0, 5);
+        assert_eq!(ccursor_previous_word(text, CCursor::new(5)).index.0, 2);
+        let range = select_word_at(text, CCursor::new(3));
+        assert_eq!(range.slice_str(text), "\u{0627}\u{064e}\u{0628}");
     }
 
     #[test]

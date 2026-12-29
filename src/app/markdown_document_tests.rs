@@ -8,8 +8,44 @@ fn output(source: &str) -> egui::FullOutput {
 }
 
 #[test]
+fn markdown_arabic_list_markers_and_quotes_follow_their_prose() {
+    let output = output("1. (…) **عَرَبِيٌّ**\n2. English item\n\n> اِقْتِبَاسٌ عَرَبِيٌّ\n");
+    let bounds = |label| {
+        let shape = text(&output, label);
+        let row = &shape.galley.rows[0];
+        let origin = shape.pos.to_vec2() + row.pos.to_vec2();
+        row.glyphs
+            .iter()
+            .fold(egui::Rect::NOTHING, |bounds, glyph| {
+                bounds.union(glyph.logical_rect().translate(origin))
+            })
+    };
+    assert!(bounds("1.").left() > bounds("(…) عَرَبِيٌّ").right());
+    assert!(bounds("2.").right() < bounds("English item").left());
+
+    let quote = bounds("اِقْتِبَاسٌ عَرَبِيٌّ");
+    let rule = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Rect(r)
+                if (r.rect.width() - 5.0).abs() < 0.5
+                    && r.rect.top() < quote.center().y
+                    && r.rect.bottom() > quote.center().y =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("quote rule");
+    assert!(rule.left() > quote.right());
+}
+
+#[test]
 fn markdown_document_has_a_compact_type_scale_and_explicit_paragraph_margins() {
-    let output = output("# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n\nFirst paragraph.\n\nSecond paragraph.\n");
+    let output = output(
+        "# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n\nFirst paragraph.\n\nSecond paragraph.\n",
+    );
     for (label, size) in [
         ("One", 28.0),
         ("Two", 21.0),
@@ -219,6 +255,69 @@ fn markdown_selection_copies_across_paragraphs_and_code_without_changing_source(
             && copied.contains("Last paragraph."),
         "{copied:?}"
     );
+    assert_eq!(app.active().page.text, source);
+}
+
+#[test]
+fn markdown_rtl_selection_copies_logical_arabic_with_marks() {
+    let prose = "السَّلَامُ عَلَيْكُمْ";
+    check_markdown_rtl_selection(prose, format!("{prose}\n"), 0.1);
+    check_markdown_rtl_selection(prose, format!("# {prose}\n"), -5.0);
+}
+
+#[test]
+fn markdown_arabic_footnote_reference_stays_with_its_paragraph() {
+    let source = "قَبْلَ[^7] بَعْدَ\n\n[^7]: مَلْحُوظَةٌ\n";
+    let prose = "قَبْلَ7 بَعْدَ";
+    let output = output(source);
+    let paragraph = text(&output, prose);
+    let row = &paragraph.galley.rows[0];
+    assert!(row.bidi().unwrap().base_rtl);
+    assert_eq!(paragraph.galley.rows.len(), 1);
+    let first = &row.glyphs[0];
+    let marker = row.glyphs.iter().find(|glyph| glyph.chr == '7').unwrap();
+    let last = row.glyphs.iter().find(|glyph| glyph.chr == 'د').unwrap();
+    assert!(first.pos.x > marker.pos.x && marker.pos.x > last.pos.x);
+    assert_eq!(
+        paragraph.galley.job.sections[1].format.valign,
+        egui::Align::TOP
+    );
+    check_markdown_rtl_selection(prose, source.to_owned(), -5.0);
+}
+
+fn check_markdown_rtl_selection(prose: &str, source: String, end_inset: f32) {
+    let (_directory, ctx, mut app) = fixture(&source);
+    app.execute(&ctx, Command::MarkdownPreview);
+    let size = egui::vec2(720.0, 820.0);
+    for _ in 0..4 {
+        frame_size(&ctx, &mut app, vec![], size);
+    }
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    let shape = text(&output, prose);
+    let row = &shape.galley.rows[0];
+    let bounds = row.rect().translate(shape.pos.to_vec2());
+    let start = egui::pos2(bounds.right() - 0.1, bounds.center().y);
+    let end = egui::pos2(bounds.left() + end_inset, bounds.center().y);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame_size(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(start), button(start, true)],
+        size,
+    );
+    frame_size(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], size);
+    frame_size(&ctx, &mut app, vec![button(end, false)], size);
+    let output = frame_size(&ctx, &mut app, vec![egui::Event::Copy], size);
+    assert!(output
+        .platform_output
+        .commands
+        .iter()
+        .any(|command| matches!(command, egui::OutputCommand::CopyText(value) if value == prose)));
     assert_eq!(app.active().page.text, source);
 }
 

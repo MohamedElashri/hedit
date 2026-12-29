@@ -1121,13 +1121,15 @@ impl Command {
             )
     }
 }
-/// A label with the letters matching `filter` drawn in `color`. Text that is
-/// reordered for right-to-left display is shown without highlights.
+/// A label with the letters matching `filter` drawn in `color`. Keep labels
+/// with RTL text in one span so their letters can be shaped together.
 fn highlighted(ui: &egui::Ui, label: &str, filter: &str, color: egui::Color32) -> egui::WidgetText {
-    let shown = hedit::bidi::display(label);
+    if hedit::bidi::has_rtl(label) {
+        return label.into();
+    }
     let positions = match hedit::folder::fuzzy_match(label, filter) {
-        Some((_, positions)) if !positions.is_empty() && shown == label => positions,
-        _ => return shown.into(),
+        Some((_, positions)) if !positions.is_empty() => positions,
+        _ => return label.into(),
     };
     let font = egui::TextStyle::Button.resolve(ui.style());
     let normal = ui.visuals().text_color();

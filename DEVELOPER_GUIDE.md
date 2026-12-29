@@ -146,7 +146,7 @@ CARGO_BUILD_JOBS=4 cargo test --locked --no-default-features --bin hedit -- rtl_
 | Opening | `Document::page_at_location` maps one-based lines and UTF-16 columns to a page and caret. `Page::cursor_at` converts absolute byte offsets. Source changes invalidate cached line offsets. |
 | Editing | Use `Workspace::commit_page_edit` so edits survive a changed local source. |
 | Paging | `src/app/page_turn.rs` reads neighbors on a worker. Discard results after changes to the document, revision, page, caret, scroll position, or group. |
-| Layout | Split blocks at paragraphs. Keep the bundled Hack ASCII fast path covered by shaping parity tests. Call `Row::materialize_mesh` before changing deferred vertices. |
+| Layout | Split blocks at paragraphs. The shared text layout shapes directional runs with HarfRust, wraps them, and arranges each row before painting. Glyph slots retain logical character order for selection and copying. Keep the bundled Hack ASCII fast path covered by shaping parity tests. Call `Row::materialize_mesh` before changing deferred vertices. |
 | Find | Plain case-sensitive Find uses block reads. Regex, case-insensitive, whole-word, and selection-only queries can need a temporary snapshot. |
 
 The engine example measures jumps, search, draft snapshots, and save in a

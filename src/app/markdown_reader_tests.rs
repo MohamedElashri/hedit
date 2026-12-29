@@ -1,5 +1,5 @@
 //! Reading layout, equation baselines, navigation, and cache lifecycle.
-use super::markdown_tests::{finish_media, fixture};
+use super::markdown_tests::{exact_text_shape, finish_media, fixture, render_preview};
 use super::tests::{click_label, frame, frame_size, text_rect};
 use super::*;
 
@@ -9,6 +9,87 @@ fn rect(output: &egui::FullOutput, text: &str) -> egui::Rect {
         .iter()
         .find_map(|s| text_rect(&s.shape, text))
         .unwrap()
+}
+
+#[test]
+fn markdown_preview_shapes_vocalized_arabic_with_mixed_inline_styles() {
+    let heading = "السَّلَامُ";
+    let lead = "أَهْلًا";
+    let strong = "بِالضُّيُوفِ";
+    let tail = "مَرْحَبًا";
+    let paragraph = format!("{lead} {strong} API 2.4 {tail}");
+    let source = format!("# {heading}\n\n{lead} **{strong}** `API 2.4` *{tail}*\n");
+    let output = render_preview(&source, 14.0, egui::vec2(1280.0, 820.0));
+
+    let heading = exact_text_shape(&output, heading);
+    let row = &heading.galley.rows[0];
+    assert!(row.glyphs[0].pos.x > row.glyphs[1].pos.x);
+
+    let shape = exact_text_shape(&output, &paragraph);
+    let row = &shape.galley.rows[0];
+    assert_eq!(row.text(), paragraph);
+    assert!(row.pos.x > 0.0, "Arabic prose should start at the right");
+    let latin = paragraph[..paragraph.find("API").unwrap()].chars().count();
+    assert!(row.glyphs[latin].pos.x < row.glyphs[latin + 1].pos.x);
+    let strong_byte = paragraph.find(strong).unwrap();
+    let format = shape
+        .galley
+        .job
+        .format_at_byte(egui::text::ByteIndex(strong_byte));
+    assert_eq!(
+        format.font_id.family,
+        egui::FontFamily::Name("hedit-reader-strong".into())
+    );
+}
+
+#[test]
+fn markdown_wrapped_latin_rows_keep_their_arabic_paragraph_direction() {
+    let tail = "English words in a mixed paragraph. ".repeat(9);
+    let paragraph = format!("سَلَامٌ {}", tail.trim_end());
+    let output = render_preview(&paragraph, 14.0, egui::vec2(720.0, 820.0));
+    let shape = exact_text_shape(&output, &paragraph);
+    let rows = &shape.galley.rows;
+    assert!(rows.len() > 2);
+    assert!(rows.iter().skip(1).all(|row| row.text().is_ascii()));
+    assert!(rows
+        .iter()
+        .all(|row| (row.rect().right() - rows[0].rect().right()).abs() <= 1.0));
+}
+
+#[test]
+fn markdown_mixed_direction_link_only_uses_its_own_visual_spans() {
+    let link = "أب AB";
+    let paragraph = format!("{link} CD مرحبا");
+    let source = format!("[{link}](target.txt) CD مرحبا\n");
+    let (directory, ctx, mut app) = fixture(&source);
+    let target = directory.path().join("target.txt");
+    std::fs::write(&target, "Opened from one visual link span.").unwrap();
+    app.execute(&ctx, Command::MarkdownPreview);
+    let size = egui::vec2(1280.0, 820.0);
+    for _ in 0..4 {
+        frame_size(&ctx, &mut app, vec![], size);
+    }
+    let output = frame_size(&ctx, &mut app, vec![], size);
+    let shape = exact_text_shape(&output, &paragraph);
+    let row = &shape.galley.rows[0];
+    let spans = row.visual_spans(0, link.chars().count());
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    let at = |i: usize| {
+        row.glyphs[i]
+            .logical_rect()
+            .translate(shape.pos.to_vec2() + row.pos.to_vec2())
+            .center()
+    };
+    super::tests::click_at(&ctx, &mut app, at(link.chars().count() + 1), size);
+    super::tests::finish_app_job(&mut app, &ctx);
+    assert_eq!(app.active().page.text, source);
+
+    super::tests::click_at(&ctx, &mut app, at(link.chars().count() - 2), size);
+    super::tests::finish_app_job(&mut app, &ctx);
+    assert_eq!(
+        app.active().page.info.path.as_deref(),
+        std::fs::canonicalize(target).unwrap().to_str()
+    );
 }
 
 #[test]

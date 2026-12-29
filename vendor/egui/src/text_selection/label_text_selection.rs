@@ -429,7 +429,17 @@ impl ViewportLabelSelectionState {
             let has_reached_secondary =
                 self.has_reached_secondary || response.id == selection.secondary.widget_id;
 
-            let new_primary = if response.contains_pointer() {
+            // A right-aligned RTL row can end well inside the available width.
+            // Keep extending the drag when it passes the last glyph on that row.
+            let dragging_past_rtl_edge = response.dragged()
+                && ui.clip_rect().contains(pointer_pos)
+                && galley.rows.iter().any(|row| {
+                    row.bidi().is_some_and(|bidi| bidi.base_rtl)
+                        && (global_from_galley * row.rect())
+                            .y_range()
+                            .contains(pointer_pos.y)
+                });
+            let new_primary = if response.contains_pointer() || dragging_past_rtl_edge {
                 // Dragging into this widget - easy case:
                 let cursor_at_pointer =
                     galley.cursor_from_pos((galley_from_global * pointer_pos).to_vec2());

@@ -48,89 +48,78 @@ pub fn paint_text_selection(
         let row = Arc::make_mut(&mut placed_row.row);
         row.materialize_mesh(galley.pixels_per_point);
 
-        let left = if ri == min.row {
-            row.x_offset(min.column)
+        let start = if ri == min.row { min.column.0 } else { 0 };
+        let end = if ri == max.row {
+            max.column.0
+        } else {
+            row.glyphs.len()
+        };
+        // The implicit newline belongs to the paragraph's base direction.
+        let newline_size = if ri != max.row && placed_row.ends_with_newline {
+            row.height() * 0.5
         } else {
             0.0
         };
-        let right = if ri == max.row {
-            row.x_offset(max.column)
-        } else {
-            let newline_size = if placed_row.ends_with_newline {
-                row.height() * 0.5 // visualize that we select the newline
+        let bidi_spans = row.bidi().map(|bidi| {
+            let mut spans = row.visual_spans(start, end);
+            if newline_size > 0.0 {
+                spans.push(if bidi.base_rtl {
+                    -newline_size..0.0
+                } else {
+                    row.size.x..row.size.x + newline_size
+                });
+            }
+            spans
+        });
+        let plain_span = bidi_spans.is_none().then(|| {
+            let left = if ri == min.row {
+                row.x_offset(min.column)
             } else {
                 0.0
             };
-            row.size.x + newline_size
-        };
-
-        let rect = Rect::from_min_max(pos2(left, 0.0), pos2(right, row.size.y));
+            let right = if ri == max.row {
+                row.x_offset(max.column)
+            } else {
+                row.size.x + newline_size
+            };
+            left..right
+        });
         row.visuals.mesh_cache.invalidate();
         let mesh = &mut row.visuals.mesh;
-
         if !row.glyphs.is_empty() {
-            // Change color of the selected text:
-            let first_glyph_index = if ri == min.row { min.column.0 } else { 0 };
-            let last_glyph_index = if ri == max.row {
-                max.column.0
-            } else {
-                row.glyphs.len()
+            // Glyph vertices remain in logical order even in bidirectional rows.
+            let vertex = |column: usize| {
+                row.glyphs
+                    .get(column)
+                    .map_or(row.visuals.glyph_vertex_range.end, |g| {
+                        g.first_vertex as usize
+                    })
             };
-
-            let first_vertex_index = row
-                .glyphs
-                .get(first_glyph_index)
-                .map_or(row.visuals.glyph_vertex_range.end, |g| g.first_vertex as _);
-            let last_vertex_index = row
-                .glyphs
-                .get(last_glyph_index)
-                .map_or(row.visuals.glyph_vertex_range.end, |g| g.first_vertex as _);
-
-            for vi in first_vertex_index..last_vertex_index {
+            for vi in vertex(start)..vertex(end) {
                 mesh.vertices[vi].color = text_color;
             }
         }
 
-        // Time to insert the selection rectangle into the row mesh.
-        // It should be on top (after) of any background in the galley,
-        // but behind (before) any glyphs. The row visuals has this information:
-        let glyph_index_start = row.visuals.glyph_index_start;
-
-        // Start by appending the selection rectangle to end of the mesh, as two triangles (= 6 indices):
+        // Selection rectangles go above rich text backgrounds and behind glyphs.
         let num_indices_before = mesh.indices.len();
-        mesh.add_colored_rect(rect, background_color);
-        assert_eq!(
-            num_indices_before + 6,
-            mesh.indices.len(),
-            "We expect exactly 6 new indices"
-        );
-
-        // Copy out the new triangles:
-        let selection_triangles = [
-            mesh.indices[num_indices_before],
-            mesh.indices[num_indices_before + 1],
-            mesh.indices[num_indices_before + 2],
-            mesh.indices[num_indices_before + 3],
-            mesh.indices[num_indices_before + 4],
-            mesh.indices[num_indices_before + 5],
-        ];
-
-        // Move every old triangle forwards by 6 indices to make room for the new triangle:
-        for i in (glyph_index_start..num_indices_before).rev() {
-            mesh.indices.swap(i, i + 6);
+        for span in plain_span
+            .into_iter()
+            .chain(bidi_spans.into_iter().flatten())
+        {
+            let rect = Rect::from_min_max(pos2(span.start, 0.0), pos2(span.end, row.size.y));
+            mesh.add_colored_rect(rect, background_color);
         }
-        // Put the new triangle in place:
-        mesh.indices[glyph_index_start..glyph_index_start + 6]
-            .clone_from_slice(&selection_triangles);
-
-        row.visuals.mesh_bounds = mesh.calc_bounds();
-
+        let num_selection_indices = mesh.indices.len() - num_indices_before;
         if let Some(new_vertex_indices) = &mut new_vertex_indices {
-            new_vertex_indices.push(RowVertexIndices {
-                row: ri,
-                vertex_indices: selection_triangles,
-            });
+            new_vertex_indices.extend(mesh.indices[num_indices_before..].chunks_exact(6).map(
+                |triangles| RowVertexIndices {
+                    row: ri,
+                    vertex_indices: triangles.try_into().unwrap(),
+                },
+            ));
         }
+        mesh.indices[row.visuals.glyph_index_start..].rotate_right(num_selection_indices);
+        row.visuals.mesh_bounds = mesh.calc_bounds();
     }
 }
 
@@ -242,6 +231,24 @@ fn paint_underlines(
     for ri in min.row..=max.row {
         let placed_row = &galley.rows[ri];
         let row = &placed_row.row;
+        let offset_y = placed_row.pos.y + row.size.y;
+
+        if row.bidi().is_some() {
+            let start = if ri == min.row { min.column.0 } else { 0 };
+            let end = if ri == max.row {
+                max.column.0
+            } else {
+                row.glyphs.len()
+            };
+            let origin = pos + vec2(placed_row.pos.x, offset_y);
+            for span in row.visual_spans(start, end) {
+                painter.line_segment(
+                    [origin + vec2(span.start, 0.0), origin + vec2(span.end, 0.0)],
+                    stroke,
+                );
+            }
+            continue;
+        }
 
         let left = if ri == min.row {
             row.x_offset(min.column)
@@ -253,8 +260,6 @@ fn paint_underlines(
         } else {
             row.size.x
         };
-
-        let offset_y = placed_row.pos.y + row.size.y;
 
         painter.line_segment(
             [pos + vec2(left, offset_y), pos + vec2(right, offset_y)],
@@ -315,5 +320,92 @@ pub fn paint_text_cursor(
         ui.request_repaint_after_secs(wake_in);
     } else {
         paint_cursor_end(painter, ui.visuals(), primary_cursor_rect);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Context, FontData, FontDefinitions, FontFamily, FontId, Key, Modifiers};
+
+    fn arabic_galley(text: &str) -> Arc<Galley> {
+        let context = Context::default();
+        let mut fonts = FontDefinitions::default();
+        fonts.font_data.insert(
+            "Noto Sans Arabic".into(),
+            Arc::new(FontData::from_static(include_bytes!(
+                "../../../../assets/fonts/NotoSansArabic.ttf"
+            ))),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push("Noto Sans Arabic".into());
+        context.set_fonts(fonts);
+        let mut galley = None;
+        let output = context.run_pass(Default::default(), |ctx| {
+            galley = Some(ctx.fonts_mut(|fonts| {
+                fonts.layout_no_wrap(
+                    text.into(),
+                    FontId::proportional(16.0),
+                    crate::Color32::WHITE,
+                )
+            }));
+        });
+        output.drop_without_applying_deltas();
+        galley.unwrap()
+    }
+
+    #[test]
+    fn mixed_selection_paints_disjoint_rectangles_and_keeps_logical_copy_order() {
+        let text = "ab \u{0633}\u{064e}\u{0645} cd";
+        let mut galley = arabic_galley(text);
+        let selection = CCursorRange::two(CCursor::new(1), CCursor::new(5));
+        assert_eq!(selection.slice_str(galley.text()), "b \u{0633}\u{064e}");
+
+        let mut painted = Vec::new();
+        paint_text_selection(
+            &mut galley,
+            &Visuals::dark(),
+            &selection,
+            Some(&mut painted),
+        );
+        assert_eq!(painted.len(), 2);
+        let row = &galley.rows[0];
+        let bounds: Vec<_> = painted
+            .iter()
+            .map(|entry| {
+                entry
+                    .vertex_indices
+                    .iter()
+                    .fold(Rect::NOTHING, |mut rect, &index| {
+                        rect.extend_with(row.visuals.mesh.vertices[index as usize].pos);
+                        rect
+                    })
+            })
+            .collect();
+        assert!(bounds[0].right() < bounds[1].left());
+        let unselected = row.glyphs[5].logical_rect().center();
+        assert!(!bounds.iter().any(|rect| rect.contains(unselected)));
+        assert_eq!(
+            super::super::accesskit_text::text_run_ranges(row).collect::<Vec<_>>(),
+            [(0..3, false), (3..6, true), (6..9, false)]
+        );
+    }
+
+    #[test]
+    fn plain_arrows_follow_visual_order_in_native_arabic_rows() {
+        let galley = arabic_galley("\u{0633}\u{064e}\u{0645}");
+        let end = galley.end();
+        let os = crate::os::OperatingSystem::Nix;
+        let mut caret = CCursorRange::one(end);
+        assert!(caret.on_key_press(os, &galley, &Modifiers::NONE, Key::ArrowRight));
+        assert!(caret.primary.index < end.index);
+        assert!(galley.pos_from_cursor(caret.primary).min.x > galley.pos_from_cursor(end).min.x);
+
+        let mut selection = CCursorRange::select_all(&galley);
+        assert!(selection.on_key_press(os, &galley, &Modifiers::NONE, Key::ArrowRight));
+        assert_eq!(selection.single(), Some(galley.begin()));
     }
 }

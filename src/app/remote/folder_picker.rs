@@ -262,7 +262,7 @@ impl FolderPicker {
                             let entry = &folder.listing.entries[folder.directories[row]];
                             let response = ui.add_enabled(
                                 ready,
-                                egui::Button::new(hedit::bidi::display(&entry.name))
+                                egui::Button::new(&entry.name)
                                     .selected(self.selected == Some(row))
                                     .min_size(egui::vec2(ui.available_width(), height))
                                     .truncate(),
