@@ -6,6 +6,7 @@
 
 - Speed up repeated advanced Find in paged files and bracket matching in the editor.
 - Reduce copying during language-server sync and SSH editing.
+- Refresh Git status and push targets with fewer subprocesses.
 
 ### Fixed
 
