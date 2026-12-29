@@ -2818,45 +2818,6 @@ impl HeditApp {
         }
         .last()
         .filter(|(galley, bidi)| bidi.any() && galley.text() == projection.text);
-        if let Some((galley, bidi)) = &rtl_layout {
-            // Left and Right move across right-to-left text as it appears.
-            let display_head = projection.display(editor_view.head);
-            let step = ctx.input(|i| {
-                i.events.iter().find_map(|event| match event {
-                    egui::Event::Key {
-                        key: key @ (Key::ArrowLeft | Key::ArrowRight),
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if !modifiers.ctrl && !modifiers.alt && !modifiers.command => {
-                        Some((*key, *modifiers))
-                    }
-                    _ => None,
-                })
-            });
-            if let Some((key, modifiers)) =
-                step.filter(|_| focused && ctx.memory(|m| m.has_focus(id)))
-            {
-                let next = if !modifiers.shift && editor_view.anchor != editor_view.head {
-                    Some(bidi_view::visual_selection_edge(
-                        galley,
-                        bidi,
-                        projection.display(editor_view.anchor),
-                        display_head,
-                        key == Key::ArrowRight,
-                    ))
-                } else {
-                    bidi_view::visual_step(galley, bidi, display_head, key == Key::ArrowRight)
-                };
-                if let Some(next) = next {
-                    ctx.input_mut(|i| i.consume_key(modifiers, key));
-                    editor_view.head = projection.source(next);
-                    if !modifiers.shift {
-                        editor_view.anchor = editor_view.head;
-                    }
-                }
-            }
-        }
         let rtl_text = rtl_layout.is_some();
         {
             let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -3197,7 +3158,6 @@ impl HeditApp {
                             projection.display(original_selection.anchor),
                         );
                         if bidi_rows.any() {
-                            bidi_view::accessibility(ctx, id, &output.galley, &bidi_rows);
                             bidi_view::interact(
                                 ui,
                                 &mut output,
@@ -3689,12 +3649,10 @@ impl HeditApp {
                         }
                         if output.response.has_focus() {
                             self.caret_screen = output.cursor_range.and_then(|range| {
-                                let rect = bidi_view::caret_rect(
-                                    &output.galley,
-                                    &bidi_rows,
-                                    range.primary.index.0,
-                                )
-                                .translate(output.galley_pos.to_vec2());
+                                let rect = output
+                                    .galley
+                                    .pos_from_cursor(range.primary)
+                                    .translate(output.galley_pos.to_vec2());
                                 ui.clip_rect().contains(rect.center()).then_some(rect)
                             });
                             if let Some(preedit) = &self.editor_preedit {
@@ -3711,7 +3669,18 @@ impl HeditApp {
                             );
                             let rect = bidi_view::caret_rect(&output.galley, &bidi_rows, head)
                                 .translate(output.galley_pos.to_vec2());
-                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                            let anchor = bidi_view::caret_rect(
+                                &output.galley,
+                                &bidi_rows,
+                                projection.display(editor_view.anchor),
+                            )
+                            .translate(output.galley_pos.to_vec2());
+                            // An already visible match needs no reveal, even if an
+                            // RTL paragraph placed it near the pane's right edge.
+                            if !self.find_open || !ui.clip_rect().contains_rect(rect.union(anchor))
+                            {
+                                ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                            }
                         }
                         if let Some(range) = output.cursor_range {
                             let previous = (editor_view.anchor, editor_view.head);

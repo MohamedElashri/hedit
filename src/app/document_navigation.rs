@@ -113,11 +113,7 @@ impl HeditApp {
                 .unwrap_or_else(|_| b.view.name.clone());
             let label = format!("{} · {relative}", remote.config.target.host);
             if ui
-                .add(
-                    egui::Button::new(hedit::bidi::display(&label))
-                        .frame(false)
-                        .truncate(),
-                )
+                .add(egui::Button::new(label).frame(false).truncate())
                 .on_hover_text("Reveal this file in Files")
                 .clicked()
             {
@@ -153,10 +149,7 @@ impl HeditApp {
                         let response = ui
                             .add_enabled(
                                 can_reveal,
-                                egui::Button::new(
-                                    RichText::new(hedit::bidi::display(&visible)).small(),
-                                )
-                                .frame(false),
+                                egui::Button::new(RichText::new(visible).small()).frame(false),
                             )
                             .on_hover_text(format!("Reveal in Files · {}", path.display()));
                         if fresh && index + 1 == crumbs.len() {
@@ -206,7 +199,7 @@ impl HeditApp {
                     .show_rows(ui,hedit::ui_style::Metrics::for_ui(ui).row,rows.len(),|ui,range| {
                         for (name,line) in &rows[range] {
                             let visible:String=name.chars().take(160).collect();
-                            if ui.add(egui::Label::new(format!("{} · {line}", hedit::bidi::display(&visible))).truncate().sense(egui::Sense::click())).on_hover_text(name).clicked() { jump=Some(*line); }
+                            if ui.add(egui::Label::new(format!("{visible} · {line}")).truncate().sense(egui::Sense::click())).on_hover_text(name).clicked() { jump=Some(*line); }
                         }
                     });
             });

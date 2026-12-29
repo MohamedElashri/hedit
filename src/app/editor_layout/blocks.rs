@@ -147,6 +147,8 @@ pub(super) fn layout(
                 first_row_min_height: 0.0,
                 break_on_newline: job.break_on_newline,
                 halign: job.halign,
+                text_direction: job.text_direction,
+                align_rtl: job.align_rtl,
                 justify: job.justify,
                 round_output_to_gui: job.round_output_to_gui,
                 center_text_in_line_height: job.center_text_in_line_height,

@@ -140,7 +140,7 @@ pub(super) fn bar(
                 ui.weak("Terminal tabs");
                 for (index, tab) in state.tabs.iter().enumerate() {
                     if ui
-                        .selectable_label(index == state.active, hedit::bidi::display(&title(tab)))
+                        .selectable_label(index == state.active, title(tab))
                         .clicked()
                     {
                         actions.activate = Some(index);
@@ -278,7 +278,7 @@ fn tab_button(
         theme.muted.color()
     };
     let mut job = egui::text::LayoutJob::simple_singleline(
-        hedit::bidi::display(title).into_owned(),
+        title.to_owned(),
         FontId::proportional(metrics.small),
         color,
     );
@@ -338,9 +338,7 @@ fn tab_button(
 
 fn tab_menu(ui: &mut egui::Ui, tab: &mut TerminalTab, index: usize, actions: &mut Actions) {
     ui.set_max_width(300.0);
-    ui.weak(hedit::bidi::display(
-        &tab.session.directory.display().to_string(),
-    ));
+    ui.weak(tab.session.directory.display().to_string());
     ui.weak(&tab.session.status);
     ui.separator();
     ui.label("Tab name");

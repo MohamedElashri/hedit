@@ -28,14 +28,17 @@ replace striped rows and outer panels. Text and single-line media honor column
 alignment.
 
 `parsers/inline.rs` retains one continuous native galley for text, emphasis, code,
-links, and punctuation. Nested formatting restores its enclosing style. Real
-semibold and italic font families are supplied by hedit. Inline code inherits
-the surrounding type size, compensates for the monospace ascent, and pads
-code-only wrapped rows to retain the paragraph line height. Glyph positions,
-meshes, link hit targets, and selection rows share the adjusted geometry.
-Native Labels own text selection and copying across document blocks.
+links, footnote references, and punctuation. Nested formatting restores its
+enclosing style. Real semibold and italic font families are supplied by hedit.
+Inline code inherits the surrounding type size, compensates for the monospace
+ascent, and pads code-only wrapped rows to retain the paragraph line height.
+Text uses the shared egui paragraph direction and native shaping. Text-only
+Arabic paragraphs and unaligned table cells follow the right edge. Explicit
+column alignment takes precedence. List markers and quote bars follow the
+direction of their prose. Native Labels own selection and copying in logical
+text order.
 
-Links retain per-row hit targets, keyboard activation, accessibility information,
+Links retain per-row visual hit ranges, keyboard activation, accessibility information,
 a hover/focus underline, and a Copy link address context action. Application
 link hooks still handle section and local-file navigation. Linked images are
 clickable. Native math metrics provide width, height, and baseline reservation

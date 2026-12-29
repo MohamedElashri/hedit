@@ -347,6 +347,7 @@ impl LayoutCache {
             theme,
             runs.as_deref().map(Vec::as_slice),
         );
+        job.text_direction = base.direction();
         if let Some(colors) = &semantic {
             colors.apply(&mut job, theme);
         }

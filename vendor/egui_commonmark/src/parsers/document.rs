@@ -4,11 +4,12 @@
 //! block owns its geometry, margins and overflow; source spans remain intact.
 use std::ops::Range;
 
+use egui::epaint::text::TextDirection;
 use egui::{Align, Color32, Layout, Rect, Sense, Stroke, TextStyle, Ui};
 use egui_commonmark_backend::{misc::CommonMarkOptions, CommonMarkCache};
 use pulldown_cmark::{Event, Tag, TagEnd};
 
-use super::inline::{CheckboxClickEvent, InlineRenderer};
+use super::inline::{prose_job, CheckboxClickEvent, InlineRenderer};
 
 pub(crate) type Events = [(Event<'static>, Range<usize>)];
 
@@ -21,6 +22,7 @@ struct Node {
     events: Range<usize>,
     children: Vec<Node>,
     opaque: bool,
+    rtl: Option<bool>,
 }
 
 impl Document {
@@ -65,10 +67,18 @@ fn parse(events: &Events, cursor: &mut usize, end: Option<TagEnd>, depth: usize)
         } else {
             Vec::new()
         };
+        let rtl = match event {
+            Event::Text(text) | Event::Code(text) => TextDirection::first_strong_is_rtl(text),
+            Event::Start(
+                Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Image { .. } | Tag::MetadataBlock(_),
+            ) => None,
+            _ => children.iter().find_map(|node| node.rtl),
+        };
         nodes.push(Node {
             events: start..*cursor,
             children,
             opaque,
+            rtl,
         });
     }
     nodes
@@ -344,6 +354,7 @@ impl<'a, 'f> Renderer<'a, 'f> {
             Event::Start(Tag::BlockQuote(_)) => {
                 let marker = ui.painter().add(egui::Shape::Noop);
                 let width = ui.available_width();
+                let rtl = node.rtl.unwrap_or(false);
                 let alert_marker: String = node
                     .children
                     .first()
@@ -372,8 +383,8 @@ impl<'a, 'f> Renderer<'a, 'f> {
                 });
                 let response = egui::Frame::new()
                     .inner_margin(egui::Margin {
-                        left: (15.0 * scale) as i8,
-                        right: (16.0 * scale) as i8,
+                        left: (if rtl { 16.0 } else { 15.0 } * scale) as i8,
+                        right: (if rtl { 15.0 } else { 16.0 } * scale) as i8,
                         top: 0,
                         bottom: 0,
                     })
@@ -390,7 +401,7 @@ impl<'a, 'f> Renderer<'a, 'f> {
                             {
                                 title = title.family(font.family.clone());
                             }
-                            ui.label(title);
+                            ui.label(prose_job(ui, title));
                             if let Some(first) = node.children.first() {
                                 let events = inner(self.events, first);
                                 let skip = events
@@ -421,9 +432,15 @@ impl<'a, 'f> Renderer<'a, 'f> {
                         }
                     })
                     .response;
+                let rule_width = 5.0 * scale;
+                let x = if rtl {
+                    response.rect.right() - rule_width
+                } else {
+                    response.rect.left()
+                };
                 let rect = Rect::from_min_size(
-                    response.rect.min,
-                    egui::vec2(5.0 * scale, response.rect.height()),
+                    egui::pos2(x, response.rect.top()),
+                    egui::vec2(rule_width, response.rect.height()),
                 );
                 ui.painter().set(
                     marker,
@@ -441,11 +458,16 @@ impl<'a, 'f> Renderer<'a, 'f> {
             Event::Start(Tag::List(start)) => self.list(ui, node, *start, depth),
             Event::Start(Tag::Table(alignments)) => self.table(ui, node, alignments),
             Event::Start(Tag::FootnoteDefinition(label)) => {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0 * scale;
-                    ui.label(egui::RichText::new(format!("{label}.")).small().strong());
-                    ui.vertical(|ui| self.blocks(ui, &node.children, false, depth));
-                });
+                ui.allocate_ui_with_layout(
+                    ui.available_size_before_wrap(),
+                    block_row(node.rtl.unwrap_or(false)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0 * scale;
+                        let label = egui::RichText::new(format!("{label}.")).small().strong();
+                        ui.label(prose_job(ui, label));
+                        ui.vertical(|ui| self.blocks(ui, &node.children, false, depth));
+                    },
+                );
             }
             Event::Start(Tag::MetadataBlock(_)) => {}
             Event::Start(Tag::HtmlBlock) => {
@@ -534,13 +556,22 @@ impl<'a, 'f> Renderer<'a, 'f> {
             }
             self.mark(ui, item, None);
             let width = ui.available_width();
-            ui.horizontal_top(|ui| {
+            let rtl = item.rtl.or(node.rtl).unwrap_or(false);
+            ui.allocate_ui_with_layout(ui.available_size_before_wrap(), block_row(rtl), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(indent, body * 1.6), Sense::hover());
+                let marker_x = if rtl {
+                    rect.left() + body * 0.5
+                } else {
+                    rect.right() - body * 0.5
+                };
                 if let Some((checked, span)) = task {
                     let task_rect = Rect::from_center_size(
-                        egui::pos2(rect.right() - body * 0.7, rect.center().y),
+                        egui::pos2(
+                            marker_x + (if rtl { 0.2 } else { -0.2 }) * body,
+                            rect.center().y,
+                        ),
                         egui::vec2(body * 1.6, body * 1.6),
                     );
                     ui.scope_builder(egui::UiBuilder::new().max_rect(task_rect), |ui| {
@@ -549,14 +580,18 @@ impl<'a, 'f> Renderer<'a, 'f> {
                     });
                 } else if let Some(start) = start {
                     ui.painter().text(
-                        egui::pos2(rect.right() - body * 0.5, rect.top()),
-                        egui::Align2::RIGHT_TOP,
+                        egui::pos2(marker_x, rect.top()),
+                        if rtl {
+                            egui::Align2::LEFT_TOP
+                        } else {
+                            egui::Align2::RIGHT_TOP
+                        },
                         format!("{}.", start.saturating_add(index as u64)),
                         TextStyle::Body.resolve(ui.style()),
                         ui.visuals().text_color(),
                     );
                 } else {
-                    let center = egui::pos2(rect.right() - body * 0.5, rect.top() + body * 0.7);
+                    let center = egui::pos2(marker_x, rect.top() + body * 0.7);
                     if depth % 2 == 0 {
                         ui.painter()
                             .circle_filled(center, body * 0.11, ui.visuals().text_color());
@@ -661,12 +696,15 @@ impl<'a, 'f> Renderer<'a, 'f> {
                                                 if let Some(cell) = row.children.get(column) {
                                                     let align = match alignments[column] {
                                                         pulldown_cmark::Alignment::Center => {
-                                                            Align::Center
+                                                            Some(Align::Center)
                                                         }
                                                         pulldown_cmark::Alignment::Right => {
-                                                            Align::RIGHT
+                                                            Some(Align::RIGHT)
                                                         }
-                                                        _ => Align::LEFT,
+                                                        pulldown_cmark::Alignment::Left => {
+                                                            Some(Align::LEFT)
+                                                        }
+                                                        pulldown_cmark::Alignment::None => None,
                                                     };
                                                     self.inline.render_inline(
                                                         ui,
@@ -675,7 +713,7 @@ impl<'a, 'f> Renderer<'a, 'f> {
                                                         inner(self.events, cell),
                                                         None,
                                                         row_index == 0,
-                                                        Some(align),
+                                                        align,
                                                     );
                                                 }
                                             });
@@ -699,6 +737,14 @@ impl<'a, 'f> Renderer<'a, 'f> {
                     }
                 }
             });
+    }
+}
+
+fn block_row(rtl: bool) -> Layout {
+    if rtl {
+        Layout::right_to_left(Align::Min)
+    } else {
+        Layout::left_to_right(Align::Min)
     }
 }
 

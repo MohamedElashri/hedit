@@ -1,5 +1,6 @@
 //! Everything related to text, fonts, text layout, cursors etc.
 
+mod bidi;
 pub mod cursor;
 mod cursor_index;
 mod face_store;

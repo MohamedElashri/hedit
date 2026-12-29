@@ -1,4 +1,10 @@
-use epaint::{Galley, text::CharIndex, text::cursor::CCursor};
+use epaint::{
+    Galley,
+    text::{
+        CharIndex,
+        cursor::{CCursor, LayoutCursor},
+    },
+};
 
 use crate::{Event, Id, Key, Modifiers, os::OperatingSystem};
 
@@ -125,11 +131,11 @@ impl CCursorRange {
             }
 
             Key::ArrowLeft | Key::ArrowRight if modifiers.is_none() && !self.is_empty() => {
-                if key == Key::ArrowLeft {
-                    *self = Self::one(self.sorted_cursors()[0]);
-                } else {
-                    *self = Self::one(self.sorted_cursors()[1]);
-                }
+                *self = Self::one(horizontal_selection_edge(
+                    galley,
+                    self.sorted_cursors(),
+                    key == Key::ArrowRight,
+                ));
                 true
             }
 
@@ -227,26 +233,24 @@ fn ccursor_from_accesskit_text_position(
     galley: &Galley,
     position: &accesskit::TextPosition,
 ) -> Option<CCursor> {
-    use super::accesskit_text::MAX_CHARS_PER_TEXT_RUN;
+    use super::accesskit_text::text_run_ranges;
 
     let mut total_length = 0usize;
     for (i, row) in galley.rows.iter().enumerate() {
         let row_chars = row.glyphs.len() + (row.ends_with_newline as usize);
-        let num_chunks = if row_chars == 0 {
-            1
-        } else {
-            row_chars.div_ceil(MAX_CHARS_PER_TEXT_RUN)
-        };
-
-        for chunk_idx in 0..num_chunks {
+        for (chunk_idx, (range, _)) in text_run_ranges(row).enumerate() {
             let run_id = id.with(i).with(chunk_idx);
             if run_id.accesskit_id() == position.node {
-                let column = chunk_idx * MAX_CHARS_PER_TEXT_RUN + position.character_index;
+                if position.character_index > range.len() {
+                    return None;
+                }
+                let column = range.start + position.character_index;
                 return Some(CCursor {
                     index: CharIndex(total_length + column),
                     prefer_next_row: !(column == row.glyphs.len()
                         && !row.ends_with_newline
                         && (i + 1) < galley.rows.len()),
+                    prefer_next_character: false,
                 });
             }
         }
@@ -257,6 +261,79 @@ fn ccursor_from_accesskit_text_position(
 }
 
 // ----------------------------------------------------------------------------
+
+fn horizontal_selection_edge(galley: &Galley, sorted: [CCursor; 2], right: bool) -> CCursor {
+    let [start, end] = sorted.map(|cursor| galley.layout_from_cursor(cursor));
+    if start.row == end.row
+        && let Some(row) = galley.rows.get(start.row)
+        && row.bidi().is_some()
+        && galley.pos_from_cursor(sorted[0]).left() > galley.pos_from_cursor(sorted[1]).left()
+    {
+        return sorted[usize::from(!right)];
+    }
+    sorted[usize::from(right)]
+}
+
+fn visual_caret_step(galley: &Galley, cursor: &CCursor, right: bool) -> Option<CCursor> {
+    let layout = galley.layout_from_cursor(*cursor);
+    let row = galley.rows.get(layout.row)?;
+    let bidi = row.bidi()?;
+    let here = galley.pos_from_cursor(*cursor).left() - row.pos.x;
+    let nearest = (0..=row.glyphs.len())
+        .filter(|&column| row.is_cluster_boundary(column))
+        .map(CharIndex)
+        .flat_map(|column| {
+            let split = row.split_caret_x(column).map(|x| (column, true, x));
+            core::iter::once((column, false, row.x_offset(column))).chain(split)
+        })
+        .filter_map(|(column, next_character, x)| {
+            let delta = x - here;
+            let distance = if right { delta } else { -delta };
+            if distance <= 0.1 {
+                return None;
+            }
+            // At a shared screen edge, prefer the character on the side the caret came from.
+            let from_left = if column == CharIndex::ZERO || next_character {
+                bidi.rtl.get(column.0) == Some(&true)
+            } else {
+                !bidi.rtl[column.0 - 1]
+            };
+            let tie = (column == layout.column, from_left != right);
+            Some((column, next_character, distance, tie))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2).then(a.3.cmp(&b.3)));
+
+    if let Some((column, next_character, ..)) = nearest {
+        let mut next = galley.cursor_from_layout(LayoutCursor {
+            row: layout.row,
+            column,
+        });
+        next.prefer_next_character = next_character;
+        return Some(next);
+    }
+
+    let forward = right != bidi.base_rtl;
+    let adjacent = if forward {
+        layout.row.checked_add(1)
+    } else {
+        layout.row.checked_sub(1)
+    };
+    Some(
+        adjacent
+            .and_then(|row| {
+                let adjacent = galley.rows.get(row)?;
+                Some(galley.cursor_from_layout(LayoutCursor {
+                    row,
+                    column: if forward {
+                        CharIndex::ZERO
+                    } else {
+                        adjacent.char_count_excluding_newline()
+                    },
+                }))
+            })
+            .unwrap_or(*cursor),
+    )
+}
 
 /// Move a text cursor based on keyboard
 fn move_single_cursor(
@@ -287,7 +364,11 @@ fn move_single_cursor(
                     } else if modifiers.mac_cmd {
                         (galley.cursor_begin_of_row(cursor), None)
                     } else {
-                        (galley.cursor_left_one_character(cursor), None)
+                        (
+                            visual_caret_step(galley, cursor, false)
+                                .unwrap_or_else(|| galley.cursor_left_one_character(cursor)),
+                            None,
+                        )
                     }
                 }
                 Key::ArrowRight => {
@@ -297,7 +378,11 @@ fn move_single_cursor(
                     } else if modifiers.mac_cmd {
                         (galley.cursor_end_of_row(cursor), None)
                     } else {
-                        (galley.cursor_right_one_character(cursor), None)
+                        (
+                            visual_caret_step(galley, cursor, true)
+                                .unwrap_or_else(|| galley.cursor_right_one_character(cursor)),
+                            None,
+                        )
                     }
                 }
                 Key::ArrowUp => {

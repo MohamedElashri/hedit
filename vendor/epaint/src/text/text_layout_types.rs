@@ -11,6 +11,45 @@ use emath::{Align, GuiRounding as _, NumExt as _, OrderedFloat, Pos2, Rect, Vec2
 pub use font_types::Tag;
 use smallvec::SmallVec;
 
+/// Base direction of a paragraph. Both modes shape embedded RTL runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub enum TextDirection {
+    /// Keep code and interface labels left to right overall.
+    #[default]
+    LeftToRight,
+    /// Use the paragraph's first strong character to determine direction.
+    Auto,
+}
+
+impl TextDirection {
+    pub(crate) fn level(self) -> Option<unicode_bidi::Level> {
+        (self == Self::LeftToRight).then_some(unicode_bidi::Level::ltr())
+    }
+
+    /// Whether this text begins with a right-to-left paragraph.
+    pub fn is_rtl(self, text: &str) -> bool {
+        self == Self::Auto && Self::first_strong_is_rtl(text) == Some(true)
+    }
+
+    /// Direction of the first strong character outside a directional isolate.
+    pub fn first_strong_is_rtl(text: &str) -> Option<bool> {
+        use unicode_bidi::BidiClass::*;
+        let mut depth = 0usize;
+        for chr in text.chars() {
+            match unicode_bidi::bidi_class(chr) {
+                FSI | LRI | RLI => depth += 1,
+                PDI => depth = depth.saturating_sub(1),
+                B => break,
+                L if depth == 0 => return Some(false),
+                R | AL if depth == 0 => return Some(true),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 /// Describes the task of laying out text.
 ///
 /// This supports mixing different fonts, color and formats (underline etc).
@@ -81,6 +120,15 @@ pub struct LayoutJob {
     /// How to horizontally align the text (`Align::LEFT`, `Align::Center`, `Align::RIGHT`).
     pub halign: Align,
 
+    /// Base direction used to resolve directional runs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub text_direction: TextDirection,
+
+    /// At a finite wrap width, place naturally RTL prose at the right edge.
+    /// Explicit center or right alignment still takes precedence.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub align_rtl: bool,
+
     /// Justify text so that word-wrapped rows fill the whole [`TextWrapping::max_width`].
     pub justify: bool,
 
@@ -110,6 +158,8 @@ impl Default for LayoutJob {
             first_row_min_height: 0.0,
             break_on_newline: true,
             halign: Align::LEFT,
+            text_direction: TextDirection::default(),
+            align_rtl: false,
             justify: false,
             round_output_to_gui: true,
             center_text_in_line_height: true,
@@ -192,10 +242,12 @@ impl LayoutJob {
     /// `leading_space`, it is merged into that section instead of adding a new one.
     /// This keeps the section count down and lets text shaping (e.g. kerning) work
     /// across the appended text, since shaping is done per [`LayoutSection`].
+    /// Leading RTL marks also join a base in the previous section so the font
+    /// can position the whole cluster together.
     pub fn append(&mut self, text: &str, leading_space: f32, format: TextFormat) {
         let start = self.text.len();
         self.text += text;
-        let byte_range = ByteIndex(start)..ByteIndex(self.text.len());
+        let mut byte_range = ByteIndex(start)..ByteIndex(self.text.len());
 
         // Optimization: merge into the previous section if it has the same format
         // and this one adds no leading space.
@@ -205,6 +257,20 @@ impl LayoutJob {
         {
             last.byte_range.end = byte_range.end;
             return;
+        }
+
+        if leading_space == 0.0
+            && let Some(last) = self.sections.last_mut()
+            && !last.byte_range.is_empty()
+        {
+            let marks = super::bidi::attached_mark_bytes(&self.text[..start], text);
+            if marks != 0 {
+                byte_range.start.0 += marks;
+                last.byte_range.end = byte_range.start;
+                if byte_range.is_empty() {
+                    return;
+                }
+            }
         }
 
         self.sections.push(LayoutSection {
@@ -308,6 +374,8 @@ impl core::hash::Hash for LayoutJob {
             first_row_min_height,
             break_on_newline,
             halign,
+            text_direction,
+            align_rtl,
             justify,
             round_output_to_gui,
             center_text_in_line_height,
@@ -320,6 +388,8 @@ impl core::hash::Hash for LayoutJob {
         emath::OrderedFloat(*first_row_min_height).hash(state);
         break_on_newline.hash(state);
         halign.hash(state);
+        text_direction.hash(state);
+        align_rtl.hash(state);
         justify.hash(state);
         round_output_to_gui.hash(state);
         center_text_in_line_height.hash(state);
@@ -883,7 +953,11 @@ impl PlacedRow {
 
     /// Same as [`Self::rect`] but excluding the `LayoutSection::leading_space`.
     pub fn rect_without_leading_space(&self) -> Rect {
-        let x = self.pos.x + self.glyphs.first().map_or(0.0, |g| g.pos.x);
+        let first = self
+            .bidi()
+            .and_then(|bidi| bidi.visual.first())
+            .map_or_else(|| self.glyphs.first(), |&i| self.glyphs.get(i));
+        let x = self.pos.x + first.map_or(0.0, |g| g.pos.x);
         let right = self.pos.x + self.size.x;
         Rect::from_min_max(
             Pos2::new(x, self.pos.y),
@@ -913,12 +987,33 @@ pub struct Row {
     /// One for each `char`.
     pub glyphs: Vec<Glyph>,
 
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) bidi: Option<Box<RowBidi>>,
+
+    /// Additional outlines for clusters that expand into several glyphs.
+    /// Consumed when building the mesh.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) extra_glyphs: Vec<(usize, UvRect)>,
+
+    /// Logical ranges of RTL shaping clusters, needed through wrapping and elision.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) clusters: Vec<Range<usize>>,
+
     /// Logical size based on font heights etc.
     /// Includes leading and trailing whitespace.
     pub size: Vec2,
 
     /// Glyph geometry, possibly deferred for plain editor rows.
     pub visuals: RowVisuals,
+}
+
+/// Direction and screen order of logical glyphs in a bidirectional row.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct RowBidi {
+    pub rtl: Vec<bool>,
+    pub visual: Vec<usize>,
+    pub base_rtl: bool,
 }
 
 /// Bounds of consecutive glyph groups in a uniformly colored editor row.
@@ -1087,20 +1182,131 @@ impl Row {
     /// Closest char at the desired x coordinate in row-relative coordinates.
     /// Returns something in the range `[0, char_count_excluding_newline()]`.
     pub fn char_at(&self, desired_x: f32) -> CharIndex {
+        self.caret_at(desired_x).0
+    }
+
+    fn caret_at(&self, desired_x: f32) -> (CharIndex, bool) {
+        if let Some(bidi) = self.bidi() {
+            let mut last = (CharIndex::ZERO, false);
+            for &i in &bidi.visual {
+                let glyph = &self.glyphs[i];
+                if glyph.advance_width == 0.0 {
+                    continue;
+                }
+                let cluster = self.clusters.partition_point(|range| range.start < i);
+                let end = self
+                    .clusters
+                    .get(cluster)
+                    .filter(|range| range.start == i)
+                    .map_or(i + 1, |range| range.end);
+                let leading = (CharIndex(i), true);
+                let trailing = (CharIndex(end), false);
+                let (left, right) = if bidi.rtl[i] {
+                    (trailing, leading)
+                } else {
+                    (leading, trailing)
+                };
+                if desired_x < glyph.pos.x + glyph.advance_width * 0.5 {
+                    return left;
+                }
+                if desired_x < glyph.max_x() {
+                    return right;
+                }
+                last = right;
+            }
+            return last;
+        }
         for (i, glyph) in self.glyphs.iter().enumerate() {
             if desired_x < glyph.logical_rect().center().x {
-                return CharIndex(i);
+                return (CharIndex(i), false);
             }
         }
-        self.char_count_excluding_newline()
+        (self.char_count_excluding_newline(), false)
+    }
+
+    /// The other row-relative x of a caret at a boundary between bidi runs.
+    pub fn split_caret_x(&self, column: CharIndex) -> Option<f32> {
+        let bidi = self.bidi()?;
+        let i = column.0;
+        if i == 0 || i >= bidi.rtl.len() || bidi.rtl[i - 1] == bidi.rtl[i] {
+            return None;
+        }
+        let glyph = &self.glyphs[i];
+        let x = if bidi.rtl[i] {
+            glyph.max_x()
+        } else {
+            glyph.pos.x
+        };
+        ((x - self.x_offset(column)).abs() > 0.1).then_some(x)
     }
 
     pub fn x_offset(&self, column: CharIndex) -> f32 {
+        if let Some(bidi) = self.bidi() {
+            return match column.0.min(self.glyphs.len()) {
+                0 => self.glyphs.first().map_or(0.0, |glyph| {
+                    glyph.pos.x
+                        + if bidi.rtl[0] {
+                            glyph.advance_width
+                        } else {
+                            0.0
+                        }
+                }),
+                column => {
+                    let glyph = &self.glyphs[column - 1];
+                    glyph.pos.x
+                        + if bidi.rtl[column - 1] {
+                            0.0
+                        } else {
+                            glyph.advance_width
+                        }
+                }
+            };
+        }
         if let Some(glyph) = self.glyphs.get(column.0) {
             glyph.pos.x
         } else {
             self.size.x
         }
+    }
+
+    pub fn bidi(&self) -> Option<&RowBidi> {
+        self.bidi.as_deref()
+    }
+
+    /// True if this logical offset is outside the interior of a shaped cluster.
+    pub fn is_cluster_boundary(&self, column: usize) -> bool {
+        let next = self.clusters.partition_point(|range| range.end <= column);
+        self.clusters
+            .get(next)
+            .is_none_or(|range| column <= range.start)
+    }
+
+    /// Row-relative visual spans for a logical range of characters.
+    pub fn visual_spans(&self, start: usize, end: usize) -> Vec<Range<f32>> {
+        let start = start.min(self.glyphs.len());
+        let end = end.clamp(start, self.glyphs.len());
+        let Some(bidi) = self.bidi() else {
+            return vec![self.x_offset(CharIndex(start))..self.x_offset(CharIndex(end))];
+        };
+        let mut spans: Vec<Range<f32>> = Vec::new();
+        for &i in &bidi.visual {
+            if !(start..end).contains(&i) {
+                continue;
+            }
+            let glyph = &self.glyphs[i];
+            if glyph.advance_width <= 0.0 {
+                continue;
+            }
+            if let Some(last) = spans
+                .last_mut()
+                .filter(|last| glyph.pos.x <= last.end + 0.5)
+            {
+                last.end = last.end.max(glyph.max_x());
+            } else {
+                spans.push(glyph.pos.x..glyph.max_x());
+            }
+        }
+        spans
     }
 
     #[inline]
@@ -1295,7 +1501,30 @@ impl Galley {
 
     /// Returns a 0-width Rect.
     pub fn pos_from_cursor(&self, cursor: CCursor) -> Rect {
-        self.pos_from_layout_cursor(&self.layout_from_cursor(cursor))
+        let layout = self.layout_from_cursor(cursor);
+        let mut rect = self.pos_from_layout_cursor(&layout);
+        if cursor.prefer_next_character
+            && let Some(row) = self.rows.get(layout.row)
+            && let Some(x) = row.split_caret_x(layout.column)
+        {
+            rect.min.x = row.pos.x + x;
+            rect.max.x = rect.min.x;
+        }
+        rect
+    }
+
+    /// Caret nearest `x` in galley coordinates on the given visual row.
+    pub fn cursor_at_row_x(&self, row: usize, x: f32) -> CCursor {
+        let placed = &self.rows[row];
+        let x = x - placed.pos.x;
+        let (column, next_character) = if placed.bidi().is_some() {
+            placed.caret_at(x)
+        } else {
+            (CharIndex(self.column_at(row, x)), false)
+        };
+        let mut cursor = self.cursor_from_layout(LayoutCursor { row, column });
+        cursor.prefer_next_character = next_character && placed.split_caret_x(column).is_some();
+        cursor
     }
 
     /// Cursor at the given position within the galley.
@@ -1320,14 +1549,7 @@ impl Galley {
             return self.end();
         }
 
-        let hit = |i: usize| {
-            let row = &self.rows[i];
-            let column = self.column_at(i, pos.x - row.pos.x);
-            CCursor {
-                index: CharIndex(self.row_start(i) + column),
-                prefer_next_row: column < row.glyphs.len(),
-            }
-        };
+        let hit = |i| self.cursor_at_row_x(i, pos.x);
         if self.cursor_index().disjoint && pos.y.is_finite() && !self.rows.is_empty() {
             let next = self.rows.partition_point(|row| row.max_y() < pos.y);
             let earliest_at_end = |row: usize| {
@@ -1379,6 +1601,7 @@ impl Galley {
         CCursor {
             index: CharIndex(self.cursor_index().end.start),
             prefer_next_row: !self.rows.is_empty(),
+            prefer_next_character: false,
         }
     }
 }
@@ -1427,6 +1650,7 @@ impl Galley {
         CCursor {
             index: CharIndex(self.row_start(layout_cursor.row)) + layout_cursor.column.min(count),
             prefer_next_row: layout_cursor.column < count,
+            prefer_next_character: false,
         }
     }
 }
@@ -1441,6 +1665,7 @@ impl Galley {
             CCursor {
                 index: cursor.index - 1,
                 prefer_next_row: true, // default to this when navigating. It is more often useful to put cursor at the beginning of a row than at the end.
+                prefer_next_character: false,
             }
         }
     }
@@ -1449,11 +1674,16 @@ impl Galley {
         CCursor {
             index: (cursor.index + 1).min(self.end().index),
             prefer_next_row: true, // default to this when navigating. It is more often useful to put cursor at the beginning of a row than at the end.
+            prefer_next_character: false,
         }
     }
 
     pub fn clamp_cursor(&self, cursor: &CCursor) -> CCursor {
-        self.cursor_from_layout(self.layout_from_cursor(*cursor))
+        let layout = self.layout_from_cursor(*cursor);
+        let mut clamped = self.cursor_from_layout(layout);
+        clamped.prefer_next_character =
+            clamped.index == cursor.index && cursor.prefer_next_character;
+        clamped
     }
 
     pub fn cursor_up_one_row(
@@ -1462,22 +1692,13 @@ impl Galley {
         h_pos: Option<f32>,
     ) -> (CCursor, Option<f32>) {
         let layout_cursor = self.layout_from_cursor(*cursor);
-        let h_pos = h_pos.unwrap_or_else(|| self.pos_from_layout_cursor(&layout_cursor).center().x);
+        let h_pos = h_pos.unwrap_or_else(|| self.pos_from_cursor(*cursor).center().x);
         if layout_cursor.row == 0 {
             (CCursor::default(), None)
         } else {
             let new_row = layout_cursor.row - 1;
 
-            let new_layout_cursor = {
-                // keep same X coord
-                // char_at is Row-relative, so subtract the row's position
-                let column = CharIndex(self.column_at(new_row, h_pos - self.rows[new_row].pos.x));
-                LayoutCursor {
-                    row: new_row,
-                    column,
-                }
-            };
-            (self.cursor_from_layout(new_layout_cursor), Some(h_pos))
+            (self.cursor_at_row_x(new_row, h_pos), Some(h_pos))
         }
     }
 
@@ -1487,21 +1708,11 @@ impl Galley {
         h_pos: Option<f32>,
     ) -> (CCursor, Option<f32>) {
         let layout_cursor = self.layout_from_cursor(*cursor);
-        let h_pos = h_pos.unwrap_or_else(|| self.pos_from_layout_cursor(&layout_cursor).center().x);
+        let h_pos = h_pos.unwrap_or_else(|| self.pos_from_cursor(*cursor).center().x);
         if layout_cursor.row + 1 < self.rows.len() {
             let new_row = layout_cursor.row + 1;
 
-            let new_layout_cursor = {
-                // keep same X coord
-                // char_at is Row-relative, so subtract the row's position
-                let column = CharIndex(self.column_at(new_row, h_pos - self.rows[new_row].pos.x));
-                LayoutCursor {
-                    row: new_row,
-                    column,
-                }
-            };
-
-            (self.cursor_from_layout(new_layout_cursor), Some(h_pos))
+            (self.cursor_at_row_x(new_row, h_pos), Some(h_pos))
         } else {
             (self.end(), None)
         }

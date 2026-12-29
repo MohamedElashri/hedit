@@ -1,7 +1,8 @@
 //! Continuous inline text, native selection and media inside a document block.
 use crate::{CommonMarkCache, CommonMarkOptions};
+use egui::epaint::text::TextDirection;
 use egui::{TextStyle, Ui};
-use egui_commonmark_backend::elements::{footnote_start, ImmutableCheckbox};
+use egui_commonmark_backend::elements::ImmutableCheckbox;
 use egui_commonmark_backend::misc::{Image, Link, Style};
 use pulldown_cmark::CowStr;
 use std::ops::Range;
@@ -72,17 +73,17 @@ fn reader_font<'a>(style: &Style, ui: &'a Ui) -> Option<&'a egui::FontId> {
     ui.style().text_styles.get(&TextStyle::Name(name.into()))
 }
 
+fn footnote_text(note: &str) -> egui::RichText {
+    egui::RichText::new(note).small_raised().strong()
+}
+
 /// Code's shorter, baseline-adjusted box must not tighten code-only wrapped
 /// lines. Pad the laid-out rows without changing source text or font metrics.
 fn pad_inline_rows(galley: &mut std::sync::Arc<egui::Galley>, height: f32) -> bool {
     let pixels_per_point = galley.pixels_per_point;
     let snap = |value: f32| (value * pixels_per_point).round() / pixels_per_point;
     let height = snap(height);
-    if !galley
-        .rows
-        .iter()
-        .any(|row| row.size.y < height - 0.5)
-    {
+    if !galley.rows.iter().any(|row| row.size.y < height - 0.5) {
         return false;
     }
     let galley = std::sync::Arc::make_mut(galley);
@@ -136,6 +137,7 @@ struct InlineFlow {
     links: Vec<(Range<usize>, String)>,
     link_start: Option<usize>,
     alignment: Option<egui::Align>,
+    align_rtl: bool,
 }
 
 pub(crate) struct CheckboxClickEvent {
@@ -223,12 +225,12 @@ impl<'f> InlineRenderer<'f> {
             matches!(
                 e,
                 pulldown_cmark::Event::InlineMath(_)
-                    | pulldown_cmark::Event::FootnoteReference(_)
                     | pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. })
             )
         });
         self.flow = Some(InlineFlow {
             alignment: alignment.filter(|_| text_only),
+            align_rtl: text_only && alignment.is_none(),
             ..Default::default()
         });
         let body = TextStyle::Body.resolve(ui.style()).size;
@@ -360,7 +362,8 @@ impl<'f> InlineRenderer<'f> {
                 }
                 pulldown_cmark::Event::Text(text)
                 | pulldown_cmark::Event::Code(text)
-                | pulldown_cmark::Event::InlineMath(text) => text.as_ref(),
+                | pulldown_cmark::Event::InlineMath(text)
+                | pulldown_cmark::Event::FootnoteReference(text) => text.as_ref(),
                 pulldown_cmark::Event::SoftBreak => " ",
                 _ => continue,
             };
@@ -368,20 +371,22 @@ impl<'f> InlineRenderer<'f> {
                 event,
                 pulldown_cmark::Event::Code(_) | pulldown_cmark::Event::InlineMath(_)
             );
-            rich_text(&style, ui, value, None).append_to(
+            let formatted = |value| {
+                if matches!(event, pulldown_cmark::Event::FootnoteReference(_)) {
+                    footnote_text(value)
+                } else {
+                    rich_text(&style, ui, value, None)
+                }
+            };
+            formatted(value).append_to(
                 &mut job,
                 ui.style(),
                 egui::FontSelection::Default,
                 egui::Align::Center,
             );
             for value in value.split_whitespace() {
-                let galley = egui::WidgetText::from(rich_text(&style, ui, value, None))
-                    .into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Extend),
-                        f32::INFINITY,
-                        egui::FontSelection::Default,
-                    );
+                let job = prose_job(ui, formatted(value));
+                let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
                 word = word.max(galley.size().x);
             }
             style.code = false;
@@ -399,6 +404,7 @@ impl<'f> InlineRenderer<'f> {
         }
         let mut flow = std::mem::take(slot);
         slot.alignment = flow.alignment;
+        slot.align_rtl = flow.align_rtl;
         if let (Some(start), Some(link)) = (flow.link_start.take(), self.link.as_ref()) {
             flow.links
                 .push((start..flow.job.text.len(), link.destination.clone()));
@@ -409,6 +415,8 @@ impl<'f> InlineRenderer<'f> {
         flow.job.first_row_min_height = ui.cursor().height();
         flow.job.center_text_in_line_height = false;
         flow.job.halign = flow.alignment.unwrap_or(egui::Align::LEFT);
+        flow.job.text_direction = TextDirection::Auto;
+        flow.job.align_rtl = flow.align_rtl;
         flow.job.justify = false;
         if let Some(first) = flow.job.sections.first_mut() {
             first.leading_space = width - ui.available_size_before_wrap().x;
@@ -460,16 +468,20 @@ impl<'f> InlineRenderer<'f> {
             let mut character = 0;
             let mut byte = 0;
             for (row_index, row) in galley.rows.iter().enumerate() {
-                let mut rect = egui::Rect::NOTHING;
+                let first = start.saturating_sub(character).min(row.glyphs.len());
+                let last = end.saturating_sub(character).min(row.glyphs.len());
+                let row_origin = pos + row.pos.to_vec2();
+                let mut bounds = egui::Rect::NOTHING;
                 let mut baseline = 0.0_f32;
                 let mut size = 0.0_f32;
-                for glyph in &row.glyphs {
-                    if (start..end).contains(&character) {
-                        let row_origin = pos + row.pos.to_vec2();
-                        rect = rect.union(glyph.logical_rect().translate(row_origin.to_vec2()));
+                for (i, glyph) in row.glyphs.iter().enumerate() {
+                    if (first..last).contains(&i) {
+                        bounds = bounds.union(glyph.logical_rect().translate(row_origin.to_vec2()));
                         baseline = baseline.max(row_origin.y + glyph.pos.y);
                         size = size.max(
-                            galley.job.format_at_byte(egui::epaint::text::ByteIndex(byte))
+                            galley
+                                .job
+                                .format_at_byte(egui::epaint::text::ByteIndex(byte))
                                 .font_id
                                 .size,
                         );
@@ -481,48 +493,51 @@ impl<'f> InlineRenderer<'f> {
                     character += 1;
                     byte += 1;
                 }
-                if !rect.is_positive() {
+                if !bounds.is_positive() {
                     continue;
                 }
-                let response = ui
-                    .interact(
-                        rect,
-                        ui.scope_id().with(("reader-link", serial, link, row_index)),
-                        egui::Sense::click(),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(&target);
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), label)
-                });
-                if response.hovered() || response.has_focus() {
-                    let y = baseline + (size * 0.1).max(1.0);
-                    ui.painter().line_segment(
-                        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-                        egui::Stroke::new(1.0_f32, ui.visuals().hyperlink_color),
+                for (index, span) in row.visual_spans(first, last).into_iter().enumerate() {
+                    let rect = egui::Rect::from_min_max(
+                        egui::pos2(row_origin.x + span.start, bounds.top()),
+                        egui::pos2(row_origin.x + span.end, bounds.bottom()),
                     );
-                }
-                if response.has_focus() {
-                    ui.painter().rect_stroke(
-                        rect.expand(1.0),
-                        1,
-                        egui::Stroke::new(1.0_f32, ui.visuals().hyperlink_color),
-                        egui::StrokeKind::Outside,
-                    );
-                }
-                response.context_menu(|ui| {
-                    if ui.button("Copy link address").clicked() {
-                        ui.ctx().copy_text(target.clone());
-                        ui.close();
+                    let response = ui
+                        .interact(
+                            rect,
+                            ui.scope_id()
+                                .with(("reader-link", serial, link, row_index, index)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(&target);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), label)
+                    });
+                    if response.hovered() || response.has_focus() {
+                        let y = baseline + (size * 0.1).max(1.0);
+                        ui.painter().line_segment(
+                            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                            egui::Stroke::new(1.0_f32, ui.visuals().hyperlink_color),
+                        );
                     }
-                });
-                let keyboard =
-                    response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if response.clicked() || response.middle_clicked() || keyboard {
-                    if cache.link_hooks().contains_key(&target) {
-                        cache.link_hooks_mut().insert(target.clone(), true);
-                    } else {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(&target));
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(
+                            rect.expand(1.0),
+                            1,
+                            egui::Stroke::new(1.0_f32, ui.visuals().hyperlink_color),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("Copy link address").clicked() {
+                            ui.ctx().copy_text(target.clone());
+                            ui.close();
+                        }
+                    });
+                    let keyboard =
+                        response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if response.clicked() || response.middle_clicked() || keyboard {
+                        activate(ui, cache, &target);
                     }
                 }
             }
@@ -610,8 +625,7 @@ impl<'f> InlineRenderer<'f> {
                 }
             }
             pulldown_cmark::Event::FootnoteReference(footnote) => {
-                self.flush_inline(ui, cache);
-                footnote_start(ui, &footnote);
+                self.append_inline(ui, footnote_text(&footnote));
             }
             pulldown_cmark::Event::SoftBreak => {
                 if self.flow.is_some() {
@@ -651,7 +665,13 @@ impl<'f> InlineRenderer<'f> {
     }
 
     fn event_text(&mut self, text: CowStr, ui: &mut Ui) {
-        let mut rich_text = rich_text(&self.text_style, ui, &text, self.paragraph_height);
+        self.append_inline(
+            ui,
+            rich_text(&self.text_style, ui, &text, self.paragraph_height),
+        );
+    }
+
+    fn append_inline(&mut self, ui: &mut Ui, mut rich_text: egui::RichText) {
         if let Some(image) = &mut self.image {
             image.alt_text.push(rich_text);
         } else if let Some(flow) = &mut self.flow {
@@ -751,7 +771,7 @@ impl<'f> InlineRenderer<'f> {
                     if options.show_alt_text_on_hover && !image.alt_text.is_empty() {
                         response.on_hover_ui_at_pointer(|ui| {
                             for alt in image.alt_text {
-                                ui.label(alt);
+                                ui.label(prose_job(ui, alt));
                             }
                         });
                     }
@@ -797,7 +817,21 @@ fn measured_run(ui: &Ui, job: &mut egui::text::LayoutJob) -> f32 {
     if job.text.is_empty() {
         return 0.0;
     }
-    ui.fonts_mut(|fonts| fonts.layout_job(std::mem::take(job)))
-        .size()
-        .x
+    let mut job = std::mem::take(job);
+    job.text_direction = TextDirection::Auto;
+    ui.fonts_mut(|fonts| fonts.layout_job(job)).size().x
+}
+
+pub(super) fn prose_job(ui: &Ui, text: egui::RichText) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        text_direction: TextDirection::Auto,
+        ..Default::default()
+    };
+    text.append_to(
+        &mut job,
+        ui.style(),
+        egui::FontSelection::Default,
+        ui.text_valign(),
+    );
+    job
 }

@@ -10,6 +10,13 @@
 - Sync with the configured upstream branch using Git's pull settings, including when its branch name differs from the local branch.
 - Offer Discard Changes for untracked files and move confirmed removals to Trash or keep a backup.
 
+### Fixed
+
+- Shape Arabic consistently in Markdown Source, Split, Preview, and editor controls, keeping tashkeel attached and mixed-direction text readable.
+- Preserve Arabic marks across formatting and order Arabic-Indic digit groups around punctuation. Keep Markdown footnote references in the paragraph and prevent Arabic text from overlapping inline media.
+- Keep the caret moving in the pressed arrow's direction at Arabic and Latin text boundaries.
+- Keep Find from scrolling the editor when the selected match is already visible.
+
 ## [0.9.6] - 2026-12-29
 
 ### Changed

@@ -292,9 +292,10 @@ pair. **Ctrl+M** jumps to the matching bracket.
 | Spell check | **F6** checks English prose and code comments or strings. Right-click for suggestions, dictionary additions, or Ignore. **Ctrl+F6** jumps to the next misspelling. Code-like words are skipped. |
 
 Arabic and Hebrew use visual caret movement. Save and Copy preserve logical
-text order. Prose follows the line's first strong character. Code stays
-left-to-right with Arabic words in reading order. Terminal RTL is configured
-separately.
+text order. Markdown source and Preview use the same text shaping, including
+Arabic vowel marks. Prose follows the paragraph's first strong character.
+Code uses a left-to-right base direction and keeps Arabic words in reading
+order. Terminal RTL is configured separately.
 
 ## Finding and navigating
 

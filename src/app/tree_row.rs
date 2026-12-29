@@ -82,11 +82,10 @@ pub(super) fn show_with_height(
             } else {
                 FileIcon::for_name(row.icon_name).paint(ui, icon_rect, icon_color);
             }
-            let name = hedit::bidi::display(row.name);
             let name = if row.symlink {
-                format!("{name} ↗")
+                format!("{} ↗", row.name)
             } else {
-                name.into_owned()
+                row.name.to_owned()
             };
             let mut badge_width = 0.0;
             if let Some((label, color)) = row.badge {

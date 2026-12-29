@@ -148,6 +148,7 @@ impl egui::TextBuffer for EditorText<'_, '_> {
         egui::text::CCursor {
             index: min.index,
             prefer_next_row: true,
+            prefer_next_character: false,
         }
     }
     fn delete_previous_char(&mut self, mut cursor: egui::text::CCursor) -> egui::text::CCursor {
@@ -187,7 +188,7 @@ impl egui::TextBuffer for EditorText<'_, '_> {
                 .nth(cutoff)
                 .map_or(text.len(), |(at, _)| at)
         };
-        cursor.index += self.insert_text(&text[..end], cursor.index);
+        *cursor += self.insert_text(&text[..end], cursor.index);
     }
 }
 

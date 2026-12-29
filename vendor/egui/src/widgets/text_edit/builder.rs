@@ -1663,6 +1663,7 @@ fn check_for_mutating_key_press(
             };
             let ccursor = CCursor {
                 prefer_next_row: true,
+                prefer_next_character: false,
                 ..ccursor
             };
             Some(CCursorRange::one(ccursor))

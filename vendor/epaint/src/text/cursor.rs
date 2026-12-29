@@ -16,6 +16,10 @@ pub struct CCursor {
     /// This is *almost* always what you want, *except* for when
     /// explicitly clicking the end of a row or pressing the end key.
     pub prefer_next_row: bool,
+
+    /// At a split bidirectional caret, place the primary caret next to the following character.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub prefer_next_character: bool,
 }
 
 impl CCursor {
@@ -30,6 +34,7 @@ impl CCursor {
         Self {
             index: index.into(),
             prefer_next_row: false,
+            prefer_next_character: false,
         }
     }
 
@@ -41,8 +46,7 @@ impl CCursor {
     }
 }
 
-/// Two `CCursor`s are considered equal if they refer to the same character boundary,
-/// even if one prefers the start of the next row.
+/// Two `CCursor`s are considered equal if they refer to the same logical character boundary.
 impl PartialEq for CCursor {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -57,6 +61,7 @@ impl core::ops::Add<usize> for CCursor {
         Self {
             index: self.index.saturating_add(rhs),
             prefer_next_row: self.prefer_next_row,
+            prefer_next_character: false,
         }
     }
 }
@@ -68,6 +73,7 @@ impl core::ops::Add<CharIndex> for CCursor {
         Self {
             index: self.index + rhs,
             prefer_next_row: self.prefer_next_row,
+            prefer_next_character: false,
         }
     }
 }
@@ -79,6 +85,7 @@ impl core::ops::Sub<usize> for CCursor {
         Self {
             index: self.index.saturating_sub(rhs),
             prefer_next_row: self.prefer_next_row,
+            prefer_next_character: false,
         }
     }
 }
@@ -90,6 +97,7 @@ impl core::ops::Sub<CharIndex> for CCursor {
         Self {
             index: self.index - rhs,
             prefer_next_row: self.prefer_next_row,
+            prefer_next_character: false,
         }
     }
 }
@@ -97,12 +105,14 @@ impl core::ops::Sub<CharIndex> for CCursor {
 impl core::ops::AddAssign<usize> for CCursor {
     fn add_assign(&mut self, rhs: usize) {
         self.index = self.index.saturating_add(rhs);
+        self.prefer_next_character = false;
     }
 }
 
 impl core::ops::SubAssign<usize> for CCursor {
     fn sub_assign(&mut self, rhs: usize) {
         self.index = self.index.saturating_sub(rhs);
+        self.prefer_next_character = false;
     }
 }
 
