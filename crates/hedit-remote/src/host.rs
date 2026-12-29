@@ -11,9 +11,10 @@ use std::{
         net::UnixStream,
     },
     path::{Component, Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
-const ENCODED_DOCUMENT_LIMIT: u64 = MAX_DOCUMENT as u64 * 4;
+pub(crate) const ENCODED_DOCUMENT_LIMIT: u64 = MAX_DOCUMENT as u64 * 4;
 
 fn components(path: &Path, absolute: bool) -> Result<Vec<OsString>> {
     if path.is_absolute() != absolute || path.as_os_str().as_bytes().len() > 4096 {
@@ -183,31 +184,120 @@ pub(crate) fn open_optional_source(root: &File, bytes: &[u8]) -> Result<Option<F
     }
     Ok(Some(file))
 }
-pub fn read_encoded(root: &File, bytes: &[u8]) -> Result<(String, String, bool, Vec<u8>)> {
-    use sha2::{Digest, Sha256};
-    let mut file = open_source(root, bytes)?;
+pub(crate) fn open_encoded(root: &File, bytes: &[u8]) -> Result<(File, std::fs::Metadata)> {
+    let file = open_source(root, bytes)?;
     let before = file.metadata().map_err(|_| Error::Storage)?;
-    let limit = ENCODED_DOCUMENT_LIMIT;
-    if before.len() > limit {
+    if before.len() > ENCODED_DOCUMENT_LIMIT {
         return Err(Error::Limit);
     }
-    let raw =
-        hedit_core::file_io::read_bounded(file.try_clone().map_err(|_| Error::Storage)?, limit)
-            .map_err(|_| Error::Storage)?;
+    Ok((file, before))
+}
+
+fn read_raw(file: &File) -> Result<Vec<u8>> {
+    hedit_core::file_io::read_bounded(
+        file.try_clone().map_err(|_| Error::Storage)?,
+        ENCODED_DOCUMENT_LIMIT,
+    )
+    .map_err(|_| Error::Storage)
+}
+
+fn verify_read(file: &mut File, before: &Metadata, raw: &[u8]) -> Result<()> {
     file.rewind().map_err(|_| Error::Storage)?;
-    let again =
-        hedit_core::file_io::read_bounded(file.try_clone().map_err(|_| Error::Storage)?, limit)
-            .map_err(|_| Error::Storage)?;
-    if stamp(&before) != stamp(&file.metadata().map_err(|_| Error::Storage)?) || raw != again {
+    let again = read_raw(file)?;
+    if stamp(before) != stamp(&file.metadata().map_err(|_| Error::Storage)?) || raw != again {
         return Err(Error::Conflict);
     }
-    let encoding = hedit_core::text_encoding::detect(&raw).to_string();
+    Ok(())
+}
+
+fn decode_source(raw: &[u8]) -> Result<(String, &'static str, bool)> {
+    let encoding = hedit_core::text_encoding::detect(raw);
     let (text, bom) =
-        hedit_core::text_encoding::decode(&raw, &encoding).map_err(|_| Error::Unsupported)?;
-    if text.len() > crate::protocol::MAX_DOCUMENT {
+        hedit_core::text_encoding::decode(raw, encoding).map_err(|_| Error::Unsupported)?;
+    if text.len() > MAX_DOCUMENT {
         return Err(Error::Limit);
     }
-    Ok((text, encoding, bom, Sha256::digest(&raw).to_vec()))
+    Ok((text, encoding, bom))
+}
+
+pub fn read_encoded(root: &File, bytes: &[u8]) -> Result<(String, String, bool, Vec<u8>)> {
+    use sha2::{Digest, Sha256};
+    let (mut file, before) = open_encoded(root, bytes)?;
+    let raw = read_raw(&file)?;
+    verify_read(&mut file, &before, &raw)?;
+    let (text, encoding, bom) = decode_source(&raw)?;
+    Ok((text, encoding.into(), bom, Sha256::digest(&raw).to_vec()))
+}
+
+fn local_search_stamp(file: &File) -> bool {
+    // Use a conservative allowlist. Network, virtual, and unknown filesystems
+    // retain the byte-for-byte verification even if their timestamps look old.
+    #[cfg(target_os = "linux")]
+    {
+        // ext2/3/4, XFS, btrfs, tmpfs.
+        sys::fstatfs(file).is_ok_and(|stat| {
+            matches!(
+                stat.f_type as u64,
+                0xef53 | 0x58465342 | 0x9123683e | 0x01021994
+            )
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        sys::fstatfs(file).is_ok_and(|stat| {
+            stat.f_fstypename
+                .iter()
+                .take_while(|&&byte| byte != 0)
+                .map(|&byte| byte as u8)
+                .eq(b"apfs".iter().copied())
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+fn old_search_stamp(before: &Metadata, started: SystemTime, finished: SystemTime) -> bool {
+    let Ok(seconds) = u64::try_from(before.ctime()) else {
+        return false;
+    };
+    let Ok(nanos) = u32::try_from(before.ctime_nsec()) else {
+        return false;
+    };
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::new(seconds, nanos))
+        .and_then(|changed| started.duration_since(changed).ok())
+        .is_some_and(|age| age >= Duration::from_secs(2))
+        && finished >= started
+}
+
+fn verify_search_path(root: &File, bytes: &[u8], file: &File, before: &Metadata) -> Result<()> {
+    let (_, current) = open_encoded(root, bytes)?;
+    if stamp(before) != stamp(&current)
+        || stamp(before) != stamp(&file.metadata().map_err(|_| Error::Storage)?)
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+pub(crate) fn read_search_text(root: &File, bytes: &[u8]) -> Result<String> {
+    let started = SystemTime::now();
+    let (mut file, before) = open_encoded(root, bytes)?;
+    let raw = read_raw(&file)?;
+    if raw.len() as u64 == before.len()
+        && old_search_stamp(&before, started, SystemTime::now())
+        && local_search_stamp(&file)
+    {
+        // An older ctime avoids same-tick changes on filesystems with coarse
+        // timestamps. Check both the descriptor and the current scoped path.
+        verify_search_path(root, bytes, &file, &before)?;
+    } else {
+        verify_read(&mut file, &before, &raw)?;
+    }
+    decode_source(&raw).map(|(text, ..)| text)
 }
 
 pub(crate) fn publish_replacement(
@@ -489,4 +579,57 @@ pub fn verify_peer(stream: &UnixStream) -> Result<()> {
         return Err(Error::Permission);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_source_checks_recent_stamps_and_replaced_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = File::open(dir.path()).unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, "old").unwrap();
+        let (mut file, before) = open_encoded(&root, b"source").unwrap();
+        let changed = SystemTime::UNIX_EPOCH
+            + Duration::new(before.ctime() as u64, before.ctime_nsec() as u32);
+        let later = changed + Duration::from_secs(3);
+        assert!(!old_search_stamp(&before, changed, changed));
+        assert!(!old_search_stamp(&before, later, changed));
+        assert!(old_search_stamp(&before, later, later));
+        assert!(verify_search_path(&root, b"source", &file, &before).is_ok());
+        assert_eq!(
+            verify_read(&mut file, &before, b"new"),
+            Err(Error::Conflict)
+        );
+
+        std::fs::rename(&source, dir.path().join("previous")).unwrap();
+        std::fs::write(&source, "new").unwrap();
+        assert_eq!(
+            verify_search_path(&root, b"source", &file, &before),
+            Err(Error::Conflict)
+        );
+        assert_eq!(read_search_text(&root, b"source").unwrap(), "new");
+    }
+
+    #[test]
+    fn find_source_uses_the_same_encoding_and_file_checks_as_the_full_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = File::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("utf16"), [0xff, 0xfe, b'a', 0]).unwrap();
+        std::fs::write(dir.path().join("binary"), b"a\0b").unwrap();
+        std::os::unix::fs::symlink("utf16", dir.path().join("link")).unwrap();
+        File::create(dir.path().join("large"))
+            .unwrap()
+            .set_len(ENCODED_DOCUMENT_LIMIT + 1)
+            .unwrap();
+        assert_eq!(read_search_text(&root, b"utf16").unwrap(), "a");
+        assert_eq!(read_encoded(&root, b"utf16").unwrap().0, "a");
+        assert_eq!(read_search_text(&root, b"binary"), Err(Error::Unsupported));
+        for path in [b"link".as_slice(), b"../utf16"] {
+            assert_eq!(read_search_text(&root, path), Err(Error::Permission));
+        }
+        assert_eq!(read_search_text(&root, b"large"), Err(Error::Limit));
+    }
 }

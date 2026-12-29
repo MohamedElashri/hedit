@@ -120,40 +120,25 @@ fn parse(text: &str, delimiter: char) -> Result<Table, String> {
     Ok(table)
 }
 
-#[derive(Default)]
-pub(super) struct Previews {
-    views: HashMap<u64, View>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Source {
+    view: u64,
+    revision: u64,
+    delimiter: char,
 }
 
-#[derive(Default)]
-struct View {
-    shown: bool,
-    revision: Option<(u64, char)>,
-    table: Option<Result<Table, String>>,
-    order: Vec<usize>,
-    sort: Option<(usize, bool)>,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Sort {
+    column: Option<(usize, bool)>,
     no_headers: bool,
 }
 
-impl View {
-    fn update(&mut self, revision: u64, text: &str, delimiter: char) {
-        if self.revision == Some((revision, delimiter)) {
-            return;
-        }
-        self.table = Some(parse(text, delimiter));
-        self.revision = Some((revision, delimiter));
-        self.reorder();
-    }
-
-    fn reorder(&mut self) {
-        let Some(Ok(table)) = &self.table else {
-            self.order.clear();
-            return;
-        };
-        self.order = (usize::from(!self.no_headers)..table.rows.len()).collect();
-        if let Some((column, descending)) = self.sort {
+impl Sort {
+    fn rows(self, table: &Table) -> Vec<usize> {
+        let mut order: Vec<_> = (usize::from(!self.no_headers)..table.rows.len()).collect();
+        if let Some((column, descending)) = self.column {
             let cell = |row: usize| table.rows[row].cells.get(column).map_or("", String::as_str);
-            self.order.sort_by(|&a, &b| {
+            order.sort_by(|&a, &b| {
                 let order = cell(a).cmp(cell(b));
                 if descending {
                     order.reverse()
@@ -162,21 +147,129 @@ impl View {
                 }
             });
         }
+        order
+    }
+}
+
+struct Preview {
+    table: Arc<Table>,
+    rows: Vec<usize>,
+}
+
+enum Input {
+    Text(String),
+    Table(Arc<Table>),
+}
+
+struct Pending {
+    source: Source,
+    sort: Sort,
+    result: mpsc::Receiver<Result<Preview, String>>,
+}
+
+#[derive(Default)]
+pub(super) struct Previews {
+    views: HashMap<u64, View>,
+    // One running job for the workbench, including jobs from a closed view.
+    pending: Option<Pending>,
+}
+
+impl Previews {
+    fn poll(&mut self, current: impl FnOnce(Source) -> bool) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Table preview stopped.".into()),
+            Err(mpsc::TryRecvError::Empty) => return,
+        };
+        let source = pending.source;
+        let sort = pending.sort;
+        self.pending = None;
+        if let Some(view) = self
+            .views
+            .get_mut(&source.view)
+            .filter(|view| view.shown && view.source == Some(source) && current(source))
+        {
+            view.table = Some(result.map(|preview| {
+                if view.sort == sort {
+                    view.order = Some(preview.rows);
+                }
+                preview.table
+            }));
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context, source: Source, text: &str) {
+        if self.pending.is_some() {
+            return;
+        }
+        let view = self.views.get_mut(&source.view).unwrap();
+        if view.order.is_some() || matches!(view.table, Some(Err(_))) {
+            return;
+        }
+        let input = match &view.table {
+            Some(Ok(table)) => Input::Table(Arc::clone(table)),
+            _ => Input::Text(text.to_owned()),
+        };
+        let sort = view.sort;
+        let (send, result) = mpsc::sync_channel(1);
+        let repaint = ctx.clone();
+        let worker = thread::Builder::new()
+            .name("hedit-table-preview".into())
+            .spawn(move || {
+                let table = match input {
+                    Input::Text(text) => parse(&text, source.delimiter).map(Arc::new),
+                    Input::Table(table) => Ok(table),
+                };
+                let _ = send.send(table.map(|table| Preview {
+                    rows: sort.rows(&table),
+                    table,
+                }));
+                repaint.request_repaint();
+            });
+        if let Err(error) = worker {
+            view.table = Some(Err(format!("Table preview could not start: {error}")));
+        } else {
+            self.pending = Some(Pending {
+                source,
+                sort,
+                result,
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct View {
+    shown: bool,
+    source: Option<Source>,
+    table: Option<Result<Arc<Table>, String>>,
+    order: Option<Vec<usize>>,
+    sort: Sort,
+}
+
+impl View {
+    fn set_source(&mut self, source: Source) {
+        if self.source != Some(source) {
+            self.source = Some(source);
+            self.table = None;
+            self.order = None;
+        }
     }
 
     fn show(&mut self, ui: &mut egui::Ui, pane: usize) -> Option<usize> {
-        let mut toggled = false;
         ui.horizontal_wrapped(|ui| {
-            let mut headers = !self.no_headers;
+            let mut headers = !self.sort.no_headers;
             if ui.checkbox(&mut headers, "First row is header").changed() {
-                self.no_headers = !headers;
-                toggled = true;
+                self.sort.no_headers = !headers;
+                self.order = None;
             }
         });
-        if toggled {
-            self.reorder();
-        }
         let Some(result) = &self.table else {
+            ui.spinner();
+            ui.weak("Preparing table preview...");
             return None;
         };
         let table = match result {
@@ -213,7 +306,7 @@ impl View {
                         });
                         for column in 0..table.columns {
                             header.col(|ui| {
-                                let label = if !self.no_headers {
+                                let label = if !self.sort.no_headers {
                                     table.rows[0]
                                         .cells
                                         .get(column)
@@ -225,7 +318,7 @@ impl View {
                                 let mut label =
                                     label.unwrap_or_else(|| format!("Column {}", column + 1));
                                 if let Some((_, descending)) =
-                                    self.sort.filter(|(index, _)| *index == column)
+                                    self.sort.column.filter(|(index, _)| *index == column)
                                 {
                                     label.push_str(if descending { " ↓" } else { " ↑" });
                                 }
@@ -238,8 +331,9 @@ impl View {
                         }
                     })
                     .body(|body| {
-                        body.rows(height, self.order.len(), |mut row| {
-                            let source = &table.rows[self.order[row.index()]];
+                        let order = self.order.as_deref().unwrap_or_default();
+                        body.rows(height, order.len(), |mut row| {
+                            let source = &table.rows[order[row.index()]];
                             row.col(|ui| {
                                 if controls::compact_button(ui, source.line.to_string())
                                     .on_hover_text("Go to source line")
@@ -268,9 +362,10 @@ impl View {
         if let Some(column) = clicked_column {
             let descending = self
                 .sort
+                .column
                 .is_some_and(|(index, descending)| index == column && !descending);
-            self.sort = Some((column, descending));
-            self.reorder();
+            self.sort.column = Some((column, descending));
+            self.order = None;
         }
         jump
     }
@@ -304,6 +399,13 @@ impl HeditApp {
     }
 
     pub(super) fn retain_table_previews(&mut self) {
+        self.tables.poll(|source| {
+            self.workspace.open.iter().any(|buffer| {
+                buffer.view.id == source.view
+                    && buffer.page.info.revision == source.revision
+                    && Self::table_delimiter_for(buffer) == Some(source.delimiter)
+            })
+        });
         self.tables.views.retain(|id, _| {
             self.workspace
                 .open
@@ -339,14 +441,20 @@ impl HeditApp {
             self.editor_source_for(ui, pane, index);
         });
         let buffer = &self.workspace.open[index];
+        let source = Source {
+            view: id,
+            revision: buffer.page.info.revision,
+            delimiter,
+        };
         let view = self.tables.views.get_mut(&id).unwrap();
-        view.update(buffer.page.info.revision, &buffer.page.text, delimiter);
+        view.set_source(source);
         let jump = ui
             .scope_builder(egui::UiBuilder::new().max_rect(table), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(table));
                 view.show(ui, pane)
             })
             .inner;
+        self.tables.start(ui.ctx(), source, &buffer.page.text);
         if let Some(line) = jump.filter(|_| pane == self.panes.focused) {
             let ctx = ui.ctx().clone();
             self.jump_to_line(&ctx, line, None);
@@ -369,4 +477,68 @@ fn delimited_records_keep_source_lines_and_escaped_fields() {
     assert_eq!(table.rows[2].line, 4);
     assert_eq!(table.rows[2].cells[1], "");
     assert!(parse("invalid\t\"unclosed", '\t').is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn table_jobs_discard_stale_sources_and_only_publish_the_requested_order() {
+    let source = Source {
+        view: 7,
+        revision: 1,
+        delimiter: ',',
+    };
+    let next = Source {
+        revision: 2,
+        ..source
+    };
+    let selected = Sort {
+        column: Some((0, false)),
+        no_headers: false,
+    };
+    let table = Arc::new(parse("Header\nz\na\n", ',').unwrap());
+    let completed = |source, sort: Sort| {
+        let (send, result) = mpsc::sync_channel(1);
+        assert!(send
+            .send(Ok(Preview {
+                table: Arc::clone(&table),
+                rows: sort.rows(&table)
+            }))
+            .is_ok());
+        Pending {
+            source,
+            sort,
+            result,
+        }
+    };
+
+    let mut previews = Previews::default();
+    previews.views.insert(
+        source.view,
+        View {
+            shown: true,
+            source: Some(source),
+            sort: selected,
+            ..View::default()
+        },
+    );
+    previews.pending = Some(completed(source, selected));
+    previews.poll(|key| key == next);
+    assert!(previews.views[&source.view].table.is_none());
+    assert!(previews.pending.is_none());
+
+    previews
+        .views
+        .get_mut(&source.view)
+        .unwrap()
+        .set_source(next);
+    previews.pending = Some(completed(next, Sort::default()));
+    previews.poll(|key| key == next);
+    assert!(previews.views[&source.view].table.is_some());
+    assert!(previews.views[&source.view].order.is_none());
+
+    previews.pending = Some(completed(next, selected));
+    previews.poll(|key| key == next);
+    let order = previews.views[&source.view].order.as_ref().unwrap();
+    assert_eq!(order, &[2, 1]);
+    assert_eq!(table.rows[order[0]].line, 3);
 }

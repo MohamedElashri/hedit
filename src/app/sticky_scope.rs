@@ -14,7 +14,7 @@ fn title(line: &str) -> String {
     line.trim().chars().take(180).collect()
 }
 
-fn code_scopes(text: &str, tab_width: usize) -> Vec<Scope> {
+fn code_scopes(text: &str, folds: &[hedit::advanced::Fold]) -> Vec<Scope> {
     let mut line_starts = vec![0];
     let mut scalar = 0;
     let lines: Vec<_> = text.split_inclusive('\n').collect();
@@ -23,8 +23,8 @@ fn code_scopes(text: &str, tab_width: usize) -> Vec<Scope> {
         line_starts.push(scalar);
     }
     let symbols = hedit::intelligence::symbols(text, std::path::Path::new(""));
-    hedit::advanced::indentation_folds(text, tab_width)
-        .into_iter()
+    folds
+        .iter()
         .filter_map(|fold| {
             let start = line_starts.partition_point(|&at| at < fold.start);
             let end = line_starts.partition_point(|&at| at < fold.end);
@@ -74,14 +74,58 @@ fn markdown_scopes(text: &str) -> Vec<Scope> {
     scopes
 }
 
+/// A short per-document LRU shares the source parser across split panes.
 #[derive(Default)]
-pub(super) struct Cache {
+pub(super) struct Caches {
+    entries: VecDeque<(u64, Cache)>,
+}
+
+impl Caches {
+    pub(super) fn refresh(&mut self, buffer: &Buffer, folds: &mut fold_gutter::FoldCache) -> bool {
+        let id = buffer.view.id;
+        let mut found = self
+            .entries
+            .iter()
+            .position(|(document, _)| *document == id)
+            .and_then(|index| self.entries.remove(index))
+            .unwrap_or_default()
+            .1;
+        let visible = found.refresh(buffer, folds);
+        if self.entries.len() >= 4 {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((id, found));
+        visible
+    }
+
+    pub(super) fn retain(&mut self, live: impl Fn(u64) -> bool) {
+        self.entries.retain(|(id, _)| live(*id));
+    }
+
+    pub(super) fn show(
+        &self,
+        id: u64,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        visible_top: usize,
+        theme: &Theme,
+    ) -> Option<usize> {
+        self.entries
+            .iter()
+            .find(|(document, _)| *document == id)?
+            .1
+            .show(ui, rect, visible_top, theme)
+    }
+}
+
+#[derive(Default)]
+struct Cache {
     key: Option<(u64, u64, syntax::Language, usize)>,
     scopes: Vec<Scope>,
 }
 
 impl Cache {
-    pub(super) fn refresh(&mut self, buffer: &Buffer) -> bool {
+    fn refresh(&mut self, buffer: &Buffer, folds: &mut fold_gutter::FoldCache) -> bool {
         let language = buffer.language();
         if buffer.page.info.paged
             || buffer.follow
@@ -95,9 +139,13 @@ impl Cache {
         if self.key != Some(key) {
             let source = &buffer.page.text;
             self.scopes = if language == syntax::Language::Markdown {
+                // Source headings keep the base parser's options, which differ
+                // from the preview's enabled extensions and math blocks.
                 markdown_scopes(source)
             } else {
-                code_scopes(source, width)
+                let candidates =
+                    folds.candidates(buffer.view.id, buffer.page.info.revision, width, source);
+                code_scopes(source, candidates)
             };
             self.key = Some(key);
         }
@@ -154,8 +202,38 @@ fn sticky_scope_uses_the_deepest_enclosing_heading_or_declaration() {
     let source = "mod outer {\n    fn inner() {\n        let x = 1;\n    }\n}\n";
     let cache = Cache {
         key: None,
-        scopes: code_scopes(source, 4),
+        scopes: code_scopes(source, &hedit::advanced::indentation_folds(source, 4)),
     };
     assert_eq!(cache.at(3).unwrap().title, "fn inner() {");
     assert_eq!(cache.at(4).unwrap().title, "mod outer {");
+}
+
+#[cfg(test)]
+#[test]
+fn sticky_scope_shares_source_metadata_and_replaces_it_on_revision_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut workspace, _) = Workspace::restore(dir.path().join("session")).unwrap();
+    let buffer = &mut workspace.open[0];
+    buffer.view.language_override = Some("markdown".into());
+    buffer.page.text = "# First
+
+one
+"
+    .into();
+    let mut caches = Caches::default();
+    let mut folds = fold_gutter::FoldCache::default();
+    assert!(caches.refresh(buffer, &mut folds));
+    assert!(caches.refresh(buffer, &mut folds));
+    assert_eq!(caches.entries.len(), 1);
+    assert_eq!(caches.entries[0].1.at(3).unwrap().title, "First");
+    buffer.page.text = "# Second
+
+two
+"
+    .into();
+    buffer.page.info.revision += 1;
+    assert!(caches.refresh(buffer, &mut folds));
+    assert_eq!(caches.entries[0].1.at(3).unwrap().title, "Second");
+    caches.retain(|_| false);
+    assert!(caches.entries.is_empty());
 }

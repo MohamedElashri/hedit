@@ -577,7 +577,7 @@ impl Session {
                     return Err(invalid());
                 }
                 // Validate immediately, then revalidate the complete plan at review.
-                let _ = Plan::prepare(resources, scope, vec![change.clone()], &mut budget)?;
+                Plan::validate_stage(resources, scope, &change, &mut budget)?;
                 let bytes: usize = self
                     .changes
                     .iter()

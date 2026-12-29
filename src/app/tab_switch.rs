@@ -10,6 +10,15 @@ pub(super) struct TabCycle {
     step: Option<usize>,
 }
 
+impl TabCycle {
+    pub(super) fn sync_open(&mut self, open: &[Buffer], live: &std::collections::HashSet<u64>) {
+        self.recent.retain(|id| live.contains(id));
+        let mut seen: std::collections::HashSet<_> = self.recent.iter().copied().collect();
+        self.recent
+            .extend(open.iter().map(|b| b.view.id).filter(|id| seen.insert(*id)));
+    }
+}
+
 /// Take one key press whose modifiers match exactly, so Ctrl+Shift+Tab is not
 /// taken for Ctrl+Tab. Some keyboard layouts also type the key's character
 /// with Alt, as in Alt+1 or Alt+Q; that key's paired text is dropped too.
@@ -94,21 +103,7 @@ impl HeditApp {
         if self.tab_cycle.step.is_some() && !control {
             self.tab_cycle.step = None;
         }
-        let open: Vec<u64> = self.workspace.open.iter().map(|b| b.view.id).collect();
-        let open_ids: std::collections::HashSet<_> = open.iter().copied().collect();
-        // Caches for closed files go too.
-        self.fold_cache.retain(|view| open_ids.contains(&view));
-        self.spell.forget_closed(&open_ids);
         let cycle = &mut self.tab_cycle;
-        let mut seen = std::collections::HashSet::with_capacity(open.len());
-        cycle
-            .recent
-            .retain(|id| open_ids.contains(id) && seen.insert(*id));
-        for id in &open {
-            if seen.insert(*id) {
-                cycle.recent.push(*id);
-            }
-        }
         let current = self.workspace.open[self.workspace.active].view.id;
         if cycle.step.is_none() && cycle.recent.first() != Some(&current) {
             cycle.recent.retain(|id| *id != current);

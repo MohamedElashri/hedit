@@ -10,10 +10,16 @@ type Heads = Arc<Vec<(usize, Fold)>>;
 /// Fold header lines, cached per view so split panes do not evict each other.
 #[derive(Default)]
 pub(super) struct FoldCache {
-    /// Foldable blocks by header line, keyed by revision and tab width.
-    heads: HashMap<u64, ((u64, usize), Heads)>,
+    /// Shared by Sticky Scope and the fold gutter.
+    indented: HashMap<u64, Indented>,
     /// The view's folds by header line, keyed by revision and the folds.
     folded: HashMap<u64, ((u64, Vec<Fold>), Heads)>,
+}
+
+struct Indented {
+    key: (u64, usize),
+    folds: Vec<Fold>,
+    heads: Option<Heads>,
 }
 
 /// The 1-based line each fold hangs from: the line before a fold that starts
@@ -45,22 +51,49 @@ fn header_lines(text: &str, folds: &[Fold]) -> Vec<(usize, Fold)> {
 }
 
 impl FoldCache {
-    /// Foldable blocks of `text` by header line, computed once per revision.
-    pub(super) fn heads(&mut self, view: u64, revision: u64, width: usize, text: &str) -> Heads {
-        let key = (revision, width);
-        if let Some((k, heads)) = self.heads.get(&view) {
-            if *k == key {
-                return Arc::clone(heads);
+    fn indented(&mut self, view: u64, revision: u64, width: usize, text: &str) -> &mut Indented {
+        const MAX_VIEWS: usize = 8;
+        if self.indented.len() >= MAX_VIEWS && !self.indented.contains_key(&view) {
+            if let Some(old) = self.indented.keys().next().copied() {
+                self.indented.remove(&old);
             }
         }
-        let folds = hedit::advanced::indentation_folds(text, width);
-        let mut heads = header_lines(text, &folds);
-        // The outermost block wins when several start below one line.
-        heads.sort_by_key(|(line, f)| (*line, std::cmp::Reverse(f.end)));
-        heads.dedup_by_key(|(line, _)| *line);
-        let heads = Arc::new(heads);
-        self.heads.insert(view, (key, Arc::clone(&heads)));
-        heads
+        let key = (revision, width);
+        let entry = self.indented.entry(view).or_insert_with(|| Indented {
+            key,
+            folds: hedit::advanced::indentation_folds(text, width),
+            heads: None,
+        });
+        if entry.key != key {
+            *entry = Indented {
+                key,
+                folds: hedit::advanced::indentation_folds(text, width),
+                heads: None,
+            };
+        }
+        entry
+    }
+
+    pub(super) fn candidates(
+        &mut self,
+        view: u64,
+        revision: u64,
+        width: usize,
+        text: &str,
+    ) -> &[Fold] {
+        &self.indented(view, revision, width, text).folds
+    }
+
+    /// Foldable blocks by header line, computed lazily on the first gutter hover.
+    pub(super) fn heads(&mut self, view: u64, revision: u64, width: usize, text: &str) -> Heads {
+        let entry = self.indented(view, revision, width, text);
+        Arc::clone(entry.heads.get_or_insert_with(|| {
+            let mut heads = header_lines(text, &entry.folds);
+            // The outermost block wins when several start below one line.
+            heads.sort_by_key(|(line, f)| (*line, std::cmp::Reverse(f.end)));
+            heads.dedup_by_key(|(line, _)| *line);
+            Arc::new(heads)
+        }))
     }
     /// The view's folds by header line, computed when the folds or text change.
     pub(super) fn folded(&mut self, view: u64, revision: u64, folds: &[Fold], text: &str) -> Heads {
@@ -76,7 +109,7 @@ impl FoldCache {
     }
     /// Forget views that are no longer open.
     pub(super) fn retain(&mut self, open: impl Fn(u64) -> bool) {
-        self.heads.retain(|view, _| open(*view));
+        self.indented.retain(|view, _| open(*view));
         self.folded.retain(|view, _| open(*view));
     }
 }

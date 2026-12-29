@@ -266,21 +266,34 @@ impl Runtime {
                     || job.result.lock().is_ok_and(|result| result.is_none()))
         });
     }
-    pub fn reply(&mut self, connection: u64, response: Result<Response>) -> Result<Response> {
-        let response = response?;
-        // Download slices already fit a reply even after base64 encoding.
-        // The socket writer still enforces the frame limit.
-        if matches!(&response, Response::Bytes { bytes, .. } if bytes.len() <= protocol::CHUNK_BYTES)
-        {
-            return Ok(response);
-        }
-        // Reserve the outer Reply envelope as well as the response payload.
-        let budget = protocol::MAX_FRAME - 512;
-        if !matches!(&response, Response::Buffer { text, .. } if text.len() > budget)
-            && protocol::encode(&response).is_ok_and(|bytes| bytes.len() <= budget)
-        {
-            return Ok(response);
-        }
+    pub fn reply(
+        &mut self,
+        connection: u64,
+        id: u64,
+        result: Result<Response>,
+    ) -> std::io::Result<Vec<u8>> {
+        let result = match result {
+            // Download slices already fit a reply even after base64 encoding.
+            Ok(response) if !matches!(&response, Response::Bytes { bytes, .. } if bytes.len() <= protocol::CHUNK_BYTES) =>
+            {
+                if !matches!(&response, Response::Buffer { text, .. } if text.len() > protocol::INLINE_REPLY_BYTES)
+                {
+                    if let Ok(bytes) = protocol::encode_inline_reply(id, &response) {
+                        return Ok(bytes);
+                    }
+                }
+                self.transfer(connection, response)
+            }
+            result => result,
+        };
+        protocol::encode(&protocol::Reply {
+            version: protocol::VERSION,
+            id,
+            result,
+        })
+    }
+
+    fn transfer(&mut self, connection: u64, response: Response) -> Result<Response> {
         if let Response::Buffer { info, text } = response {
             if text.len() > protocol::MAX_DOCUMENT || text.len() as u64 != info.bytes {
                 return Err(Error::Limit);
@@ -1266,20 +1279,58 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     #[test]
+    fn inline_reply_matches_the_wire_envelope_at_the_payload_limit() {
+        let escaped = "\n\0\"\u{00e9}";
+        let value = |text| Response::Value {
+            value: serde_json::Value::String(text),
+        };
+        let overhead = protocol::encode(&value(escaped.into())).unwrap().len();
+        let text = format!(
+            "{escaped}{}",
+            "x".repeat(protocol::INLINE_REPLY_BYTES - overhead)
+        );
+        let response = value(text.clone());
+        assert_eq!(
+            protocol::encode(&response).unwrap().len(),
+            protocol::INLINE_REPLY_BYTES
+        );
+        let expected = protocol::encode(&protocol::Reply {
+            version: protocol::VERSION,
+            id: u64::MAX,
+            result: Ok(response.clone()),
+        })
+        .unwrap();
+        let mut runtime = Runtime::default();
+        let bytes = runtime.reply(1, u64::MAX, Ok(response)).unwrap();
+        assert!(
+            bytes == expected,
+            "inline reply must match the existing encoder"
+        );
+        let mut frame = Vec::new();
+        protocol::write_encoded_frame(&mut frame, &bytes).unwrap();
+        let reply: protocol::Reply = protocol::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.id, u64::MAX);
+        assert!(matches!(reply.result, Ok(Response::Value { value }) if value == text));
+
+        let bytes = runtime.reply(1, u64::MAX, Ok(value(text + "x"))).unwrap();
+        let reply: protocol::Reply = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(reply.result, Ok(Response::Transfer { .. })));
+    }
+
+    #[test]
     fn near_limit_response_reserves_space_for_its_reply_envelope() {
         let mut runtime = Runtime::default();
         let response = Response::Value {
             value: serde_json::json!("x".repeat(protocol::MAX_FRAME - 128)),
         };
         assert!(protocol::encode(&response).is_ok());
-        let response = runtime.reply(1, Ok(response)).unwrap();
-        assert!(matches!(response, Response::Transfer { .. }));
-        let reply = protocol::Reply {
-            version: protocol::VERSION,
-            id: u64::MAX,
-            result: Ok(response),
-        };
-        assert!(protocol::encode(&reply).is_ok());
+        let reply = runtime.reply(1, u64::MAX, Ok(response)).unwrap();
+        let reply: protocol::Reply = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply.id, u64::MAX);
+        assert_eq!(reply.version, protocol::VERSION);
+        assert!(matches!(reply.result, Ok(Response::Transfer { .. })));
     }
     fn language_fixture() -> (tempfile::TempDir, Journal, Runtime, u64) {
         use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
@@ -1367,6 +1418,131 @@ mod tests {
         assert!(!reply.truncated);
         assert_eq!(reply.hits.len(), 1);
         assert_eq!(reply.hits[0].path, root.join("main.rs"));
+    }
+
+    #[test]
+    fn ssh_search_prefers_text_overlays_and_omits_unchanged_replacements() {
+        let (_temp, journal, _, _) = language_fixture();
+        let root = journal.root_path().unwrap();
+        std::fs::write(root.join("live.rs"), b"disk\0binary").unwrap();
+        std::os::unix::fs::symlink("live.rs", root.join("link.rs")).unwrap();
+        std::fs::File::create(root.join("oversize.rs"))
+            .unwrap()
+            .set_len(host::ENCODED_DOCUMENT_LIMIT + 1)
+            .unwrap();
+        let open = [
+            (PathBuf::from("live.rs"), "fo".into()),
+            (PathBuf::from("link.rs"), "fo".into()),
+            (PathBuf::from("oversize.rs"), "fo".into()),
+        ]
+        .into();
+        let files = Files {
+            root: journal.root_file().unwrap(),
+            path: root.clone(),
+            state: journal.state_path().to_owned(),
+        };
+        assert!(matches!(
+            host::open_encoded(&files.root, b"link.rs"),
+            Err(Error::Permission)
+        ));
+        assert!(matches!(
+            host::open_encoded(&files.root, b"../live.rs"),
+            Err(Error::Permission)
+        ));
+        assert!(matches!(
+            host::open_encoded(&files.root, b"oversize.rs"),
+            Err(Error::Limit)
+        ));
+        let roots = [PathBuf::new()];
+        let filter =
+            hedit_core::search::RemoteFilenameFilter::compile(vec![vec![]], "*.rs").unwrap();
+        let cancel = AtomicBool::new(false);
+        let results = files
+            .search(
+                &roots,
+                &filter,
+                "fo",
+                None,
+                &Default::default(),
+                &open,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(results.hits.len(), 2);
+        assert!(results
+            .hits
+            .iter()
+            .any(|hit| hit.path == root.join("live.rs")));
+        assert_eq!(results.skipped, 1);
+        assert!(!results.truncated);
+
+        let results = files
+            .search(
+                &roots,
+                &filter,
+                "fo",
+                Some("fo"),
+                &Default::default(),
+                &open,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(results.hits.len(), 1);
+        assert_eq!(results.hits[0].path, root.join("main.rs"));
+        assert_eq!(results.skipped, 2);
+        assert!(results.plans.is_empty());
+        assert!(!results.truncated);
+    }
+
+    #[test]
+    fn ssh_search_retains_unchanged_hits_under_a_tight_preview_budget() {
+        use hedit_core::search::{Options, RemoteFilenameFilter};
+        let (_temp, journal, _, _) = language_fixture();
+        let root = journal.root_path().unwrap();
+        let changed_path = root.join("budget-a.rs");
+        let unchanged_path = root.join("budget-b.rs");
+        let mut changed = b"FO".to_vec();
+        changed.resize(5 * 1024 * 1024 / 2, b'\x01');
+        let mut unchanged = b"fo".to_vec();
+        unchanged.resize(2 * 1024 * 1024, b'x');
+        std::fs::write(&changed_path, changed).unwrap();
+        std::fs::write(&unchanged_path, &unchanged).unwrap();
+
+        let files = Files {
+            root: journal.root_file().unwrap(),
+            path: root,
+            state: journal.state_path().to_owned(),
+        };
+        let filter = RemoteFilenameFilter::compile(vec![vec![]], "budget-*.rs").unwrap();
+        let results = files
+            .search(
+                &[PathBuf::new()],
+                &filter,
+                "fo",
+                Some("fo"),
+                &Options {
+                    case_sensitive: false,
+                    ..Default::default()
+                },
+                &HashMap::new(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(!results.truncated);
+        assert_eq!(results.skipped, 0);
+        assert_eq!(results.hits.len(), 2);
+        assert_eq!(results.hits[1].path, unchanged_path);
+        assert_eq!(results.plans.len(), 1);
+        assert_eq!(results.plans[0].path, changed_path);
+        assert!(results.plans[0].after.starts_with("fo"));
+
+        let first = (&results.hits[..1], &results.files[0], results.plans.first());
+        let used = protocol::encoded_size(&first, protocol::MAX_VALUE).unwrap();
+        assert!(protocol::MAX_VALUE - 1024 - used < 2 * unchanged.len());
+        let response = Response::TaskResult {
+            result: Ok(TaskReply::Search(results)),
+        };
+        assert!(protocol::encoded_size(&response, protocol::MAX_VALUE).is_ok());
     }
 
     #[test]

@@ -560,22 +560,17 @@ impl HeditApp {
                 }
             }
             Phase::SdkRunning(worker) => {
-                if let Some(transaction) = worker.try_result() {
-                    let snapshot = proposal
-                        .snapshot
-                        .as_ref()
-                        .ok_or_else(|| TransformFailure::failed("Missing document snapshot."))?;
+                if let Some(prepared) = worker.try_result() {
                     for sample in worker.timings().snapshot() {
                         proposal.invocation.trace.record(
                             sample.phase,
                             std::time::Duration::from_micros(sample.total_us),
                         );
                     }
-                    let transaction = transaction?;
-                    if transaction.storage.is_some() && !proposal.plugin.storage {
+                    let prepared = prepared?;
+                    if prepared.storage.is_some() && !proposal.plugin.storage {
                         return Err(plugin_runtime::Error::Worker.into());
                     }
-                    let prepared = transaction.prepare(snapshot)?;
                     let selections = byte_selections(&prepared.text, &prepared.selections);
                     if prepared.storage.is_none()
                         && prepared.text == self.active().page.text
@@ -1148,11 +1143,10 @@ pub(super) mod tests {
             selections,
             storage: None,
         };
+        let prepared = transaction.prepare(snapshot).map_err(Into::into);
         app.lua_transform = Some(LuaTransform {
             proposal,
-            phase: Phase::SdkRunning(plugin_runtime::RunningSdk::from_test_result(Ok(
-                transaction,
-            ))),
+            phase: Phase::SdkRunning(plugin_runtime::RunningSdk::from_test_result(prepared)),
         });
     }
     #[test]
@@ -1199,11 +1193,10 @@ pub(super) mod tests {
                 selections: None,
                 storage: Some(values.clone()),
             };
+            let prepared = transaction.prepare(snapshot).map_err(Into::into);
             app.lua_transform = Some(LuaTransform {
                 proposal,
-                phase: Phase::SdkRunning(plugin_runtime::RunningSdk::from_test_result(Ok(
-                    transaction,
-                ))),
+                phase: Phase::SdkRunning(plugin_runtime::RunningSdk::from_test_result(prepared)),
             });
             let concurrent = plugin_runtime::sdk::Storage(
                 [("count".into(), hedit::plugin_options::Value::Integer(99))].into(),

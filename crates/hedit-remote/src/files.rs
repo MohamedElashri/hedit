@@ -11,6 +11,7 @@ use hedit_core::{
 };
 use rustix::fs::{self as fs, AtFlags, FileType, Mode, OFlags};
 use std::{
+    borrow::Cow,
     ffi::OsString,
     fs::File,
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -365,19 +366,30 @@ impl Files {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Search cancelled.".into());
             }
-            let actual = self.actual(&path).map_err(|e| e.to_string())?;
-            let loaded = host::read_encoded(
-                &self.root,
-                &Self::relative(&path).map_err(|e| e.to_string())?,
-            );
-            let (disk, encoding, bom, hash) = match loaded {
-                Ok(v) => v,
+            let relative = Self::relative(&path).map_err(|e| e.to_string())?;
+            let actual = self.path.join(host::path_or_empty(&relative));
+            let editor = open.get(&path);
+            let loaded = match (editor, replacement) {
+                (_, Some(_)) => {
+                    host::read_encoded(&self.root, &relative).map(|(disk, encoding, bom, hash)| {
+                        let text =
+                            editor.map_or(Cow::Owned(disk), |text| Cow::Borrowed(text.as_str()));
+                        (text, Some((encoding, bom, hash)))
+                    })
+                }
+                // Recheck the scoped path before using the editor's snapshot.
+                (Some(editor), None) => host::open_encoded(&self.root, &relative)
+                    .map(|_| (Cow::Borrowed(editor.as_str()), None)),
+                (None, None) => host::read_search_text(&self.root, &relative)
+                    .map(|disk| (Cow::Owned(disk), None)),
+            };
+            let (text, source) = match loaded {
+                Ok(loaded) => loaded,
                 Err(_) => {
                     result.skipped += 1;
                     continue;
                 }
             };
-            let text = open.get(&path).unwrap_or(&disk);
             let search::FileMatches {
                 hits,
                 lines,
@@ -385,7 +397,7 @@ impl Files {
                 truncated,
             } = search::file_matches(
                 &actual,
-                text,
+                &text,
                 &regex,
                 (search::MATCH_LIMIT - result.hits.len()).min(2000),
                 replacement.is_some(),
@@ -408,24 +420,27 @@ impl Files {
                 lines,
             };
             let plan = if let Some(replacement) = replacement {
-                let (after, _) = search::replace_matches(
-                    text,
+                search::changed_replacement(
+                    &text,
                     replacement,
                     options.regex.then_some(&regex),
                     &spans,
                     remaining.saturating_sub(text.len()),
-                )?;
-                let hash: [u8; 32] = hash.try_into().map_err(|_| "Invalid source identity")?;
-                Some(search::FilePlan {
-                    path: actual.clone(),
-                    open: open.contains_key(&path),
-                    before: text.clone(),
-                    after,
-                    hash,
-                    encoding,
-                    bom,
-                    selected: true,
+                )?
+                .map(|after| {
+                    let (encoding, bom, hash) = source.ok_or("Missing search source")?;
+                    Ok::<_, &str>(search::FilePlan {
+                        path: actual,
+                        open: editor.is_some(),
+                        before: text.into_owned(),
+                        after,
+                        hash: hash.try_into().map_err(|_| "Invalid source identity")?,
+                        encoding,
+                        bom,
+                        selected: true,
+                    })
                 })
+                .transpose()?
             } else {
                 None
             };

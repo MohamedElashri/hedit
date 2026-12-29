@@ -188,6 +188,11 @@ impl<'f> InlineRenderer<'f> {
         }
     }
 
+    pub(crate) fn skip_plain_paragraph(&mut self) {
+        // Keep the widget IDs of later inline flows stable.
+        self.flow_serial += 1;
+    }
+
     pub(crate) fn take_checkbox_events(&mut self) -> Vec<CheckboxClickEvent> {
         std::mem::take(&mut self.checkbox_events)
     }

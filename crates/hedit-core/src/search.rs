@@ -3,6 +3,7 @@ use regex::{Regex, RegexBuilder};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::{
+    borrow::Cow,
     ops::Range,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -11,6 +12,8 @@ use std::{
 pub const MATCH_LIMIT: usize = 20_000;
 pub const FILE_LIMIT: u64 = 16 * 1024 * 1024;
 const REPLACEMENT_LIMIT: usize = 64 * 1024 * 1024;
+const REPLACEMENT_LIMIT_ERROR: &str =
+    "Replacement exceeds the preview limit. Narrow the search or shorten the replacement.";
 /// Memory reserved for one SSH task's immutable open-buffer snapshot.
 #[derive(Default)]
 pub struct RemoteOverlayBudget {
@@ -240,6 +243,9 @@ fn replace_in_scope(
         }
         Ok((hit.range(), captures))
     });
+    if replacement.len() > REPLACEMENT_LIMIT {
+        return Err(REPLACEMENT_LIMIT_ERROR.into());
+    }
     write_replacement(
         text,
         replacement,
@@ -250,6 +256,19 @@ fn replace_in_scope(
 }
 
 pub fn replace_matches(
+    text: &str,
+    replacement: &str,
+    captures: Option<&Regex>,
+    found: &[Range<usize>],
+    limit: usize,
+) -> Result<(String, usize), String> {
+    if replacement.len() > limit {
+        return Err(REPLACEMENT_LIMIT_ERROR.into());
+    }
+    render_replacement_matches(text, replacement, captures, found, limit)
+}
+
+fn render_replacement_matches(
     text: &str,
     replacement: &str,
     captures: Option<&Regex>,
@@ -273,6 +292,30 @@ pub fn replace_matches(
     write_replacement(text, replacement, captures, found, limit)
 }
 
+/// Build a replacement preview only when at least one match changes the file.
+pub fn changed_replacement(
+    text: &str,
+    replacement: &str,
+    captures: Option<&Regex>,
+    found: &[Range<usize>],
+    limit: usize,
+) -> Result<Option<String>, String> {
+    if found.is_empty() {
+        return Ok(None);
+    }
+    // A no-op needs at most one source-sized buffer and adds no replacement
+    // payload. Keep both of the original limits for an actual edit.
+    let (after, _) =
+        render_replacement_matches(text, replacement, captures, found, limit.max(text.len()))?;
+    if after == text {
+        return Ok(None);
+    }
+    if after.len().max(replacement.len()) > limit {
+        return Err(REPLACEMENT_LIMIT_ERROR.into());
+    }
+    Ok(Some(after))
+}
+
 fn write_replacement<'a>(
     text: &'a str,
     replacement: &str,
@@ -280,13 +323,6 @@ fn write_replacement<'a>(
     found: impl Iterator<Item = Result<(Range<usize>, Option<regex::Captures<'a>>), String>>,
     limit: usize,
 ) -> Result<(String, usize), String> {
-    fn exceeded() -> String {
-        "Replacement exceeds the preview limit. Narrow the search or shorten the replacement."
-            .into()
-    }
-    if replacement.len() > limit {
-        return Err(exceeded());
-    }
     let indices: HashMap<_, _> = regex
         .into_iter()
         .flat_map(Regex::capture_names)
@@ -303,7 +339,7 @@ fn write_replacement<'a>(
             || !text.is_char_boundary(hit.end)
             || out.len().saturating_add(preceding.len()) > limit
         {
-            return Err(exceeded());
+            return Err(REPLACEMENT_LIMIT_ERROR.into());
         }
         out.push_str(preceding);
         if let Some(captures) = captures {
@@ -323,11 +359,11 @@ fn write_replacement<'a>(
                 &mut out,
             );
             if overflow || out.len() > limit {
-                return Err(exceeded());
+                return Err(REPLACEMENT_LIMIT_ERROR.into());
             }
         } else {
             if out.len() + replacement.len() > limit {
-                return Err(exceeded());
+                return Err(REPLACEMENT_LIMIT_ERROR.into());
             }
             out.push_str(replacement);
         }
@@ -335,7 +371,7 @@ fn write_replacement<'a>(
         count += 1;
     }
     if out.len() + text.len() - at > limit {
-        return Err(exceeded());
+        return Err(REPLACEMENT_LIMIT_ERROR.into());
     }
     out.push_str(&text[at..]);
     Ok((out, count))
@@ -789,7 +825,7 @@ pub fn folders(
         }
         let in_editor = open.get(&path);
         let (text, bytes, encoding, bom) = if let Some(text) = in_editor {
-            (text.clone(), vec![], "", false)
+            (Cow::Borrowed(text.as_str()), vec![], "", false)
         } else {
             let bytes = match crate::file_io::open_regular(&path)
                 .and_then(|file| crate::file_io::read_bounded(file, FILE_LIMIT))
@@ -808,7 +844,7 @@ pub fn folders(
                     continue;
                 }
             };
-            (text, bytes, encoding, bom)
+            (Cow::Owned(text), bytes, encoding, bom)
         };
         let FileMatches {
             hits,
@@ -834,20 +870,17 @@ pub fn folders(
             result.truncated = true;
             break;
         }
-        if spans.is_empty() {
-            continue;
-        }
         if let Some(replacement) = replacement {
-            let (after, _) = replace_matches(
+            let Some(after) = changed_replacement(
                 &text,
                 replacement,
                 options.regex.then_some(&regex),
                 &spans,
                 REPLACEMENT_LIMIT,
-            )?;
-            if after == text {
+            )?
+            else {
                 continue;
-            }
+            };
             retained += text.len() + after.len();
             if retained > REPLACEMENT_PREVIEW_LIMIT {
                 return Err("Replacement preview exceeds 128 MiB; narrow the search.".into());
@@ -855,7 +888,7 @@ pub fn folders(
             result.plans.push(FilePlan {
                 path,
                 open: in_editor.is_some(),
-                before: text,
+                before: text.into_owned(),
                 after,
                 hash: Sha256::digest(&bytes).into(),
                 encoding: encoding.into(),
@@ -1016,6 +1049,29 @@ mod tests {
             "[abcabc]"
         );
         assert!(replace_matches("abc", "[$1$1]", Some(&regex), &hits, 7).is_err());
+    }
+
+    #[test]
+    fn unchanged_replacements_do_not_need_room_in_the_preview_budget() {
+        let text = "fo";
+        let regex = Regex::new("(?P<identity>fo)").unwrap();
+        let hits: Vec<_> = regex.find_iter(text).map(|hit| hit.range()).collect();
+        assert_eq!(
+            changed_replacement(text, "fo", None, &hits, 0).unwrap(),
+            None
+        );
+        assert_eq!(
+            changed_replacement(text, "${identity}", Some(&regex), &hits, 0).unwrap(),
+            None
+        );
+        assert_eq!(
+            changed_replacement(text, "FO", None, &hits, 1).unwrap_err(),
+            REPLACEMENT_LIMIT_ERROR
+        );
+        assert_eq!(
+            changed_replacement(text, "${unknown}x", Some(&regex), &hits, 1).unwrap_err(),
+            REPLACEMENT_LIMIT_ERROR
+        );
     }
 
     #[test]

@@ -1428,7 +1428,8 @@ impl HeditApp {
                 let path = b.page.info.path.as_ref()?;
                 Some((search_path(path), b.page.text.as_str()))
             });
-        let open = if self.workspace.remote.is_some() {
+        let remote = self.workspace.remote.is_some();
+        let open = if remote {
             match search::remote_open_buffers(&roots, &filter, buffers) {
                 Ok(open) => open,
                 Err(error) => {
@@ -1461,15 +1462,28 @@ impl HeditApp {
         });
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = search::folders(
-                &roots,
-                &filter,
-                &query,
-                preview.then_some(replacement.as_str()),
-                &options,
-                &open,
-                &cancel,
-            );
+            let result = if remote {
+                let task = hedit_core::backend::task::search(
+                    roots,
+                    filter,
+                    query,
+                    preview.then_some(replacement),
+                    options,
+                    open,
+                );
+                hedit_core::backend::route(task, &cancel)
+                    .unwrap_or_else(|| Err("The remote workspace is disconnected.".into()))
+            } else {
+                search::folders(
+                    &roots,
+                    &filter,
+                    &query,
+                    preview.then_some(replacement.as_str()),
+                    &options,
+                    &open,
+                    &cancel,
+                )
+            };
             let _ = tx.send(result);
             ctx.request_repaint();
         });

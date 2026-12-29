@@ -74,6 +74,41 @@ fn parse(events: &Events, cursor: &mut usize, end: Option<TagEnd>, depth: usize)
     nodes
 }
 
+/// Measurements for one prepared preview, reused only at the same reader geometry.
+#[derive(Default)]
+pub struct ViewportLayout {
+    key: Option<ViewportKey>,
+    paragraphs: Vec<Option<Measurement>>,
+}
+
+#[derive(Clone, Copy)]
+struct Measurement {
+    size: egui::Vec2,
+    width: f32,
+}
+
+#[derive(PartialEq)]
+struct ViewportKey {
+    width: f32,
+    body: egui::FontId,
+    pixels_per_point: f32,
+}
+
+impl ViewportLayout {
+    fn prepare(&mut self, ui: &Ui, count: usize) {
+        let key = ViewportKey {
+            width: ui.available_width(),
+            body: TextStyle::Body.resolve(ui.style()),
+            pixels_per_point: ui.pixels_per_point(),
+        };
+        if self.key.as_ref() != Some(&key) || self.paragraphs.len() != count {
+            self.key = Some(key);
+            self.paragraphs.clear();
+            self.paragraphs.resize(count, None);
+        }
+    }
+}
+
 pub(crate) struct Renderer<'a, 'f> {
     events: &'a Events,
     cache: &'a mut CommonMarkCache,
@@ -106,11 +141,12 @@ impl<'a, 'f> Renderer<'a, 'f> {
         mut self,
         ui: &mut Ui,
         document: &Document,
+        viewport: Option<&mut ViewportLayout>,
     ) -> (egui::InnerResponse<()>, Vec<CheckboxClickEvent>) {
         let response = ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             ui.set_width(ui.available_width().max(1.0));
-            self.blocks(ui, &document.nodes, false, 0);
+            self.blocks_with_viewport(ui, &document.nodes, false, 0, viewport);
         });
         (response, self.inline.take_checkbox_events())
     }
@@ -128,6 +164,23 @@ impl<'a, 'f> Renderer<'a, 'f> {
     }
 
     fn blocks(&mut self, ui: &mut Ui, nodes: &[Node], item: bool, depth: usize) {
+        self.blocks_with_viewport(ui, nodes, item, depth, None);
+    }
+
+    fn blocks_with_viewport(
+        &mut self,
+        ui: &mut Ui,
+        nodes: &[Node],
+        item: bool,
+        depth: usize,
+        mut viewport: Option<&mut ViewportLayout>,
+    ) {
+        // Preview files are bounded, but dense markup can still produce many
+        // small blocks. Keep geometry bounded independently of source bytes.
+        viewport = viewport.filter(|_| nodes.len() <= 32_768);
+        if let Some(viewport) = &mut viewport {
+            viewport.prepare(ui, nodes.len());
+        }
         let scale = self.scale(ui);
         let mut bottom = 0.0_f32;
         let mut at = 0;
@@ -171,7 +224,32 @@ impl<'a, 'f> Renderer<'a, 'f> {
                 _ => 0.0,
             };
             ui.add_space(bottom.max(top));
-            ui.push_id(node.events.start, |ui| self.block(ui, node, depth));
+            let plain = matches!(self.first(node), Event::Start(Tag::Paragraph))
+                && matches!(inner(self.events, node), [(Event::Text(text), _)] if !text.is_empty());
+            let measurement = viewport
+                .as_mut()
+                .filter(|_| plain)
+                .map(|view| &mut view.paragraphs[at]);
+            let position = ui.next_widget_position();
+            let width = ui.available_width();
+            let offscreen = measurement
+                .as_ref()
+                .and_then(|measure| **measure)
+                .filter(|measured| measured.width == width)
+                .map(|measured| Rect::from_min_size(position, measured.size))
+                .filter(|rect| !ui.is_rect_visible(*rect));
+            if let Some(rect) = offscreen {
+                ui.advance_cursor_after_rect(rect);
+                self.inline.skip_plain_paragraph();
+            } else {
+                let response = ui.push_id(node.events.start, |ui| self.block(ui, node, depth));
+                if let Some(measurement) = measurement {
+                    *measurement = Some(Measurement {
+                        size: response.response.rect.right_bottom() - position,
+                        width,
+                    });
+                }
+            }
             bottom = match self.first(node) {
                 Event::Start(Tag::List(_) | Tag::Table(_)) => 9.8 * scale,
                 Event::Start(Tag::Paragraph) if item => 9.8 * scale,

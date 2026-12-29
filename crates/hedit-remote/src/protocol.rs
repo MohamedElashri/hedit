@@ -4,6 +4,8 @@ use std::io::{self, Read, Write};
 
 pub const VERSION: u32 = 16;
 pub const MAX_FRAME: usize = 64 * 1024;
+#[cfg(unix)]
+pub(crate) const INLINE_REPLY_BYTES: usize = MAX_FRAME - 512;
 pub const MAX_INSERT: usize = 8 * 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
 pub const MAX_VALUE: usize = 32 * 1024 * 1024;
@@ -422,6 +424,16 @@ fn encode_to<W: Write>(
     };
     serde_json::to_writer(&mut output, value).map_err(io::Error::other)?;
     Ok(output)
+}
+
+/// Encode the response directly into its reply envelope while applying the
+/// same inline cutoff to the response JSON alone.
+#[cfg(unix)]
+pub(crate) fn encode_inline_reply(id: u64, response: &Response) -> io::Result<Vec<u8>> {
+    let prefix = format!(r#"{{"version":{VERSION},"id":{id},"result":{{"Ok":"#);
+    let mut bytes = encode_to(response, INLINE_REPLY_BYTES, prefix.into_bytes())?.output;
+    bytes.extend_from_slice(b"}}");
+    Ok(bytes)
 }
 
 pub fn write_frame(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
