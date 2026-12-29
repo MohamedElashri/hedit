@@ -832,7 +832,7 @@ impl Worker {
         emit: &impl Fn(Event) -> bool,
     ) -> Result<(), String> {
         let registered = self.manager.list_cached(&mut self.registrations)?;
-        self.markers.directories.clear();
+        self.markers.begin_sync();
         let mut wanted: HashMap<(String, PathBuf), Wanted> = HashMap::new();
         for (index, document) in documents.iter().enumerate() {
             for (id, registration) in &registered {
@@ -1122,6 +1122,13 @@ struct ProjectMarkers {
 }
 
 impl ProjectMarkers {
+    fn begin_sync(&mut self) {
+        self.directories.clear();
+        // Windows directory timestamps can stay unchanged when entries change.
+        #[cfg(windows)]
+        self.found.clear();
+    }
+
     fn exists(&mut self, path: PathBuf) -> bool {
         const LIMIT: usize = 4096;
         let Some(parent) = path.parent() else {
@@ -1562,10 +1569,10 @@ mod tests {
         let mut cache = ProjectMarkers::default();
         assert_eq!(project_root(&doc, &custom, &mut cache), root);
         std::fs::write(&marker, "").unwrap();
-        cache.directories.clear();
+        cache.begin_sync();
         assert_eq!(project_root(&doc, &custom, &mut cache), parent);
         std::fs::remove_file(&marker).unwrap();
-        cache.directories.clear();
+        cache.begin_sync();
         assert_eq!(project_root(&doc, &custom, &mut cache), root);
     }
 
