@@ -49,7 +49,8 @@ pub struct LocalDirectory {
     path: PathBuf,
     canonical: PathBuf,
     identity: Identity,
-    directory: std::fs::File,
+    // Keep the original directory pinned while a local trust grant is live.
+    _directory: std::fs::File,
 }
 
 impl LocalDirectory {
@@ -61,16 +62,12 @@ impl LocalDirectory {
             path: path.to_owned(),
             canonical,
             identity,
-            directory,
+            _directory: directory,
         })
     }
 
     pub fn canonical(&self) -> &Path {
         &self.canonical
-    }
-
-    pub fn persistent_identity(&self) -> io::Result<(Identity, u64)> {
-        Ok((self.identity, local_creation_time(&self.directory)?))
     }
 
     pub fn is_current(&self) -> bool {

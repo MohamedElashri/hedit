@@ -1007,9 +1007,16 @@ fn global_search_finds_a_match_crossing_io_boundary() {
     text.push_str(&"x".repeat(1024 * 1024 + 10));
     fs::write(&path, text).unwrap();
     let doc = Document::open(1, &path).unwrap();
-    let scan = doc.scan_search("needle", 0, 0).unwrap();
-    assert_eq!(scan.count, 1);
-    assert_eq!(scan.next_offset, Some(1024 * 1024 - 2));
+    let offset = 1024 * 1024 - 2;
+    assert_eq!(
+        doc.find_literal("needle", 0, false, || false).unwrap(),
+        Some((offset, 1))
+    );
+    assert_eq!(
+        doc.find_literal("needle", offset + 6, true, || false)
+            .unwrap(),
+        Some((offset, 1))
+    );
 }
 
 #[test]

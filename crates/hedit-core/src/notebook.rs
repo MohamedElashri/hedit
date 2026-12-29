@@ -523,10 +523,10 @@ impl Notebook {
         } else {
             serde_json::to_string(source).map_err(|error| error.to_string())?
         };
-        let (prefix, suffix) = shared_edges(original, &encoded);
+        let (start, end, text) = crate::document::splice(original, &encoded);
         self.checked(Edit {
-            range: cell.source_span.start + prefix..cell.source_span.end - suffix,
-            text: encoded[prefix..encoded.len() - suffix].into(),
+            range: cell.source_span.start + start..cell.source_span.start + end,
+            text: text.into(),
         })
     }
 
@@ -728,29 +728,6 @@ fn encode_lines(original: &str, source: &str, limit: usize) -> Result<String, St
     Ok(text)
 }
 
-fn shared_edges(before: &str, after: &str) -> (usize, usize) {
-    let mut prefix = before
-        .bytes()
-        .zip(after.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !before.is_char_boundary(prefix) || !after.is_char_boundary(prefix) {
-        prefix -= 1;
-    }
-    let mut suffix = before[prefix..]
-        .bytes()
-        .rev()
-        .zip(after[prefix..].bytes().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !before.is_char_boundary(before.len() - suffix)
-        || !after.is_char_boundary(after.len() - suffix)
-    {
-        suffix -= 1;
-    }
-    (prefix, suffix)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChangeKind {
     Added,
@@ -826,7 +803,7 @@ fn preview(text: &str) -> String {
 fn source_previews(left: Option<&Cell>, right: Option<&Cell>) -> (String, String) {
     let before = left.map_or("", |cell| cell.source.as_str());
     let after = right.map_or("", |cell| cell.source.as_str());
-    let (prefix, _) = shared_edges(before, after);
+    let (prefix, _, _) = crate::document::splice(before, after);
     let mut starts = before[..prefix].rmatch_indices('\n');
     let start = starts.nth(2).map_or(0, |(at, _)| at + 1);
     // An edit inside one huge line still gets a preview around the edit.

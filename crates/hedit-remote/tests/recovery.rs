@@ -13,7 +13,6 @@ use std::{
         fs::{symlink, PermissionsExt},
     },
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
 };
 
 struct Fixture {
@@ -101,8 +100,7 @@ fn permanently_removing_remote_entries_preserves_the_journal_and_symlink_targets
         path: f.root.clone(),
         state: f.state.clone(),
     };
-    let cancel = AtomicBool::new(false);
-    let delete = |name| files.call(Path::new(name), FsQuery::Delete, &cancel);
+    let delete = |name| files.call(Path::new(name), FsQuery::Delete);
     delete("file").unwrap();
     assert!(!f.root.join("file").exists());
 

@@ -1,5 +1,5 @@
 use hedit::{folder, session::FolderView, workspace::Workspace};
-use std::{fs, path::Path};
+use std::fs;
 
 #[test]
 fn listing_is_lazy_sorted_and_includes_hidden_files() {
@@ -59,25 +59,7 @@ fn permanent_delete_removes_symlinks_without_removing_their_targets() {
 }
 
 #[test]
-fn fuzzy_search_finds_nested_paths_and_skips_generated_trees() {
-    let root = tempfile::tempdir().unwrap();
-    for name in ["src", ".git", "node_modules", "target", ".venv"] {
-        fs::create_dir(root.path().join(name)).unwrap();
-        fs::write(root.path().join(name).join("project.rs"), "").unwrap();
-    }
-    let results = folder::quick_open(root.path().into(), "SRCPRJ").unwrap();
-    assert_eq!(results.entries.len(), 1);
-    assert_eq!(
-        Path::new(&results.entries[0].name),
-        Path::new("src/project.rs")
-    );
-    let all = folder::quick_open(root.path().into(), "").unwrap();
-    assert_eq!(all.entries.len(), 1);
-    assert!(folder::quick_open(root.path().join("src/project.rs"), "").is_err());
-}
-
-#[test]
-fn quick_open_and_directory_listing_report_limits() {
+fn directory_listing_reports_limits() {
     let root = tempfile::tempdir().unwrap();
     for i in 0..2001 {
         fs::write(root.path().join(format!("file-{i:04}")), "").unwrap();
@@ -85,8 +67,6 @@ fn quick_open_and_directory_listing_report_limits() {
     let listing = folder::read_directory(root.path().into()).unwrap();
     assert_eq!(listing.entries.len(), 2000);
     assert!(listing.truncated);
-    let results = folder::quick_open(root.path().into(), "file").unwrap();
-    assert_eq!(results.entries.len(), 80);
 }
 
 #[cfg(unix)]
@@ -186,80 +166,6 @@ fn folder_and_expansion_survive_restart_even_if_folder_goes_missing() {
     assert!(old.expanded.is_empty());
 }
 
-#[cfg(unix)]
-#[test]
-fn symlink_cycles_are_listed_but_not_followed_by_search() {
-    use std::os::unix::fs::symlink;
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("main.rs"), "").unwrap();
-    symlink(root.path(), root.path().join("cycle")).unwrap();
-    symlink(root.path().join("missing"), root.path().join("broken")).unwrap();
-    let listing = folder::read_directory(root.path().into()).unwrap();
-    assert_eq!(listing.entries.len(), 2);
-    assert!(listing.entries[0].is_symlink);
-    assert!(listing.entries[0].is_directory);
-    let results = folder::quick_open(root.path().into(), "main").unwrap();
-    assert_eq!(results.entries.len(), 1);
-}
-
-#[test]
-fn multiple_roots_search_all_folders_and_distinguish_duplicate_names() {
-    let directory = tempfile::tempdir().unwrap();
-    let roots: Vec<_> = ["client/project", "server/project"]
-        .iter()
-        .map(|name| directory.path().join(name))
-        .collect();
-    for root in &roots {
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join("src/main.rs"), "").unwrap();
-    }
-    let results = folder::quick_open_roots(&roots, "srcmain").unwrap();
-    assert_eq!(results.entries.len(), 2);
-    assert_ne!(results.entries[0].name, results.entries[1].name);
-    assert!(results
-        .entries
-        .iter()
-        .any(|e| Path::new(&e.name).ends_with("client/project/src/main.rs")));
-    assert!(results
-        .entries
-        .iter()
-        .any(|e| Path::new(&e.name).ends_with("server/project/src/main.rs")));
-    // Search the displayed absolute label: temporary paths can have different
-    // canonical spellings on Windows, and short queries can match random letters.
-    let query = &results
-        .entries
-        .iter()
-        .find(|entry| Path::new(&entry.name).ends_with("server/project/src/main.rs"))
-        .unwrap()
-        .name;
-    let filtered = folder::quick_open_roots(&roots, query).unwrap();
-    assert_eq!(filtered.entries.len(), 1);
-    let mut with_missing = roots.clone();
-    with_missing.push(directory.path().join("missing"));
-    let results = folder::quick_open_roots(&with_missing, "main").unwrap();
-    assert_eq!(results.entries.len(), 2);
-    assert_eq!(results.skipped_directories, 1);
-}
-
-#[test]
-fn overlapping_roots_do_not_duplicate_files_and_share_a_result_limit() {
-    let directory = tempfile::tempdir().unwrap();
-    let child = directory.path().join("nested");
-    fs::create_dir(&child).unwrap();
-    for i in 0..100 {
-        fs::write(child.join(format!("file-{i}.rs")), "").unwrap();
-    }
-    let roots = [directory.path().into(), child.clone()];
-    let results = folder::quick_open_roots(&roots, "").unwrap();
-    assert_eq!(results.entries.len(), 80);
-    let unique: std::collections::HashSet<_> = results.entries.iter().map(|e| &e.path).collect();
-    assert_eq!(unique.len(), 80);
-    assert_eq!(
-        Path::new(&folder::display_path(&roots, &child.join("file-0.rs"))),
-        Path::new("nested/file-0.rs")
-    );
-}
-
 #[test]
 fn several_roots_restore_visibility_expansions_and_collapsed_state() {
     let session = tempfile::tempdir().unwrap();
@@ -314,7 +220,7 @@ fn single_folder_manifests_migrate_to_multiple_roots_without_losing_buffers() {
 }
 
 #[test]
-fn exclusion_patterns_hide_folders_and_files_everywhere() {
+fn exclusion_patterns_hide_folders_and_files_in_listings() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("zz-hidden-build/deep")).unwrap();
     std::fs::write(root.path().join("zz-hidden-build/deep/inner.txt"), "x").unwrap();
@@ -337,9 +243,6 @@ fn exclusion_patterns_hide_folders_and_files_everywhere() {
     defaults(&["zz-hidden-*"], &["*.zzlog"]);
     let listing = folder::read_directory(root.path().into()).unwrap();
     let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, ["keep.txt"]);
-    let all = folder::quick_open(root.path().into(), "").unwrap();
-    let names: Vec<_> = all.entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["keep.txt"]);
     assert!(folder::set_excludes(&["[".into()], &[])
         .unwrap_err()
@@ -414,7 +317,7 @@ fn case_only_rename_preserves_entries_and_never_replaces_distinct_names() {
     let renamed =
         folder::rename_path(directory.to_string_lossy().into_owned(), "sources".into()).unwrap();
     assert_eq!(
-        fs::read_to_string(Path::new(&renamed).join("code.rs")).unwrap(),
+        fs::read_to_string(std::path::Path::new(&renamed).join("code.rs")).unwrap(),
         "keep directory"
     );
     let link = root.path().join("Alias");

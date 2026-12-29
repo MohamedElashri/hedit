@@ -68,6 +68,36 @@ fn golden_header_and_fixed_tile_descriptor() {
 }
 
 #[test]
+fn tile_reply_validates_pixels_before_writing() {
+    let mut tile = tile();
+    tile.rect.width = 2;
+    tile.rect.height = 1;
+    let mut rgba = [1, 2, 3, 255, 4, 5, 6, 255];
+    assert!(TileReply::new(DOC, &tile, &rgba[..4]).is_err());
+    rgba[3] = 128;
+    assert!(TileReply::new(DOC, &tile, &rgba).is_err());
+    rgba[3] = 255;
+
+    let mut frame = Vec::new();
+    TileReply::new(DOC, &tile, &rgba)
+        .unwrap()
+        .write(&mut frame)
+        .unwrap();
+    let mut body = frame.as_slice();
+    let header = Header::read(&mut body).unwrap();
+    header
+        .require_reply(DOC, &Request::RenderTile(tile.clone()))
+        .unwrap();
+    let (descriptor, pixels) = body.split_at(TILE_DESCRIPTOR_SIZE);
+    assert_eq!(
+        tile.require_descriptor(header, descriptor.try_into().unwrap())
+            .unwrap(),
+        8
+    );
+    assert_eq!(pixels, rgba);
+}
+
+#[test]
 fn mismatched_ids_lengths_and_control_extensions_fail_closed() {
     let request = Request::PageInfo(PageRange { first: 3, count: 1 });
     let packet = request.encode(DOC).unwrap();

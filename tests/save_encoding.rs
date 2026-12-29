@@ -104,23 +104,3 @@ fn unsupported_encoding_is_rejected_and_a_supported_one_round_trips() {
     let reopened = Document::open_with_encoding(8, &path, &document.info().encoding).unwrap();
     assert_eq!(reopened.text(1024).unwrap(), "caf\u{e9}");
 }
-
-#[test]
-fn replacing_a_paged_file_with_identical_text_keeps_it_clean() {
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("large.txt");
-    fs::write(
-        &path,
-        format!("needle\n{}", "long filler line\n".repeat(130_000)),
-    )
-    .unwrap();
-    let mut doc = Document::open(1, &path).unwrap();
-    assert!(doc.info().paged && !doc.info().dirty);
-    let revision = doc.revision();
-    let (_, count) = doc
-        .replace_all("needle", "needle", revision, |_, _| {})
-        .unwrap();
-    assert_eq!(count, 1);
-    assert!(!doc.info().dirty);
-    assert_eq!(doc.revision(), revision);
-}

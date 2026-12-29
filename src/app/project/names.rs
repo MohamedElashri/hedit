@@ -513,6 +513,115 @@ mod tests {
         }
     }
     #[test]
+    fn fuzzy_search_finds_nested_paths_and_skips_generated_trees() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["src", ".git", "node_modules", "target", ".venv"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+            std::fs::write(root.path().join(name).join("project.rs"), "").unwrap();
+        }
+        let roots = [root.path().to_path_buf()];
+        let mut names = Names::default();
+        let results = wait(&mut names, &roots, "SRCPRJ");
+        assert_eq!(results.entries.len(), 1);
+        assert_eq!(
+            Path::new(&results.entries[0].name),
+            Path::new("src/project.rs")
+        );
+        let all = wait(&mut names, &roots, "");
+        assert_eq!(all.entries.len(), 1);
+        let file_root = [root.path().join("src/project.rs")];
+        let skipped = wait(&mut names, &file_root, "");
+        assert!(skipped.entries.is_empty());
+        assert_eq!(skipped.skipped_directories, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_cycles_are_listed_but_not_followed_by_search() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("main.rs"), "").unwrap();
+        symlink(root.path(), root.path().join("cycle")).unwrap();
+        symlink(root.path().join("missing"), root.path().join("broken")).unwrap();
+        let listing = folder::read_directory(root.path().into()).unwrap();
+        assert_eq!(listing.entries.len(), 2);
+        assert!(listing.entries[0].is_symlink);
+        assert!(listing.entries[0].is_directory);
+        let roots = [root.path().to_path_buf()];
+        let results = wait(&mut Names::default(), &roots, "main");
+        assert_eq!(results.entries.len(), 1);
+    }
+
+    #[test]
+    fn multiple_roots_search_all_folders_and_distinguish_duplicate_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = ["client", "server"]
+            .into_iter()
+            .map(|name| {
+                let root = directory.path().join(name).join("project");
+                let source = root.join("src");
+                std::fs::create_dir_all(&source).unwrap();
+                std::fs::write(source.join("main.rs"), "").unwrap();
+                root.canonicalize().unwrap()
+            })
+            .collect();
+        let mut names = Names::default();
+        let results = wait(&mut names, &roots, "srcmain");
+        assert_eq!(results.entries.len(), 2);
+        assert_ne!(results.entries[0].name, results.entries[1].name);
+        // Duplicate root names use absolute display labels. The catalogue adds
+        // forward slashes to labels, even for verbatim Windows source paths.
+        for root in &roots {
+            let label = format!("{}/src/main.rs", root.display());
+            let path = root.join("src").join("main.rs");
+            assert!(results
+                .entries
+                .iter()
+                .any(|entry| entry.name == label && Path::new(&entry.path) == path));
+        }
+        let query = format!("{}/src/main.rs", roots[1].display());
+        let filtered = wait(&mut names, &roots, &query);
+        assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].name, query);
+        let mut with_missing = roots.clone();
+        with_missing.push(directory.path().join("missing"));
+        let results = wait(&mut names, &with_missing, "main");
+        assert_eq!(results.entries.len(), 2);
+        assert_eq!(results.skipped_directories, 1);
+    }
+
+    #[test]
+    fn overlapping_roots_do_not_duplicate_files_and_share_a_result_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let child = directory.path().join("nested");
+        std::fs::create_dir(&child).unwrap();
+        for i in 0..100 {
+            std::fs::write(child.join(format!("file-{i}.rs")), "").unwrap();
+        }
+        let roots = [directory.path().into(), child.clone()];
+        let results = wait(&mut Names::default(), &roots, "");
+        assert_eq!(results.entries.len(), 80);
+        let unique: std::collections::HashSet<_> =
+            results.entries.iter().map(|e| &e.path).collect();
+        assert_eq!(unique.len(), 80);
+        assert_eq!(
+            Path::new(&folder::display_path(&roots, &child.join("file-0.rs"))),
+            Path::new("nested/file-0.rs")
+        );
+    }
+
+    #[test]
+    fn go_to_file_matches_greek_sigma_across_case_and_word_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let filename = "\u{39f}\u{3a3}\u{391}.txt";
+        std::fs::write(dir.path().join(filename), "").unwrap();
+        let roots = [dir.path().to_path_buf()];
+        let found = wait(&mut Names::default(), &roots, "\u{39f}\u{3a3}");
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.entries[0].name, filename);
+    }
+
+    #[test]
     fn hundreds_of_query_changes_and_refreshes_use_one_worker_and_discard_old_results() {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -616,8 +725,8 @@ mod tests {
         assert!(names.completed.is_none());
     }
     #[test]
-    #[ignore = "manual disk scan versus cached filename filter profile"]
-    fn profile_filename_scan_and_index() {
+    #[ignore = "manual catalogue build and cached filename filter profile"]
+    fn profile_filename_catalogue() {
         let directory = tempfile::tempdir().unwrap();
         for d in 0..10 {
             let path = directory.path().join(format!("module{d}"));
@@ -652,15 +761,10 @@ mod tests {
         ];
         let start = Instant::now();
         for query in queries {
-            std::hint::black_box(folder::quick_open_roots(&roots, query).unwrap());
-        }
-        let disk = start.elapsed().as_secs_f64() * 1000.0 / queries.len() as f64;
-        let start = Instant::now();
-        for query in queries {
             std::hint::black_box(catalogue.filter(query));
         }
         let cached = start.elapsed().as_secs_f64() * 1000.0 / queries.len() as f64;
-        eprintln!("10000 filenames: catalogue build {build_ms:.2} ms; old directory scan {disk:.2} ms/query; warm index {cached:.2} ms/query (worker CPU/wall timing, no native input latency)");
+        eprintln!("10000 filenames: catalogue build {build_ms:.2} ms; warm index {cached:.2} ms/query (worker CPU/wall timing, no native input latency)");
     }
 
     #[test]

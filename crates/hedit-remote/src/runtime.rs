@@ -1084,7 +1084,7 @@ fn execute(
                 &text,
             )?))
         }
-        Call::File { path, query } => files.call(&path, query, &cancel),
+        Call::File { path, query } => files.call(&path, query),
         Call::Search {
             roots,
             filter,

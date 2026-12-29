@@ -7,7 +7,6 @@ pub(crate) mod json;
 pub(crate) mod lua;
 pub const VERSION: u32 = 1;
 pub const SDK_VERSION: u32 = 3;
-pub const MANIFEST_VERSION: u32 = 5;
 pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CALLBACKS: usize = 32;
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;

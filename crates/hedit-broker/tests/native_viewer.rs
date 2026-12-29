@@ -530,7 +530,8 @@ fn worker() -> io::Result<()> {
                 }
                 "unsolicited-frame" => {
                     let mut frame = Vec::new();
-                    wire::write_tile(&mut frame, id, &tile, &vec![255; tile.pixel_len()?])?;
+                    wire::TileReply::new(id, &tile, &vec![255; tile.pixel_len()?])?
+                        .write(&mut frame)?;
                     frame.extend_from_slice(b"HVP1");
                     output.write_all(&frame)?;
                 }
@@ -549,7 +550,8 @@ fn worker() -> io::Result<()> {
                 }
                 "bad-alpha" => {
                     let mut frame = Vec::new();
-                    wire::write_tile(&mut frame, id, &tile, &vec![255; tile.pixel_len()?])?;
+                    wire::TileReply::new(id, &tile, &vec![255; tile.pixel_len()?])?
+                        .write(&mut frame)?;
                     *frame.last_mut().unwrap() = 0;
                     output.write_all(&frame)?;
                 }
@@ -557,7 +559,8 @@ fn worker() -> io::Result<()> {
                     if mode == "foreign-id" {
                         id.generation += 1;
                     }
-                    wire::write_tile(&mut output, id, &tile, &vec![255; tile.pixel_len()?])?;
+                    wire::TileReply::new(id, &tile, &vec![255; tile.pixel_len()?])?
+                        .write(&mut output)?;
                 }
             },
             wire::Request::Close => {
