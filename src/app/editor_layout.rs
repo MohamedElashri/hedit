@@ -307,15 +307,12 @@ impl LayoutCache {
         // A retained layout already owns the completed syntax colors. Reuse
         // them even when the pane's parser last highlighted a different tab.
         // Lexer-only layouts still check for a completed background highlight.
-        let runs = self
-            .entry
-            .as_ref()
-            .filter(|entry| {
-                entry.language == language
-                    && entry.theme == *theme
-                    && custom_matches(entry)
-                    && entry.galley.job.text == text
-            })
+        let matching_text = self.entry.as_ref().filter(|entry| {
+            entry.language == language && entry.theme == *theme && entry.galley.job.text == text
+        });
+        let text_matches = matching_text.is_some();
+        let runs = matching_text
+            .filter(|entry| custom_matches(entry))
             .and_then(|entry| entry.runs.clone())
             .or_else(|| match &self.custom {
                 Some(custom) => Some(Arc::new(custom.highlight(text, theme))),
@@ -325,14 +322,12 @@ impl LayoutCache {
         // egui can recreate the font atlas when fonts change or it fills up.
         // A galley's texture coordinates belong to that particular atlas.
         let atlas = ui.fonts(|fonts| Arc::downgrade(fonts.atlas_identity()));
-        if let Some(entry) = &self.entry {
-            if entry.language == language
-                && entry.font == font
+        if let Some(entry) = self.entry.as_ref().filter(|_| text_matches) {
+            if entry.font == font
                 && entry.wrap_width == wrap_width
                 && same_alignment(entry)
                 && entry.pixels_per_point == pixels_per_point
                 && entry.atlas.ptr_eq(&atlas)
-                && entry.theme == *theme
                 && semantic_matches(entry)
                 && inlays_match(entry)
                 && match (&entry.runs, &runs) {
@@ -340,7 +335,6 @@ impl LayoutCache {
                     (None, None) => true,
                     _ => false,
                 }
-                && entry.galley.job.text == text
             {
                 return Arc::clone(&entry.galley);
             }

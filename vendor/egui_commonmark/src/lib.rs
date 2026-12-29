@@ -118,6 +118,8 @@ impl PreparedMarkdown {
     }
 }
 
+pub use parsers::document::ViewportLayout;
+
 /// Called at the start of a source block. Heading levels are one through six.
 pub type RenderBlockFn = dyn Fn(&mut egui::Ui, std::ops::Range<usize>, Option<u8>);
 /// Cached geometry needed before an inline equation is painted.
@@ -306,7 +308,31 @@ impl<'f> CommonMarkViewer<'f> {
             self.block_fn,
             self.measure_math_fn,
         )
-        .show(ui, &prepared.document)
+        .show(ui, &prepared.document, None)
+        .0
+    }
+
+    /// Reuse known heights of plain offscreen paragraphs.
+    ///
+    /// The caller must reset the layout when the prepared document or font
+    /// definitions change, and use the full renderer during selection.
+    pub fn show_prepared_in_viewport(
+        self,
+        ui: &mut egui::Ui,
+        cache: &mut CommonMarkCache,
+        prepared: &PreparedMarkdown,
+        layout: &mut ViewportLayout,
+    ) -> egui::InnerResponse<()> {
+        egui_commonmark_backend::prepare_show(cache, ui.ctx());
+        parsers::document::Renderer::new(
+            &prepared.events,
+            cache,
+            &self.options,
+            self.code_block_fn,
+            self.block_fn,
+            self.measure_math_fn,
+        )
+        .show(ui, &prepared.document, Some(layout))
         .0
     }
 
@@ -342,7 +368,7 @@ impl<'f> CommonMarkViewer<'f> {
             self.block_fn,
             self.measure_math_fn,
         )
-        .show(ui, &prepared.document);
+        .show(ui, &prepared.document, None);
 
         // Update source text for checkmarks that were clicked
         for ev in checkmark_events {

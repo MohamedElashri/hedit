@@ -348,3 +348,72 @@ fn export_markdown_document_previews() {
         }
     }
 }
+
+#[test]
+fn warm_markdown_preview_keeps_scroll_extent_and_late_paragraph_geometry() {
+    let source = format!(
+        "{}A distinct final paragraph.\n",
+        "An ordinary paragraph wraps when the preview is narrow enough.\n\n".repeat(120)
+    );
+    let prepared = egui_commonmark::PreparedMarkdown::new(&source, true);
+    let ctx = egui::Context::default();
+    let mut layout = egui_commonmark::ViewportLayout::default();
+    let mut cache = egui_commonmark::CommonMarkCache::default();
+    let mut render =
+        |offset, width, body, mut layout: Option<&mut egui_commonmark::ViewportLayout>| {
+            let mut height = 0.0;
+            let rendered = std::cell::Cell::new(0);
+            let output = crate::app::tests::run_pass(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 360.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show_in_context(ctx, |ui| {
+                        ui.style_mut()
+                            .text_styles
+                            .insert(egui::TextStyle::Body, egui::FontId::proportional(body));
+                        let result = egui::ScrollArea::vertical()
+                            .vertical_scroll_offset(offset)
+                            .show(ui, |ui| {
+                                rendered.set(0);
+                                let block =
+                                    |_: &mut egui::Ui, _, _| rendered.set(rendered.get() + 1);
+                                let viewer = egui_commonmark::CommonMarkViewer::new()
+                                    .render_block_fn(Some(&block));
+                                if let Some(layout) = layout.as_deref_mut() {
+                                    viewer.show_prepared_in_viewport(
+                                        ui, &mut cache, &prepared, layout,
+                                    );
+                                } else {
+                                    viewer.show_prepared(ui, &mut cache, &prepared);
+                                }
+                            });
+                        height = result.content_size.y;
+                    });
+                },
+            );
+            let marker = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "A distinct final paragraph." => {
+                    Some(text.visual_bounding_rect().intersect(shape.clip_rect))
+                }
+                _ => None,
+            });
+            (height, marker, rendered.get())
+        };
+    for (width, body) in [(330.0, 14.0), (250.0, 14.0), (250.0, 19.0)] {
+        let (height, _, _) = render(0.0, width, body, Some(&mut layout));
+        let offset = height - 250.0;
+        let (full_height, full_marker, full_blocks) = render(offset, width, body, None);
+        let (warm_height, warm_marker, warm_blocks) =
+            render(offset, width, body, Some(&mut layout));
+        assert!(full_marker.is_some_and(|rect| rect.is_positive()));
+        assert_eq!(warm_marker, full_marker);
+        assert_eq!(warm_height, full_height);
+        assert!(warm_blocks < full_blocks / 2);
+    }
+}

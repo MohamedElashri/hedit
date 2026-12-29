@@ -75,11 +75,19 @@ impl Drop for PixelReservation {
     }
 }
 
+#[derive(Default)]
+struct PreviewViewport {
+    prepared: std::sync::Weak<Prepared>,
+    atlas: std::sync::Weak<()>,
+    layout: egui_commonmark::ViewportLayout,
+}
+
 pub(super) struct Markdown {
     cache: Option<CommonMarkCache>,
     images: Arc<Images>,
     installed: bool,
     links: HashMap<u64, Links>,
+    viewports: [PreviewViewport; panes::MAX_GROUPS],
     anchor: Option<(u64, String)>,
     pending_link: Option<(PathBuf, String)>,
     pub(super) link_review: Option<LinkReview>,
@@ -96,6 +104,7 @@ impl Default for Markdown {
             images: Arc::new(Images::with_budget(pixels.clone())),
             installed: false,
             links: HashMap::new(),
+            viewports: Default::default(),
             anchor: None,
             pending_link: None,
             link_review: None,
@@ -935,6 +944,34 @@ impl HeditApp {
             self.markdown.anchor = None;
         }
         let split = self.workspace.open[index].view.markdown_view == MarkdownView::Split;
+        let interacting = ui.input(|input| {
+            input.pointer.any_down()
+                || input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Copy
+                            | egui::Event::Cut
+                            | egui::Event::Key { .. }
+                            | egui::Event::PointerButton { .. }
+                    )
+                })
+        });
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let accessible = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let accessible = false;
+        // The full label tree is needed for selection, accessibility, and
+        // source-position callbacks. Rich blocks always use their native UI.
+        let can_cull = !split
+            && section.is_none()
+            && !interacting
+            && !accessible
+            && !ui
+                .ctx()
+                .with_plugin(|labels: &mut egui::text_selection::LabelSelectionState| {
+                    labels.has_selection()
+                })
+                .unwrap_or(false);
         let found = std::rc::Rc::new(std::cell::Cell::new(false));
         let seen = found.clone();
         let section_positions =
@@ -1001,14 +1038,33 @@ impl HeditApp {
                             markdown_style::code_block(ui, &code_theme, text, language);
                         }
                     };
-                    CommonMarkViewer::new()
+                    let viewer = CommonMarkViewer::new()
                         .default_implicit_uri_scheme(format!("{IMAGE_SCHEME}{id}/"))
                         .max_image_width(Some(ui.available_width().max(0.0) as usize))
                         .render_block_fn(block)
                         .render_math_fn(Some(&math))
                         .measure_math_fn(Some(&measure))
-                        .render_code_block_fn(Some(&code))
-                        .show_prepared(ui, cache, &prepared.parsed);
+                        .render_code_block_fn(Some(&code));
+                    if can_cull {
+                        let viewport = &mut self.markdown.viewports[pane];
+                        let identity = Arc::downgrade(&prepared);
+                        let atlas = ui.fonts(|fonts| Arc::downgrade(fonts.atlas_identity()));
+                        if !viewport.prepared.ptr_eq(&identity) || !viewport.atlas.ptr_eq(&atlas) {
+                            *viewport = PreviewViewport {
+                                prepared: identity,
+                                atlas,
+                                layout: Default::default(),
+                            };
+                        }
+                        viewer.show_prepared_in_viewport(
+                            ui,
+                            cache,
+                            &prepared.parsed,
+                            &mut viewport.layout,
+                        );
+                    } else {
+                        viewer.show_prepared(ui, cache, &prepared.parsed);
+                    }
                 });
             })
         });

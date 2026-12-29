@@ -28,14 +28,16 @@ struct Reply {
     ranges: Vec<Range<usize>>,
 }
 
+type Ranges = Arc<Vec<Range<usize>>>;
+
 /// Misspelled words in one view, as character ranges.
 struct Checked {
     revision: u64,
     /// The text that was checked, to move the ranges after later edits.
     text: Arc<String>,
-    ranges: Vec<Range<usize>>,
+    ranges: Ranges,
     /// `ranges` moved to a later revision.
-    moved: Option<(u64, Vec<Range<usize>>)>,
+    moved: Option<(u64, Ranges)>,
 }
 
 /// What the right-click menu offers for a misspelled word.
@@ -174,7 +176,7 @@ impl HeditApp {
                 Checked {
                     revision: reply.revision,
                     text: reply.text,
-                    ranges: reply.ranges,
+                    ranges: Arc::new(reply.ranges),
                     moved: None,
                 },
             );
@@ -230,18 +232,18 @@ impl HeditApp {
         self.spell.results.get(&view).map(|c| c.revision)
     }
     /// Misspelled character ranges for a view, moved to its current text.
-    pub(super) fn misspellings(&mut self, view: u64) -> Option<&[Range<usize>]> {
+    pub(super) fn misspellings(&mut self, view: u64) -> Option<Ranges> {
         let b = self.workspace.open.iter().find(|b| b.view.id == view)?;
         let checked = self.spell.results.get_mut(&view)?;
         if checked.revision == b.page.info.revision {
-            return Some(&checked.ranges);
+            return Some(Arc::clone(&checked.ranges));
         }
         let revision = b.page.info.revision;
         if checked.moved.as_ref().is_none_or(|(r, _)| *r != revision) {
             let moved = move_ranges(&checked.text, &b.page.text, &checked.ranges);
-            checked.moved = Some((revision, moved));
+            checked.moved = Some((revision, Arc::new(moved)));
         }
-        checked.moved.as_ref().map(|(_, ranges)| ranges.as_slice())
+        checked.moved.as_ref().map(|(_, ranges)| Arc::clone(ranges))
     }
     /// The misspelled word at a character position, for the right-click menu.
     pub(super) fn word_menu_at(&mut self, view: u64, at: usize) {
@@ -306,7 +308,7 @@ impl HeditApp {
     pub(super) fn next_misspelling(&mut self, forward: bool) {
         let view = self.active().view.id;
         let head = self.active().view.head;
-        let Some(ranges) = self.misspellings(view).map(<[_]>::to_vec) else {
+        let Some(ranges) = self.misspellings(view) else {
             self.notice = "Spelling has not been checked yet.".into();
             return;
         };
@@ -326,4 +328,21 @@ impl HeditApp {
             None => self.notice = "No misspelled words.".into(),
         }
     }
+}
+
+/// Spelling ranges are non-overlapping and ordered by source position.
+pub(super) fn overlaps(ranges: &[Range<usize>], scope: Range<usize>) -> &[Range<usize>] {
+    let first = ranges.partition_point(|range| range.end < scope.start);
+    let count = ranges[first..].partition_point(|range| range.start <= scope.end);
+    &ranges[first..first + count]
+}
+
+#[cfg(test)]
+#[test]
+fn visible_spell_ranges_include_words_crossing_the_viewport_edges() {
+    let ranges = [0..5, 10..15, 20..25, 30..35];
+    assert_eq!(overlaps(&ranges, 12..22), &ranges[1..3]);
+    assert_eq!(overlaps(&ranges, 15..20), &ranges[1..3]);
+    assert!(overlaps(&ranges, 16..19).is_empty());
+    assert!(overlaps(&ranges, 40..50).is_empty());
 }

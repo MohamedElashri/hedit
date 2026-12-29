@@ -1305,7 +1305,10 @@ fn f6_checks_spelling_and_the_menu_fixes_words() {
     assert!(app.settings.spell_check);
     wait_for_spelling(&ctx, &mut app);
     let view = app.active().view.id;
-    assert_eq!(app.misspellings(view).unwrap(), [2..6, 7..11, 15..20]);
+    assert_eq!(
+        app.misspellings(view).unwrap().as_slice(),
+        &[2..6, 7..11, 15..20]
+    );
     // Ctrl+F6 selects the next misspelled word.
     app.set_selections(vec![hedit::advanced::Selection::caret(0)]);
     frame(&ctx, &mut app, vec![key(Key::F6, Modifiers::COMMAND)]);
@@ -1320,7 +1323,7 @@ fn f6_checks_spelling_and_the_menu_fixes_words() {
     assert!(menu.suggestions.iter().any(|w| w == "small"));
     app.spell_action(spell_check::SpellAction::Replace("small".into()));
     assert_eq!(app.active().page.text, "A small tset of wrods.\n");
-    assert_eq!(app.misspellings(view).unwrap(), [8..12, 16..21]);
+    assert_eq!(app.misspellings(view).unwrap().as_slice(), &[8..12, 16..21]);
     // Adding a word to the dictionary saves it and checks again.
     app.word_menu_at(view, 9);
     app.spell_action(spell_check::SpellAction::Add);

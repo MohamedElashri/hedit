@@ -5,6 +5,7 @@
 ### Changed
 
 - Prepare CSV and TSV previews in the background so editing can continue while large tables are parsed and sorted.
+- Reduce repeated layout work while scrolling Markdown Preview and updating spelling, tabs, and Sticky Scope.
 
 ### Fixed
 
