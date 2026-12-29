@@ -5,6 +5,7 @@
 ### Changed
 
 - Reduce package size by omitting raw fonts and dictionary data already embedded in hedit. Their licenses still ship with the guides.
+- Validate PDF tile pixels once before sending them to the editor.
 
 ## [0.9.5] - 2026-12-28
 

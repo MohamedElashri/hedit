@@ -591,26 +591,36 @@ impl Reply {
     }
 }
 
-pub fn write_tile(
-    output: &mut impl Write,
-    id: Id,
-    tile: &RenderTile,
-    rgba: &[u8],
-) -> io::Result<()> {
-    let descriptor = tile.descriptor()?;
-    if rgba.len() != tile.pixel_len()? || !opaque(rgba) {
-        return Err(invalid());
-    }
-    output.write_all(
-        &Header {
+pub struct TileReply<'a> {
+    header: [u8; HEADER_SIZE],
+    descriptor: [u8; TILE_DESCRIPTOR_SIZE],
+    rgba: &'a [u8],
+}
+
+impl<'a> TileReply<'a> {
+    pub fn new(id: Id, tile: &RenderTile, rgba: &'a [u8]) -> io::Result<Self> {
+        let descriptor = tile.descriptor()?;
+        if rgba.len() != tile.pixel_len()? || !opaque(rgba) {
+            return Err(invalid());
+        }
+        let header = Header {
             id,
             kind: Kind::Tile,
             body_len: descriptor.len() + rgba.len(),
         }
-        .encode()?,
-    )?;
-    output.write_all(&descriptor)?;
-    output.write_all(rgba)
+        .encode()?;
+        Ok(Self {
+            header,
+            descriptor,
+            rgba,
+        })
+    }
+
+    pub fn write(self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.header)?;
+        output.write_all(&self.descriptor)?;
+        output.write_all(self.rgba)
+    }
 }
 
 pub fn opaque(bytes: &[u8]) -> bool {
