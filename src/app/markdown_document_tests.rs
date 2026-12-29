@@ -362,7 +362,7 @@ fn warm_markdown_preview_keeps_scroll_extent_and_late_paragraph_geometry() {
     let mut render =
         |offset, width, body, mut layout: Option<&mut egui_commonmark::ViewportLayout>| {
             let mut height = 0.0;
-            let rendered = std::cell::Cell::new(0);
+            let rendered = std::rc::Rc::new(std::cell::Cell::new(0));
             let output = crate::app::tests::run_pass(
                 &ctx,
                 egui::RawInput {
@@ -381,8 +381,9 @@ fn warm_markdown_preview_keeps_scroll_extent_and_late_paragraph_geometry() {
                             .vertical_scroll_offset(offset)
                             .show(ui, |ui| {
                                 rendered.set(0);
+                                let blocks = rendered.clone();
                                 let block =
-                                    |_: &mut egui::Ui, _, _| rendered.set(rendered.get() + 1);
+                                    move |_: &mut egui::Ui, _, _| blocks.set(blocks.get() + 1);
                                 let viewer = egui_commonmark::CommonMarkViewer::new()
                                     .render_block_fn(Some(&block));
                                 if let Some(layout) = layout.as_deref_mut() {
