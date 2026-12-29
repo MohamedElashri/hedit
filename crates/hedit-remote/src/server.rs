@@ -28,7 +28,7 @@ use std::{
 const PEERS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 enum Message {
-    Request(u64, Box<Envelope>, SyncSender<Reply>),
+    Request(u64, Box<Envelope>, SyncSender<io::Result<Vec<u8>>>),
     Disconnect(u64),
 }
 struct PeerCount(Arc<AtomicUsize>);
@@ -63,8 +63,8 @@ fn peer(mut stream: UnixStream, connection: u64, tx: SyncSender<Message>, count:
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             tx.send(Message::Request(connection, Box::new(envelope), reply_tx))
                 .map_err(io::Error::other)?;
-            let reply = reply_rx.recv().map_err(io::Error::other)?;
-            protocol::write_frame(&mut stream, &reply)?;
+            let reply = reply_rx.recv().map_err(io::Error::other)??;
+            protocol::write_encoded_frame(&mut stream, &reply)?;
         }
         Ok(())
     })();
@@ -154,12 +154,7 @@ pub fn run(state: &Path, idle: Duration) -> Result<()> {
                 let result = request.and_then(|request| {
                     dispatch(&mut journal, &mut owner, &mut runtime, connection, request)
                 });
-                let result = runtime.reply(connection, result);
-                let _ = reply_tx.send(Reply {
-                    version: VERSION,
-                    id: envelope.id,
-                    result,
-                });
+                let _ = reply_tx.send(runtime.reply(connection, envelope.id, result));
                 last = Instant::now();
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
