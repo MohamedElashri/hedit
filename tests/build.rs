@@ -1,6 +1,7 @@
 use hedit::build::{
-    all, choose, defaults, locations, BuildSystem, Event, Location, Running, Variables,
+    all, choose, defaults, locations_with_regex, BuildSystem, Event, Location, Running, Variables,
 };
+use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -20,17 +21,13 @@ fn variables_expand_longest_names_first() {
 fn errors_are_found_with_each_default_file_regex() {
     let systems = defaults();
     let regex = |name: &str| {
-        systems
-            .iter()
-            .find(|s| s.name == name)
-            .unwrap()
-            .file_regex
-            .as_str()
+        let system = systems.iter().find(|system| system.name == name).unwrap();
+        Regex::new(&system.file_regex).unwrap()
     };
     let dir = Path::new("/work");
-    let nvcc = locations(
+    let nvcc = locations_with_regex(
         "kernel.cu(12): error: identifier \"x\" is undefined\n",
-        regex("CUDA (nvcc)"),
+        &regex("CUDA (nvcc)"),
         dir,
         0,
     );
@@ -50,9 +47,9 @@ fn errors_are_found_with_each_default_file_regex() {
         ("Make", "src/a.c"),
     ] {
         assert_eq!(
-            locations(
+            locations_with_regex(
                 &format!("ok\n{file}:3:7: warning: unused\n"),
-                regex(name),
+                &regex(name),
                 dir,
                 10
             ),
@@ -66,9 +63,9 @@ fn errors_are_found_with_each_default_file_regex() {
             "{name}"
         );
     }
-    let rust = locations(
+    let rust = locations_with_regex(
         "error[E0425]: x\n  --> src/main.rs:2:5\n",
-        regex("Rust (cargo build)"),
+        &regex("Rust (cargo build)"),
         dir,
         0,
     );
@@ -83,9 +80,9 @@ fn errors_are_found_with_each_default_file_regex() {
         }]
     );
     let file = std::env::temp_dir().join("t.py");
-    let python = locations(
+    let python = locations_with_regex(
         &format!("  File \"{}\", line 4, in <module>\n", file.display()),
-        regex("Python"),
+        &regex("Python"),
         dir,
         0,
     );
@@ -339,9 +336,9 @@ fn gcc_errors_accept_windows_drive_letters() {
         .find(|s| s.name == "C (gcc)")
         .unwrap()
         .file_regex;
-    let found = locations(
+    let found = locations_with_regex(
         r"C:\work\file.c:12:3: error: missing symbol",
-        &regex,
+        &Regex::new(&regex).unwrap(),
         Path::new("."),
         0,
     );

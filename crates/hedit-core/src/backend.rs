@@ -48,11 +48,6 @@ pub enum GitQuery {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FsQuery {
     List,
-    QuickOpen {
-        #[serde(with = "crate::wire_path::vec")]
-        roots: Vec<PathBuf>,
-        query: String,
-    },
     Entry,
     Create {
         name: String,
@@ -134,11 +129,6 @@ impl Call {
                 *path = map(path)?;
                 match query {
                     FsQuery::Move(target) | FsQuery::Duplicate(target) => *target = map(target)?,
-                    FsQuery::QuickOpen { roots, .. } => {
-                        for p in roots {
-                            *p = map(p)?
-                        }
-                    }
                     _ => (),
                 }
             }
@@ -174,7 +164,6 @@ macro_rules! task_replies {
         #[serde(rename_all = "snake_case")]
         pub enum TaskReply {
             FolderListing(folder::FolderListing<WirePath>),
-            QuickOpen(folder::QuickOpen<WirePath>),
             $( $variant($(#[$attr])* $ty), )+
         }
 
@@ -238,7 +227,6 @@ impl TaskReply {
                 listing.path.0 = map(&listing.path.0)?;
                 map_entries(&mut listing.entries, &mut map)?;
             }
-            Self::QuickOpen(results) => map_entries(&mut results.entries, &mut map)?,
             Self::Path(path) => *path = map(path)?,
             Self::Restored(record) => record.path = map(&record.path)?,
             Self::GitSnapshot(snapshot) => snapshot.root = map(&snapshot.root)?,
@@ -309,19 +297,6 @@ impl TaskOutput for folder::FolderListing {
             entries: display_entries(listing.entries)?,
             truncated: listing.truncated,
             unsupported_names: listing.unsupported_names,
-        })
-    }
-}
-
-impl TaskOutput for folder::QuickOpen {
-    fn from_reply(reply: TaskReply) -> Result<Self, String> {
-        let TaskReply::QuickOpen(results) = reply else {
-            return Err("Unexpected SSH workspace reply.".into());
-        };
-        Ok(Self {
-            entries: display_entries(results.entries)?,
-            truncated: results.truncated,
-            skipped_directories: results.skipped_directories,
         })
     }
 }
@@ -575,8 +550,6 @@ pub mod task {
 
         tasks!(File;
             list() -> folder::FolderListing = FsQuery::List;
-            quick_open(roots: Vec<PathBuf>, query: String) -> folder::QuickOpen =
-                FsQuery::QuickOpen { roots, query };
             entry() -> PathBuf = FsQuery::Entry;
             create(name: String, directory: bool) -> PathBuf = FsQuery::Create { name, directory };
             rename(name: String) -> PathBuf = FsQuery::Rename(name);

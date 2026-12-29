@@ -122,13 +122,9 @@ pub struct Run {
     launch: Launch,
 }
 /// A viewer lease owns one fixed binary projection and a private executable.
-pub struct ViewerRun(Run, [u8; 32]);
+pub struct ViewerRun(Run);
 
 impl ViewerRun {
-    pub fn snapshot_sha256(&self) -> [u8; 32] {
-        self.1
-    }
-
     pub(crate) fn launch(
         &self,
         cancel: &AtomicBool,
@@ -350,18 +346,6 @@ impl Runs {
         })
     }
 
-    /// The caller supplies the pinned, user-authorized snapshot. This path
-    /// makes a bounded binary projection, without opening a source path.
-    pub fn prepare_viewer(
-        self: &Arc<Self>,
-        image: Image,
-        snapshot: File,
-        cancel: &AtomicBool,
-        deadline: Instant,
-    ) -> io::Result<ViewerRun> {
-        self.prepare_viewer_checked(image, snapshot, cancel, deadline, || Ok(()))
-    }
-
     pub fn prepare_selected_viewer(
         self: &Arc<Self>,
         image: Image,
@@ -381,7 +365,6 @@ impl Runs {
         deadline: Instant,
         verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<ViewerRun> {
-        use sha2::{Digest, Sha256};
         use std::io::{Seek, SeekFrom};
         let check_copy = || {
             check(cancel)?;
@@ -400,7 +383,6 @@ impl Runs {
         }
         snapshot.seek(SeekFrom::Start(0))?;
         let files = BTreeMap::from([(DOCUMENT.to_owned(), before.bytes)]);
-        let mut digest = Sha256::new();
         let run = self.prepare_with(image, 2, files, Vec::new(), cancel, |directory| {
             check_copy()?;
             let mut output = store::new_file(directory, DOCUMENT)?;
@@ -411,7 +393,6 @@ impl Runs {
                 let wanted = remaining.min(buffer.len() as u64) as usize;
                 snapshot.read_exact(&mut buffer[..wanted])?;
                 output.write_all(&buffer[..wanted])?;
-                digest.update(&buffer[..wanted]);
                 remaining -= wanted as u64;
             }
             if identity::regular_descriptor(&snapshot)?.0 != before {
@@ -421,7 +402,7 @@ impl Runs {
             check_copy()?;
             finish_snapshot(output)
         })?;
-        Ok(ViewerRun(run, digest.finalize().into()))
+        Ok(ViewerRun(run))
     }
 
     fn prepare_with(

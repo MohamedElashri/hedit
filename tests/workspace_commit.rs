@@ -31,9 +31,6 @@ fn freezing_rejects_mutators_and_cancellation_preserves_undo() {
             .replace_with_line_ending(0, 3, "bad".into(), revision, false)
             .map(|_| ()),
         document.save(None).map(|_| ()),
-        document
-            .replace_all("new", "bad", revision, |_, _| {})
-            .map(|_| ()),
         document.preserve_as_unsaved(),
     ] {
         assert!(result.unwrap_err().contains("workspace commit"));

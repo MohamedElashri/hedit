@@ -1,4 +1,4 @@
-"""Link-bearing markup shared by the documentation tools."""
+"""Markdown markup shared by the documentation tools."""
 import re
 
 
@@ -24,6 +24,23 @@ def markdown_lines(body):
             elif run[0] == fence[0] and len(run) >= fence[1] and not tail.strip():
                 fence = None
         yield line, marker is not None or fence is not None
+
+
+def headings(text):
+    """Read ATX headings outside code fences, with GitHub-style source anchors."""
+    records, counts = [], {}
+    for number, (line, fenced) in enumerate(markdown_lines(text)):
+        if fenced:
+            continue
+        match = re.match(r'^(#{1,6}) (.+?)(?: +#+)?$', line.rstrip('\r\n'))
+        if not match:
+            continue
+        level, title = len(match[1]), match[2]
+        slug = re.sub(r'[^\w\- ]', '', title.lower()).replace(' ', '-')
+        count = counts.get(slug, 0)
+        counts[slug] = count + 1
+        records.append((number, level, title, f'{slug}-{count}' if count else slug))
+    return records
 
 
 def srcset_candidates(value):

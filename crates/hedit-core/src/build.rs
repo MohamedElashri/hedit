@@ -307,13 +307,6 @@ pub struct Location {
 
 /// Find locations in output lines with `file_regex`, resolving relative paths
 /// against the build's working folder.
-pub fn locations(output: &str, file_regex: &str, dir: &Path, first_line: usize) -> Vec<Location> {
-    let Ok(regex) = regex::Regex::new(file_regex) else {
-        return vec![];
-    };
-    locations_with_regex(output, &regex, dir, first_line)
-}
-
 pub fn locations_with_regex(
     output: &str,
     regex: &regex::Regex,

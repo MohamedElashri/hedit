@@ -558,3 +558,9 @@ fn several_cursors_each_keep_their_column_when_adding_lines() {
         vec![S::caret(1), S::caret(8), S::caret(18), S::caret(25)]
     );
 }
+
+#[test]
+fn split_into_lines_keeps_a_partial_crlf_out_of_the_selection() {
+    let batch = a::split_into_lines("ab\r\ncd", &[S { anchor: 0, head: 3 }]);
+    assert_eq!(batch, [S { anchor: 0, head: 2 }]);
+}

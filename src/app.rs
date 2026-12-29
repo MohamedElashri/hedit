@@ -7067,9 +7067,10 @@ mod tests {
                         "[Finished in 1.4s with exit code 1] · 2 locations; F4 jumps to the next"
                             .into();
                     app.build.output = "vector_add.cu(6): error: identifier \"i2\" is undefined\nvector_add.cu(17): warning: variable \"x\" was declared but never referenced\n2 errors detected in the compilation of \"vector_add.cu\".\n[Finished in 1.4s with exit code 1]".into();
-                    app.build.locations = hedit::build::locations(
+                    let regex = regex::Regex::new(&hedit::build::defaults()[0].file_regex).unwrap();
+                    app.build.locations = hedit::build::locations_with_regex(
                         &app.build.output,
-                        &hedit::build::defaults()[0].file_regex,
+                        &regex,
                         std::path::Path::new("examples/cuda"),
                         0,
                     );

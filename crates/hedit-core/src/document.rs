@@ -735,18 +735,6 @@ impl<'de> Deserialize<'de> for Info {
         })
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchScan {
-    pub count: u64,
-    pub next_offset: Option<u64>,
-    pub previous_offset: Option<u64>,
-    pub next_index: Option<u64>,
-    pub previous_index: Option<u64>,
-    pub scanned_through: u64,
-    pub complete: bool,
-    pub revision: u64,
-}
 fn reject_binary(bytes: &[u8]) -> Result<(), String> {
     if bytes.contains(&0) {
         return Err(
@@ -1557,30 +1545,6 @@ impl Document {
             Err(error) => Err(err(error)),
         }
     }
-    pub fn from_stdin(id: u64, path: &Path) -> Result<Self, String> {
-        // Legacy callers may supply a private spool in the system temp directory.
-        if !path
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("hedit-stdin-"))
-            || path.parent().and_then(|p| fs::canonicalize(p).ok())
-                != fs::canonicalize(std::env::temp_dir()).ok()
-            || !fs::symlink_metadata(path)
-                .map_err(err)?
-                .file_type()
-                .is_file()
-        {
-            return Err("Invalid stdin handoff file.".into());
-        }
-        let input = crate::file_io::open_regular_nofollow(path).map_err(err)?;
-        #[cfg(not(windows))]
-        crate::private_io::verify(&input).map_err(err)?;
-        #[cfg(windows)]
-        crate::private_io::verify_state_file(&input).map_err(err)?;
-        let cleanup = tempfile::TempPath::try_from_path(path).map_err(err)?;
-        drop(cleanup);
-        Self::from_stdin_file(id, input)
-    }
-
     /// Adopt an already opened, private stdin spool after its handoff is taken.
     pub fn from_stdin_file(id: u64, file: File) -> Result<Self, String> {
         if file.metadata().map_err(err)?.len() > STDIN_LIMIT {
@@ -2773,97 +2737,6 @@ impl Document {
         self.recovered = false;
         Ok(self.info())
     }
-    pub fn replace_all(
-        &mut self,
-        query: &str,
-        replacement: &str,
-        revision: u64,
-        progress: impl Fn(u64, u64),
-    ) -> Result<(Page, u64), String> {
-        self.ensure_workspace_writable()?;
-        if replacement.contains('\0') {
-            return Err("Text files cannot contain NUL characters.".into());
-        }
-        if self.ephemeral {
-            if revision != self.revision {
-                return Err("The document changed before replacement.".into());
-            }
-            if query.is_empty() {
-                return Err("Enter search text.".into());
-            }
-            let text = self.text(64 * 1024 * 1024)?;
-            let count = text.matches(query).count() as u64;
-            if count > 0 && query != replacement {
-                let next = text.replace(query, replacement);
-                if next.len() > 64 * 1024 * 1024 {
-                    return Err("Replacement is too large.".into());
-                }
-                self.replace(0, self.size, next, self.revision)?;
-            }
-            return Ok((self.page(0)?, count));
-        }
-
-        if revision != self.revision {
-            return Err("The document changed before replacement could start.".into());
-        }
-        if query.is_empty() || query.len() > 4096 {
-            return Err("Enter between 1 and 4096 bytes to replace.".into());
-        }
-        self.check_source()?;
-        let mut output = tempfile::tempfile().map_err(err)?;
-        let mut writer = io::BufWriter::with_capacity(IO_SIZE as usize, &mut output);
-        let finder = memchr::memmem::Finder::new(query.as_bytes());
-        let mut cursor = 0;
-        let mut count = 0;
-        let mut size = 0;
-        let mut last_progress = 0;
-        while cursor < self.size {
-            let bytes = self.read_range(
-                cursor,
-                (self.size - cursor).min(IO_SIZE + query.len() as u64),
-            )?;
-            let covered = IO_SIZE.min(self.size - cursor) as usize;
-            let mut local = 0;
-            while let Some(found) = finder.find(&bytes[local..]) {
-                let position = local + found;
-                if position >= covered {
-                    break;
-                }
-                writer.write_all(&bytes[local..position]).map_err(err)?;
-                writer.write_all(replacement.as_bytes()).map_err(err)?;
-                size += (position - local + replacement.len()) as u64;
-                count += 1;
-                local = position + query.len();
-            }
-            let consumed = covered.max(local);
-            if local < consumed {
-                writer.write_all(&bytes[local..consumed]).map_err(err)?;
-                size += (consumed - local) as u64;
-            }
-            cursor += consumed as u64;
-            if cursor - last_progress >= 16 * IO_SIZE || cursor == self.size {
-                progress(cursor, self.size);
-                last_progress = cursor;
-            }
-        }
-        writer.flush().map_err(err)?;
-        drop(writer);
-        output.sync_all().map_err(err)?;
-        self.check_source()?;
-        if count > 0 && query != replacement {
-            self.paged |= size > SMALL_LIMIT;
-            self.remember_edit(0);
-            self.pieces = vec![Piece {
-                source: Source::disk(output)?,
-                start: 0,
-                len: size,
-            }];
-            self.size = size;
-            self.recovered = true;
-            self.finish_edit();
-        }
-        Ok((self.page(0)?, count))
-    }
     /// Search the logical UTF-8 document with full regex context and bounded
     /// heap use, including matches that cross an editor page boundary.
     pub fn find_pattern(
@@ -3020,43 +2893,6 @@ impl Document {
             true
         })?;
         Ok(selected.or(wrap).map(|offset| (offset, count)))
-    }
-
-    // Count and locate adjacent matches without retaining an unbounded result list.
-    pub fn scan_search(&self, query: &str, start: u64, anchor: u64) -> Result<SearchScan, String> {
-        let start = start.min(self.size);
-        let end = self.size.min(start.saturating_add(64 * 1024 * 1024));
-        let mut result = SearchScan {
-            count: 0,
-            next_offset: None,
-            previous_offset: None,
-            next_index: None,
-            previous_index: None,
-            scanned_through: end,
-            complete: false,
-            revision: self.revision,
-        };
-        self.literal_offsets(
-            query,
-            start..end,
-            false,
-            || false,
-            |offset| {
-                if offset >= anchor && result.next_offset.is_none() {
-                    result.next_offset = Some(offset);
-                    result.next_index = Some(result.count);
-                }
-                if offset < anchor {
-                    result.previous_offset = Some(offset);
-                    result.previous_index = Some(result.count);
-                }
-                result.count += 1;
-                result.scanned_through = end.max(offset + query.len() as u64);
-                true
-            },
-        )?;
-        result.complete = result.scanned_through == self.size;
-        Ok(result)
     }
 
     // Read enough overlap to finish a match starting in this block, then

@@ -1302,7 +1302,6 @@ impl HeditApp {
                     | Command::FolderSidebar
                     | Command::FocusExplorer
                     | Command::FocusSidebar
-                    | Command::Notifications
             );
         }
         if (self.notebook_visible() || self.notebooks.dirty(self.active().view.id))

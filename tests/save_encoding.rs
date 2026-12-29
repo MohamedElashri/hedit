@@ -37,13 +37,20 @@ fn shift_jis_does_not_save_a_yen_sign_as_a_backslash() {
 }
 
 #[test]
-fn registered_latin1_alias_uses_iso_8859_1_instead_of_windows_1252() {
-    let (text, _) = hedit::text_encoding::decode(&[0x80], "ISO_8859-1:1987").unwrap();
-    assert_eq!(text, "\u{80}");
-    assert_eq!(
-        hedit::text_encoding::encode(&text, "ISO_8859-1:1987", false).unwrap(),
-        [0x80]
-    );
+fn latin1_aliases_use_iso_8859_1_instead_of_windows_1252() {
+    for (decode_label, encode_label) in [
+        ("ISO_8859-1:1987", "ISO_8859-1:1987"),
+        (" latin1 ", "\tISO-8859-1 "),
+    ] {
+        let (text, bom) = hedit::text_encoding::decode(&[0x80], decode_label).unwrap();
+        assert_eq!(text, "\u{80}", "{decode_label:?}");
+        assert!(!bom);
+        assert_eq!(
+            hedit::text_encoding::encode(&text, encode_label, false).unwrap(),
+            [0x80],
+            "{encode_label:?}"
+        );
+    }
 }
 
 #[test]
@@ -96,24 +103,4 @@ fn unsupported_encoding_is_rejected_and_a_supported_one_round_trips() {
     assert_eq!(fs::read(&path).unwrap(), b"caf\xe9");
     let reopened = Document::open_with_encoding(8, &path, &document.info().encoding).unwrap();
     assert_eq!(reopened.text(1024).unwrap(), "caf\u{e9}");
-}
-
-#[test]
-fn replacing_a_paged_file_with_identical_text_keeps_it_clean() {
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("large.txt");
-    fs::write(
-        &path,
-        format!("needle\n{}", "long filler line\n".repeat(130_000)),
-    )
-    .unwrap();
-    let mut doc = Document::open(1, &path).unwrap();
-    assert!(doc.info().paged && !doc.info().dirty);
-    let revision = doc.revision();
-    let (_, count) = doc
-        .replace_all("needle", "needle", revision, |_, _| {})
-        .unwrap();
-    assert_eq!(count, 1);
-    assert!(!doc.info().dirty);
-    assert_eq!(doc.revision(), revision);
 }

@@ -31,8 +31,11 @@ def copy_documentation(root, destination):
         target = destination / filename
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / filename, target)
-    for directory in ['assets', 'docs/images']:
-        shutil.copytree(root / directory, destination / directory, dirs_exist_ok=True)
+    # The binary embeds the fonts and dictionary data. Ship their licenses
+    # with the offline guides and keep the raw data in the source tree.
+    shutil.copytree(root / 'assets', destination / 'assets', dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns('fonts', 'en_US.aff', 'en_US.dic'))
+    shutil.copytree(root / 'docs/images', destination / 'docs/images', dirs_exist_ok=True)
     if bundled_pdf := os.environ.get('HEDIT_BUNDLED_PDF'):
         source = Path(bundled_pdf)
         target = destination / 'pdf-viewer'

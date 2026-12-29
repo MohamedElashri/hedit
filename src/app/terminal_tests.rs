@@ -53,6 +53,33 @@ fn terminal_setup_is_opt_in_persisted_and_does_not_start_a_shell() {
     settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
 }
 
+#[cfg(not(feature = "terminal"))]
+#[test]
+fn a_build_without_terminal_support_hides_commands_even_when_enabled_in_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(directory.path());
+    app.choose_terminal(true);
+    for command in [
+        Command::Terminal,
+        Command::NewTerminal,
+        Command::FocusTerminal,
+        Command::CloseTerminal,
+        Command::RestartTerminal,
+        Command::NextTerminal,
+        Command::PreviousTerminal,
+    ] {
+        assert!(!app.command_enabled(command));
+        app.execute(&ctx, command);
+    }
+    assert!(!app.terminal_onboarding_due());
+    assert_eq!(app.active_panel(), None);
+
+    app.panel_state.last = workbench_panel::Panel::Terminal;
+    app.toggle_last_panel(&ctx);
+    assert_eq!(app.active_panel(), Some(workbench_panel::Panel::Problems));
+    settings_store::TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+}
+
 #[test]
 fn existing_installations_do_not_get_first_install_setup() {
     let directory = tempfile::tempdir().unwrap();
