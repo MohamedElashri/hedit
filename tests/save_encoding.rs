@@ -37,13 +37,20 @@ fn shift_jis_does_not_save_a_yen_sign_as_a_backslash() {
 }
 
 #[test]
-fn registered_latin1_alias_uses_iso_8859_1_instead_of_windows_1252() {
-    let (text, _) = hedit::text_encoding::decode(&[0x80], "ISO_8859-1:1987").unwrap();
-    assert_eq!(text, "\u{80}");
-    assert_eq!(
-        hedit::text_encoding::encode(&text, "ISO_8859-1:1987", false).unwrap(),
-        [0x80]
-    );
+fn latin1_aliases_use_iso_8859_1_instead_of_windows_1252() {
+    for (decode_label, encode_label) in [
+        ("ISO_8859-1:1987", "ISO_8859-1:1987"),
+        (" latin1 ", "\tISO-8859-1 "),
+    ] {
+        let (text, bom) = hedit::text_encoding::decode(&[0x80], decode_label).unwrap();
+        assert_eq!(text, "\u{80}", "{decode_label:?}");
+        assert!(!bom);
+        assert_eq!(
+            hedit::text_encoding::encode(&text, encode_label, false).unwrap(),
+            [0x80],
+            "{encode_label:?}"
+        );
+    }
 }
 
 #[test]
