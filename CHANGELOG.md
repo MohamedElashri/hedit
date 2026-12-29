@@ -7,6 +7,10 @@
 - Speed up repeated advanced Find in paged files and bracket matching in the editor.
 - Reduce copying during language-server sync and SSH editing.
 
+### Fixed
+
+- Refresh cached paged Find results when an external rewrite preserves the file modification time.
+
 ## [0.9.5] - 2026-12-28
 
 ### Fixed
