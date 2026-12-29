@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-29
+
 ### Changed
 
 - Distinguish primary, secondary, destructive, and cancel actions across themes, including file and Git menus.
